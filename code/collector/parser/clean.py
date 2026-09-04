@@ -1,0 +1,110 @@
+"""Пароль для опасной команды ``--clean-all`` и сброс датасета.
+
+Пароль хранится в ``.env`` (или в окружении) как хеш + соль: сам секрет в файл
+не пишется. Это локальная защита от случайного удаления, не банковский сейф.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import secrets
+import shutil
+from getpass import getpass
+from typing import Optional
+
+from . import config
+from .envfile import env_file_path, load_dotenv, upsert_env_value
+
+CLEAN_PASSWORD_ENV = "PHOTO_PARSER_CLEAN_PASSWORD_HASH"
+# формат значения: <salt_hex>$<sha256_hex>
+_HASH_SEP = "$"
+
+
+def _digest(password: str, salt: str) -> str:
+    return hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+
+
+def hash_password(password: str, *, salt: Optional[str] = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    return f"{salt}{_HASH_SEP}{_digest(password, salt)}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    if not stored or _HASH_SEP not in stored:
+        return False
+    salt, expected = stored.split(_HASH_SEP, 1)
+    if not salt or not expected:
+        return False
+    return secrets.compare_digest(_digest(password, salt), expected)
+
+
+def stored_password_hash() -> Optional[str]:
+    load_dotenv()
+    value = (os.environ.get(CLEAN_PASSWORD_ENV) or "").strip()
+    return value or None
+
+
+def set_clean_password(password: str, *, env_path: Optional[str] = None) -> str:
+    """Записать новый хеш пароля в ``.env`` и в окружение текущего процесса."""
+    if not password:
+        raise ValueError("пароль не может быть пустым")
+    path = env_path or env_file_path()
+    hashed = hash_password(password)
+    upsert_env_value(path, CLEAN_PASSWORD_ENV, hashed)
+    os.environ[CLEAN_PASSWORD_ENV] = hashed
+    return path
+
+
+def prompt_new_password() -> str:
+    first = getpass("Новый пароль для --clean-all: ")
+    second = getpass("Повторите пароль: ")
+    if first != second:
+        raise ValueError("пароли не совпали")
+    if not first:
+        raise ValueError("пароль не может быть пустым")
+    return first
+
+
+def ensure_clean_password() -> None:
+    """Если пароля нет — показать команду и по Enter сразу задать его."""
+    if stored_password_hash() is not None:
+        return
+    print("[!] Пароль для --clean-all ещё не задан.")
+    print("    python main.py --set-clean-password")
+    try:
+        input("Нажмите Enter, чтобы задать пароль сейчас (Ctrl+C — отмена): ")
+    except (EOFError, KeyboardInterrupt) as e:
+        raise PermissionError("отменено") from e
+    path = set_clean_password(prompt_new_password())
+    print(f"[+] Пароль для --clean-all сохранён (хеш) в {path}")
+
+
+def prompt_and_check_password() -> None:
+    """Спросить пароль; при отсутствии — предложить задать; при ошибке — ``PermissionError``."""
+    ensure_clean_password()
+    stored = stored_password_hash()
+    if stored is None:
+        raise PermissionError("пароль для --clean-all не задан")
+    entered = getpass("Пароль для --clean-all: ")
+    if not verify_password(entered, stored):
+        raise PermissionError("неверный пароль")
+
+
+def clean_all_dataset() -> list[str]:
+    """Удалить SQLite (+ WAL) и папки collector: raw_all, raw_run, sorted_by_categories."""
+    removed: list[str] = []
+    db = config.db_path()
+    for path in (db, f"{db}-wal", f"{db}-shm"):
+        if os.path.isfile(path) or os.path.islink(path):
+            os.remove(path)
+            removed.append(path)
+
+    for directory in (config.raw_all_dir(), config.runs_dir(), config.sorted_dir()):
+        if os.path.isdir(directory):
+            shutil.rmtree(directory)
+            removed.append(directory)
+        elif os.path.isfile(directory) or os.path.islink(directory):
+            os.remove(directory)
+            removed.append(directory)
+    return removed

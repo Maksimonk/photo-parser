@@ -1,0 +1,132 @@
+"""SQLite connection: PRAGMA tuning, nestable transactions, one writer per process."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional, Sequence
+
+DEFAULT_BUSY_TIMEOUT_MS = 10_000
+
+# RETURNING появился в SQLite 3.35; ниже используем fallback-SELECT
+SUPPORTS_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
+
+
+class DatabaseError(RuntimeError):
+    """Ошибка уровня БД, уже с понятным текстом для CLI."""
+
+
+class Database:
+    """Одно соединение на процесс + блокировка на запись.
+
+    Парсер однопроцессный, но Playwright дергает колбэки из своего потока,
+    поэтому соединение создаётся с ``check_same_thread=False`` и все запросы
+    идут через ``RLock``: так исключены и гонки, и «database is locked».
+    """
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+        wal: bool = True,
+    ):
+        self.path = path
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        try:
+            self.conn = sqlite3.connect(
+                path,
+                timeout=busy_timeout_ms / 1000,
+                # автокоммит: границы транзакций задаём сами через transaction()
+                isolation_level=None,
+                check_same_thread=False,
+            )
+        except sqlite3.Error as e:
+            raise DatabaseError(f"Не удалось открыть БД {path}: {e}") from e
+        self.conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        self._depth = 0
+        self._apply_pragmas(busy_timeout_ms, wal)
+
+    def _apply_pragmas(self, busy_timeout_ms: int, wal: bool) -> None:
+        pragmas = [
+            # WAL: читатели не блокируют писателя — можно смотреть БД во время сбора
+            ("journal_mode", "WAL") if wal else ("journal_mode", "DELETE"),
+            # NORMAL вместо FULL: на порядок быстрее вставки, при падении процесса
+            # теряется максимум последняя транзакция (файлы-картинки при этом целы)
+            ("synchronous", "NORMAL"),
+            # duplicate_of ссылается на images(image_id) — без этого FK не проверяется
+            ("foreign_keys", "ON"),
+            (f"busy_timeout", str(busy_timeout_ms)),
+            ("temp_store", "MEMORY"),
+            # 64 МБ страничного кэша: хватает на индексы при десятках млн строк
+            ("cache_size", "-65536"),
+        ]
+        for name, value in pragmas:
+            try:
+                self.conn.execute(f"PRAGMA {name}={value}")
+            except sqlite3.Error:
+                # WAL недоступен на некоторых сетевых ФС — работаем дальше на journal
+                continue
+
+    # --- запросы -------------------------------------------------------------
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
+        with self._lock:
+            try:
+                return self.conn.execute(sql, params)
+            except sqlite3.Error as e:
+                raise DatabaseError(f"SQL error: {e}\n{sql}") from e
+
+    def query_one(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
+        return self.execute(sql, params).fetchone()
+
+    def query_all(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        return self.execute(sql, params).fetchall()
+
+    # --- транзакции ----------------------------------------------------------
+
+    @contextmanager
+    def transaction(self) -> Iterator["Database"]:
+        """Вложенные вызовы объединяются в одну внешнюю транзакцию.
+
+        BEGIN IMMEDIATE берёт запись сразу: писатель узнаёт о конфликте на входе,
+        а не после накопленных изменений.
+        """
+        with self._lock:
+            outermost = self._depth == 0
+            if outermost:
+                self.conn.execute("BEGIN IMMEDIATE")
+            self._depth += 1
+            try:
+                yield self
+            except BaseException:
+                self._depth -= 1
+                if outermost:
+                    self.conn.execute("ROLLBACK")
+                raise
+            else:
+                self._depth -= 1
+                if outermost:
+                    self.conn.execute("COMMIT")
+
+    # --- жизненный цикл ------------------------------------------------------
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                # даёт планировщику свежую статистику для следующих запусков
+                self.conn.execute("PRAGMA optimize")
+            except sqlite3.Error:
+                pass
+            self.conn.close()
+
+    def __enter__(self) -> "Database":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()

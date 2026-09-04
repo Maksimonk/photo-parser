@@ -1,0 +1,578 @@
+"""Сохраняемые настройки прогона. None = не задано.
+
+Файл: ``<data>/database/settings.json``. Меню «9» правит ключи вида ``max_pages=2``.
+Списки запрещённых доменов/ссылок/шаблонов — отдельно в ``<data>/database/block/``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import asdict, dataclass, fields
+from typing import Any, Optional
+
+from . import config
+from .block import Blocklist, apply_blocklist_assignment, format_blocklist_value
+
+UNLIMITED_DEPTH = 1_000_000
+UNLIMITED_PAGES = 1_000_000
+
+CHANNELS = ("chromium", "chrome", "chrome-beta", "msedge")
+
+_ASSIGN = re.compile(r"^([a-z][a-z0-9_]*)\s*(\+=|-=|=)\s*(.*)$", re.IGNORECASE)
+
+
+def settings_path() -> str:
+    return os.environ.get("PHOTO_PARSER_SETTINGS") or config.settings_file()
+
+
+@dataclass(frozen=True)
+class SettingSpec:
+    key: str
+    field: str
+    kind: str  # bool, int, float, str, channel
+    help: str
+    minimum: Optional[float] = None
+    group: str = ""
+    # что берётся, если в settings.json None / ключ опущен
+    default: str = "None"
+
+
+SETTING_SPECS: tuple[SettingSpec, ...] = (
+    SettingSpec(
+        "crawl_whole_site", "crawl_whole_site", "bool",
+        "Обходить все страницы текущего домена (без ухода на чужие сайты). "
+        "true = весь сайт; None = нет. Если глубина/лимиты тоже None, "
+        "по умолчанию crawl_depth=0 (только стартовый URL).",
+        group="volume", default="false",
+    ),
+    SettingSpec(
+        "crawl_depth", "crawl_depth", "int",
+        "Сколько уровней ссылок открывать: 0 = только стартовая страница, "
+        "1 = ссылки с неё, 2 = ещё уровень, и т.д. None = 0.",
+        minimum=0, group="volume", default="0",
+    ),
+    SettingSpec(
+        "max_pages", "max_pages", "int",
+        "Максимум страниц за прогон. None = без лимита (пока не сработают "
+        "другие ограничения).",
+        minimum=1, group="volume", default="∞",
+    ),
+    SettingSpec(
+        "max_images", "max_images", "int",
+        "Максимум сохранённых медиа за прогон. None = без лимита.",
+        minimum=1, group="volume", default="∞",
+    ),
+    SettingSpec(
+        "reparse_domain", "reparse_domain", "bool",
+        "Снова открывать страницы со статусом parsed на стартовом домене.",
+        group="reparse", default="false",
+    ),
+    SettingSpec(
+        "reparse_all", "reparse_all", "bool",
+        "Снова открывать parsed-страницы на любом домене. Включает reparse_domain.",
+        group="reparse", default="false",
+    ),
+    SettingSpec(
+        "time_limit_seconds", "time_limit_seconds", "int",
+        "Лимит секунд на весь прогон. None = без лимита (бесконечно).",
+        minimum=0, group="time", default="∞",
+    ),
+    SettingSpec(
+        "blocked_domains", "", "domain_list",
+        "Домены, которые никогда не парсить (включая поддомены: "
+        "youtube.com → music.youtube.com). Файл data/database/block/domains.txt. "
+        "Добавить: blocked_domains+=example.com  "
+        "Убрать: blocked_domains-=example.com  "
+        "Через запятую (=) заменяет список целиком, none — очистить. "
+        "Сайт может быть сразу в нескольких списках — это нормально.",
+        group="blocklist", default="None",
+    ),
+    SettingSpec(
+        "blocked_urls", "", "url_list",
+        "Ссылки (сайты), которые никогда не парсить. Файл data/database/block/urls.txt. "
+        "Добавить: blocked_urls+=https://example.com/login  "
+        "Убрать: blocked_urls-=https://example.com/login  "
+        "none — очистить. Совпадение по нормализованному URL страницы.",
+        group="blocklist", default="None",
+    ),
+    SettingSpec(
+        "blocked_patterns", "", "pattern_list",
+        "Регулярные выражения (Python), которые никогда не парсить. "
+        "Файл data/database/block/patterns.txt, один шаблон на строку. "
+        "Ищутся в URL, ключе страницы и домене; регистр не важен. "
+        "Добавить: blocked_patterns+=/(login|cart)(/|$)  "
+        "Запятая — часть шаблона, не разделитель. none — очистить.",
+        group="blocklist", default="None",
+    ),
+    SettingSpec(
+        "allow_blocked_domains", "allow_blocked_domains", "bool",
+        "Разрешить парсить запрещённые домены. "
+        "false — не парсить, только уведомление. "
+        "true — парсить несмотря на список (уведомление всё равно будет). "
+        "None (флаг опущен) — уведомление, но парсинг проводится.",
+        group="blocklist", default="None",
+    ),
+    SettingSpec(
+        "allow_blocked_urls", "allow_blocked_urls", "bool",
+        "Разрешить парсить запрещённые ссылки/сайты. "
+        "false — не парсить, только уведомление. "
+        "true — парсить несмотря на список (уведомление всё равно будет). "
+        "None (флаг опущен) — уведомление, но парсинг проводится.",
+        group="blocklist", default="None",
+    ),
+    SettingSpec(
+        "allow_blocked_patterns", "allow_blocked_patterns", "bool",
+        "Разрешить парсить URL, попавшие под запрещённый шаблон. "
+        "false — не парсить, только уведомление. "
+        "true — парсить несмотря на список (уведомление всё равно будет). "
+        "None (флаг опущен) — уведомление, но парсинг проводится.",
+        group="blocklist", default="None",
+    ),
+    SettingSpec(
+        "headed", "headed", "bool",
+        "Показать окно браузера. false = headless. None = как в CLI (окно).",
+        group="browser", default="true",
+    ),
+    SettingSpec(
+        "channel", "channel", "channel",
+        "Браузер Playwright: chromium, chrome, chrome-beta, msedge. "
+        "None = chromium (для профиля Chrome код сам переключит на chrome).",
+        group="browser", default="chromium",
+    ),
+    SettingSpec(
+        "user_data_dir", "user_data_dir", "str",
+        "Каталог профиля браузера. AUTO = профиль парсера. Пустая строка = без профиля. "
+        "None = как в CLI.",
+        group="browser", default='""',
+    ),
+    SettingSpec(
+        "system_profile", "system_profile", "bool",
+        "Взять профиль вашего Google Chrome (браузер должен быть закрыт).",
+        group="browser", default="false",
+    ),
+    SettingSpec(
+        "profile_directory", "profile_directory", "str",
+        "Имя профиля внутри user_data_dir: Default, Profile 1, …",
+        group="browser", default="Default",
+    ),
+    SettingSpec(
+        "cdp", "cdp", "str",
+        "Подключиться к уже запущенному Chrome, например http://127.0.0.1:9222.",
+        group="browser", default='""',
+    ),
+    SettingSpec(
+        "pause_after_load", "pause_after_load", "bool",
+        "После загрузки первой страницы ждать Enter (логин, cookies, капча).",
+        group="browser", default="false",
+    ),
+    SettingSpec(
+        "captcha_assist", "captcha_assist", "bool",
+        "Если страница похожа на капчу: в headed — пауза в том же окне, "
+        "пока капча не исчезнет или не нажмёте Enter; в headless — отдельное "
+        "окно Chrome с теми же cookies. false — не вмешиваться. "
+        "None = включено.",
+        group="captcha", default="true",
+    ),
+    SettingSpec(
+        "captcha_timeout", "captcha_timeout", "int",
+        "Сколько секунд ждать ручного прохождения капчи. "
+        "None = 300. 0 = ждать, пока капча не пропадёт или Enter (без потолка).",
+        minimum=0, group="captcha", default="300",
+    ),
+    SettingSpec(
+        "humanize", "humanize", "bool",
+        "Человекоподобные скролл и мышь: случайные паузы между мини-шагами колеса, "
+        "иногда чуть прокрутить назад, курсор к стрелке карусели по кривой. "
+        "false — ровный scrollBy и мгновенный click. None = включено.",
+        group="page", default="true",
+    ),
+    SettingSpec(
+        "scroll", "scroll", "bool",
+        "Скроллить страницу, чтобы подгрузить lazy-image. false = не скроллить.",
+        group="page", default="true",
+    ),
+    SettingSpec(
+        "reveal_tabs", "reveal_tabs", "bool",
+        "Кликать вкладки и стрелки слайдеров, чтобы открыть скрытые картинки.",
+        group="page", default="true",
+    ),
+    SettingSpec(
+        "settle_ms", "settle_ms", "int",
+        "Пауза после загрузки страницы, мс, пока сайт догрузит ресурсы.",
+        minimum=0, group="page", default="5000",
+    ),
+    SettingSpec(
+        "scroll_passes", "scroll_passes", "int",
+        "Сколько раз повторить полный цикл прокрутки страницы.",
+        minimum=0, group="page", default="2",
+    ),
+    SettingSpec(
+        "idle_rounds", "idle_rounds", "int",
+        "Стоп скролла после стольких проверок у низа без новых картинок.",
+        minimum=0, group="page", default="3",
+    ),
+    SettingSpec(
+        "max_scrolls", "max_scrolls", "int",
+        "Максимум прокруток за один проход (защита от бесконечной ленты).",
+        minimum=0, group="page", default="300",
+    ),
+    SettingSpec(
+        "max_scroll_seconds", "max_scroll_seconds", "int",
+        "Лимит секунд на скролл одной страницы (не таймер всего прогона). 0 = без лимита.",
+        minimum=0, group="page", default="600",
+    ),
+    SettingSpec(
+        "quiet_ms", "quiet_ms", "int",
+        "Считать загрузку законченной, если столько мс нет новых картинок.",
+        minimum=0, group="page", default="2500",
+    ),
+    SettingSpec(
+        "wait_ms", "wait_ms", "int",
+        "Пауза после каждого шага скролла, мс.",
+        minimum=0, group="page", default="3000",
+    ),
+    SettingSpec(
+        "slow_mo", "slow_mo", "int",
+        "Замедление действий Playwright, мс (удобно смотреть в headed).",
+        minimum=0, group="page", default="0",
+    ),
+    SettingSpec(
+        "device_scale_factor", "device_scale_factor", "float",
+        "DPR браузера (2 или 3 — чаще качает 2x из srcset). Обычно с headless.",
+        minimum=0.5, group="page", default="2.0",
+    ),
+    SettingSpec(
+        "db_batch_size", "db_batch_size", "int",
+        "Сколько строк копить перед записью в SQLite. 1 = сразу (обрыв не теряет фото).",
+        minimum=1, group="page", default="1",
+    ),
+)
+
+SPECS_BY_KEY = {spec.key: spec for spec in SETTING_SPECS}
+LIST_KINDS = frozenset({"domain_list", "url_list", "pattern_list"})
+
+# как показывать spec.kind в таблице настроек
+KIND_LABELS = {
+    "bool": "boolean",
+    "int": "integer",
+    "float": "float",
+    "str": "string",
+    "channel": "string",
+    "domain_list": "list",
+    "url_list": "list",
+    "pattern_list": "regexp",
+}
+
+
+@dataclass
+class RunSettings:
+    """Все поля Optional: None значит «не выбрано»."""
+
+    crawl_whole_site: Optional[bool] = None
+    crawl_depth: Optional[int] = None
+    max_pages: Optional[int] = None
+    max_images: Optional[int] = None
+    reparse_domain: Optional[bool] = None
+    reparse_all: Optional[bool] = None
+    time_limit_seconds: Optional[int] = None
+    allow_blocked_domains: Optional[bool] = None
+    allow_blocked_urls: Optional[bool] = None
+    allow_blocked_patterns: Optional[bool] = None
+    headed: Optional[bool] = None
+    channel: Optional[str] = None
+    user_data_dir: Optional[str] = None
+    system_profile: Optional[bool] = None
+    profile_directory: Optional[str] = None
+    cdp: Optional[str] = None
+    pause_after_load: Optional[bool] = None
+    captcha_assist: Optional[bool] = None
+    captcha_timeout: Optional[int] = None
+    humanize: Optional[bool] = None
+    scroll: Optional[bool] = None
+    reveal_tabs: Optional[bool] = None
+    settle_ms: Optional[int] = None
+    scroll_passes: Optional[int] = None
+    idle_rounds: Optional[int] = None
+    max_scrolls: Optional[int] = None
+    max_scroll_seconds: Optional[int] = None
+    quiet_ms: Optional[int] = None
+    wait_ms: Optional[int] = None
+    slow_mo: Optional[int] = None
+    device_scale_factor: Optional[float] = None
+    db_batch_size: Optional[int] = None
+
+    def resolve_crawl(self) -> dict[str, Any]:
+        """Конкретные лимиты для crawl.
+
+        Если volume-ключи все None — crawl_depth=0: только стартовый URL.
+        """
+        whole = self.crawl_whole_site is True
+        if self.crawl_depth is not None:
+            depth = max(0, self.crawl_depth)
+        elif whole or self.max_pages is not None or self.max_images is not None:
+            depth = UNLIMITED_DEPTH
+        else:
+            depth = 0
+        pages = self.max_pages if self.max_pages is not None else UNLIMITED_PAGES
+        images = self.max_images if self.max_images is not None else 0
+        return {
+            "crawl_depth": depth,
+            "max_pages": max(1, pages),
+            "max_images": max(0, images),
+            "same_domain_only": whole,
+            "reparse_domain": bool(self.reparse_domain) or bool(self.reparse_all),
+            "reparse_all": bool(self.reparse_all),
+            "time_limit_seconds": self.time_limit_seconds,
+        }
+
+    def apply_to_args(self, args: Any) -> Any:
+        """Подставить не-None поля в argparse Namespace (меню / CLI)."""
+        crawl = self.resolve_crawl()
+        args.crawl_depth = crawl["crawl_depth"]
+        args.max_pages = crawl["max_pages"]
+        args.max_images = crawl["max_images"]
+        args.same_domain_only = crawl["same_domain_only"]
+        args.reparse_domain = crawl["reparse_domain"]
+        args.reparse_all = crawl["reparse_all"]
+        args.time_limit_seconds = crawl["time_limit_seconds"]
+
+        if self.headed is not None:
+            args.headed = self.headed
+        if self.channel is not None:
+            args.channel = self.channel
+        if self.user_data_dir is not None:
+            args.user_data_dir = self.user_data_dir
+        if self.system_profile is not None:
+            args.system_profile = self.system_profile
+        if self.profile_directory is not None:
+            args.profile_directory = self.profile_directory
+        if self.cdp is not None:
+            args.cdp = self.cdp
+        if self.pause_after_load is not None:
+            args.pause_after_load = self.pause_after_load
+        if self.captcha_assist is not None:
+            args.captcha_assist = self.captcha_assist
+        if self.captcha_timeout is not None:
+            args.captcha_timeout = self.captcha_timeout
+        if self.humanize is not None:
+            args.humanize = self.humanize
+        if self.scroll is not None:
+            args.no_scroll = not self.scroll
+        if self.reveal_tabs is not None:
+            args.no_reveal_tabs = not self.reveal_tabs
+        if self.settle_ms is not None:
+            args.settle_ms = self.settle_ms
+        if self.scroll_passes is not None:
+            args.scroll_passes = self.scroll_passes
+        if self.idle_rounds is not None:
+            args.idle_rounds = self.idle_rounds
+        if self.max_scrolls is not None:
+            args.max_scrolls = self.max_scrolls
+        if self.max_scroll_seconds is not None:
+            args.max_scroll_seconds = self.max_scroll_seconds
+        if self.quiet_ms is not None:
+            args.quiet_ms = self.quiet_ms
+        if self.wait_ms is not None:
+            args.wait_ms = self.wait_ms
+        if self.slow_mo is not None:
+            args.slow_mo = self.slow_mo
+        if self.device_scale_factor is not None:
+            args.device_scale_factor = self.device_scale_factor
+        if self.db_batch_size is not None:
+            args.db_batch_size = self.db_batch_size
+        return args
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "RunSettings":
+        allowed = {f.name for f in fields(cls)}
+        mapped = {key: value for key, value in data.items() if key in allowed}
+        return cls(**mapped)
+
+
+def parse_setting_value(spec: SettingSpec, raw: str) -> Any:
+    text = raw.strip()
+    if text.lower() in ("none", "null", "-"):
+        return None
+    if spec.kind == "bool":
+        low = text.lower()
+        if low in ("y", "yes", "true", "1"):
+            return True
+        if low in ("n", "no", "false", "0"):
+            return False
+        raise ValueError(f"{spec.key}: true/false/none")
+    if spec.kind == "int":
+        try:
+            value = int(text)
+        except ValueError as e:
+            raise ValueError(f"{spec.key}: целое число") from e
+        if spec.minimum is not None and value < spec.minimum:
+            raise ValueError(f"{spec.key}: минимум {int(spec.minimum)}")
+        return value
+    if spec.kind == "float":
+        try:
+            value = float(text.replace(",", "."))
+        except ValueError as e:
+            raise ValueError(f"{spec.key}: число") from e
+        if spec.minimum is not None and value < spec.minimum:
+            raise ValueError(f"{spec.key}: минимум {spec.minimum}")
+        return value
+    if spec.kind == "channel":
+        if text not in CHANNELS:
+            raise ValueError(f"{spec.key}: {', '.join(CHANNELS)}")
+        return text
+    return text
+
+
+def apply_assignment(
+    settings: RunSettings,
+    line: str,
+    *,
+    blocklist: Optional[Blocklist] = None,
+) -> RunSettings:
+    """Применить строку ``max_pages=2`` или ``blocked_domains+=example.com``."""
+    match = _ASSIGN.match(line.strip())
+    if not match:
+        raise ValueError("формат: max_pages=2  (или help / reset / back)")
+    key, op, raw = match.group(1).lower(), match.group(2), match.group(3)
+    spec = SPECS_BY_KEY.get(key)
+    if spec is None:
+        raise ValueError(f"неизвестный ключ: {key}  (help — список)")
+    if spec.kind in ("domain_list", "url_list", "pattern_list"):
+        if blocklist is None:
+            raise ValueError(f"{key}: список запретов недоступен")
+        apply_blocklist_assignment(blocklist, spec.kind, op, raw)
+        return settings
+    if op != "=":
+        raise ValueError(f"{key}: используйте {key}=значение")
+    setattr(settings, spec.field, parse_setting_value(spec, raw))
+    return settings
+
+
+def format_value(value: Any) -> str:
+    if value is None:
+        return "None"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    return str(value)
+
+
+def current_setting_value(
+    spec: SettingSpec,
+    settings: RunSettings,
+    blocklist: Optional[Blocklist] = None,
+) -> str:
+    if spec.kind == "domain_list":
+        return format_blocklist_value(blocklist.domains if blocklist else [])
+    if spec.kind == "url_list":
+        return format_blocklist_value(blocklist.urls if blocklist else [])
+    if spec.kind == "pattern_list":
+        return format_blocklist_value(blocklist.patterns if blocklist else [])
+    return format_value(getattr(settings, spec.field))
+
+
+def kind_label(kind: str) -> str:
+    return KIND_LABELS.get(kind, kind)
+
+
+def format_assignment(
+    spec: SettingSpec,
+    settings: RunSettings,
+    *,
+    width: int = 28,
+    value_width: int = 8,
+    default_width: int = 8,
+    type_width: int = 8,
+    blocklist: Optional[Blocklist] = None,
+) -> str:
+    value = current_setting_value(spec, settings, blocklist)
+    return (
+        f"{spec.key.ljust(width)}  {value.ljust(value_width)}  "
+        f"{spec.default.ljust(default_width)}  {kind_label(spec.kind).ljust(type_width)}"
+    )
+
+
+def format_settings_table(
+    settings: RunSettings, blocklist: Optional[Blocklist] = None
+) -> str:
+    """Четыре колонки: ключ, текущее значение, default, тип."""
+    key_width = max(len("key"), max(len(spec.key) for spec in SETTING_SPECS))
+    values = [current_setting_value(spec, settings, blocklist) for spec in SETTING_SPECS]
+    value_width = max(len("value"), max(len(value) for value in values))
+    default_width = max(len("default"), max(len(spec.default) for spec in SETTING_SPECS))
+    type_width = max(len("type"), max(len(kind_label(spec.kind)) for spec in SETTING_SPECS))
+    lines: list[str] = [
+        f"  {'key'.ljust(key_width)}  {'value'.ljust(value_width)}  "
+        f"{'default'.ljust(default_width)}  {'type'.ljust(type_width)}"
+    ]
+    current_group = None
+    for spec, value in zip(SETTING_SPECS, values):
+        if spec.group != current_group:
+            if current_group is not None:
+                lines.append("")
+            current_group = spec.group
+            lines.append(f"  [{current_group}]")
+        lines.append(
+            f"  {spec.key.ljust(key_width)}  {value.ljust(value_width)}  "
+            f"{spec.default.ljust(default_width)}  {kind_label(spec.kind).ljust(type_width)}"
+        )
+    return "\n".join(lines)
+
+
+def help_text(key: Optional[str] = None) -> str:
+    """Описание всех ключей или одного."""
+    if key:
+        spec = SPECS_BY_KEY.get(key.lower())
+        if spec is None:
+            raise ValueError(f"неизвестный ключ: {key}")
+        extra = ""
+        if spec.kind == "channel":
+            extra = f" Значения: {', '.join(CHANNELS)}."
+        elif spec.kind == "bool":
+            extra = " Значения: true, false, none."
+        elif spec.kind in ("domain_list", "url_list", "pattern_list"):
+            extra = " Операторы: = (заменить), += (добавить), -= (убрать), none (очистить)."
+        return f"{spec.key}  ({spec.kind})\n  {spec.help}{extra}"
+    lines = [
+        "Ввод: max_pages=2    сброс: max_pages=none    справка: help  или  help max_pages",
+        "true/false, число, строка. None = не задано.",
+        "Списки запретов: data/database/block/{domains,urls,patterns}.txt",
+        "  blocked_domains+=example.com   blocked_patterns+=/(login|cart)(/|$)",
+        "",
+    ]
+    current_group = None
+    for spec in SETTING_SPECS:
+        if spec.group != current_group:
+            current_group = spec.group
+            lines.append(f"[{current_group}]")
+        lines.append(f"  {spec.key}")
+        lines.append(f"    {spec.help}")
+    return "\n".join(lines)
+
+
+def load_settings(path: Optional[str] = None) -> RunSettings:
+    path = path or settings_path()
+    if not os.path.isfile(path):
+        return RunSettings()
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        return RunSettings()
+    return RunSettings.from_json(raw)
+
+
+def save_settings(settings: RunSettings, path: Optional[str] = None) -> str:
+    path = path or settings_path()
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(settings.to_json(), f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    return path

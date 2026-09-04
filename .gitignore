@@ -1,6 +1,12 @@
 .venv/
 venv/
+photo_parser/
 __pycache__/
 *.pyc
+.pytest_cache/
 .DS_Store
 data/
+.cursor/
+.env
+.env.local
+

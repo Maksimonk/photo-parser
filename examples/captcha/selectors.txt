@@ -1,0 +1,6 @@
+# Дополнительные CSS-селекторы капчи — один на строку.
+# Пустые строки и комментарии (# …) пропускаются.
+# Подмешиваются к встроенным (reCAPTCHA, hCaptcha, Turnstile, Cloudflare, Yandex).
+
+# .my-site-captcha
+# #bot-check

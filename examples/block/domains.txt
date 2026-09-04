@@ -1,0 +1,7 @@
+# Запрещённые домены — один на строку.
+# www не нужен: example.com и www.example.com — одно и то же.
+# Поддомены входят сами: youtube.com закрывает music.youtube.com.
+# Пустые строки и комментарии (# …) пропускаются.
+
+ads.example.com
+tracker.net

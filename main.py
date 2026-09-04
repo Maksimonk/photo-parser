@@ -1,73 +1,24 @@
-"""CLI: python main.py --url URL [--headed/--headless]"""
+"""Запуск сборщика. Код: ``code/collector/``."""
 
 from __future__ import annotations
 
-import argparse
 import os
 import sys
-from datetime import datetime, timezone
 
-from parser.browser import capture_page_images
-from parser.storage import ImageStore
+_COLLECTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "code", "collector")
+if _COLLECTOR not in sys.path:
+    sys.path.insert(0, _COLLECTOR)
 
+from importlib.util import module_from_spec, spec_from_file_location
 
-def main() -> int:
-    ap = argparse.ArgumentParser(
-        description="MVP: забрать все image-ресурсы страницы (как в Sources/Network)"
-    )
-    ap.add_argument("--url", required=True, help="URL страницы")
-    ap.add_argument(
-        "--out",
-        default="",
-        help="Каталог результата (по умолчанию data/run_YYYYMMDD_HHMMSS)",
-    )
-    headed = ap.add_mutually_exclusive_group()
-    headed.add_argument(
-        "--headed",
-        dest="headed",
-        action="store_true",
-        default=True,
-        help="Показать окно браузера (по умолчанию)",
-    )
-    headed.add_argument(
-        "--headless",
-        dest="headed",
-        action="store_false",
-        help="Без GUI (для сервера)",
-    )
-    ap.add_argument("--no-scroll", action="store_true", help="Не скроллить страницу")
-    ap.add_argument("--wait-ms", type=int, default=3000, help="Пауза после скролла, мс")
-    ap.add_argument(
-        "--slow-mo",
-        type=int,
-        default=0,
-        help="Замедление действий Playwright в мс (только с --headed)",
-    )
-    args = ap.parse_args()
-
-    out = args.out or os.path.join(
-        "data",
-        "run_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
-    )
-    store = ImageStore(out)
-    capture = capture_page_images(
-        args.url,
-        store,
-        headed=args.headed,
-        scroll=not args.no_scroll,
-        wait_ms=args.wait_ms,
-        slow_mo=args.slow_mo,
-    )
-    manifest = store.write_manifest()
-    print(
-        f"[+] Сохранено картинок: {len(store.saved)} "
-        f"(дубликаты: {store.skipped_duplicates}, пустые: {store.skipped_empty}, "
-        f"ошибки capture: {capture.errors})"
-    )
-    print(f"[+] Манифест: {manifest}")
-    print(f"[+] Каталог: {out}")
-    return 0
-
+_spec = spec_from_file_location(
+    "collector_main", os.path.join(_COLLECTOR, "main.py")
+)
+if _spec is None or _spec.loader is None:
+    raise ImportError("не удалось загрузить code/collector/main.py")
+_mod = module_from_spec(_spec)
+_spec.loader.exec_module(_mod)
+main = _mod.main
 
 if __name__ == "__main__":
     sys.exit(main())

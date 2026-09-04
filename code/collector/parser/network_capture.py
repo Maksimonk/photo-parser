@@ -27,12 +27,27 @@ class NetworkImageCapture:
             content_type = headers.get("content-type", "")
             if not is_image(url, content_type):
                 return
-            # skip failed responses
             status = response.status
-            if status >= 400:
+            if 300 <= status < 400:
+                # у редиректа нет тела; конечный ответ придёт отдельным событием
                 return
-            body = response.body()
-            self.seen_urls.add(url)
+            if status >= 400:
+                # страница просила картинку, сервер отказал — это часть истории URL
+                self.store.record_failure(
+                    url=url, page_url=self.page_url, http_status=status,
+                    error=f"HTTP {status}",
+                )
+                self.seen_urls.add(url)
+                return
+            try:
+                body = response.body()
+            except Exception as e:  # noqa: BLE001 — вкладка закрылась, ресурс вытеснен из кэша…
+                self.errors += 1
+                self.store.record_failure(
+                    url=url, page_url=self.page_url, http_status=status,
+                    error=f"{type(e).__name__}: {e}"[:500],
+                )
+                return
             frame_url: Optional[str] = None
             try:
                 frame = response.frame
@@ -47,6 +62,10 @@ class NetworkImageCapture:
                 content_type=content_type,
                 status=status,
                 frame_url=frame_url,
+                etag=headers.get("etag"),
+                last_modified=headers.get("last-modified"),
             )
+            # в seen только после успешной записи: иначе сбой диска навсегда теряет URL
+            self.seen_urls.add(url)
         except Exception:  # noqa: BLE001 — best-effort capture
             self.errors += 1

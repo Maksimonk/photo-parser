@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Optional
 from urllib.parse import urlparse, unquote
 
 IMAGE_TYPES = (
@@ -12,7 +13,6 @@ IMAGE_TYPES = (
     "image/gif",
     "image/bmp",
     "image/avif",
-    "image/svg+xml",
     "image/x-icon",
     "image/vnd.microsoft.icon",
 )
@@ -30,6 +30,23 @@ VIDEO_MARKERS = (
 )
 
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".svg", ".ico")
+SKIP_IMAGE_EXT = (".svg", ".svgz")
+
+# Счётчики и пиксели аналитики отвечают image/gif, но это не картинки страницы.
+# Хосты — выделенные коллекторы; /b/ss/ — Adobe AppMeasurement на любом домене
+# (в т.ч. securemetrics.apple.com).
+TRACKER_HOST_SUFFIXES = (
+    "omtrdc.net",
+    "2o7.net",
+    "demdex.net",
+    "everesttech.net",
+    "google-analytics.com",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "mc.yandex.ru",
+    "mc.yandex.com",
+)
+TRACKER_PATH_MARKERS = ("/b/ss/",)
 
 
 def _path_lower(url: str) -> str:
@@ -47,8 +64,45 @@ def is_video(url: str, content_type: str) -> bool:
     )
 
 
+def is_tracker(url: str) -> bool:
+    """Adobe/GA/comScore и т.п.: запрос маскируется под картинку."""
+    if not url or url.startswith("data:"):
+        return False
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = _path_lower(url)
+    if any(marker in path for marker in TRACKER_PATH_MARKERS):
+        return True
+    return any(host == suffix or host.endswith("." + suffix) for suffix in TRACKER_HOST_SUFFIXES)
+
+
+def is_tiny_beacon(width: Optional[int], height: Optional[int]) -> bool:
+    """1×N / N×1 — типичный tracking pixel, не фото."""
+    if width is None or height is None:
+        return False
+    return min(width, height) <= 1
+
+
+def is_svg(url: str, content_type: str = "") -> bool:
+    """Логотипы и вектор: не фото, в датасет не берём."""
+    ct = (content_type or "").lower().split(";")[0].strip()
+    if "svg" in ct:
+        return True
+    low_url = (url or "").lower()
+    if low_url.startswith("data:image/svg"):
+        return True
+    path = _path_lower(url)
+    return path.endswith(SKIP_IMAGE_EXT)
+
+
 def is_image(url: str, content_type: str) -> bool:
     if is_video(url, content_type):
+        return False
+    if is_tracker(url):
+        return False
+    if is_svg(url, content_type):
         return False
     if (url or "").startswith("data:"):
         return (content_type or "").lower().startswith("image/") or url.startswith("data:image/")
@@ -59,7 +113,7 @@ def is_image(url: str, content_type: str) -> bool:
         return True
     # some CDNs omit Content-Type — fall back to extension
     if not ct or ct in ("application/octet-stream", "binary/octet-stream"):
-        return _path_lower(url).endswith(IMAGE_EXT)
+        return _path_lower(url).endswith(IMAGE_EXT) and not is_svg(url, content_type)
     return False
 
 
@@ -73,7 +127,6 @@ def ext_for(content_type: str, url: str) -> str:
         "image/gif": ".gif",
         "image/bmp": ".bmp",
         "image/avif": ".avif",
-        "image/svg+xml": ".svg",
         "image/x-icon": ".ico",
         "image/vnd.microsoft.icon": ".ico",
     }

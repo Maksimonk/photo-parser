@@ -1,0 +1,288 @@
+"""Интерактивное меню CLI: одно окно — несколько действий без новых команд."""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Optional
+
+from . import config
+from .block import (
+    Blocklist,
+    blocklist_path,
+    ensure_blocklist_file,
+    load_blocklist,
+    save_blocklist,
+)
+from .clean import (
+    clean_all_dataset,
+    prompt_and_check_password,
+    prompt_new_password,
+    set_clean_password,
+)
+from .db import ImageRepository, LinkRepository, RunRepository, initialize_database
+from .enrich import enrich_phash, fill_page_titles, link_phash_duplicates
+from .settings import (
+    LIST_KINDS,
+    SPECS_BY_KEY,
+    apply_assignment,
+    format_settings_table,
+    help_text,
+    load_settings,
+    save_settings,
+    settings_path,
+    RunSettings,
+)
+
+
+def _assignment_key(line: str) -> str:
+    for sep in ("+=", "-=", "="):
+        if sep in line:
+            return line.split(sep, 1)[0].strip().lower()
+    return ""
+
+
+def run_set_clean_password() -> bool:
+    """Задать пароль. True при успехе."""
+    try:
+        path = set_clean_password(prompt_new_password())
+    except (ValueError, EOFError, KeyboardInterrupt) as e:
+        print(f"[!] {e or 'отменено'}")
+        return False
+    print(f"[+] Пароль для clean-all сохранён (хеш) в {path}")
+    return True
+
+
+def run_clean_all(*, close_db: Optional[Callable[[], None]] = None) -> bool:
+    """Сброс датасета по паролю. ``close_db`` закрывает БД до удаления файла."""
+    try:
+        prompt_and_check_password()
+    except PermissionError as e:
+        print(f"[!] {e}")
+        return False
+    except (EOFError, KeyboardInterrupt):
+        print("[!] отменено")
+        return False
+    if close_db is not None:
+        close_db()
+    removed = clean_all_dataset()
+    if removed:
+        for path in removed:
+            print(f"[+] удалено: {path}")
+    else:
+        print("[*] нечего удалять: датасет уже пуст")
+    print("[+] clean-all готов; следующий обычный запуск создаст пустую БД")
+    return True
+
+
+class MenuSession:
+    """Открытая БД на время меню; после clean-all переоткрывается."""
+
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = db_path or None
+        self.db = None
+        self.images: Optional[ImageRepository] = None
+        self.runs: Optional[RunRepository] = None
+        self.links: Optional[LinkRepository] = None
+        self.open_db()
+
+    def open_db(self) -> None:
+        self.close_db()
+        self.db = initialize_database(self.db_path, verbose=False)
+        self.images = ImageRepository(self.db)
+        self.runs = RunRepository(self.db)
+        self.links = LinkRepository(self.db)
+
+    def close_db(self) -> None:
+        if self.db is not None:
+            self.db.close()
+        self.db = None
+        self.images = None
+        self.runs = None
+        self.links = None
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    value = input(f"{prompt}{suffix}: ").strip()
+    return value or default
+
+
+def _pause() -> None:
+    try:
+        input("\nEnter — вернуться в меню… ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+
+
+def _render_settings(settings: RunSettings, blocklist: Blocklist) -> str:
+    return format_settings_table(settings, blocklist)
+
+
+def run_settings_menu() -> None:
+    """Пункт 9: править settings.json и текстовые списки запретов."""
+    settings = load_settings()
+    ensure_blocklist_file()
+    blocklist = load_blocklist()
+    print(f"[*] Файл настроек: {settings_path()}")
+    print(f"[*] Списки запретов: {blocklist_path()}/{{domains,urls,patterns}}.txt")
+    while True:
+        print("\nНастройки")
+        print(_render_settings(settings, blocklist))
+        try:
+            choice = input("set> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        low = choice.lower()
+        if low in ("",):
+            continue
+        if low in ("0", "q", "quit", "back", "назад"):
+            path = save_settings(settings)
+            print(f"[+] Сохранено: {path}")
+            print(f"[*] Списки запретов: {blocklist_path()}")
+            break
+        if low in ("r", "reset"):
+            settings = RunSettings()
+            save_settings(settings)
+            print("[+] Поля settings.json сброшены в None")
+            print("[*] Списки запретов в data/database/block/ не тронуты")
+            continue
+        if low == "help" or low.startswith("help "):
+            key = choice.split(None, 1)[1].strip() if low.startswith("help ") else None
+            try:
+                print()
+                print(help_text(key))
+            except ValueError as e:
+                print(f"[!] {e}")
+            _pause()
+            continue
+        try:
+            apply_assignment(settings, choice, blocklist=blocklist)
+            save_settings(settings)
+            spec = SPECS_BY_KEY.get(_assignment_key(choice))
+            if spec is not None and spec.kind in LIST_KINDS:
+                save_blocklist(blocklist)
+        except ValueError as e:
+            print(f"[!] {e}")
+        except (EOFError, KeyboardInterrupt):
+            print("\n[!] отменено")
+
+
+def run_menu(
+    *,
+    db_path: Optional[str] = None,
+    print_db_stats: Callable[..., None],
+    run_capture: Callable[[Any], int],
+    make_capture_args: Callable[..., Any],
+) -> int:
+    """Цикл меню, пока пользователь не выйдет. Возвращает код выхода."""
+    session = MenuSession(db_path)
+    print(f"[*] Интерактивное меню. БД: {session.db.path if session.db else config.db_path()}")
+    print("    Флаги CLI по-прежнему работают; сюда — если удобнее выбирать пункты.\n")
+
+    actions = {
+        "1": "stats",
+        "2": "set_password",
+        "3": "clean_all",
+        "4": "delete_run",
+        "5": "enrich_phash",
+        "6": "enrich_page_title",
+        "7": "link_duplicates",
+        "8": "capture",
+        "9": "settings",
+        "0": "quit",
+        "q": "quit",
+        "quit": "quit",
+        "exit": "quit",
+    }
+
+    try:
+        while True:
+            print(
+                "photo-parser\n"
+                "  1) Статистика БД\n"
+                "  2) Задать / сменить пароль clean-all\n"
+                "  3) Clean-all (сброс БД + raw_all + raw_run + sorted_by_categories)\n"
+                "  4) Удалить прогон\n"
+                "  5) Досчитать phash\n"
+                "  6) Дописать page_title\n"
+                "  7) Связать дубликаты по phash\n"
+                "  8) Собрать картинки с URL…\n"
+                "  9) Настройки\n"
+                "  0) Выход"
+            )
+            try:
+                choice = input("> ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\n[*] выход")
+                return 0
+
+            action = actions.get(choice)
+            if action is None:
+                print("[!] неизвестный пункт\n")
+                continue
+            if action == "quit":
+                return 0
+
+            try:
+                if action == "stats":
+                    assert session.images is not None and session.links is not None
+                    print_db_stats(session.images, session.links)
+                elif action == "set_password":
+                    run_set_clean_password()
+                elif action == "clean_all":
+                    if run_clean_all(close_db=session.close_db):
+                        session.open_db()
+                        print(f"[*] БД снова открыта: {session.db.path}")
+                elif action == "delete_run":
+                    raw = _ask("Номер прогона")
+                    if not raw.isdigit():
+                        print("[!] нужен номер")
+                    else:
+                        assert session.images is not None and session.runs is not None
+                        try:
+                            run_dir, removed = delete_run(
+                                int(raw), images=session.images, runs=session.runs
+                            )
+                        except FileNotFoundError as e:
+                            print(f"[!] {e}")
+                        else:
+                            print(f"[+] Удалён прогон: {run_dir}")
+                            print(f"[+] Удалено фото из raw_all: {removed}")
+                elif action == "enrich_phash":
+                    assert session.images is not None
+                    enrich_phash(session.images)
+                elif action == "enrich_page_title":
+                    assert session.images is not None
+                    fill_page_titles(session.images)
+                elif action == "link_duplicates":
+                    assert session.images is not None
+                    link_phash_duplicates(session.images)
+                elif action == "settings":
+                    run_settings_menu()
+                elif action == "capture":
+                    settings = load_settings()
+                    url = _ask("URL")
+                    if not url:
+                        print("[!] URL пустой")
+                    else:
+                        args = make_capture_args(url=url)
+                        settings.apply_to_args(args)
+                        crawl = settings.resolve_crawl()
+                        print(
+                            f"[*] объём: depth={crawl['crawl_depth']}, "
+                            f"pages={crawl['max_pages']}, images={crawl['max_images'] or '∞'}, "
+                            f"весь сайт={crawl['same_domain_only']}"
+                        )
+                        if crawl["time_limit_seconds"] is not None:
+                            print(f"[*] таймер: {crawl['time_limit_seconds']} с")
+                        run_capture(args, session.images, session.runs, session.links)
+            except (EOFError, KeyboardInterrupt):
+                print("\n[!] отменено")
+            except Exception as e:  # noqa: BLE001 — меню не должно падать целиком
+                print(f"[!] {type(e).__name__}: {e}")
+
+            if action != "quit" and action != "settings":
+                _pause()
+                print()
+    finally:
+        session.close_db()
