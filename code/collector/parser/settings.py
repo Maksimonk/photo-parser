@@ -66,7 +66,9 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec(
         "max_images", "max_images", "int",
-        "Максимум сохранённых медиа за прогон. None = без лимита.",
+        "Максимум сохранённых медиа за прогон. None = без лимита. "
+        "На ленте при лимите показываем заход и спрашиваем "
+        "«спарсить ещё N картинок? y/n» (можно вписать своё число).",
         minimum=1, group="volume", default="∞",
     ),
     SettingSpec(
@@ -205,12 +207,17 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec(
         "max_scrolls", "max_scrolls", "int",
-        "Максимум прокруток за один проход (защита от бесконечной ленты).",
+        "Максимум прокруток за один проход (защита от бесконечной ленты). "
+        "При лимите показываем заход и спрашиваем "
+        "«спарсить ещё N прокруток? y/n» (можно вписать своё число).",
         minimum=0, group="page", default="300",
     ),
     SettingSpec(
         "max_scroll_seconds", "max_scroll_seconds", "int",
-        "Лимит секунд на скролл одной страницы (не таймер всего прогона). 0 = без лимита.",
+        "Лимит секунд на скролл одной страницы (не таймер всего прогона). "
+        "0 = без лимита. При лимите не продлеваем секунды: пишем заход "
+        "(прокрутки, фото, время) и спрашиваем y/n про ещё столько же "
+        "прокруток (можно вписать своё число).",
         minimum=0, group="page", default="600",
     ),
     SettingSpec(
@@ -237,6 +244,13 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         "db_batch_size", "db_batch_size", "int",
         "Сколько строк копить перед записью в SQLite. 1 = сразу (обрыв не теряет фото).",
         minimum=1, group="page", default="1",
+    ),
+    SettingSpec(
+        "log_known_links", "log_known_links", "bool",
+        "Писать в терминал «ссылка уже в базе» на каждую известную ссылку. "
+        "None и false — молчать (по умолчанию: таких сообщений слишком много). "
+        "true — снова печатать.",
+        group="page", default="false",
     ),
 )
 
@@ -290,6 +304,7 @@ class RunSettings:
     slow_mo: Optional[int] = None
     device_scale_factor: Optional[float] = None
     db_batch_size: Optional[int] = None
+    log_known_links: Optional[bool] = None
 
     def resolve_crawl(self) -> dict[str, Any]:
         """Конкретные лимиты для crawl.
@@ -366,6 +381,8 @@ class RunSettings:
             args.device_scale_factor = self.device_scale_factor
         if self.db_batch_size is not None:
             args.db_batch_size = self.db_batch_size
+        if self.log_known_links is not None:
+            args.log_known_links = self.log_known_links
         return args
 
     def to_json(self) -> dict[str, Any]:

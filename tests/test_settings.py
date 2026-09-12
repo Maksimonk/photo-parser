@@ -55,6 +55,10 @@ def test_apply_assignment_max_pages():
     assert settings.crawl_whole_site is True
     apply_assignment(settings, "time_limit_seconds=none")
     assert settings.time_limit_seconds is None
+    apply_assignment(settings, "log_known_links=true")
+    assert settings.log_known_links is True
+    apply_assignment(settings, "log_known_links=none")
+    assert settings.log_known_links is None
 
 
 def test_help_text_lists_keys():

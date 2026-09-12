@@ -207,6 +207,12 @@ def main() -> int:
     ap.add_argument("--max-scrolls", type=int, default=300)
     ap.add_argument("--max-scroll-seconds", dest="max_scroll_seconds", type=int, default=600)
     ap.add_argument("--max-images", type=int, default=0)
+    ap.add_argument(
+        "--log-known-links",
+        dest="log_known_links",
+        action="store_true",
+        help="Печатать «ссылка уже в базе» (по умолчанию выключено)",
+    )
     ap.add_argument("--quiet-ms", type=int, default=2500)
     ap.add_argument("--wait-ms", type=int, default=3000)
     ap.add_argument("--device-scale-factor", type=float, default=2.0)
@@ -266,7 +272,7 @@ def main() -> int:
         help=f"Порт дашборда (по умолчанию {config.DEFAULT_DASHBOARD_PORT} "
              "или PHOTO_PARSER_DASHBOARD_PORT)",
     )
-    ap.set_defaults(captcha_assist=True, humanize=True)
+    ap.set_defaults(captcha_assist=True, humanize=True, log_known_links=False)
     args = ap.parse_args()
     load_dotenv()
     install_console()
@@ -569,6 +575,9 @@ def run_capture(args, images, runs, links) -> int:
                         queue_only=queue_only,
                         abort_requested=lambda: stopper.requested,
                         confirm_abort=stopper.ask,
+                        log_known_links=(
+                            True if getattr(args, "log_known_links", False) else None
+                        ),
                         stop=lambda: bool(
                             (args.max_images and len(store.saved) >= args.max_images)
                             or (

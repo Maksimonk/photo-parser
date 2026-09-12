@@ -744,8 +744,7 @@ def test_known_parsed_start_skipped_unless_confirmed(db, capsys):
     assert stats.skipped_parsed == 1
     assert links.is_parsed("https://example.com/")
     out = capsys.readouterr().out
-    assert "уже в базе" in out
-    assert "уже спарсена" in out
+    assert "уже в базе" not in out
     assert "оставляю как есть" in out
 
 
@@ -785,6 +784,26 @@ def test_known_unparsed_start_is_announced_and_visited(db, capsys):
 
     crawl_site("https://example.com/", visit=visit, links=links, crawl_depth=0)
     assert visited == ["https://example.com/"]
+    out = capsys.readouterr().out
+    assert "уже в базе" not in out
+    assert "other.com/article" not in out
+
+
+def test_log_known_links_prints_when_enabled(db, capsys):
+    links = LinkRepository(db)
+    links.add_discovered(
+        ["https://example.com/"],
+        source_url="https://other.com/article",
+        depth=1,
+    )
+
+    crawl_site(
+        "https://example.com/",
+        visit=lambda url, depth, is_first, record_hrefs=None: [],
+        links=links,
+        crawl_depth=0,
+        log_known_links=True,
+    )
     out = capsys.readouterr().out
     assert "уже в базе" in out
     assert "ещё не спарсена" in out

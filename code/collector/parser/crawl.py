@@ -53,7 +53,11 @@ def link_status_text(status: Optional[str]) -> str:
     return _STATUS_RU.get(status, f"статус={status}")
 
 
-def announce_known_link(url: str, row: Mapping[str, Any]) -> None:
+def announce_known_link(
+    url: str, row: Mapping[str, Any], *, verbose: bool = False
+) -> None:
+    if not verbose:
+        return
     source = (row["source_url"] or "").strip()
     extra = f" · раньше нашли с {source}" if source and source != url else ""
     print(f"[*] ссылка уже в базе: {url} — {link_status_text(row['status'])}{extra}")
@@ -62,6 +66,14 @@ def announce_known_link(url: str, row: Mapping[str, Any]) -> None:
         url,
         f"status={row['status'] or 'pending'}{extra}",
     )
+
+
+def resolve_log_known_links(explicit: Optional[bool]) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    from .settings import load_settings
+
+    return load_settings().log_known_links is True
 
 
 def ask_reparse(url: str) -> bool:
@@ -148,6 +160,7 @@ def crawl_site(
     queue_only: bool = False,
     abort_requested: Optional[Callable[[], bool]] = None,
     confirm_abort: Optional[Callable[[], bool]] = None,
+    log_known_links: Optional[bool] = None,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -171,7 +184,10 @@ def crawl_site(
     ``abort_requested`` — два пробела (или тест): закончить текущую страницу
     и спросить. ``confirm_abort`` — y/n; да — новые неспарсенные ссылки
     удаляются, разобранная страница остаётся.
+    ``log_known_links`` — печатать «ссылка уже в базе». None — из
+    settings.json (по умолчанию выключено).
     """
+    show_known = resolve_log_known_links(log_known_links)
     start_url = urls.stored_http_url(start_url)
     cleaned = links.sanitize_stored_urls()
     if cleaned:
@@ -235,7 +251,7 @@ def crawl_site(
         if not key or key in announced:
             return
         announced.add(key)
-        announce_known_link(url, row)
+        announce_known_link(url, row, verbose=show_known)
 
     if block_policy is not None:
         reopened = links.reopen_unblocked(block_policy)

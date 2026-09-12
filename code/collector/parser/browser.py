@@ -138,6 +138,101 @@ def _safe_emit_hrefs(page, on_hrefs) -> None:
         pass
 
 
+_FEED_LIMIT_FORMS = {
+    "scrolls": ("прокрутка", "прокрутки", "прокруток"),
+    "images": ("картинка", "картинки", "картинок"),
+}
+
+ConfirmExtend = Callable[..., object]
+
+
+def ru_count(n: int, one: str, few: str, many: str) -> str:
+    n = int(n)
+    abs_n = abs(n)
+    if abs_n % 100 in (11, 12, 13, 14):
+        word = many
+    else:
+        rem = abs_n % 10
+        if rem == 1:
+            word = one
+        elif rem in (2, 3, 4):
+            word = few
+        else:
+            word = many
+    return f"{n} {word}"
+
+
+def format_duration(seconds: float) -> str:
+    total = max(0, int(round(float(seconds))))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours} ч")
+    if minutes:
+        parts.append(f"{minutes} мин")
+    if secs or not parts:
+        parts.append(f"{secs} с")
+    return " ".join(parts)
+
+
+def format_feed_batch(scrolls: int, images: int, elapsed: float) -> str:
+    return (
+        f"{ru_count(scrolls, *_FEED_LIMIT_FORMS['scrolls'])}, "
+        f"{ru_count(images, *_FEED_LIMIT_FORMS['images'])} "
+        f"за {format_duration(elapsed)}"
+    )
+
+
+def parse_extend_amount(raw: str, default: int) -> tuple[bool, Optional[int]]:
+    """y / Enter — default; n / 0 — стоп; число — свой шаг.
+
+    ``(False, None)`` — строка не разобралась, спросить снова.
+    """
+    text = raw.strip().lower()
+    if text in ("", "y", "yes", "д", "да"):
+        return True, (default if default > 0 else None)
+    if text in ("0", "n", "no", "н", "нет"):
+        return True, None
+    try:
+        value = int(text)
+    except ValueError:
+        return False, None
+    if value <= 0:
+        return True, None
+    return True, value
+
+
+def ask_extend_feed(kind: str, amount: int) -> Optional[int]:
+    """y/n с числом по умолчанию, либо своё число. Не TTY и обрыв — стоп."""
+    forms = _FEED_LIMIT_FORMS.get(kind, (kind, kind, kind))
+    label = ru_count(amount, *forms)
+    prompt = f"спарсить ещё {label}? y/n (или своё число)"
+    if not sys.stdin or not sys.stdin.isatty():
+        print("[*] лимит ленты: не спрашиваю (не интерактивный запуск) — останавливаюсь")
+        return None
+    while True:
+        try:
+            with pause_keys():
+                answer = input(f"{prompt}\n> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        ok, extra = parse_extend_amount(answer, amount)
+        if not ok:
+            print("[*] y — столько же, n — стоп, либо число")
+            continue
+        break
+    if extra is None:
+        activity_log("scroll_extend_no", "stdin", f"kind={kind} default={amount}")
+        return None
+    print(f"[*] Продолжаю ещё {ru_count(extra, *forms)}")
+    activity_log(
+        "scroll_extend", "stdin", f"kind={kind} amount={extra}", level="ok"
+    )
+    return extra
+
+
 def adaptive_scroll(
     page,
     capture: NetworkImageCapture,
@@ -151,35 +246,143 @@ def adaptive_scroll(
     reveal_carousels: bool = False,
     on_hrefs=None,
     humanize: Optional[Humanize] = None,
-) -> int:
+    confirm_extend: Optional[ConfirmExtend] = None,
+) -> tuple[int, bool]:
     """Крутим ленту, пока приходят новые картинки или растёт страница.
 
     Останавливаемся, когда idle_rounds подряд ничего нового не появилось
     (лента закончилась) либо сработал лимит по числу прокруток/времени/картинок.
+    Лимит: в терминале пишем заход (прокрутки, фото, время) и спрашиваем
+    y/n «ещё столько же» прокруток или картинок (своё число тоже можно;
+    секунды не продлеваем).
+    Возвращает ``(прокруток, limited)``: ``limited`` — упёрлись в лимит
+    и не продлили (другие проходы скролла не нужны).
     """
+    scroll_step = max(0, int(max_scrolls))
+    time_step = max(0, int(max_seconds))
+    image_step = max(0, int(max_images))
+    scroll_budget = scroll_step
+    time_budget = time_step
+    image_budget = image_step
     started = time.monotonic()
+    batch_started = started
+    batch_scrolls0 = 0
+    batch_images0 = len(store.saved)
     scrolls = 0
     idle = 0
+    limited = False
     last_count = len(store.saved)
     last_height = page_scroll_height(page)
 
-    while scrolls < max_scrolls:
-        if max_seconds and time.monotonic() - started > max_seconds:
-            print(f"[*] Стоп: лимит времени {max_seconds} с")
+    def batch_stats() -> tuple[int, int, float]:
+        return (
+            scrolls - batch_scrolls0,
+            len(store.saved) - batch_images0,
+            time.monotonic() - batch_started,
+        )
+
+    def reset_batch() -> None:
+        nonlocal batch_started, batch_scrolls0, batch_images0
+        batch_started = time.monotonic()
+        batch_scrolls0 = scrolls
+        batch_images0 = len(store.saved)
+
+    def coerce_extra(result: object, default: int) -> Optional[int]:
+        if result is True:
+            return default if default > 0 else None
+        if result is False or result is None:
+            return None
+        try:
+            value = int(result)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    def offer(hit: str) -> Optional[tuple[str, int]]:
+        done_scrolls, done_images, elapsed = batch_stats()
+        print(f"[*] За этот заход: {format_feed_batch(done_scrolls, done_images, elapsed)}")
+        if hit == "images":
+            ask_kind = "images"
+            default = image_step or done_images
+        else:
+            ask_kind = "scrolls"
+            default = done_scrolls or scroll_step
+        if default <= 0:
+            default = 1
+        if confirm_extend is not None:
+            extra = coerce_extra(
+                confirm_extend(
+                    ask_kind,
+                    default,
+                    {
+                        "hit": hit,
+                        "scrolls": done_scrolls,
+                        "images": done_images,
+                        "elapsed": elapsed,
+                    },
+                ),
+                default,
+            )
+        else:
+            extra = ask_extend_feed(ask_kind, default)
+        if extra is None:
+            return None
+        return ask_kind, extra
+
+    def apply_extra(hit: str, ask_kind: str, extra: int) -> None:
+        nonlocal scroll_budget, image_budget, time_step
+        if ask_kind == "images":
+            image_budget = len(store.saved) + extra
+        else:
+            scroll_budget = scrolls + extra
+        if hit == "seconds":
+            time_step = 0
+        reset_batch()
+
+    if scroll_step <= 0:
+        _safe_emit_hrefs(page, on_hrefs)
+        return 0, False
+
+    while True:
+        if scrolls >= scroll_budget:
+            print(f"[*] Стоп: достигнут лимит прокруток {scroll_budget}")
             activity_log(
                 "scroll_stop",
                 page.url,
-                f"reason=time limit={max_seconds}s scrolls={scrolls} images={len(store.saved)}",
+                f"reason=max_scrolls limit={scroll_budget} images={len(store.saved)}",
             )
-            break
-        if max_images and len(store.saved) >= max_images:
-            print(f"[*] Стоп: набрано {len(store.saved)} картинок (лимит {max_images})")
+            decided = offer("scrolls")
+            if decided is None:
+                limited = True
+                break
+            apply_extra("scrolls", *decided)
+            continue
+        if time_step and time.monotonic() - started > time_budget:
+            print(f"[*] Стоп: лимит времени {time_budget} с")
             activity_log(
                 "scroll_stop",
                 page.url,
-                f"reason=images limit={max_images} scrolls={scrolls}",
+                f"reason=time limit={time_budget}s scrolls={scrolls} images={len(store.saved)}",
             )
-            break
+            decided = offer("seconds")
+            if decided is None:
+                limited = True
+                break
+            apply_extra("seconds", *decided)
+            continue
+        if image_step and len(store.saved) >= image_budget:
+            print(f"[*] Стоп: набрано {len(store.saved)} картинок (лимит {image_budget})")
+            activity_log(
+                "scroll_stop",
+                page.url,
+                f"reason=images limit={image_budget} scrolls={scrolls}",
+            )
+            decided = offer("images")
+            if decided is None:
+                limited = True
+                break
+            apply_extra("images", *decided)
+            continue
 
         # шагаем по одному экрану: прыжок сразу вниз пропускает lazy-картинки
         if humanize is not None and humanize.enabled:
@@ -237,18 +440,11 @@ def adaptive_scroll(
 
         last_count = count
         last_height = max(height, last_height)
-    else:
-        print(f"[*] Стоп: достигнут лимит прокруток {max_scrolls}")
-        activity_log(
-            "scroll_stop",
-            page.url,
-            f"reason=max_scrolls limit={max_scrolls} images={len(store.saved)}",
-        )
 
     _safe_emit_hrefs(page, on_hrefs)
     page.evaluate("window.scrollTo(0, 0)")
     page.wait_for_timeout(scale_ms(500))
-    return scrolls
+    return scrolls, limited
 
 
 COOKIE_LABELS = (
@@ -864,6 +1060,7 @@ def _run_capture_on_page(
     on_hrefs: Optional[Callable[[Sequence[str]], None]] = None,
     new_tab: bool = False,
     on_page: Optional[Callable] = None,
+    confirm_extend: Optional[ConfirmExtend] = None,
 ):
     print(f"[*] Открываю: {url}")
     activity_log("page_open", url)
@@ -964,7 +1161,7 @@ def _run_capture_on_page(
     if scroll:
         for i in range(1, max(1, scroll_passes) + 1):
             print(f"[*] Скролл, проход {i}/{scroll_passes} …")
-            adaptive_scroll(
+            _, limited = adaptive_scroll(
                 page, capture, store,
                 idle_rounds=idle_rounds,
                 max_scrolls=max_scrolls,
@@ -973,6 +1170,7 @@ def _run_capture_on_page(
                 reveal_carousels=reveal_tabs,
                 on_hrefs=on_hrefs,
                 humanize=motion,
+                confirm_extend=confirm_extend,
             )
             # слайдеры часто ниже первого экрана и оживают только после скролла
             if reveal_tabs:
@@ -980,6 +1178,8 @@ def _run_capture_on_page(
             click_load_more(page, store, on_hrefs=on_hrefs, humanize=motion)
             wait_until_quiet(page, capture, quiet_ms=quiet_ms)
             _safe_emit_hrefs(page, on_hrefs)
+            if limited:
+                break
     else:
         if reveal_tabs:
             advance_carousels(page, store)
