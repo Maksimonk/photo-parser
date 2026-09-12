@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import os
-
 from conftest import make_png
 
-from parser import config
 from parser.network_capture import NetworkImageCapture
-from parser.storage import ImageStore, run_dir_name
+from parser.storage import ImageStore
 
 
 class FakeResponse:
@@ -26,8 +23,7 @@ class FakeResponse:
 
 
 def capture_for(images):
-    out = os.path.join(config.runs_dir(), run_dir_name(1))
-    store = ImageStore(out, run_no=1, images=images)
+    store = ImageStore(run_no=1, images=images)
     return NetworkImageCapture(store, page_url="https://example.com/page"), store
 
 

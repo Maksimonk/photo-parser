@@ -141,6 +141,64 @@ def test_resolve_hrefs_makes_absolute_and_dedups():
     assert keys == {"example.com/a", "example.com/b"}
 
 
+def test_resolve_hrefs_drops_tracking_and_dedups_by_clean_url():
+    got = resolve_hrefs(
+        [
+            "/news?id=5&ysclid=aaa",
+            "https://example.com/news?ysclid=bbb&id=5",
+            "/news?id=5&utm_source=ya&yclid=1",
+            "/other?gclid=x",
+        ],
+        "https://example.com/",
+    )
+    assert got == [
+        "https://example.com/news?id=5",
+        "https://example.com/other",
+    ]
+
+
+def test_discovered_link_is_stored_without_tracking(db):
+    links = LinkRepository(db)
+    links.add_discovered(
+        ["https://example.com/news?id=5&ysclid=AAA&utm_source=ya"],
+        source_url="https://example.com/?yclid=from-home",
+        depth=1,
+    )
+    row = links.get("https://example.com/news?id=5&ysclid=OTHER")
+    assert row is not None
+    assert row["url"] == "https://example.com/news?id=5"
+    assert row["source_url"] == "https://example.com/"
+    assert links.count() == 1
+    links.add_discovered(
+        ["https://example.com/news?ysclid=zzz&id=5"],
+        source_url="https://other.com/",
+        depth=2,
+    )
+    assert links.count() == 1
+    assert links.get("https://example.com/news?id=5")["url"] == "https://example.com/news?id=5"
+
+
+def test_sanitize_rewrites_old_rows_with_click_ids(db):
+    links = LinkRepository(db)
+    links.add_discovered(
+        ["https://example.com/a"],
+        source_url="https://example.com/",
+        depth=1,
+    )
+    db.execute(
+        "UPDATE links SET url = ?, source_url = ? WHERE url_key = ?",
+        (
+            "https://example.com/a?ysclid=old",
+            "https://example.com/?gclid=src",
+            "example.com/a",
+        ),
+    )
+    assert links.sanitize_stored_urls() == 1
+    row = links.get("https://example.com/a?ysclid=new")
+    assert row["url"] == "https://example.com/a"
+    assert row["source_url"] == "https://example.com/"
+
+
 def test_crawl_visits_start_then_unparsed_children(db):
     links = LinkRepository(db)
     visited: list[str] = []
@@ -171,6 +229,79 @@ def test_crawl_visits_start_then_unparsed_children(db):
     assert links.get("https://example.com/skip-me")["status"] == "parsed"
     assert links.is_parsed("https://evil.com/x")
     assert links.get("https://evil.com/x")["domain"] == "evil.com"
+
+
+def test_abort_after_page_keeps_parsed_and_drops_new_unparsed(db):
+    links = LinkRepository(db)
+    links.add_discovered(
+        ["https://old.com/queued"],
+        source_url="https://old.com/",
+        depth=1,
+    )
+    visited: list[str] = []
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url)
+        if url.rstrip("/") == "https://example.com":
+            return ["https://example.com/child", "https://other.com/x"]
+        return []
+
+    asked: list[int] = []
+
+    def confirm():
+        asked.append(1)
+        return True
+
+    stats = crawl_site(
+        "https://example.com/",
+        visit=visit,
+        links=links,
+        crawl_depth=2,
+        max_pages=10,
+        abort_requested=lambda: True,
+        confirm_abort=confirm,
+    )
+    assert asked == [1]
+    assert stats.aborted
+    assert stats.pages == 1
+    assert [u.rstrip("/") for u in visited] == ["https://example.com"]
+    assert links.is_parsed("https://example.com/")
+    assert links.get("https://example.com/child") is None
+    assert links.get("https://other.com/x") is None
+    assert links.get("https://old.com/queued")["status"] is None
+    assert stats.rolled_back >= 2
+
+
+def test_abort_declined_continues_crawl(db):
+    links = LinkRepository(db)
+    visited: list[str] = []
+    stops = {"n": 1}
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url)
+        if url.rstrip("/") == "https://example.com":
+            return ["https://example.com/child"]
+        return []
+
+    def requested():
+        return stops["n"] == 1
+
+    def confirm():
+        stops["n"] = 0
+        return False
+
+    stats = crawl_site(
+        "https://example.com/",
+        visit=visit,
+        links=links,
+        crawl_depth=1,
+        max_pages=10,
+        abort_requested=requested,
+        confirm_abort=confirm,
+    )
+    assert not stats.aborted
+    assert stats.pages == 2
+    assert links.is_parsed("https://example.com/child")
 
 
 def test_crawl_depth_zero_does_not_follow(db):
@@ -430,7 +561,7 @@ def test_same_domain_only_does_not_follow_external(db):
     assert links.get("https://evil.com/x")["status"] is None
 
 
-def test_reparse_domain_visits_parsed_child_again(db):
+def test_reset_links_then_crawl_visits_again(db):
     links = LinkRepository(db)
     links.add_discovered(
         ["https://example.com/a"],
@@ -439,6 +570,7 @@ def test_reparse_domain_visits_parsed_child_again(db):
         domain="example.com",
     )
     links.mark_parsed("https://example.com/a", domain="example.com", depth=1)
+    assert links.reset_links(domain="example.com") >= 1
     visited: list[str] = []
 
     def visit(url, depth, is_first, record_hrefs=None):
@@ -452,7 +584,6 @@ def test_reparse_domain_visits_parsed_child_again(db):
         visit=visit,
         links=links,
         crawl_depth=1,
-        reparse_domain=True,
     )
     assert visited.count("https://example.com/a") == 1
     assert links.is_parsed("https://example.com/a")
@@ -505,13 +636,15 @@ def test_blocked_domain_is_skipped_when_allow_false(db, capsys):
     )
     assert not any("evil.com" in u for u in visited)
     assert stats.blocked_skipped == 1
+    assert links.get("https://evil.com/ads")["status"] == "blocked"
     assert attempts.count() == 1
     row = db.query_one("SELECT * FROM blocked_attempts")
     assert row["by_domain"] == 1 and row["parsed_anyway"] == 0
+    assert row["matched_lines"] == "evil.com"
     assert "не парсю" in capsys.readouterr().out
 
 
-def test_blocked_url_parses_with_warning_when_flag_omitted(db, capsys):
+def test_blocked_url_is_skipped_when_flag_omitted(db, capsys):
     from parser.block import BlockPolicy, Blocklist
     from parser.db import BlockedAttemptRepository
 
@@ -535,13 +668,24 @@ def test_blocked_url_parses_with_warning_when_flag_omitted(db, capsys):
         blocked_attempts=attempts,
         run_id=None,
     )
-    assert any(u.rstrip("/").endswith("/secret") for u in visited)
-    assert stats.blocked_warned == 1
-    assert stats.blocked_skipped == 0
+    assert not any(u.rstrip("/").endswith("/secret") for u in visited)
+    assert stats.blocked_skipped == 1
+    assert links.get("https://example.com/secret")["status"] == "blocked"
     assert attempts.count() == 1
     row = db.query_one("SELECT * FROM blocked_attempts")
-    assert row["by_url"] == 1 and row["parsed_anyway"] == 1
-    assert "предупреждение, но парсю" in capsys.readouterr().out
+    assert row["by_url"] == 1 and row["parsed_anyway"] == 0
+    assert row["matched_lines"] == "https://example.com/secret"
+    assert "не парсю" in capsys.readouterr().out
+
+
+def test_unblocked_link_returns_to_queue(db):
+    from parser.block import BlockPolicy, Blocklist
+
+    links = LinkRepository(db)
+    links.mark_blocked("https://example.com/later", depth=1, domain="example.com")
+    empty = BlockPolicy(Blocklist())
+    assert links.reopen_unblocked(empty) == 1
+    assert links.get("https://example.com/later")["status"] is None
 
 
 def test_blocked_pattern_is_skipped_when_allow_false(db, capsys):
@@ -576,5 +720,223 @@ def test_blocked_pattern_is_skipped_when_allow_false(db, capsys):
     assert stats.blocked_skipped == 1
     row = db.query_one("SELECT * FROM blocked_attempts")
     assert row["by_pattern"] == 1 and row["matched_pattern"] == r"/(login|cart)(/|$)"
+    assert row["matched_lines"] == r"/(login|cart)(/|$)"
     assert "шаблон" in capsys.readouterr().out
+
+
+def test_known_parsed_start_skipped_unless_confirmed(db, capsys):
+    links = LinkRepository(db)
+    links.mark_parsed("https://example.com/", domain="example.com")
+    visited: list[str] = []
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url)
+        return []
+
+    stats = crawl_site(
+        "https://example.com/",
+        visit=visit,
+        links=links,
+        crawl_depth=0,
+        confirm_reparse=lambda url, row: False,
+    )
+    assert visited == []
+    assert stats.skipped_parsed == 1
+    assert links.is_parsed("https://example.com/")
+    out = capsys.readouterr().out
+    assert "уже в базе" in out
+    assert "уже спарсена" in out
+    assert "оставляю как есть" in out
+
+
+def test_known_parsed_start_reparses_when_confirmed(db, capsys):
+    links = LinkRepository(db)
+    links.mark_parsed("https://example.com/", domain="example.com")
+    visited: list[str] = []
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url)
+        return []
+
+    stats = crawl_site(
+        "https://example.com/",
+        visit=visit,
+        links=links,
+        crawl_depth=0,
+        confirm_reparse=lambda url, row: True,
+    )
+    assert visited == ["https://example.com/"]
+    assert stats.pages == 1
+    assert "собираю повторно" in capsys.readouterr().out
+
+
+def test_known_unparsed_start_is_announced_and_visited(db, capsys):
+    links = LinkRepository(db)
+    links.add_discovered(
+        ["https://example.com/"],
+        source_url="https://other.com/article",
+        depth=1,
+    )
+    visited: list[str] = []
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url)
+        return []
+
+    crawl_site("https://example.com/", visit=visit, links=links, crawl_depth=0)
+    assert visited == ["https://example.com/"]
+    out = capsys.readouterr().out
+    assert "уже в базе" in out
+    assert "ещё не спарсена" in out
+    assert "other.com/article" in out
+
+
+def test_same_site_parsed_child_is_not_asked(db):
+    links = LinkRepository(db)
+    links.mark_parsed("https://example.com/about", domain="example.com", depth=1)
+    asked: list[str] = []
+    visited: list[str] = []
+
+    def confirm(url, row):
+        asked.append(url)
+        return True
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url.rstrip("/"))
+        if url.rstrip("/") == "https://example.com":
+            return ["https://example.com/about"]
+        return []
+
+    crawl_site(
+        "https://example.com/",
+        visit=visit,
+        links=links,
+        crawl_depth=1,
+        confirm_reparse=confirm,
+    )
+    assert asked == []
+    assert "https://example.com/about" not in visited
+    assert links.is_parsed("https://example.com/about")
+
+
+def test_other_site_parsed_link_reparses_when_confirmed(db):
+    links = LinkRepository(db)
+    links.mark_parsed(
+        "https://other.com/page",
+        source_url="https://old.com/",
+        domain="other.com",
+        depth=1,
+    )
+    asked: list[str] = []
+    visited: list[str] = []
+
+    def confirm(url, row):
+        asked.append(url)
+        return True
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url.rstrip("/"))
+        if url.rstrip("/") == "https://example.com":
+            return ["https://other.com/page"]
+        return []
+
+    crawl_site(
+        "https://example.com/",
+        visit=visit,
+        links=links,
+        crawl_depth=1,
+        confirm_reparse=confirm,
+    )
+    assert asked == ["https://other.com/page"]
+    assert "https://other.com/page" in visited
+
+
+def test_other_site_parsed_link_left_alone_when_declined(db):
+    links = LinkRepository(db)
+    links.mark_parsed(
+        "https://other.com/page",
+        source_url="https://old.com/",
+        domain="other.com",
+        depth=1,
+    )
+    visited: list[str] = []
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url.rstrip("/"))
+        if url.rstrip("/") == "https://example.com":
+            return ["https://other.com/page"]
+        return []
+
+    crawl_site(
+        "https://example.com/",
+        visit=visit,
+        links=links,
+        crawl_depth=1,
+        confirm_reparse=lambda url, row: False,
+    )
+    assert "https://other.com/page" not in visited
+    assert links.is_parsed("https://other.com/page")
+
+
+def test_queue_only_visits_pending_not_parsed_or_blocked(db):
+    links = LinkRepository(db)
+    links.add_discovered(
+        [
+            "https://example.com/a",
+            "https://example.com/b",
+            "https://other.com/x",
+        ],
+        source_url="https://example.com/",
+        depth=1,
+    )
+    links.mark_parsed("https://example.com/b", domain="example.com", depth=1)
+    links.mark_blocked("https://other.com/x", domain="other.com", depth=1)
+    links.add_discovered(
+        ["https://example.com/failed"],
+        source_url="https://example.com/",
+        depth=1,
+    )
+    links.mark_failed("https://example.com/failed")
+    visited: list[str] = []
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url.rstrip("/"))
+        if url.endswith("/a"):
+            return ["https://example.com/new"]
+        return []
+
+    stats = crawl_site(
+        "",
+        visit=visit,
+        links=links,
+        crawl_depth=0,
+        queue_only=True,
+    )
+    assert "https://example.com/a" in visited
+    assert "https://example.com/failed" in visited
+    assert "https://example.com/b" not in visited
+    assert "https://other.com/x" not in visited
+    assert "https://example.com/new" not in visited
+    assert links.get("https://example.com/new")["status"] is None
+    assert stats.pages == 2
+
+
+def test_queue_only_empty_prints_and_visits_nothing(db, capsys):
+    links = LinkRepository(db)
+    visited: list[str] = []
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        visited.append(url)
+        return []
+
+    stats = crawl_site(
+        "",
+        visit=visit,
+        links=links,
+        crawl_depth=2,
+        queue_only=True,
+    )
+    assert visited == []
+    assert stats.pages == 0
+    assert "очередь пуста" in capsys.readouterr().out
 

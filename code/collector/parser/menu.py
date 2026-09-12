@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable, Optional
 
 from . import config
+from .activity import log as activity_log
 from .block import (
     Blocklist,
     blocklist_path,
@@ -20,6 +21,8 @@ from .clean import (
 )
 from .db import ImageRepository, LinkRepository, RunRepository, initialize_database
 from .enrich import enrich_phash, fill_page_titles, link_phash_duplicates
+from .errors import dump_to_terminal
+from .queuefile import ensure_queue_file, import_queue, print_import_result, queue_file_path
 from .settings import (
     LIST_KINDS,
     SPECS_BY_KEY,
@@ -48,6 +51,7 @@ def run_set_clean_password() -> bool:
         print(f"[!] {e or 'отменено'}")
         return False
     print(f"[+] Пароль для clean-all сохранён (хеш) в {path}")
+    activity_log("clean_password_set", path, level="ok")
     return True
 
 
@@ -70,6 +74,12 @@ def run_clean_all(*, close_db: Optional[Callable[[], None]] = None) -> bool:
     else:
         print("[*] нечего удалять: датасет уже пуст")
     print("[+] clean-all готов; следующий обычный запуск создаст пустую БД")
+    activity_log(
+        "clean_all",
+        "dataset",
+        f"removed={len(removed)}",
+        level="warn",
+    )
     return True
 
 
@@ -118,7 +128,7 @@ def _render_settings(settings: RunSettings, blocklist: Blocklist) -> str:
 
 
 def run_settings_menu() -> None:
-    """Пункт 9: править settings.json и текстовые списки запретов."""
+    """Пункт настроек: править settings.json и текстовые списки запретов."""
     settings = load_settings()
     ensure_blocklist_file()
     blocklist = load_blocklist()
@@ -139,12 +149,14 @@ def run_settings_menu() -> None:
             path = save_settings(settings)
             print(f"[+] Сохранено: {path}")
             print(f"[*] Списки запретов: {blocklist_path()}")
+            activity_log("settings_save", path, level="ok")
             break
         if low in ("r", "reset"):
             settings = RunSettings()
             save_settings(settings)
             print("[+] Поля settings.json сброшены в None")
             print("[*] Списки запретов в data/database/block/ не тронуты")
+            activity_log("settings_reset", settings_path(), level="warn")
             continue
         if low == "help" or low.startswith("help "):
             key = choice.split(None, 1)[1].strip() if low.startswith("help ") else None
@@ -177,18 +189,20 @@ def run_menu(
     """Цикл меню, пока пользователь не выйдет. Возвращает код выхода."""
     session = MenuSession(db_path)
     print(f"[*] Интерактивное меню. БД: {session.db.path if session.db else config.db_path()}")
-    print("    Флаги CLI по-прежнему работают; сюда — если удобнее выбирать пункты.\n")
+    print("    Флаги CLI по-прежнему работают; сюда — если удобнее выбирать пункты.")
+    print("    Дашборд в браузере только смотрит: тот же терминал, ошибки, таблицы.\n")
 
     actions = {
         "1": "stats",
-        "2": "set_password",
-        "3": "clean_all",
-        "4": "delete_run",
-        "5": "enrich_phash",
-        "6": "enrich_page_title",
-        "7": "link_duplicates",
-        "8": "capture",
-        "9": "settings",
+        "2": "capture",
+        "3": "parse_queue",
+        "4": "import_queue",
+        "5": "reset_queue",
+        "6": "settings",
+        "7": "enrich",
+        "8": "set_password",
+        "9": "clean_all",
+        "10": "errors",
         "0": "quit",
         "q": "quit",
         "quit": "quit",
@@ -200,14 +214,15 @@ def run_menu(
             print(
                 "photo-parser\n"
                 "  1) Статистика БД\n"
-                "  2) Задать / сменить пароль clean-all\n"
-                "  3) Clean-all (сброс БД + raw_all + raw_run + sorted_by_categories)\n"
-                "  4) Удалить прогон\n"
-                "  5) Досчитать phash\n"
-                "  6) Дописать page_title\n"
-                "  7) Связать дубликаты по phash\n"
-                "  8) Собрать картинки с URL…\n"
-                "  9) Настройки\n"
+                "  2) Собрать картинки с URL…\n"
+                "  3) Разобрать очередь (уже собранные ссылки)\n"
+                "  4) Вручную загрузить ссылки по шаблону queue.txt\n"
+                "  5) Сбросить очередь (domain / url)\n"
+                "  6) Настройки\n"
+                "  7) Досчитать техническое (phash / title / дубли)\n"
+                "  8) Задать / сменить пароль clean-all\n"
+                "  9) Clean-all (сброс БД + raw_all)\n"
+                "  10) Показать ошибки\n"
                 "  0) Выход"
             )
             try:
@@ -227,36 +242,42 @@ def run_menu(
                 if action == "stats":
                     assert session.images is not None and session.links is not None
                     print_db_stats(session.images, session.links)
+                elif action == "errors":
+                    dump_to_terminal()
                 elif action == "set_password":
                     run_set_clean_password()
                 elif action == "clean_all":
                     if run_clean_all(close_db=session.close_db):
                         session.open_db()
                         print(f"[*] БД снова открыта: {session.db.path}")
-                elif action == "delete_run":
-                    raw = _ask("Номер прогона")
-                    if not raw.isdigit():
-                        print("[!] нужен номер")
+                elif action == "reset_queue":
+                    assert session.links is not None
+                    kind = _ask("Что сбросить: domain или url", "domain").lower()
+                    value = _ask("Значение")
+                    if not value:
+                        print("[!] пусто")
+                    elif kind.startswith("url"):
+                        n = session.links.reset_links(url=value)
+                        print(f"[+] Сброшено в очередь: {n}")
                     else:
-                        assert session.images is not None and session.runs is not None
-                        try:
-                            run_dir, removed = delete_run(
-                                int(raw), images=session.images, runs=session.runs
-                            )
-                        except FileNotFoundError as e:
-                            print(f"[!] {e}")
-                        else:
-                            print(f"[+] Удалён прогон: {run_dir}")
-                            print(f"[+] Удалено фото из raw_all: {removed}")
-                elif action == "enrich_phash":
+                        n = session.links.reset_links(domain=value)
+                        print(f"[+] Сброшено в очередь: {n}")
+                elif action == "enrich":
                     assert session.images is not None
-                    enrich_phash(session.images)
-                elif action == "enrich_page_title":
-                    assert session.images is not None
-                    fill_page_titles(session.images)
-                elif action == "link_duplicates":
-                    assert session.images is not None
-                    link_phash_duplicates(session.images)
+                    what = _ask("phash / title / dups / all", "all").lower()
+                    if what in ("phash", "all"):
+                        enrich_phash(session.images)
+                    if what in ("title", "all"):
+                        fill_page_titles(session.images)
+                    if what in ("dups", "duplicates", "all"):
+                        link_phash_duplicates(session.images)
+                elif action == "import_queue":
+                    assert session.links is not None
+                    ensure_queue_file()
+                    custom = _ask(f"Файл [{queue_file_path()}]", "")
+                    print_import_result(
+                        import_queue(session.links, path=custom or None)
+                    )
                 elif action == "settings":
                     run_settings_menu()
                 elif action == "capture":
@@ -276,6 +297,23 @@ def run_menu(
                         if crawl["time_limit_seconds"] is not None:
                             print(f"[*] таймер: {crawl['time_limit_seconds']} с")
                         run_capture(args, session.images, session.runs, session.links)
+                elif action == "parse_queue":
+                    settings = load_settings()
+                    args = make_capture_args(url="очередь")
+                    settings.apply_to_args(args)
+                    args.queue_only = True
+                    crawl = settings.resolve_crawl()
+                    print(
+                        "[*] разбор очереди: уже собранные, не parsed, не blocked; "
+                        "новые ссылки запишу, но не открою"
+                    )
+                    print(
+                        f"[*] настройки страницы: images={crawl['max_images'] or '∞'}, "
+                        f"pages={crawl['max_pages']}"
+                    )
+                    if crawl["time_limit_seconds"] is not None:
+                        print(f"[*] таймер: {crawl['time_limit_seconds']} с")
+                    run_capture(args, session.images, session.runs, session.links)
             except (EOFError, KeyboardInterrupt):
                 print("\n[!] отменено")
             except Exception as e:  # noqa: BLE001 — меню не должно падать целиком

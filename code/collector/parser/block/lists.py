@@ -47,14 +47,57 @@ class Blocklist:
         key = urls.page_url_key(url)
         return bool(key) and key in self.url_keys()
 
+    def matching_domains(self, url: str) -> list[str]:
+        """Строки из domains.txt, которые накрыли хост (включая родителя)."""
+        host = urls.normalize_domain(url)
+        if not host:
+            return []
+        found: list[str] = []
+        seen: set[str] = set()
+        for raw in self.domains:
+            listed = normalize_listed_domain(raw)
+            if not listed or listed in seen or not domain_covers_host(listed, host):
+                continue
+            seen.add(listed)
+            found.append(raw)
+        return found
+
+    def matching_urls(self, url: str) -> list[str]:
+        """Строки из urls.txt с тем же ключом страницы."""
+        key = urls.page_url_key(url)
+        if not key:
+            return []
+        found: list[str] = []
+        seen: set[str] = set()
+        for raw in self.urls:
+            listed = urls.page_url_key(raw)
+            if not listed or listed in seen or listed != key:
+                continue
+            seen.add(listed)
+            found.append(raw)
+        return found
+
+    def matching_patterns(self, url: str) -> list[str]:
+        """Все шаблоны, которые накрыли URL / ключ страницы / домен."""
+        candidates = [url, urls.page_url_key(url), urls.normalize_domain(url)]
+        found: list[str] = []
+        for raw, compiled in self.compiled_patterns():
+            if any(text and compiled.search(text) for text in candidates):
+                found.append(raw)
+        return found
+
     def matching_pattern(self, url: str) -> Optional[str]:
         """Первый шаблон, который накрыл URL / ключ страницы / домен."""
-        candidates = [url, urls.page_url_key(url), urls.normalize_domain(url)]
-        for raw, compiled in self.compiled_patterns():
-            for text in candidates:
-                if text and compiled.search(text):
-                    return raw
-        return None
+        found = self.matching_patterns(url)
+        return found[0] if found else None
+
+    def matching_lines(self, url: str) -> list[str]:
+        """Конкретные строки запрета: домены, ссылки и шаблоны, все сразу."""
+        return [
+            *self.matching_domains(url),
+            *self.matching_urls(url),
+            *self.matching_patterns(url),
+        ]
 
 
 def domain_covers_host(listed: str, host: str) -> bool:
@@ -95,7 +138,7 @@ def normalize_listed_url(raw: str) -> str:
         return ""
     if not urls.normalize_domain(text):
         return ""
-    return text
+    return urls.stored_http_url(text)
 
 
 def normalize_listed_pattern(raw: str) -> str:
@@ -173,6 +216,7 @@ def apply_blocklist_assignment(blocklist: Blocklist, kind: str, op: str, raw: st
             seen.add(k)
             replaced.append(item)
         current[:] = replaced
+        _sort_items(current)
         blocklist.invalidate()
         return blocklist
 
@@ -183,22 +227,39 @@ def apply_blocklist_assignment(blocklist: Blocklist, kind: str, op: str, raw: st
             if k and k not in have:
                 current.append(item)
                 have.add(k)
+        _sort_items(current)
         blocklist.invalidate()
         return blocklist
 
     if op == "-=":
         drop = {key_of(item) for item in items}
         current[:] = [item for item in current if key_of(item) not in drop]
+        _sort_items(current)
         blocklist.invalidate()
         return blocklist
 
     raise ValueError("список запретов: используйте =, += или -=")
 
 
+def _sort_items(items: list[str]) -> None:
+    items.sort(key=str.casefold)
+
+
+def sorted_blocklist_items(items: list[str]) -> list[str]:
+    return sorted(items, key=str.casefold)
+
+
+def format_blocklist_lines(items: list[str]) -> list[str]:
+    """Пункты для таблицы настроек: по строке, по алфавиту. Пусто — None."""
+    if not items:
+        return ["None"]
+    return sorted_blocklist_items(items)
+
+
 def format_blocklist_value(items: list[str], *, limit: int = 48) -> str:
     if not items:
         return "None"
-    text = ", ".join(items)
-    if len(text) <= limit:
-        return text
-    return f"{len(items)} шт."
+    lines = format_blocklist_lines(items)
+    if len(lines) == 1 and len(lines[0]) <= limit:
+        return lines[0]
+    return "\n".join(lines)

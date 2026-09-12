@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import urljoin, urlparse
 
 from . import urls
+from .activity import log as activity_log
 from .block import BlockPolicy, notify_blocked
 from .db import BlockedAttemptRepository, LinkRepository
+from .errors import report
 from .filters import IMAGE_EXT
+from .stopkey import pause_keys
 
 # не уводить залогиненную сессию
 _SKIP_PATH_MARKERS = (
@@ -20,6 +24,16 @@ _SKIP_SCHEMES = ("mailto", "tel", "javascript", "data", "blob", "file")
 
 
 VisitFn = Callable[..., Sequence[str]]
+ConfirmReparse = Callable[[str, Mapping[str, Any]], bool]
+
+_STATUS_RU = {
+    None: "ещё не спарсена (в очереди)",
+    "parsing": "не дошла до конца (parsing)",
+    "failed": "не была спарсена (ошибка)",
+    "parsed": "уже спарсена",
+    "blocked": "в запрете",
+    "popup_closed": "всплывающая вкладка (не парсим)",
+}
 
 
 @dataclass
@@ -30,7 +44,42 @@ class CrawlStats:
     visit_errors: int = 0
     blocked_skipped: int = 0
     blocked_warned: int = 0
+    aborted: bool = False
+    rolled_back: int = 0
     visited: list[str] = field(default_factory=list)
+
+
+def link_status_text(status: Optional[str]) -> str:
+    return _STATUS_RU.get(status, f"статус={status}")
+
+
+def announce_known_link(url: str, row: Mapping[str, Any]) -> None:
+    source = (row["source_url"] or "").strip()
+    extra = f" · раньше нашли с {source}" if source and source != url else ""
+    print(f"[*] ссылка уже в базе: {url} — {link_status_text(row['status'])}{extra}")
+    activity_log(
+        "link_known",
+        url,
+        f"status={row['status'] or 'pending'}{extra}",
+    )
+
+
+def ask_reparse(url: str) -> bool:
+    """y/n в терминале. Не TTY и обрыв ввода — нет (ничего не трогаем)."""
+    if not sys.stdin.isatty():
+        print("[*] повторно не спрашиваю (не интерактивный запуск) — оставляю как есть")
+        return False
+    try:
+        with pause_keys():
+            answer = input("парсить повторно? y/n\n> ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer in ("y", "yes", "д", "да")
+
+
+def _row_map(row: Any) -> dict[str, Any]:
+    return {key: row[key] for key in row.keys()}
 
 
 def page_domain(url: str) -> str:
@@ -72,6 +121,7 @@ def resolve_hrefs(raw: Sequence[str], page_url: str) -> list[str]:
             absolute = urljoin(page_url, href.strip())
         except ValueError:
             continue
+        absolute = urls.stored_http_url(absolute)
         key = urls.page_url_key(absolute)
         if not key or key in seen:
             continue
@@ -90,12 +140,14 @@ def crawl_site(
     site_domain: Optional[str] = None,
     stop: Optional[Callable[[], bool]] = None,
     same_domain_only: bool = False,
-    reparse_domain: bool = False,
-    reparse_all: bool = False,
     time_limit_seconds: Optional[float] = None,
     block_policy: Optional[BlockPolicy] = None,
     blocked_attempts: Optional[BlockedAttemptRepository] = None,
     run_id: Optional[int] = None,
+    confirm_reparse: Optional[ConfirmReparse] = None,
+    queue_only: bool = False,
+    abort_requested: Optional[Callable[[], bool]] = None,
+    confirm_abort: Optional[Callable[[], bool]] = None,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -105,14 +157,45 @@ def crawl_site(
 
     ``visit(url, depth, is_first)`` возвращает сырые href со страницы.
     ``crawl_depth=0`` — только старт; ``1`` — старт и ссылки с него, и т.д.
-    Страницы со ``status='parsed'`` не открываются, кроме явного start_url
-    (и кроме ``reparse_domain`` / ``reparse_all``).
+    Страницы со ``status='parsed'`` не открываются сами. Если ссылка уже в базе
+    и уже спарсена — пишем в терминал и спрашиваем y/n (старт и ссылки с
+    другого сайта). ``n`` — не трогаем. ``y`` — обходим снова, фото по sha256
+    не перезаписываются. Свой сайт: уже спарсенные страницы только сообщаем.
+    ``confirm_reparse`` — подмена вопроса в тестах.
+    ``queue_only`` — не открывать start_url, а разобрать снимок очереди
+    (уже собранные, не parsed, не blocked). Новые ссылки с этих страниц
+    пишутся в ``links``, но в этом прогоне по ним не ходят.
     ``same_domain_only`` — не уходить на внешние домены (режим «весь сайт»).
     ``time_limit_seconds`` — потолок времени прогона; None = без лимита.
-    ``block_policy`` — списки запретов: уведомление всегда, визит только если
-    соответствующий allow-флаг не ``false``.
+    ``block_policy`` — в списке = пропуск, пока allow_* не true.
+    ``abort_requested`` — два пробела (или тест): закончить текущую страницу
+    и спросить. ``confirm_abort`` — y/n; да — новые неспарсенные ссылки
+    удаляются, разобранная страница остаётся.
     """
-    start_domain = site_domain or page_domain(start_url)
+    start_url = urls.stored_http_url(start_url)
+    cleaned = links.sanitize_stored_urls()
+    if cleaned:
+        print(f"[*] убрал tracking-метки у {cleaned} ссылок в базе")
+        activity_log("link_strip_tracking", "links", f"count={cleaned}", level="ok")
+
+    planned: Optional[set[str]] = None
+    if queue_only:
+        planned = {row["url_key"] for row in links.iter_queue()}
+        if not planned:
+            print("[*] очередь пуста: нет неспарсенных ссылок")
+            activity_log("parse_queue", "links", "empty")
+            return CrawlStats()
+        print(
+            f"[*] разобрать очередь: {len(planned)} ссылок "
+            "(уже собранные, не запрещённые, не parsed)"
+        )
+        activity_log("parse_queue", "links", f"count={len(planned)}")
+        seed = links.next_queued("", planned, ())
+        start_domain = site_domain or (
+            (seed["domain"] if seed is not None else "") or page_domain(start_url)
+        )
+    else:
+        start_domain = site_domain or page_domain(start_url)
     current_domain = start_domain
     stats = CrawlStats()
     if crawl_depth < 0:
@@ -127,31 +210,107 @@ def crawl_site(
     # url_key страниц, которые уже трогали в этом запуске (успех или вылет).
     # Нужен, чтобы сломанный URL со status NULL не крутился в цикле до max_pages.
     attempted: set[str] = set()
+    announced: set[str] = set()
 
     def timed_out() -> bool:
         return deadline is not None and time.monotonic() >= deadline
 
-    def should_reparse(url: str) -> bool:
-        if reparse_all:
-            return True
-        if reparse_domain and page_domain(url) == start_domain:
-            return True
-        return False
+    def decide_reparse(
+        url: str,
+        row: Mapping[str, Any],
+        *,
+        is_start: bool,
+        from_url: str,
+    ) -> bool:
+        if row["status"] != "parsed":
+            return False
+        if not is_start and page_domain(from_url) == page_domain(url):
+            return False
+        if confirm_reparse is not None:
+            return bool(confirm_reparse(url, row))
+        return ask_reparse(url)
+
+    def note_known(url: str, row: Mapping[str, Any]) -> None:
+        key = urls.page_url_key(url)
+        if not key or key in announced:
+            return
+        announced.add(key)
+        announce_known_link(url, row)
+
+    if block_policy is not None:
+        reopened = links.reopen_unblocked(block_policy)
+        if reopened:
+            print(f"[*] Снова в очереди после снятия запрета: {reopened}")
+            activity_log("queue_reopen", "links", f"count={reopened}", level="ok")
+
+    keep_ids = {
+        int(row["link_id"])
+        for row in links.db.query_all("SELECT link_id FROM links")
+    }
+
+    def maybe_abort_after_page() -> bool:
+        if abort_requested is None or not abort_requested():
+            return False
+        print("[*] Страница закончена.")
+        if confirm_abort is not None:
+            yes = bool(confirm_abort())
+        else:
+            with pause_keys():
+                try:
+                    answer = input("прекратить парсинг? y/n\n> ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return False
+            yes = answer in ("y", "yes", "д", "да")
+        if not yes:
+            return False
+        stats.aborted = True
+        stats.rolled_back = links.drop_new_unparsed(keep_ids)
+        print(
+            f"[*] Прогон остановлен. Новых неспарсенных ссылок откатил: "
+            f"{stats.rolled_back}. Разобранные страницы и фото на месте."
+        )
+        activity_log(
+            "run_abort",
+            current_domain,
+            f"rolled_back={stats.rolled_back}",
+            level="warn",
+        )
+        return True
 
     def process(url: str, depth: int, is_first: bool) -> None:
+        url = urls.stored_http_url(url)
         attempted.add(urls.page_url_key(url))
+        existing = links.get(url)
+        existing_row = _row_map(existing) if existing is not None else None
+        if existing_row is not None:
+            note_known(url, existing_row)
+            if existing_row["status"] == "parsed":
+                if not decide_reparse(
+                    url, existing_row, is_start=is_first, from_url=url
+                ):
+                    print("[*] оставляю как есть, повторно не открываю")
+                    activity_log("reparse_no", url, "status=parsed")
+                    stats.skipped_parsed += 1
+                    return
+                print("[*] собираю повторно, те же фото не перезапишу")
+                activity_log("reparse_yes", url, "status=parsed", level="ok")
         if block_policy is not None:
             hit = block_policy.evaluate(url)
             notify_blocked(
                 url, hit, attempts=blocked_attempts, run_id=run_id
             )
             if hit.skip:
+                links.mark_blocked(url, source_url=url, depth=depth)
                 stats.blocked_skipped += 1
                 return
             if hit.matched:
                 stats.blocked_warned += 1
         links.mark_parsing(
-            url, source_url=url, depth=depth, allow_reparse=should_reparse(url) or is_first
+            url,
+            source_url=url,
+            depth=depth,
+            allow_reparse=bool(existing_row and existing_row["status"] == "parsed"),
         )
 
         def record_hrefs(raw_hrefs: Sequence[str]) -> None:
@@ -160,6 +319,23 @@ def crawl_site(
             ]
             if not followable:
                 return
+            for found in followable:
+                known = links.get(found)
+                if known is None:
+                    continue
+                known_row = _row_map(known)
+                note_known(found, known_row)
+                if known_row["status"] != "parsed":
+                    continue
+                if not decide_reparse(
+                    found, known_row, is_start=False, from_url=url
+                ):
+                    continue
+                print("[*] собираю повторно, те же фото не перезапишу")
+                activity_log(
+                    "reparse_yes", found, f"from={url}", level="ok"
+                )
+                links.reset_links(url=found)
             stored = links.add_discovered(
                 followable, source_url=url, depth=depth + 1
             )
@@ -177,45 +353,64 @@ def crawl_site(
         stats.pages += 1
         stats.visited.append(url)
 
-    process(start_url, 0, True)
+    first_in_run = True
+    if not queue_only:
+        process(start_url, 0, True)
+        first_in_run = False
+        if maybe_abort_after_page():
+            return stats
 
-    while stats.pages < max_pages and crawl_depth >= 1:
+    while stats.pages < max_pages and (crawl_depth >= 1 or queue_only):
         if timed_out():
             print("[*] Лимит времени прогона исчерпан")
+            activity_log(
+                "crawl_time_limit", current_domain, "лимит времени прогона", level="warn"
+            )
             break
         if stop and stop():
+            activity_log("crawl_stop", current_domain, "остановлено")
             break
-        nxt = links.next_unparsed(
-            current_domain,
-            max_depth=crawl_depth,
-            exclude_keys=attempted,
-            reparse_domain=reparse_domain,
-            reparse_all=reparse_all,
-            same_domain_only=same_domain_only,
-            start_domain=start_domain,
-        )
+        if queue_only:
+            nxt = links.next_queued(current_domain, planned or (), attempted)
+        else:
+            nxt = links.next_unparsed(
+                current_domain,
+                max_depth=crawl_depth,
+                exclude_keys=attempted,
+                same_domain_only=same_domain_only,
+                start_domain=start_domain,
+            )
         if nxt is None:
             break
         url = nxt["url"]
         depth = int(nxt["depth"])
         nxt_domain = nxt["domain"] or page_domain(url)
         if nxt_domain and nxt_domain != current_domain:
-            if same_domain_only:
+            if same_domain_only and not queue_only:
                 break
             print(
                 f"[*] Домен {current_domain} исчерпан, переход на {nxt_domain}"
             )
+            activity_log(
+                "domain_switch", nxt_domain, f"from={current_domain}"
+            )
             current_domain = nxt_domain
-        if links.is_parsed(url) and not should_reparse(url):
+        if links.is_parsed(url):
             stats.skipped_parsed += 1
             continue
+        before = stats.pages
         try:
-            process(url, depth, False)
+            process(url, depth, first_in_run)
         except Exception as e:  # noqa: BLE001 — страница сломалась, идём дальше
-            print(
-                f"[!] Страница не разобрана ({url}): {type(e).__name__}: {e} "
-                f"— status=failed, повторю в следующем запуске"
+            report(
+                "page_parse",
+                url,
+                f"{type(e).__name__}: {e}; status=failed",
             )
-            continue
+        else:
+            if stats.pages > before:
+                first_in_run = False
+        if maybe_abort_after_page():
+            break
 
     return stats

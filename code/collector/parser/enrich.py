@@ -12,6 +12,7 @@ import os
 from typing import Optional
 
 from . import config, imageinfo
+from .activity import log as activity_log
 from .db import ImageRepository
 
 PHASH_ALGO = "dhash8"
@@ -66,6 +67,12 @@ def enrich_phash(
     flush_batch()
     if verbose:
         print(f"[db] phash посчитан: {processed}, пропущено (нет файла/битый): {missing}")
+    activity_log(
+        "enrich_phash",
+        "images",
+        f"processed={processed} missing={missing}",
+        level="ok",
+    )
     return processed
 
 
@@ -74,6 +81,7 @@ def fill_page_titles(images: ImageRepository, *, verbose: bool = True) -> int:
     n = images.fill_missing_page_titles()
     if verbose:
         print(f"[db] page_title дописан у {n} строк (из соседей с тем же page_url)")
+    activity_log("enrich_title", "images", f"updated={n}", level="ok")
     return n
 
 
@@ -122,4 +130,5 @@ def link_phash_duplicates(
         linked = len(pairs)
     if verbose:
         print(f"[db] помечено визуальных дубликатов: {linked}")
+    activity_log("enrich_dups", "images", f"linked={linked}", level="ok")
     return linked

@@ -1,6 +1,6 @@
 """Сохраняемые настройки прогона. None = не задано.
 
-Файл: ``<data>/database/settings.json``. Меню «9» правит ключи вида ``max_pages=2``.
+Файл: ``<data>/database/settings.json``. Меню «6» правит ключи вида ``max_pages=2``.
 Списки запрещённых доменов/ссылок/шаблонов — отдельно в ``<data>/database/block/``.
 """
 
@@ -9,11 +9,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Optional
 
 from . import config
-from .block import Blocklist, apply_blocklist_assignment, format_blocklist_value
+from .block import Blocklist, apply_blocklist_assignment, format_blocklist_lines
+
+_GREEN = "\033[32m"
+_RED = "\033[31m"
+_RESET = "\033[0m"
 
 UNLIMITED_DEPTH = 1_000_000
 UNLIMITED_PAGES = 1_000_000
@@ -65,16 +70,6 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         minimum=1, group="volume", default="∞",
     ),
     SettingSpec(
-        "reparse_domain", "reparse_domain", "bool",
-        "Снова открывать страницы со статусом parsed на стартовом домене.",
-        group="reparse", default="false",
-    ),
-    SettingSpec(
-        "reparse_all", "reparse_all", "bool",
-        "Снова открывать parsed-страницы на любом домене. Включает reparse_domain.",
-        group="reparse", default="false",
-    ),
-    SettingSpec(
         "time_limit_seconds", "time_limit_seconds", "int",
         "Лимит секунд на весь прогон. None = без лимита (бесконечно).",
         minimum=0, group="time", default="∞",
@@ -109,25 +104,19 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec(
         "allow_blocked_domains", "allow_blocked_domains", "bool",
         "Разрешить парсить запрещённые домены. "
-        "false — не парсить, только уведомление. "
-        "true — парсить несмотря на список (уведомление всё равно будет). "
-        "None (флаг опущен) — уведомление, но парсинг проводится.",
+        "None и false — не парсить. true — парсить несмотря на список.",
         group="blocklist", default="None",
     ),
     SettingSpec(
         "allow_blocked_urls", "allow_blocked_urls", "bool",
         "Разрешить парсить запрещённые ссылки/сайты. "
-        "false — не парсить, только уведомление. "
-        "true — парсить несмотря на список (уведомление всё равно будет). "
-        "None (флаг опущен) — уведомление, но парсинг проводится.",
+        "None и false — не парсить. true — парсить несмотря на список.",
         group="blocklist", default="None",
     ),
     SettingSpec(
         "allow_blocked_patterns", "allow_blocked_patterns", "bool",
         "Разрешить парсить URL, попавшие под запрещённый шаблон. "
-        "false — не парсить, только уведомление. "
-        "true — парсить несмотря на список (уведомление всё равно будет). "
-        "None (флаг опущен) — уведомление, но парсинг проводится.",
+        "None и false — не парсить. true — парсить несмотря на список.",
         group="blocklist", default="None",
     ),
     SettingSpec(
@@ -195,7 +184,8 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec(
         "reveal_tabs", "reveal_tabs", "bool",
-        "Кликать вкладки и стрелки слайдеров, чтобы открыть скрытые картинки.",
+        "Кликать вкладки и стрелки слайдеров, чтобы открыть скрытые картинки. "
+        "Кнопки «Показать ещё» жмутся отдельно, этот флаг их не выключает.",
         group="page", default="true",
     ),
     SettingSpec(
@@ -274,8 +264,6 @@ class RunSettings:
     crawl_depth: Optional[int] = None
     max_pages: Optional[int] = None
     max_images: Optional[int] = None
-    reparse_domain: Optional[bool] = None
-    reparse_all: Optional[bool] = None
     time_limit_seconds: Optional[int] = None
     allow_blocked_domains: Optional[bool] = None
     allow_blocked_urls: Optional[bool] = None
@@ -322,8 +310,6 @@ class RunSettings:
             "max_pages": max(1, pages),
             "max_images": max(0, images),
             "same_domain_only": whole,
-            "reparse_domain": bool(self.reparse_domain) or bool(self.reparse_all),
-            "reparse_all": bool(self.reparse_all),
             "time_limit_seconds": self.time_limit_seconds,
         }
 
@@ -334,8 +320,6 @@ class RunSettings:
         args.max_pages = crawl["max_pages"]
         args.max_images = crawl["max_images"]
         args.same_domain_only = crawl["same_domain_only"]
-        args.reparse_domain = crawl["reparse_domain"]
-        args.reparse_all = crawl["reparse_all"]
         args.time_limit_seconds = crawl["time_limit_seconds"]
 
         if self.headed is not None:
@@ -446,10 +430,16 @@ def apply_assignment(
         if blocklist is None:
             raise ValueError(f"{key}: список запретов недоступен")
         apply_blocklist_assignment(blocklist, spec.kind, op, raw)
+        from .activity import log as activity_log
+
+        activity_log("settings_change", key, f"{op}{raw}")
         return settings
     if op != "=":
         raise ValueError(f"{key}: используйте {key}=значение")
     setattr(settings, spec.field, parse_setting_value(spec, raw))
+    from .activity import log as activity_log
+
+    activity_log("settings_change", key, f"{op}{raw}")
     return settings
 
 
@@ -463,18 +453,59 @@ def format_value(value: Any) -> str:
     return str(value)
 
 
+def settings_use_color() -> bool:
+    if (os.environ.get("NO_COLOR") or "").strip():
+        return False
+    forced = (os.environ.get("FORCE_COLOR") or "").strip().lower()
+    if forced in ("0", "false", "no", "off"):
+        return False
+    if forced:
+        return True
+    return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - len(text))
+
+
+def _color_bool_token(text: str) -> str:
+    if text == "true":
+        return f"{_GREEN}{text}{_RESET}"
+    if text == "false":
+        return f"{_RED}{text}{_RESET}"
+    return text
+
+
+def _paint_cell(text: str, width: int, *, color: bool) -> str:
+    padded = _pad(text, width)
+    if not color:
+        return padded
+    painted = _color_bool_token(text)
+    if painted == text:
+        return padded
+    return painted + " " * max(0, width - len(text))
+
+
+def current_setting_lines(
+    spec: SettingSpec,
+    settings: RunSettings,
+    blocklist: Optional[Blocklist] = None,
+) -> list[str]:
+    if spec.kind == "domain_list":
+        return format_blocklist_lines(blocklist.domains if blocklist else [])
+    if spec.kind == "url_list":
+        return format_blocklist_lines(blocklist.urls if blocklist else [])
+    if spec.kind == "pattern_list":
+        return format_blocklist_lines(blocklist.patterns if blocklist else [])
+    return [format_value(getattr(settings, spec.field))]
+
+
 def current_setting_value(
     spec: SettingSpec,
     settings: RunSettings,
     blocklist: Optional[Blocklist] = None,
 ) -> str:
-    if spec.kind == "domain_list":
-        return format_blocklist_value(blocklist.domains if blocklist else [])
-    if spec.kind == "url_list":
-        return format_blocklist_value(blocklist.urls if blocklist else [])
-    if spec.kind == "pattern_list":
-        return format_blocklist_value(blocklist.patterns if blocklist else [])
-    return format_value(getattr(settings, spec.field))
+    return "\n".join(current_setting_lines(spec, settings, blocklist))
 
 
 def kind_label(kind: str) -> str:
@@ -490,21 +521,45 @@ def format_assignment(
     default_width: int = 8,
     type_width: int = 8,
     blocklist: Optional[Blocklist] = None,
+    color: Optional[bool] = None,
 ) -> str:
-    value = current_setting_value(spec, settings, blocklist)
-    return (
-        f"{spec.key.ljust(width)}  {value.ljust(value_width)}  "
-        f"{spec.default.ljust(default_width)}  {kind_label(spec.kind).ljust(type_width)}"
+    if color is None:
+        color = settings_use_color()
+    values = current_setting_lines(spec, settings, blocklist)
+    first = (
+        f"{spec.key.ljust(width)}  {_paint_cell(values[0], value_width, color=color)}  "
+        f"{_paint_cell(spec.default, default_width, color=color)}  "
+        f"{kind_label(spec.kind).ljust(type_width)}"
     )
+    if len(values) == 1:
+        return first
+    extra = [
+        f"{''.ljust(width)}  {_pad(line, value_width)}"
+        for line in values[1:]
+    ]
+    return "\n".join([first, *extra])
 
 
 def format_settings_table(
-    settings: RunSettings, blocklist: Optional[Blocklist] = None
+    settings: RunSettings,
+    blocklist: Optional[Blocklist] = None,
+    *,
+    color: Optional[bool] = None,
 ) -> str:
-    """Четыре колонки: ключ, текущее значение, default, тип."""
+    """Четыре колонки: ключ, текущее значение, default, тип.
+
+    Списки запретов — по строке и по алфавиту. true зелёный, false красный.
+    """
+    if color is None:
+        color = settings_use_color()
     key_width = max(len("key"), max(len(spec.key) for spec in SETTING_SPECS))
-    values = [current_setting_value(spec, settings, blocklist) for spec in SETTING_SPECS]
-    value_width = max(len("value"), max(len(value) for value in values))
+    rows = [
+        (spec, current_setting_lines(spec, settings, blocklist)) for spec in SETTING_SPECS
+    ]
+    value_width = max(
+        len("value"),
+        max(len(line) for _, lines in rows for line in lines),
+    )
     default_width = max(len("default"), max(len(spec.default) for spec in SETTING_SPECS))
     type_width = max(len("type"), max(len(kind_label(spec.kind)) for spec in SETTING_SPECS))
     lines: list[str] = [
@@ -512,16 +567,20 @@ def format_settings_table(
         f"{'default'.ljust(default_width)}  {'type'.ljust(type_width)}"
     ]
     current_group = None
-    for spec, value in zip(SETTING_SPECS, values):
+    for spec, values in rows:
         if spec.group != current_group:
             if current_group is not None:
                 lines.append("")
             current_group = spec.group
             lines.append(f"  [{current_group}]")
         lines.append(
-            f"  {spec.key.ljust(key_width)}  {value.ljust(value_width)}  "
-            f"{spec.default.ljust(default_width)}  {kind_label(spec.kind).ljust(type_width)}"
+            f"  {spec.key.ljust(key_width)}  "
+            f"{_paint_cell(values[0], value_width, color=color)}  "
+            f"{_paint_cell(spec.default, default_width, color=color)}  "
+            f"{kind_label(spec.kind).ljust(type_width)}"
         )
+        for extra in values[1:]:
+            lines.append(f"  {''.ljust(key_width)}  {_pad(extra, value_width)}")
     return "\n".join(lines)
 
 

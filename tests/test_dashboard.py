@@ -1,0 +1,449 @@
+"""Веб-дашборд: живые выборки из SQLite и занятый порт прошлого запуска."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from urllib.parse import quote
+
+import pytest
+
+from parser import config
+from parser.console import append as append_console
+from parser.dashboard import start_dashboard, stop_dashboard
+from parser.dashboard.server import APP_NAME, _parse_page_limit, resolve_photo_path
+from parser.activity import log as activity_log
+from parser.errors import report
+from parser.db import (
+    BlockedAttemptRepository,
+    ImageRecord,
+    ImageRepository,
+    LinkRepository,
+    RunRepository,
+    initialize_database,
+)
+
+
+def _get(url: str, timeout: float = 2.0):
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        body = resp.read()
+        return resp.status, resp.headers, body
+
+
+def _json(url: str):
+    status, headers, body = _get(url)
+    assert status == 200
+    assert "no-store" in (headers.get("Cache-Control") or "")
+    return json.loads(body.decode("utf-8"))
+
+
+def _free_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def _wait_health(url: str, timeout: float = 3.0) -> None:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            _json(f"{url}api/health")
+            return
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            last = exc
+            time.sleep(0.05)
+    raise AssertionError(f"dashboard did not start: {last}")
+
+
+@pytest.fixture
+def dashboard(dataset):
+    handle = start_dashboard(port=_free_port())
+    try:
+        _wait_health(handle.url)
+        yield handle
+    finally:
+        stop_dashboard(handle)
+
+
+def test_overview_reads_current_sqlite_not_a_snapshot(dashboard, images, runs):
+    empty = _json(f"{dashboard.url}api/overview")
+    assert empty["images"]["total"] == 0
+    assert empty["db_path"] == os.path.abspath(config.db_path())
+
+    runs.ensure(1, all_dir=config.raw_all_dir())
+    images.save(
+        ImageRecord(
+            source_url="https://cdn.example.com/a.png",
+            page_url="https://example.com/page",
+            download_status="downloaded",
+            run_id=1,
+        )
+    )
+
+    live = _json(f"{dashboard.url}api/overview")
+    assert live["images"]["total"] == 1
+    assert live["images"]["by_download_status"]["downloaded"] == 1
+    assert live["current_run"]["run_id"] == 1
+    assert live["current_run"]["status"] == "running"
+    assert live["current_run"]["saved"] == 1
+    assert _json(f"{dashboard.url}api/runs")["items"][0]["saved"] == 1
+
+
+def test_replaced_database_is_visible_without_restart(dashboard):
+    first = initialize_database()
+    ImageRepository(first).save(ImageRecord(source_url="https://cdn.example.com/old.png"))
+    path = first.path
+    first.close()
+    assert _json(f"{dashboard.url}api/overview")["images"]["total"] == 1
+
+    os.remove(path)
+    for suffix in ("-wal", "-shm"):
+        extra = path + suffix
+        if os.path.isfile(extra):
+            os.remove(extra)
+    second = initialize_database()
+    ImageRepository(second).save(ImageRecord(source_url="https://cdn.example.com/new.png"))
+    ImageRepository(second).save(ImageRecord(source_url="https://cdn.example.com/newer.png"))
+    second.close()
+
+    live = _json(f"{dashboard.url}api/overview")
+    assert live["images"]["total"] == 2
+    urls = {item["source_url"] for item in _json(f"{dashboard.url}api/images")["items"]}
+    assert urls == {"https://cdn.example.com/new.png", "https://cdn.example.com/newer.png"}
+
+
+def test_images_and_links_are_paginated(dashboard, images):
+    for i in range(5):
+        images.save(ImageRecord(source_url=f"https://cdn.example.com/{i}.png"))
+    LinkRepository(images.db).add_discovered(
+        [f"https://example.com/p{i}" for i in range(5)],
+        source_url="https://example.com/",
+        depth=1,
+    )
+
+    first = _json(f"{dashboard.url}api/images?limit=2&offset=0")
+    second = _json(f"{dashboard.url}api/images?limit=2&offset=2")
+    assert first["total"] == 5 and first["limit"] == 2 and first["offset"] == 0
+    assert len(first["items"]) == 2 and len(second["items"]) == 2
+    assert first["items"][0]["image_id"] > second["items"][0]["image_id"]
+    assert {row["image_id"] for row in first["items"]}.isdisjoint(
+        {row["image_id"] for row in second["items"]}
+    )
+
+    links = _json(f"{dashboard.url}api/links?limit=2&offset=2")
+    assert links["total"] == 5 and len(links["items"]) == 2
+
+    all_rows = _json(f"{dashboard.url}api/images?limit=all")
+    assert all_rows["total"] == 5
+    assert all_rows["limit"] is None
+    assert len(all_rows["items"]) == 5
+
+
+def test_links_runs_and_blocked_are_live(dashboard, images):
+    db = images.db
+    LinkRepository(db).add_discovered(
+        ["https://example.com/a"], source_url="https://example.com/", depth=1
+    )
+    RunRepository(db).start(
+        7,
+        url="https://example.com/",
+        all_dir="x",
+        parser_version="test",
+    )
+    BlockedAttemptRepository(db).record(
+        "https://ads.example.com/", by_domain=True, run_id=7
+    )
+
+    links = _json(f"{dashboard.url}api/links")["items"]
+    runs = _json(f"{dashboard.url}api/runs")["items"]
+    blocked = _json(f"{dashboard.url}api/blocked")["items"]
+    assert links[0]["url"] == "https://example.com/a"
+    assert runs[0]["run_id"] == 7
+    assert blocked[0]["by_domain"] == 1
+
+
+def test_blocked_tab_shows_blocklist_files(dashboard):
+    from parser.block import Blocklist, save_blocklist
+
+    save_blocklist(
+        Blocklist(
+            domains=["youtube.com", "ads.example.com"],
+            urls=["https://example.com/login"],
+            patterns=["gclid"],
+        )
+    )
+    data = _json(f"{dashboard.url}api/blocked")
+    assert data["lists"]["domains"] == ["ads.example.com", "youtube.com"]
+    assert "https://example.com/login" in data["lists"]["urls"]
+    assert "gclid" in data["lists"]["patterns"]
+    overview = _json(f"{dashboard.url}api/overview")
+    assert overview["blocklist"]["domains"] == 2
+    assert overview["blocklist"]["urls"] == 1
+    assert overview["blocklist"]["patterns"] == 1
+
+
+def test_photo_is_served_only_from_dataset(dashboard, dataset, images):
+    raw = dataset / "collector" / "raw_all"
+    raw.mkdir(parents=True)
+    photo = raw / "0001.png"
+    photo.write_bytes(b"\x89PNG\r\n\x1a\nphoto")
+    rel = os.path.join("collector", "raw_all", "0001.png")
+    image_id = images.save(
+        ImageRecord(
+            source_url="https://cdn.example.com/0001.png",
+            path=rel,
+            download_status="downloaded",
+        )
+    )
+
+    status, headers, body = _get(f"{dashboard.url}photo/{image_id}")
+    assert status == 200 and body.startswith(b"\x89PNG")
+
+    with pytest.raises(urllib.error.HTTPError) as missing:
+        _get(f"{dashboard.url}photo/999999")
+    assert missing.value.code == 404
+
+    sneaky = images.save(
+        ImageRecord(
+            source_url="https://cdn.example.com/escape.png",
+            path="../outside.png",
+            download_status="downloaded",
+        )
+    )
+    with pytest.raises(urllib.error.HTTPError) as escaped:
+        _get(f"{dashboard.url}photo/{sneaky}")
+    assert escaped.value.code == 404
+
+
+def test_resolve_photo_path_rejects_escape(dataset):
+    root = str(dataset)
+    inside = os.path.join("collector", "raw_all", "a.jpg")
+    os.makedirs(os.path.join(root, "collector", "raw_all"), exist_ok=True)
+    open(os.path.join(root, inside), "wb").close()
+    assert resolve_photo_path(root, inside)
+    assert resolve_photo_path(root, "../outside.jpg") is None
+    assert resolve_photo_path(root, "/etc/passwd") is None
+
+
+def test_busy_foreign_port_does_not_kill_and_picks_next(dataset):
+    occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    occupied.bind(("127.0.0.1", 0))
+    occupied.listen(1)
+    busy = occupied.getsockname()[1]
+    handle = None
+    try:
+        handle = start_dashboard(port=busy)
+        assert handle.port == busy + 1
+        health = _json(f"{handle.url}api/health")
+        assert health["app"] == APP_NAME and health["pid"] == os.getpid()
+    finally:
+        if handle is not None:
+            stop_dashboard(handle)
+        occupied.close()
+
+
+def test_stale_lock_with_dead_pid_is_ignored(dataset):
+    preferred = _free_port()
+    lock = config.dashboard_lock_path()
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    with open(lock, "w", encoding="utf-8") as fh:
+        json.dump({"app": APP_NAME, "pid": 999_999_999, "port": preferred}, fh)
+
+    handle = start_dashboard(port=preferred)
+    try:
+        assert handle.port == preferred
+        assert _json(f"{handle.url}api/health")["ok"] is True
+    finally:
+        stop_dashboard(handle)
+
+
+def test_kills_leftover_dashboard_and_reuses_port(dataset):
+    port = _free_port()
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = os.environ.copy()
+    env["PHOTO_PARSER_DATA_DIR"] = str(dataset)
+    env["PHOTO_PARSER_DASHBOARD"] = "1"
+    env["PHOTO_PARSER_ROOT"] = root
+    env["DASH_PORT"] = str(port)
+    script = (
+        "import os, sys, time\n"
+        "root = os.environ['PHOTO_PARSER_ROOT']\n"
+        "sys.path.insert(0, root)\n"
+        "sys.path.insert(0, os.path.join(root, 'code', 'collector'))\n"
+        "from parser.dashboard import start_dashboard\n"
+        "h = start_dashboard(port=int(os.environ['DASH_PORT']))\n"
+        "print('READY', h.port, flush=True)\n"
+        "time.sleep(45)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    handle = None
+    try:
+        deadline = time.time() + 8
+        ready = False
+        while time.time() < deadline:
+            try:
+                health = _json(f"http://127.0.0.1:{port}/api/health")
+                if health.get("pid") == proc.pid:
+                    ready = True
+                    break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+                time.sleep(0.1)
+        assert ready, proc.stderr.read() if proc.stderr else "child did not start"
+
+        handle = start_dashboard(port=port)
+        assert handle.port == port
+        health = _json(f"{handle.url}api/health")
+        assert health["pid"] == os.getpid()
+
+        child_deadline = time.time() + 5
+        while time.time() < child_deadline and proc.poll() is None:
+            time.sleep(0.05)
+        assert proc.poll() is not None
+    finally:
+        if handle is not None:
+            stop_dashboard(handle)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+def test_index_page_is_served(dashboard):
+    status, headers, body = _get(dashboard.url)
+    assert status == 200
+    assert b"photo-parser" in body
+    assert "Просмотр терминала".encode("utf-8") in body
+    assert "Журнал".encode("utf-8") in body
+    assert "Ошибки".encode("utf-8") in body
+    assert "только просмотр".encode("utf-8") in body
+    assert "Списки запретов".encode("utf-8") in body
+    assert "Попытки запретов".encode("utf-8") in body
+    assert "Попытки в прогонах".encode("utf-8") not in body
+    assert "пока пусто".encode("utf-8") not in body
+    assert "text/html" in (headers.get("Content-Type") or "")
+
+
+def test_console_and_errors_are_live_and_readonly(dashboard, capsys):
+    append_console("[*] открываю https://example.com/page\n")
+    append_console("[+] сохранено картинок: 3\n")
+    append_console("scroll  None  \033[32mtrue\033[0m  boolean\n")
+    report("page_open", "https://example.com/x", "TimeoutError: net::ERR")
+    activity_log("image_saved", "https://cdn.example.com/a.jpg", "file=0001.jpg", level="ok")
+    capsys.readouterr()
+
+    console = _json(f"{dashboard.url}api/console")
+    texts = [item["text"] for item in console["items"]]
+    assert any("открываю https://example.com/page" in line for line in texts)
+    assert console["items"][-1]["kind"] in ("ok", "error", "info", "plain")
+    assert any(item["kind"] == "ok" for item in console["items"])
+    colored = next(item for item in console["items"] if "true" in item.get("plain", ""))
+    assert "[32m" not in colored["html"]
+    assert 'class="ansi-green">true</span>' in colored["html"]
+
+    errors = _json(f"{dashboard.url}api/errors")
+    assert errors["total"] >= 1
+    assert errors["items"][0]["code"] == "page_open"
+    assert errors["items"][0]["where"] == "https://example.com/x"
+
+    activity = _json(f"{dashboard.url}api/activity")
+    assert activity["total"] >= 2
+    assert activity["items"][0]["action"] == "image_saved"
+    assert activity["items"][0]["level"] == "ok"
+    assert any(item["action"] == "page_open" for item in activity["items"])
+
+    overview = _json(f"{dashboard.url}api/overview")
+    assert overview["readonly"] is True
+    assert overview["errors"]["total"] >= 1
+    assert overview["activity"]["total"] >= 2
+
+    req = urllib.request.Request(
+        f"{dashboard.url}api/overview", data=b"{}", method="POST"
+    )
+    with pytest.raises(urllib.error.HTTPError) as denied:
+        urllib.request.urlopen(req, timeout=2)
+    assert denied.value.code == 405
+    assert "GET" in (denied.value.headers.get("Allow") or "")
+
+
+def test_export_all_and_filtered(dashboard, images, db):
+    images.save(ImageRecord(source_url="https://cdn.example.com/a.png", domain="one.com"))
+    images.save(ImageRecord(source_url="https://cdn.example.com/b.png", domain="two.com"))
+    LinkRepository(db).add_discovered(
+        ["https://one.com/a", "https://two.com/b"],
+        source_url="https://one.com/",
+        depth=1,
+    )
+    activity_log("image_saved", "one.com", "ok", level="ok")
+    activity_log("link_known", "two.com", "skip")
+
+    raw = _get(f"{dashboard.url}api/export/images.xlsx")
+    assert raw[0] == 200
+    assert raw[1].get("Content-Type", "").startswith(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml"
+    )
+    assert raw[2][:2] == b"PK"
+    with zipfile.ZipFile(io.BytesIO(raw[2])) as zf:
+        all_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert "one.com" in all_xml and "two.com" in all_xml
+
+    filtered = quote(json.dumps({"domain": {"in": ["one.com"]}}))
+    body = _get(f"{dashboard.url}api/export/images.xlsx?filters={filtered}")[2]
+    with zipfile.ZipFile(io.BytesIO(body)) as zf:
+        xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert "one.com" in xml
+    assert "two.com" not in xml
+
+    all_links = _json(f"{dashboard.url}api/links?limit=50")
+    assert all_links["total"] == 2
+    one = _json(f"{dashboard.url}api/links?limit=50&filters={filtered}")
+    assert one["total"] == 1
+    assert one["items"][0]["domain"] == "one.com"
+
+    facets = _json(f"{dashboard.url}api/facets/images")
+    assert "one.com" in facets["facets"]["domain"]
+    assert "two.com" in facets["facets"]["domain"]
+
+    activity = _json(
+        f"{dashboard.url}api/activity?filters="
+        + quote(json.dumps({"action": {"in": ["image_saved"]}}))
+    )
+    assert activity["total"] >= 1
+    assert all(item["action"] == "image_saved" for item in activity["items"])
+
+
+def test_page_limit_all_means_unlimited():
+    assert _parse_page_limit("all") is None
+    assert _parse_page_limit("ALL") is None
+    assert _parse_page_limit("50") == 50
+    assert _parse_page_limit("999") == 200
+    assert _parse_page_limit(None) == 50
+
+
+def test_index_has_excel_and_reset(dashboard):
+    body = _get(dashboard.url)[2].decode("utf-8")
+    assert body.count("Скачать Excel · вся база по фильтрам (all:") >= 5
+    assert body.count("Сбросить фильтры") >= 5
+    assert 'value="all">all</option>' in body
+    assert 'value="50" selected' in body
+    assert "Больше, чем" in body
+    assert "Меньше, чем" in body
+    assert "/api/export/" in body
+    assert "resetFilterPopUi" in body
+    assert "refresh({ force: true })" in body

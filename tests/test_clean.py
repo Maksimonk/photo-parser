@@ -60,6 +60,9 @@ def test_clean_all_removes_db_and_raw_dirs(dataset):
     db_path = db.path
     db.close()
 
+    from parser import config
+
+    analysis = config.analysis_db_path()
     raw_all = dataset / "collector" / "raw_all"
     raw_run = dataset / "collector" / "raw_run" / "run_1"
     sorted_cats = dataset / "collector" / "sorted_by_categories"
@@ -71,13 +74,32 @@ def test_clean_all_removes_db_and_raw_dirs(dataset):
     (sorted_cats / "keep").mkdir()
     wal = f"{db_path}-wal"
     open(wal, "wb").close()
+    lock = dataset / "database" / "dashboard.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text("{}", encoding="utf-8")
+    errors_log = dataset / "database" / "errors.log"
+    errors_log.write_text("old\n", encoding="utf-8")
+    console_log = dataset / "database" / "console.log"
+    console_log.write_text("[*] hi\n", encoding="utf-8")
+    activity_log = dataset / "database" / "activity.log"
+    activity_log.write_text("# at\tlevel\taction\twhere\tdetail\n", encoding="utf-8")
 
     removed = clean_all_dataset()
     assert db_path in removed and wal in removed
+    assert str(lock) in removed
+    assert str(errors_log) in removed
+    assert str(console_log) in removed
+    assert str(activity_log) in removed
+    assert not os.path.exists(lock)
+    assert not os.path.exists(errors_log)
+    assert not os.path.exists(console_log)
+    assert not os.path.exists(activity_log)
+    assert analysis in removed or not os.path.exists(analysis)
     assert str(dataset / "collector" / "raw_all") in removed
     assert str(dataset / "collector" / "raw_run") in removed
     assert str(sorted_cats) in removed
     assert not os.path.exists(db_path)
+    assert not os.path.exists(analysis)
     assert not os.path.isdir(dataset / "collector" / "raw_all")
     assert not os.path.isdir(dataset / "collector" / "raw_run")
     assert not os.path.isdir(sorted_cats)

@@ -2,9 +2,10 @@
 
 Открывает страницу в Chromium (Playwright) и сохраняет **image-ответы из Network** — как список картинок в Sources браузера (контент, lazy-load, реклама, iframe), без видео. Счётчики аналитики (Adobe `/b/ss/`, 1×1 GIF и т.п.) отбрасываются: это не картинки страницы.
 
-Картинки лежат в файловой системе, все метаданные — в **SQLite** (`data/database/database.sqlite`).
-База — основное долговременное хранилище: записи из неё не удаляются, а постепенно
-обогащаются (технические метаданные → дедупликация → ручная проверка → ML-анализ).
+Картинки лежат в файловой системе, метаданные сбора — в **SQLite** (`data/database/database.sqlite`).
+Разметка содержимого — в отдельном `analysis.sqlite`: так парсинг и анализ фотографий
+могут писать одновременно (у SQLite один писатель на файл). Записи коллектора не удаляются,
+а постепенно обогащаются.
 
 По умолчанию браузер **с окном** (`--headed`).
 
@@ -34,10 +35,13 @@ Playwright ставит собственную сборку **Chrome for Testing
 ## Запуск
 
 ```bash
-# интерактивное меню (статистика, clean-all, сбор URL, …)
+# интерактивное меню + дашборд в браузере (http://127.0.0.1:8765/)
 python main.py
 # или явно:
 python main.py --menu
+
+# только дашборд, без сбора (Ctrl+C — выход)
+python main.py --dashboard
 
 # с окном (по умолчанию) — Chrome for Testing
 python main.py --url "https://example.com/article"
@@ -50,12 +54,51 @@ python main.py --url "https://..." --settle-ms 8000 --scroll-passes 3 --wait-ms 
 
 # обойти сайт: исходная страница + ссылки с неё + ещё один уровень
 python main.py --url "https://example.com/" --crawl-depth 2 --max-pages 100
+
+# массово добавить ссылки из data/database/queue.txt и разобрать очередь
+python main.py --import-queue
+python main.py --parse-queue
 ```
 
-В меню пункт **9) Настройки** пишет `data/database/settings.json`. Ввод: `max_pages=2`, сброс: `max_pages=none`.
-`help` вверху раздела — описание каждого ключа (`help max_pages` — один).
-Если volume-ключи не трогали, по умолчанию **crawl_depth=0**: только стартовый URL.
-`time_limit_seconds` по умолчанию бесконечный.
+При запуске меню или сбора поднимается **дашборд** на `http://127.0.0.1:8765/`.
+Это только наблюдение: менять настройки, очереди или файлы из браузера нельзя
+(POST/PUT/DELETE отвечают `405`). В окне то же, что в терминале (вкладка
+«Просмотр терминала»), плюс журнал действий, журнал ошибок, обзор, лента фото, очередь, прогоны, запреты и попытки запретов.
+Цифры каждый раз читаются из текущей SQLite и из `console.log` / `errors.log` / `activity.log`
+(после перезапуска не показывается старый снимок). Если порт остался занят
+прошлым процессом парсера — он останавливается и порт берётся снова;
+если на порту что-то чужое, берётся следующий свободный (`8766`, …). Выключить:
+`--no-dashboard` или `PHOTO_PARSER_DASHBOARD=0`.
+
+Вкладки дашборда: Обзор, Журнал (`activity.log`), Просмотр терминала, Ошибки (`errors.log`), Картинки
+и Очередь (на экране 50 / 100 / 200 / all, по умолчанию 50), Прогоны, Запреты, Попытки запретов. Вкладка «Журнал» — таблица всех
+действий в реальном времени (запуски, скачивания, сбросы, запреты, ошибки). «Запреты» — текущие
+списки из `data/database/block/{domains,urls,patterns}.txt`. «Попытки запретов» — отдельно
+таблица `blocked_attempts`: когда парсер натыкался на эти URL в прогонах.
+Столбец «как» — тип списка (`domain` / `url` / `pattern`), «запрет» — конкретные
+строки из файлов; если сработали несколько, они все. Цифры и хвост логов
+читаются заново на каждый запрос, не из снимка на старте. Цвета терминала
+(`true` зелёный / `false` красный) на сайте те же: ANSI-коды не показываются
+как `\033[32m`, а рисуются цветом. Интерфейс простой, светлый, без анимаций.
+
+На вкладках **Картинки**, **Очередь**, **Прогоны**, **Попытки запретов**
+и **Журнал** в заголовке столбца есть ▾ — выбор значений, как автофильтр в Excel
+(поиск по списку, галочки, «все»). У столбцов со временем дополнительно
+**Больше, чем** и **Меньше, чем**: можно задать один край или оба сразу
+(период). Дата без времени (`12.09.2026`) для «больше» — начало суток UTC,
+для «меньше» — конец суток. Справа вверху: **Сбросить фильтры** и
+**Скачать Excel**. Файл — `.xlsx`, открывается в Excel без лишних библиотек
+(настоящий `.xls` режет таблицу на 65536 строк). Кнопка всегда пишет
+«вся база по фильтрам (all: N)»: в файл уходит вся выборка по текущим
+фильтрам, сколько бы строк ни показывала страница (50 / 100 / 200 / all).
+Без фильтров — вся таблица, с фильтрами — только подходящие строки.
+Скачивание — обычный GET, дашборд по-прежнему только для просмотра.
+
+В меню: **6) Настройки** пишет `data/database/settings.json`. Ввод: `max_pages=2`,
+сброс: `max_pages=none`. `help` вверху раздела — описание каждого ключа
+(`help max_pages` — один). **10) Показать ошибки** — тот же вывод, что
+`python main.py --errors`. Если volume-ключи не трогали, по умолчанию
+**crawl_depth=0**: только стартовый URL. `time_limit_seconds` по умолчанию бесконечный.
 
 Запрещённые домены, ссылки и шаблоны лежат в **`data/database/block/`** — три текстовых файла, один пункт на строку, комментарии с `#`:
 
@@ -65,13 +108,18 @@ python main.py --url "https://example.com/" --crawl-depth 2 --max-pages 100
 
 Образцы: `examples/block/`. В меню: `blocked_domains+=ads.example.com`, `blocked_urls+=https://example.com/login`, `blocked_patterns+=/(login|cart)(/|$)`.
 Сайт может быть сразу в нескольких списках.
+Не добавляйте в `patterns.txt` шаблоны вроде `[?&](gclid|yclid|ysclid)=`: эти метки
+парсер снимает сам и не считает их отдельной страницей. Такой regexp режет
+обычные статьи, на которые человек пришёл из рекламы или поиска.
 
 Флаги `allow_blocked_domains` / `allow_blocked_urls` / `allow_blocked_patterns`:
-- `false` — не парсить, только уведомление;
-- `true` — парсить несмотря на список (уведомление всё равно будет);
-- **None (флаг опущен)** — уведомление, но парсинг проводится.
+- `None` и `false` — не парсить, только уведомление;
+- `true` — парсить несмотря на список (уведомление всё равно будет).
 
-Попытки открыть URL из этих списков пишутся в таблицу `blocked_attempts`.
+Пропущенный URL получает `links.status = blocked`. Если убрать его из списка (или поставить `allow_*=true`), следующий прогон вернёт его в очередь. Перезапуск уже разобранных страниц — разовая команда `--reset-domain` / `--reset-url` (или пункт меню «Сбросить очередь»), не флаг в настройках.
+
+Попытки открыть URL из этих списков пишутся в таблицу `blocked_attempts`
+(тип срабатывания и сами строки запрета).
 Старый `data/block/`, `data/blocklist/` или `data/blocklist.json` подхватывается, если `data/database/block/` ещё пуст.
 Код: `code/collector/parser/block/`.
 
@@ -83,27 +131,89 @@ python main.py --url "https://example.com/" --crawl-depth 2 --max-pages 100
    Каждый файл и строка в `images` пишутся сразу, не дожидаясь конца страницы.
 2. Ссылки на страницы пишутся в `links` по мере появления в DOM (после загрузки,
    во время скролла): и **свой сайт**, и внешние. У каждой строки свой `domain`.
+   Перед проверкой «уже есть?» и записью с URL снимаются click-id и UTM
+   (`?ysclid=`, `?yclid=`, `?gclid=`, `?utm_*`, …) — в любом месте query,
+   не только в конце. В базу и в очередь попадает уже очищенный адрес.
 3. Следующие страницы открываются после того, как текущая дошла до конца.
+   Во время прогона **два пробела** в том же терминале — доделать текущую
+   страницу и спросить `прекратить парсинг? y/n`. `y` — новые неспарсенные
+   ссылки из этого прогона удаляются, уже разобранная страница и её фото
+   остаются. `n` — идём дальше (два пробела можно нажать снова).
+   Без TTY (не интерактивный запуск) стоп выключен.
+   Новую ссылку парсер сначала открывает в **новой вкладке**, и только когда
+   она загрузилась — закрывает старую (если новая не открылась, старая остаётся).
+   Всплывающие окна (`window.open`, `target=_blank`) закрываются сразу.
+   Их URL пишется в `links` со статусом `popup_closed` (на всякий случай),
+   в обход они не берутся. Если тот же адрес позже встретится как обычная
+   ссылка на странице — статус сбрасывается в очередь.
    Пока есть хотя бы одна unparsed-ссылка с **текущим page_domain** — ходим только
    по ним, даже если внешняя ссылка лежит ближе по глубине.
 4. Когда доступный сайт исчерпан (нет unparsed в пределах `--crawl-depth`), можно переходить на внешние. Новый сайт сам становится page_domain: его тоже разбираем целиком, прежде чем идти на следующий.
-5. Страница со статусом `parsed` **никогда не открывается повторно** (кроме исходного `--url`, который вы указали явно).
-6. Перед разбором — `parsing`. Успех — `parsed`. Вылет — `failed` (следующий запуск повторит). Kill посредине — останется `parsing`, тоже подхватится.
+5. Если ссылка **уже есть в `links`**, в терминале будет: уже в базе и спарсена / ещё в очереди / была ошибка. Стартовый URL и ссылка с **другого сайта**, которая уже `parsed`, — вопрос `парсить повторно? y/n`. `n` — ничего не трогаем. `y` — открываем снова; те же байты по sha256 **не пишутся вторым файлом** (и тот же URL не плодит строку). Свои уже спарсенные страницы того же сайта только сообщаем, без вопроса. Сброс пачкой — `--reset-domain` / `--reset-url`.
+6. Перед разбором — `parsing`. Успех — `parsed`. Вылет — `failed` (следующий запуск повторит). Запрет — `blocked` (снова в очередь, когда снимете запрет). Всплывающая вкладка — `popup_closed` (не парсим). Kill посредине — останется `parsing`, тоже подхватится.
 
 `--crawl-depth` — сколько раз рекурсивно запустить тот же алгоритм:
 
 | Значение | Что будет |
 |----------|-----------|
-| `0` (по умолчанию) | Только исходный URL. Ссылки записываются в `links`, но по ним не ходят |
+| `0` (по умолчанию) | Только исходный URL. Ссылки записываются в `links`, но по ним не ходят. Потом: `--parse-queue` или меню **3) Разобрать очередь** |
 | `1` | Исходный URL и все страницы, на которые он ссылается |
 | `2` | Ещё страницы, найденные на уровне 1 |
 | `N` | N дополнительных уровней от исходного URL |
 
 `--max-pages` (по умолчанию 200) — потолок страниц за один прогон.
 
-Повторный запуск по тому же домену продолжает очередь: `parsed` пропускаются, новые и ранее не дошедшие до конца (вылет, обрыв) обрабатываются снова. Браузер один на весь обход.
+Повторный запуск по тому же домену продолжает очередь: уже спарсенное пропускается (или спрашивает y/n, см. выше), новые и ранее не дошедшие до конца (вылет, обрыв) обрабатываются снова. Браузер один на весь обход; каждая следующая ссылка — новая вкладка, предыдущая закрывается.
+
+Чтобы разобрать **уже собранные** ссылки (глубина была 0, очередь накопилась), не открывая стартовый URL снова:
+
+```bash
+python main.py --parse-queue
+```
+
+или пункт меню **3) Разобрать очередь**. Берутся только `links` со статусом очередь / `parsing` / `failed` — не `parsed`, не `blocked` и не `popup_closed`. Настройки страницы (скролл, лимиты, headed, капча…) — из текущего `settings.json`: поменяли настройку — следующий разбор очереди идёт уже по-новому. Новые ссылки с этих страниц снова только записываются, без перехода в этом прогоне.
 
 `mailto:`, прямые ссылки на файлы картинок и `/logout` в очередь не попадают. Внешние http(s)-страницы попадают, но открываются только после своего сайта.
+
+## Массовая загрузка ссылок (`queue.txt`)
+
+Рабочий файл — **`data/database/queue.txt`**. Образец с комментариями уже лежит там
+(создаётся при старте, если файла нет). Это не `data/database/block/urls.txt`:
+тот список только запрещает страницы.
+
+Формат как у запретов:
+
+- один URL на строку;
+- пустые строки пропускаются;
+- строка с `#` — комментарий;
+- `http`/`https` и слэш в конце не важны: это одна страница;
+- без схемы считается `https://`;
+- рекламные метки (`ysclid`, `yclid`, `ymclid`, `gclid`, `fbclid`, `utm_*` и др.)
+  снимаются: в `links` пишется уже чистый URL, даже если метка не в конце строки.
+
+Что не попадёт в очередь: `mailto:`, `javascript:`, прямые ссылки на картинки
+(`.jpg` и т.п.), `/logout`, строки без точки в хосте.
+
+Как пользоваться:
+
+1. Впишите ссылки в `data/database/queue.txt` (примеры в файле закомментированы).
+2. Загрузите их в таблицу `links`:
+   ```bash
+   python main.py --import-queue
+   # или другой файл:
+   python main.py --import-queue examples/queue.txt
+   ```
+   либо меню **4) Вручную загрузить ссылки по шаблону queue.txt**.
+3. Разберите очередь текущими настройками из `settings.json`:
+   ```bash
+   python main.py --parse-queue
+   ```
+   либо меню **3) Разобрать очередь**.
+   Загрузить и сразу разобрать: `python main.py --import-queue --parse-queue`.
+
+Уже известные URL не сбрасываются (`parsed` остаётся `parsed`). Новые получают
+статус очереди. `--clean-all` `queue.txt` не удаляет. Другой путь к файлу:
+`PHOTO_PARSER_QUEUE`. Код: `code/collector/parser/queuefile.py`.
 
 ## Авторизация (сайты за логином)
 
@@ -188,8 +298,12 @@ python main.py --url "https://..." --max-images 500
 Слайдеры: на каждом шаге скролла — только карусель **в кадре**, и только пока
 не пройдена. После прохода — добор. «Назад» не жмёт.
 
+У дна ленты жмётся **«Показать ещё» / Load more** (кнопка или `a` на ту же
+страницу), пока растут посты, фото или ссылки. Ссылка на другой путь
+(`<a href="/news">`) не кликается — её заберёт очередь обхода.
+
 Не нажимаются «Записаться», логин, cookies, удаление и стрелки «назад».
-Отключить всё раскрытие: `--no-reveal-tabs`.
+Отключить вкладки и слайдеры: `--no-reveal-tabs` (догрузка «ещё» остаётся).
 
 ## Флаги
 
@@ -216,65 +330,76 @@ python main.py --url "https://..." --max-images 500
 | `--wait-ms` | Пауза после скролла (3000) |
 | `--device-scale-factor` | DPR браузера, 2 или 3 (только в `--headless`) |
 | `--slow-mo` | Замедление действий, чтобы видеть глазами |
-| `--out` | Каталог результата |
 | `--menu` | Интерактивное меню (и по умолчанию, если нет других действий) |
-| `--delete-run N` | Удалить прогон N и его фото из `data/collector/raw_all` |
 | `--set-clean-password` | Задать/сменить пароль для `--clean-all` (хеш в `.env`) |
-| `--clean-all` | Удалить БД + `raw_all`/`raw_run`/`sorted_by_categories` после ввода пароля |
-| `--db PATH` | Файл SQLite (по умолчанию `data/database/database.sqlite`) |
-| `--no-db` | Не писать метаданные в БД (только файлы и `manifest.jsonl`) |
+| `--clean-all` | Удалить обе SQLite + журналы + `raw_all` после ввода пароля |
+| `--db PATH` | Файл SQLite коллектора (по умолчанию `data/database/database.sqlite`) |
+| `--no-db` | Не писать метаданные в БД (только файлы в `raw_all`) |
 | `--db-stats` | Показать сводку по базе и выйти |
+| `--errors` | Показать журнал ошибок (`errors.log`) и выйти |
 | `--db-batch-size` | Сколько строк писать одной транзакцией (**1** = сразу) |
 | `--enrich-phash` | Досчитать `phash` там, где он `NULL`, и выйти |
 | `--enrich-page-title` | Дописать пустой `page_title` с той же `page_url` |
 | `--link-duplicates` | Связать одинаковые `phash` через `duplicate_of` и выйти |
+| `--parse-queue` | Разобрать уже собранную очередь (`links`: не parsed, не blocked, не popup_closed). Настройки — из `settings.json` |
+| `--import-queue [FILE]` | Добавить ссылки из txt в очередь (по умолчанию `data/database/queue.txt`) |
 | `--crawl-depth N` | Глубина обхода сайта: 0 = только исходный URL, 1 = + ссылки с него, … |
 | `--max-pages N` | Потолок страниц за прогон при обходе (200) |
 | `--crawl-whole-site` | Только текущий домен, пока не кончатся ссылки |
-| `--reparse-domain` | Снова открывать уже `parsed` страницы стартового домена |
-| `--reparse-all` | Снова открывать уже `parsed` страницы на любом домене |
+| `--reset-domain HOST` | Сбросить очередь ссылок домена (`parsed`/`blocked` → снова ждать разбора) |
+| `--reset-url URL` | Сбросить одну ссылку в очередь |
 | `--time-limit-seconds SEC` | Лимит секунд на весь прогон (без флага — бесконечно) |
+| `--dashboard` | Только веб-дашборд (или явно включить его вместе с `--url`) |
+| `--no-dashboard` | Не поднимать веб-дашборд |
+| `--dashboard-port PORT` | Порт дашборда (8765; если занят — следующий свободный) |
 
 ## Результат
 
 ```
 data/
   collector/
-    raw_all/                       # накопительная библиотека
-    raw_run/
-      run_00000000000000000001/
-        00000000000000000001.jpg   # копии прогона (прямо в папке)
-        …
-        manifest.jsonl
-        summary.json
-    sorted_by_categories/          # пока пустая, под сортировку
+    raw_all/                       # единственная библиотека фото
+                                   # (старые raw_run / sorted_by_categories не используются)
   database/
-    database.sqlite                # метаданные всех картинок за всё время
+    database.sqlite                # исходник: images / links / runs
+    analysis.sqlite                # разметка содержимого (лица и т.д.), коллектор не заполняет
+    errors.log                     # конкретные сбои: код, место, суть
+    activity.log                   # все действия: запуски, скачивания, сбросы (таблица)
+    queue.txt                      # образец и рабочий список ссылок на разбор (не запреты)
+    console.log                    # копия вывода терминала (дашборд читает тот же текст)
     settings.json
+    dashboard.lock                 # pid/порт прошлого дашборда, чтобы перезапуск освободил порт
     block/                         # domains.txt, urls.txt, patterns.txt
 ```
-
-Файл в `raw_run/run_N/` — жёсткая ссылка на файл в `raw_all/`: байты хранятся один раз,
-хотя видны в обеих папках (на ФС без hardlink автоматически делается копия).
 
 Пути настраиваются переменными окружения (можно положить в `.env` в корне проекта),
 в коде ничего не зашито:
 
 ```text
 PHOTO_PARSER_DATA_DIR   корень data/ (по умолчанию ./data)
-PHOTO_PARSER_DB         файл SQLite
+PHOTO_PARSER_DB         файл SQLite коллектора
+PHOTO_PARSER_ANALYSIS_DB файл SQLite анализа
+PHOTO_PARSER_ERRORS     журнал ошибок (по умолчанию <data>/database/errors.log)
+PHOTO_PARSER_ACTIVITY   журнал действий (по умолчанию <data>/database/activity.log)
+PHOTO_PARSER_QUEUE      ссылки на разбор (по умолчанию <data>/database/queue.txt)
+PHOTO_PARSER_CONSOLE    копия терминала (по умолчанию <data>/database/console.log)
 PHOTO_PARSER_RAW_ALL    накопительная папка
-PHOTO_PARSER_RUNS       папка прогонов
 PHOTO_PARSER_ENV        путь к .env (по умолчанию ./.env)
 PHOTO_PARSER_CLEAN_PASSWORD_HASH   хеш пароля для --clean-all
+PHOTO_PARSER_DASHBOARD  1/0 — поднимать веб-дашборд (по умолчанию 1)
+PHOTO_PARSER_DASHBOARD_PORT  порт дашборда (8765)
 ```
 
 | Переменная | Значение по умолчанию |
 |------------|----------------------|
 | `PHOTO_PARSER_DATA_DIR` | `data` — внутри `collector/` (фото) и `database/` (sqlite/json/block) |
 | `PHOTO_PARSER_DB` | `<data>/database/database.sqlite` |
+| `PHOTO_PARSER_ANALYSIS_DB` | `<data>/database/analysis.sqlite` |
+| `PHOTO_PARSER_ERRORS` | `<data>/database/errors.log` |
+| `PHOTO_PARSER_ACTIVITY` | `<data>/database/activity.log` |
+| `PHOTO_PARSER_QUEUE` | `<data>/database/queue.txt` |
+| `PHOTO_PARSER_CONSOLE` | `<data>/database/console.log` |
 | `PHOTO_PARSER_RAW_ALL` | `<data>/collector/raw_all` |
-| `PHOTO_PARSER_RUNS` | `<data>/collector/raw_run` |
 
 ```bash
 # отдельный датасет и отдельная база, без правки кода
@@ -282,38 +407,24 @@ PHOTO_PARSER_DATA_DIR=/mnt/photos python main.py --url "https://..."
 ```
 
 Нумерация сквозная и не переиспользует пропуски: следующий номер = максимальный существующий + 1.
-Для фото максимум ищется среди `data/collector/raw_all/NNN….*`, для прогонов — среди папок `data/collector/raw_run/run_NNN…`
-**и номеров прогонов в БД**: папку могли удалить (`--delete-run`, упавший запуск), но номер
-переиспользовать нельзя — на него ссылаются `images.run_id`.
+Для фото максимум ищется среди `data/collector/raw_all/NNN….*`. Номер прогона — `MAX(run_id)+1` в таблице `runs`.
 Если в библиотеке лежат `1, 2, 6, 7, 8`, следующее фото получит `9`.
-`link_id` в таблице `links` считается так же: `MAX(link_id) + 1`. Если строку закрыли
-(удалили), дырка не заполняется — берётся последнее наибольшее из оставшихся.
+`link_id` в таблице `links` считается так же: `MAX(link_id) + 1`.
 
-Имена: 20 цифр — `00000000000000000001.{ext}`, папки прогонов — `run_00000000000000000001`.
-Дубликаты внутри одного прогона отсекаются по sha256. В `manifest.jsonl` виден размер каждого файла — по нему легко отобрать самые крупные версии.
-
-## Удалить прогон
-
-```bash
-python main.py --delete-run 7
-```
-
-Удаляет папку `data/collector/raw_run/run_…0007` целиком и все фото **этого** прогона из `data/collector/raw_all`
-(список берётся из `manifest.jsonl` прогона). Номера удалённого прогона и его фото больше не переиспользуются.
-
-Записи в БД при этом **не удаляются**: они получают `download_status = 'deleted'`
-и `reject_reason = 'run_deleted'`, а прогон в таблице `runs` — статус `deleted`.
-История «этот URL мы уже видели» сохраняется навсегда.
+Имена файлов: 20 цифр — `00000000000000000001.{ext}`.
+Дубликаты отсекаются по sha256: второй URL получает `download_status='duplicate'` и `duplicate_of`.
 
 ## Полный сброс (`--clean-all`)
 
 Для тестового датасета, когда нужно стереть всё и начать с нуля. Удобнее из меню
-(`python main.py` → пункт 3), либо флагами:
+(`python main.py` → пункт 9), либо флагами:
 
 ```bash
 python main.py --set-clean-password   # можно заранее
-python main.py --clean-all            # спросит пароль → удалит БД + raw_all + raw_run + sorted_by_categories
+python main.py --clean-all            # спросит пароль → удалит обе SQLite + журналы + raw_all
 ```
+
+`settings.json`, `block/*.txt` и `queue.txt` не трогает.
 
 Если пароль ещё не задан, clean-all сам предложит
 `python main.py --set-clean-password` — достаточно нажать Enter и ввести пароль дважды,
@@ -340,13 +451,78 @@ python main.py --clean-all            # спросит пароль → удал
 (`collector/raw_all/00000000000000000001.jpg`), поэтому файл базы остаётся маленьким,
 а датасет можно перенести на другую машину целиком.
 
+## Почему две базы
+
+SQLite допускает **одного писателя на файл**. Сбор ссылок/фото и разметка содержимого
+должны идти **параллельно**: пока коллектор пишет новые URL и файлы, отдельный процесс
+может считать лица, keep/reject, скоры. Два файла — два независимых писателя,
+без `database is locked` друг на друга.
+
+- `database.sqlite` — исходник: что собрали (`images` / `links` / `runs`).
+- `analysis.sqlite` — только разметка тех `image_id`, которые уже есть в исходнике.
+
+В анализе не должно быть строк «из ниоткуда». Лишние фото в коллекторе без разметки —
+нормально (анализ ещё не дошёл). Если в анализе появились `image_id`, которых нет
+в `images`, при старте в терминале будет предупреждение `базы не совпадают`,
+а каждая такая строка попадёт в `data/database/errors.log`. Сами строки не удаляются.
+
+## Время (UTC)
+
+Все журналы, логи и новые метки в SQLite пишутся по **UTC**. Пояс берётся
+с устройства (`datetime.now().astimezone()` → UTC), код — `parser/clock.py`.
+
+Формат: `12.09.2026 19:57:23 UTC` (не ISO `2026-09-12T19:57:23+00:00`).
+Старые ISO-строки на дашборде показываются в этом же виде. Схема базы не менялась.
+
+## Журнал ошибок
+
+`data/database/errors.log` — не общий лог, а конкретные сбои. Строка:
+
+```text
+время	код	место	ошибка
+```
+
+Примеры кодов: `analysis_orphan`, `analysis_schema`, `db_flush`, `db_finish_run`,
+`run_failed`, `page_open`, `page_parse`, `srcset`, `blocklist_pattern`,
+`dashboard_start`. Та же строка печатается в терминал как `[!] код: место: ошибка`.
+
+Показать журнал в терминале:
+
+```bash
+python main.py --errors          # весь errors.log и выход
+# или в меню: пункт 10) Показать ошибки
+```
+
+Тот же журнал — вкладка «Ошибки» в дашборде. Весь поток терминала (`[*]` / `[+]` / `[!]`)
+пишется ещё в `console.log` и показывается на вкладке «Просмотр терминала».
+
+## Журнал действий
+
+`data/database/activity.log` — таблица всех действий системы, не только ошибок.
+Строка:
+
+```text
+время	уровень	действие	место	суть
+```
+
+Уровни: `info` / `ok` / `warn` / `error`. Примеры действий: `cli_start`,
+`capture_start`, `page_open`, `image_saved`, `image_duplicate`, `link_reset`,
+`run_start`, `run_finish`, `block_skip`, `settings_change`, `clean_all`.
+Ошибки из `errors.report` тоже попадают сюда с уровнем `error`.
+
+Тот же файл — вкладка «Журнал» в дашборде: таблица обновляется каждую секунду,
+новые строки сверху. Новое действие в коде — вызов
+`from parser.activity import log` и `log("имя", "место", "суть", level="ok")`.
+Без этого вызова строка на сайте не появится.
+
 ## Где база и как создаётся
 
 ```text
 data/database/database.sqlite
+data/database/analysis.sqlite
 ```
 
-Создаётся автоматически при первом запуске: каталог, файл и схема.
+Обе создаются автоматически при первом запуске: каталог, файлы и схема.
 Отдельной команды «инициализировать базу» не нужно, но её можно вызвать явно:
 
 ```bash
@@ -358,6 +534,9 @@ python main.py --db-stats          # откроет/создаст БД, нак�
 
 ```text
 001_initial_schema   таблицы runs / images / links, индексы, триггер updated_at
+004_split_analysis   разметка содержимого уехала в analysis.sqlite
+006_drop_runs_out_dir  колонка runs.out_dir (папка прогона) удалена
+007_links_popup_closed  в links.status добавлен popup_closed
 ```
 
 Пустую тестовую базу можно просто удалить — при следующем запуске создастся заново
@@ -383,11 +562,11 @@ WAL создаёт рядом `database.sqlite-wal` и `-shm` — это нор�
 
 | Поле | Тип | Смысл |
 |------|-----|-------|
-| `run_id` | INTEGER PK | тот же номер, что у папки `raw_run/run_…` |
+| `run_id` | INTEGER PK | номер сессии сбора (папки прогона больше нет) |
 | `status` | TEXT | `running` / `finished` / `failed` (браузер упал или запуск прервали) / `deleted` |
-| `url`, `out_dir`, `all_dir` | TEXT | что и куда собирали |
+| `url`, `all_dir` | TEXT | стартовый URL; `all_dir` — `raw_all` |
 | `parser_version` | TEXT | версия парсера — видно, чем именно собрана каждая картинка |
-| `started_at`, `finished_at` | TEXT (UTC) | время прогона |
+| `started_at`, `finished_at` | TEXT (UTC, `12.09.2026 19:57:23 UTC`) | время прогона |
 | `saved`, `skipped_duplicates`, `skipped_empty`, `capture_errors` | INTEGER | итоги |
 | `metadata_json` | TEXT | место для редких полей |
 
@@ -406,11 +585,34 @@ WAL создаёт рядом `database.sqlite-wal` и `-shm` — это нор�
                   http_status, error
 HTTP              etag, last_modified
 подписи           alt_text, title, caption
-классификация     keep_status, reject_reason, reviewed_at, reviewed_by
-ML                has_person, person_count, has_face, face_count,
-                  quality_score, blur_score, aesthetic_score, embedding_path
 служебные         metadata_json, created_at, updated_at
 ```
+
+Один и тот же адрес картинки **не пишется второй строкой**. Уникален не сырой
+`source_url` (там могут отличаться `http`/`https`, `www`, `utm_*`, `#якорь`),
+а нормализованный `source_url_key` — уникальный индекс
+`idx_images_source_url_key`. Повтор — `INSERT … ON CONFLICT DO UPDATE`:
+та же `image_id`, `discovered_at` / `created_at` не трогаются.
+Это не то же самое, что дубль по `sha256`: разные URL одного файла — две строки
+(`duplicate` + `duplicate_of`); один и тот же URL — всегда одна строка.
+
+В сами колонки `images.source_url` / `page_url` и `links.url` / `source_url`
+пишется уже очищенный адрес: метки вырезаются из query целиком, а не «с конца
+строки». `?id=5&ysclid=AAA`, `?ysclid=AAA&id=5` и `?utm_source=ya&id=5&yclid=1`
+становятся `?id=5`. Значимые параметры (`id`, `w`, `page`, `q`, …) остаются.
+
+```text
+https://cdn.example.com/a.jpg
+http://cdn.example.com/a.jpg?utm_source=tg
+https://www.cdn.example.com/a.jpg#cell
+        → один source_url_key, одна строка
+
+https://cdn.example.com/a.jpg?w=1200
+https://cdn.example.com/a.jpg?w=300
+        → разные ключи: другой размер — другой файл
+```
+
+Разметка содержимого (лица, keep/reject, скоры) — в **`analysis.sqlite`**, таблица `image_analysis`, ключ `image_id`. Коллектор её не заполняет.
 
 ### Таблица `links` — очередь страниц сайта
 
@@ -419,9 +621,9 @@ ML                has_person, person_count, has_face, face_count,
 | Поле | Тип | Смысл |
 |------|-----|-------|
 | `link_id` | INTEGER PK | как у фото: `MAX(link_id) + 1`, пропуски не заполняются |
-| `url` | TEXT | найденный адрес страницы |
+| `url` | TEXT | найденный адрес страницы **без** tracking-меток (`ysclid`, `gclid`, `utm_*`, …) |
 | `source_url` | TEXT | страница, на которой ссылка встретилась впервые |
-| `status` | TEXT | `NULL` — очередь; `parsing` — сейчас; `failed` — вылет; `parsed` — готово |
+| `status` | TEXT | `NULL` — очередь; `parsing` — сейчас; `failed` — вылет; `parsed` — готово; `blocked` — пропуск по списку; `popup_closed` — всплывающая вкладка, не парсим |
 | `url_key` | TEXT UNIQUE | нормализованный ключ (без www, без конечного `/`, без tracking) |
 | `domain` | TEXT | page_domain найденного URL (без www); очередь сначала берёт свой домен |
 | `depth` | INTEGER | на каком уровне ссылка найдена (исходный URL = 0, его ссылки = 1, …) |
@@ -450,19 +652,41 @@ SELECT url, source_url, domain FROM links WHERE status = 'parsed';
 
 ## Принятые решения
 
-**Уникальность URL.** Уникален нормализованный ключ `source_url_key`
-(`UNIQUE INDEX idx_images_source_url_key`). Нормализация: протокол отбрасывается
-(`http`/`https` отдают один файл), `www.` снимается, fragment выбрасывается,
-tracking-параметры (`utm_*`, `fbclid`, `gclid`, …) вычищаются, остальные параметры
-сортируются. Значимые параметры вроде `?w=1200` сохраняются — они меняют отдаваемый
-файл. Домен в ключ входит, поэтому отдельный составной ключ `(domain, source_url)`
-не нужен. Повторная встреча того же URL делает `UPDATE`, а не второй `INSERT`;
-`discovered_at` и `created_at` при этом не перезаписываются.
+**Уникальность URL картинки.** В `images` не может быть двух строк с одним
+`source_url_key` — это `UNIQUE INDEX`, плюс запись идёт через
+`ON CONFLICT(source_url_key) DO UPDATE`. Сырой `source_url` уникальным не делают:
+`http` и `https`, `www` и без, `?utm_*` / `#якорь` — один ресурс. Нормализация
+в `urls.url_key()`: схема отбрасывается, `www.` снимается, fragment выбрасывается,
+tracking вычищается, остальные параметры сортируются. Значимые вроде `?w=1200`
+остаются — они меняют файл. Домен входит в ключ, отдельный `(domain, source_url)`
+не нужен. `discovered_at` и `created_at` при повторе не перезаписываются. В том
+же прогоне повтор того же ключа не становится `duplicate` сам на себя — строка
+уже есть.
+
+**Tracking-метки не различают ссылки.** Проверка «эта страница уже в `links`?»
+идёт по `url_key` / `page_url_key`, а в таблицу пишется `strip_tracking_url()`:
+схема и путь как были, query без рекламных ключей, `#якорь` отброшен.
+Разбор query (`parse_qsl`), а не суффикс строки: метка может стоять первой,
+между `id=` и `sort=`, или в конце — результат один. Старые строки с метками
+в `url` подчищаются при обходе и при `--import-queue`.
+
+Снимаются (регистр не важен):
+
+| Семейство | Примеры ключей |
+|-----------|----------------|
+| Google | `gclid`, `dclid`, `gclsrc`, `wbraid`, `gbraid`, `srsltid`, `gad_*`, `_ga`, `_gl` |
+| Яндекс | `yclid` (Директ), `ysclid` (Поиск), `ymclid` (Метрика), `yadclid`, `etext`, `_openstat`, `erid` |
+| Meta / Instagram | `fbclid`, `fb_action_ids`, `igshid`, `igsh` |
+| другие сети | `msclkid`, `ttclid`, `twclid`, `li_fat_id`, `epik`, `mc_cid`, `mc_eid`, `_hsenc` |
+| кампании | любой ключ с префиксом `utm_`, `pk_`, `mtm_`, `at_`, `hsa_`, `oly_`, `vero_` |
+
+Не снимаются параметры, от которых зависит ответ сервера: `id`, `w`/`h`, `page`,
+`q`, путь, хост. Код: `code/collector/parser/urls.py`.
 
 **SHA-256 без `UNIQUE`.** Индекс есть, ограничения нет — сознательно. Один и тот же
 файл часто лежит на нескольких URL (CDN, зеркала, репосты), и знание «этот URL отдаёт
 то же содержимое» само по себе ценно. Поэтому копия сохраняется отдельной строкой
-с `duplicate_of` на оригинал и `keep_status = 'reject'`, `reject_reason = 'duplicate'`,
+с `duplicate_of` на оригинал и `download_status = 'duplicate'`,
 но **второй файл на диск не пишется** — `path` указывает на уже имеющийся файл.
 С `UNIQUE(sha256)` пришлось бы либо терять URL, либо ловить исключения на каждой вставке.
 
@@ -492,14 +716,14 @@ URL (в том же прогоне или при перекраулинге ст
 для «похожих, но не идентичных» — `link_phash_duplicates(images, max_distance=N)`
 из `code/collector/parser/enrich.py`, он сравнивает расстояние Хэмминга в Python.
 
-**`keep_status` вместо удаления.** Ненужная картинка получает `reject` и причину,
-запись остаётся. Иначе один и тот же плохой URL будет скачиваться в каждом следующем
-прогоне, а история решений потеряется. Причины (`reject_reason`) — обычный `TEXT`:
-новые значения не требуют миграции.
+**Разметка содержимого — отдельная база.** `keep`/`reject`, лица и скоры живут
+в `analysis.sqlite`, а не в коллекторе: иначе параллельный анализ блокировал бы
+запись сбора (у SQLite один писатель на файл). Коллектор хранит только технику
+сбора и дедуп файлов. Анализ ссылается на `images.image_id` и не должен содержать
+id, которых нет в исходнике.
 
-**Физического удаления нет вообще.** `DELETE` не используется ни в одном месте кода.
-Даже `--delete-run`, который убирает файлы с диска, только переводит строки
-в `download_status = 'deleted'`.
+**Физического удаления нет в коллекторе.** `DELETE` не используется: история URL
+остаётся. Полный сброс датасета — только `--clean-all`.
 
 **Циклы в `duplicate_of`.** `mark_duplicate` сначала идёт по цепочке до корня
 (`resolve_original`) и ссылается только на него, ссылку на саму себя игнорирует,
@@ -530,13 +754,12 @@ GUI-клиент, открытый на этой же базе, не приво�
 | `idx_images_page_url` | «все картинки с этой страницы» |
 | `idx_images_sha256` (partial) | `WHERE sha256 = ?` — точные дубликаты; частичный, т.к. у ещё не скачанных строк `sha256 IS NULL` |
 | `idx_images_download_status(download_status, download_attempts)` | `WHERE download_status = 'failed' AND download_attempts < 3` — очередь повторных попыток |
-| `idx_images_keep_status` | `WHERE keep_status = 'keep'` — выборка датасета |
 | `idx_images_downloaded_at`, `idx_images_created_at` | отчёты и выборки по периоду |
 | `idx_images_dimensions(width, height)` | `WHERE width >= ? AND height >= ?` |
-| `idx_images_run` | «всё, что принёс прогон N», и `--delete-run` |
+| `idx_images_run` | «всё, что принёс прогон N» |
 | `idx_images_phash` (partial) | поиск визуально похожих |
 | `idx_images_duplicate_of` (partial) | `WHERE duplicate_of IS NOT NULL` — разбор дубликатов |
-| `idx_images_needs_phash`, `idx_images_needs_person`, `idx_images_needs_face` (partial) | очереди обогащения: `WHERE phash IS NULL`, `WHERE has_person IS NULL`. Частичные индексы сжимаются по мере обработки, поэтому «найди необработанное» не деградирует при десятках миллионов строк |
+| `idx_images_needs_phash` (partial) | очередь `--enrich-phash` |
 
 Индексов на редко используемые поля (`etag`, `alt_text`, `quality_score`) нет: они
 замедлили бы вставку, а выигрыша не дали бы.
@@ -565,13 +788,17 @@ SELECT COUNT(*) FROM images;
 
 ```bash
 sqlite3 -header -csv data/database/database.sqlite \
-  "SELECT image_id, domain, path, width, height FROM images WHERE keep_status='keep';" \
-  > keep.csv
+  "SELECT image_id, domain, path, width, height FROM images WHERE download_status='downloaded';" \
+  > photos.csv
 ```
 
 ## Примеры запросов
 
 ```sql
+-- один source_url_key — одна строка (UNIQUE; должно быть пусто)
+SELECT source_url_key, COUNT(*) AS n
+FROM images GROUP BY source_url_key HAVING n > 1;
+
 -- все фотографии конкретного домена
 SELECT * FROM images WHERE domain = 'example.com';
 
@@ -587,11 +814,15 @@ FROM images WHERE download_status = 'failed';
 SELECT image_id, source_url FROM images
 WHERE download_status = 'failed' AND download_attempts < 3;
 
--- подходящие фотографии
-SELECT * FROM images WHERE keep_status = 'keep';
+-- содержимое (лица, keep) смотреть в analysis.sqlite, JOIN по image_id
+ATTACH DATABASE 'data/database/analysis.sqlite' AS analysis;
+SELECT i.image_id, i.path, a.has_face, a.keep_status
+FROM images i LEFT JOIN analysis.image_analysis a ON a.image_id = i.image_id;
 
--- ещё не анализировались моделью
-SELECT image_id, path FROM images WHERE has_person IS NULL;
+-- сироты анализа: id, которых нет в исходнике (при старте будет предупреждение)
+SELECT a.image_id FROM analysis.image_analysis a
+LEFT JOIN images i ON i.image_id = a.image_id
+WHERE i.image_id IS NULL;
 
 -- дубликаты и их оригиналы
 SELECT d.image_id, d.source_url, o.image_id AS original, o.path
@@ -604,9 +835,9 @@ SELECT COUNT(*) FROM images WHERE download_status = 'downloaded';
 -- сколько URL оказались дублями уже имеющихся файлов
 SELECT COUNT(*) FROM images WHERE download_status = 'duplicate';
 
--- крупные картинки для датасета
+-- крупные картинки
 SELECT path, width, height FROM images
-WHERE keep_status <> 'reject' AND width >= 1024 AND height >= 1024
+WHERE download_status = 'downloaded' AND width >= 1024 AND height >= 1024
 ORDER BY width * height DESC;
 
 -- один файл, найденный по нескольким URL
@@ -623,13 +854,14 @@ ORDER BY run_id DESC;
 Схема рассчитана на дописывание информации спустя месяцы. Общий шаблон:
 
 ```sql
-SELECT image_id, path FROM images WHERE has_face IS NULL;
--- … обработали файлы …
-UPDATE images SET has_face = ?, face_count = ?, updated_at = ? WHERE image_id = ?;
+-- коллектор: техника
+SELECT image_id, path FROM images WHERE phash IS NULL AND download_status = 'downloaded';
+
+-- анализ: содержимое (отдельный файл)
+SELECT image_id FROM image_analysis WHERE has_face IS NULL;
 ```
 
-В коде это `ImageRepository.iter_where()` (курсорная пагинация по `image_id`,
-таблица не читается в память) + `update_ml()`. Готовый пример — `code/collector/parser/enrich.py`:
+В коллекторе это `ImageRepository.iter_where()` + `code/collector/parser/enrich.py`:
 
 ```bash
 python main.py --enrich-phash       # phash там, где NULL
@@ -648,8 +880,17 @@ code/collector/      сбор данных (то, что раньше лежал
     imageinfo.py       размеры/формат/палитра и dHash из байтов (Pillow опционален)
     enrich.py          проходы обогащения (phash, связывание дубликатов)
     crawl.py           очередь страниц: свой page_domain целиком, потом внешние
+    analysis_db.py     отдельная SQLite анализа + сверка image_id с исходником
+    errors.py          терминал + data/database/errors.log (код / место / суть)
+    clock.py           UTC с пояса устройства; формат 12.09.2026 19:57:23 UTC
+    activity.py        все действия в activity.log; вкладка «Журнал»
+    queuefile.py       массовая загрузка ссылок из queue.txt в links
+    console.py         копия stdout/stderr в console.log; ANSI → цвет на дашборде
+    dashboard/         HTTP-дашборд: живые выборки SQLite, фильтры, выгрузка .xlsx
     storage.py         запись файлов + буферизованная запись строк в БД
     browser.py         Playwright, скролл, сбор подписей из DOM, фиксация ошибок
+    tabs.py            новая вкладка → закрыть старую; резать чужие popup
+    stopkey.py         два пробела — стоп после текущей страницы
     network_capture.py перехват image-ответов
     block/             запреты доменов, ссылок и regexp (data/database/block/)
     captcha/           детектор капчи и пауза / отдельное окно
@@ -669,6 +910,8 @@ SQL не разбросан по проекту: парсер вызывает �
 ```text
 картинка обнаружена в Network
         ↓
+тот же source_url_key уже есть в images?     → UPDATE той же строки, второй INSERT нет
+        ↓
 тот же файл (sha256) уже сохранён —          → тот же URL?  → ничего не делаем,
 в этом прогоне или в предыдущем?                              строка уже есть
                                              → другой URL?  → строка
@@ -677,8 +920,7 @@ SQL не разбросан по проекту: парсер вызывает �
                                                 path → файл оригинала,
                                                 файл не дублируется
         ↓
-файл пишется в data/collector/raw_all/, в data/collector/raw_run/run_N/ — жёсткая ссылка на него
-(байты лежат на диске один раз; если ФС не умеет hardlink — честная копия)
+файл пишется в data/collector/raw_all/
         ↓
 строка: download_status='downloaded', path, sha256, размеры, формат, etag/last_modified
         ↓
@@ -703,11 +945,15 @@ SQL не разбросан по проекту: парсер вызывает �
 
 ## Важно
 
+- Один URL картинки — одна строка: уникален `source_url_key`, не сырой `source_url`.
+  `http`/`https`, `www`, tracking и `#якорь` схлопываются; `?w=1200` — другой ключ.
+  То же для страниц в `links`: `?ysclid=` / `?gclid=` / `?utm_*` в любом месте
+  query — та же страница, в базе адрес уже без метки.
 - Без `--crawl-depth` одна команда = **одна страница** (+ то, что догрузилось при скролле).
   С `--crawl-depth N` — сначала весь доступный исходный сайт, затем внешние ссылки, до N уровней.
 - Картинки, которые страница не запросила, не появятся.
 - Часть CDN не отдаёт оригинал по «очищенному» URL — тогда качество ограничено тем, что сайт отдаёт браузеру.
 - Капчу и серьёзную антибот-защиту парсер не обходит. В `--headless` подставляется
   обычный desktop-User-Agent: без этого часть сайтов отвечает `403` на `HeadlessChrome`.
-- Детекция лиц пока не реализована — под неё уже есть поля в БД.
+- Детекция лиц пока не реализована — схема под неё в `analysis.sqlite`.
 - SVG не сохраняется: это логотипы и векторная графика, не фото.

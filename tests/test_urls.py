@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from parser.urls import normalize_domain, page_url_key, url_key
+from parser.urls import (
+    is_tracking_param,
+    normalize_domain,
+    page_url_key,
+    strip_tracking_url,
+    url_key,
+)
 
 
 @pytest.mark.parametrize(
@@ -30,6 +36,64 @@ def test_www_and_fragment_do_not_matter():
 
 def test_tracking_params_are_dropped():
     assert url_key("https://example.com/a.jpg?utm_source=tg&fbclid=1") == "example.com/a.jpg"
+    assert url_key("https://example.com/a.jpg?ysclid=abc") == "example.com/a.jpg"
+    assert url_key("https://example.com/a.jpg?ymclid=1&w=1200") == "example.com/a.jpg?w=1200"
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        # метка в конце, в начале и в середине query — одна страница
+        (
+            "https://example.com/news?id=5&ysclid=AAA",
+            "https://example.com/news?id=5",
+        ),
+        (
+            "https://example.com/news?ysclid=AAA&id=5",
+            "https://example.com/news?id=5",
+        ),
+        (
+            "https://example.com/news?utm_source=ya&id=5&yclid=1&sort=new",
+            "https://example.com/news?id=5&sort=new",
+        ),
+        (
+            "https://example.com/news?gclid=x&ymclid=y&fbclid=z",
+            "https://example.com/news",
+        ),
+        (
+            "https://example.com/news?id=5&ysclid=AAA#frag",
+            "https://example.com/news?id=5",
+        ),
+        (
+            "https://example.com/news?YsClId=AAA&UTM_campaign=x",
+            "https://example.com/news",
+        ),
+        (
+            "https://example.com/news?id=5&erid=Kra23&srsltid=1",
+            "https://example.com/news?id=5",
+        ),
+    ],
+)
+def test_strip_tracking_keeps_real_params_wherever_marks_sit(raw, expected):
+    assert strip_tracking_url(raw) == expected
+
+
+def test_page_keys_ignore_click_ids_in_any_position():
+    clean = page_url_key("https://example.com/news?id=5")
+    assert page_url_key("https://example.com/news?id=5&ysclid=1") == clean
+    assert page_url_key("https://example.com/news?ysclid=1&id=5") == clean
+    assert page_url_key("https://www.example.com/news/?id=5&gclid=x&yclid=y") == clean
+
+
+def test_is_tracking_param_covers_families():
+    assert is_tracking_param("ysclid")
+    assert is_tracking_param("YMCLID")
+    assert is_tracking_param("utm_source")
+    assert is_tracking_param("gad_campaignid")
+    assert not is_tracking_param("id")
+    assert not is_tracking_param("w")
+    assert not is_tracking_param("page")
+    assert not is_tracking_param("q")
 
 
 def test_meaningful_params_are_kept_and_sorted():

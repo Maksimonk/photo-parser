@@ -92,15 +92,37 @@ def prompt_and_check_password() -> None:
 
 
 def clean_all_dataset() -> list[str]:
-    """Удалить SQLite (+ WAL) и папки collector: raw_all, raw_run, sorted_by_categories."""
-    removed: list[str] = []
-    db = config.db_path()
-    for path in (db, f"{db}-wal", f"{db}-shm"):
-        if os.path.isfile(path) or os.path.islink(path):
-            os.remove(path)
-            removed.append(path)
+    """Удалить обе SQLite (+ WAL), журналы и raw_all.
 
-    for directory in (config.raw_all_dir(), config.runs_dir(), config.sorted_dir()):
+    Если на диске ещё лежат старые ``raw_run`` / ``sorted_by_categories``
+    (парсер туда больше не пишет) — тоже снести.
+    """
+    removed: list[str] = []
+    for db in (config.db_path(), config.analysis_db_path()):
+        for path in (db, f"{db}-wal", f"{db}-shm"):
+            if os.path.isfile(path) or os.path.islink(path):
+                os.remove(path)
+                removed.append(path)
+
+    lock = config.dashboard_lock_path()
+    if os.path.isfile(lock) or os.path.islink(lock):
+        os.remove(lock)
+        removed.append(lock)
+
+    for log_path in (
+        config.errors_log_path(),
+        config.console_log_path(),
+        config.activity_log_path(),
+    ):
+        if os.path.isfile(log_path) or os.path.islink(log_path):
+            os.remove(log_path)
+            removed.append(log_path)
+
+    leftover = []
+    for name in ("raw_run", "sorted_by_categories"):
+        leftover.append(os.path.join(config.collector_dir(), name))
+        leftover.append(os.path.join(config.data_root(), name))
+    for directory in (config.raw_all_dir(), *leftover):
         if os.path.isdir(directory):
             shutil.rmtree(directory)
             removed.append(directory)

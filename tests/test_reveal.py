@@ -33,3 +33,20 @@ def test_carousel_next_not_prev():
     assert is_carousel_next_control(
         "Next review", "reviews-slider-arrow", "revNext"
     )
+
+
+def test_load_more_matches_iphones_button():
+    from parser.browser import is_load_more_control, load_more_stays_on_page
+
+    assert is_load_more_control("Показать еще", "postlist__show-more-btn")
+    assert is_load_more_control("Показать ещё", "")
+    assert is_load_more_control("Load more", "")
+    assert is_load_more_control("", "", slug="more")
+    assert not is_load_more_control("Записаться", "postlist__show-more-btn")
+    assert not is_load_more_control("Войти", "")
+    assert not is_load_more_control("Новости", "header__menu-a")
+    assert load_more_stays_on_page("#", "https://iphones.ru/")
+    assert load_more_stays_on_page("https://iphones.ru/?page=2", "https://iphones.ru/")
+    assert not load_more_stays_on_page(
+        "/iNotes/category/news", "https://www.iphones.ru/"
+    )

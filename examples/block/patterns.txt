@@ -2,6 +2,12 @@
 # Регистр не важен. Ищутся в URL, в ключе страницы и в домене.
 # Частичное совпадение; якоря: ^ и $. Пример: /(login|cart)(/|$)
 # Пустые строки и комментарии (# …) пропускаются.
+# Не ставьте сюда gclid/yclid/ysclid/utm_*: парсер снимает их сам
+# (urls.strip_tracking_url) и пишет в базу уже чистый адрес.
 
 /(login|cart|checkout)(/|$)
 ads?\d+\.
+/pagead/
+adfox
+adservice\.google
+an\.yandex

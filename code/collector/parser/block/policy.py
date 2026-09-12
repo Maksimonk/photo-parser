@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from .. import urls
+from ..activity import log as activity_log
 from .lists import Blocklist
 
 
@@ -17,6 +18,7 @@ class BlockHit:
     skip: bool
     messages: tuple[str, ...]
     matched_pattern: Optional[str] = None
+    matched_lines: tuple[str, ...] = ()
 
     @property
     def matched(self) -> bool:
@@ -31,13 +33,17 @@ class BlockPolicy:
     allow_blocked_patterns: Optional[bool] = None
 
     def evaluate(self, url: str) -> BlockHit:
-        by_domain = self.blocklist.matches_domain(url)
-        by_url = self.blocklist.matches_url(url)
-        pattern = self.blocklist.matching_pattern(url)
-        by_pattern = pattern is not None
-        skip_domain = by_domain and self.allow_blocked_domains is False
-        skip_url = by_url and self.allow_blocked_urls is False
-        skip_pattern = by_pattern and self.allow_blocked_patterns is False
+        domain_lines = self.blocklist.matching_domains(url)
+        url_lines = self.blocklist.matching_urls(url)
+        pattern_lines = self.blocklist.matching_patterns(url)
+        by_domain = bool(domain_lines)
+        by_url = bool(url_lines)
+        by_pattern = bool(pattern_lines)
+        pattern = pattern_lines[0] if pattern_lines else None
+        matched_lines = tuple([*domain_lines, *url_lines, *pattern_lines])
+        skip_domain = by_domain and self.allow_blocked_domains is not True
+        skip_url = by_url and self.allow_blocked_urls is not True
+        skip_pattern = by_pattern and self.allow_blocked_patterns is not True
         messages: list[str] = []
         if by_domain:
             messages.append(
@@ -73,6 +79,7 @@ class BlockPolicy:
             skip=skip_domain or skip_url or skip_pattern,
             messages=tuple(messages),
             matched_pattern=pattern,
+            matched_lines=matched_lines,
         )
 
 
@@ -88,9 +95,7 @@ def _restriction_message(*, kind: str, target: str, allow: Optional[bool], skip:
         flag = "allow_blocked_patterns"
     if skip:
         return f"[!] {listed} — не парсю"
-    if allow is True:
-        return f"[!] {listed} ({flag}=true) — парсю"
-    return f"[!] {listed} ({flag} не задан) — предупреждение, но парсю"
+    return f"[!] {listed} ({flag}=true) — парсю"
 
 
 def load_policy() -> BlockPolicy:
@@ -116,6 +121,13 @@ def notify_blocked(
     """Печать уведомлений и запись попытки в БД, если репозиторий передан."""
     for message in hit.messages:
         print(message)
+    if hit.matched:
+        activity_log(
+            "block_skip" if hit.skip else "block_parse_anyway",
+            url,
+            "; ".join(hit.messages),
+            level="warn",
+        )
     if attempts is None or not hit.matched:
         return
     attempts.record(
@@ -125,5 +137,6 @@ def notify_blocked(
         by_url=hit.by_url,
         by_pattern=hit.by_pattern,
         matched_pattern=hit.matched_pattern,
+        matched_lines=hit.matched_lines,
         parsed_anyway=not hit.skip,
     )

@@ -17,12 +17,11 @@ from .models import (
     DOWNLOAD_SKIPPED,
     DOWNLOAD_STATUSES,
     ImageRecord,
-    KEEP_KEEP,
-    KEEP_REJECT,
-    KEEP_REVIEW,
-    KEEP_STATUSES,
-    KEEP_UNKNOWN,
-    REJECT_REASONS,
+    LINK_BLOCKED,
+    LINK_FAILED,
+    LINK_PARSED,
+    LINK_PARSING,
+    LINK_POPUP_CLOSED,
     utcnow,
 )
 from .repository import (
@@ -52,12 +51,11 @@ __all__ = [
     "DOWNLOAD_SKIPPED",
     "DOWNLOAD_DELETED",
     "DOWNLOAD_STATUSES",
-    "KEEP_UNKNOWN",
-    "KEEP_KEEP",
-    "KEEP_REVIEW",
-    "KEEP_REJECT",
-    "KEEP_STATUSES",
-    "REJECT_REASONS",
+    "LINK_BLOCKED",
+    "LINK_FAILED",
+    "LINK_PARSED",
+    "LINK_PARSING",
+    "LINK_POPUP_CLOSED",
     "utcnow",
 ]
 
@@ -73,4 +71,8 @@ def initialize_database(path: Optional[str] = None, *, verbose: bool = False) ->
     if verbose and applied:
         for name in applied:
             print(f"[db] миграция применена: {name}")
+    from ..analysis_db import check_aligned_with_collector, ensure_analysis_database
+
+    ensure_analysis_database()
+    check_aligned_with_collector(db.path)
     return db

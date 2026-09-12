@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 from typing import Any, Optional
+
+from ..clock import stamp as utcnow
 
 # --- словари статусов ------------------------------------------------------
 # Значения намеренно строковые: читаются глазами в SQL и расширяются миграцией,
@@ -30,40 +31,17 @@ DOWNLOAD_STATUSES = (
     DOWNLOAD_DELETED,
 )
 
-KEEP_UNKNOWN = "unknown"
-KEEP_KEEP = "keep"
-KEEP_REVIEW = "review"
-KEEP_REJECT = "reject"
-KEEP_STATUSES = (KEEP_UNKNOWN, KEEP_KEEP, KEEP_REVIEW, KEEP_REJECT)
-
-# Список открытый: колонка обычный TEXT, новые причины не требуют миграции.
-REJECT_REASONS = (
-    "duplicate",
-    "too_small",
-    "bad_quality",
-    "not_person",
-    "irrelevant",
-    "watermark",
-    "corrupted",
-    "nsfw",
-    "run_deleted",
-    "other",
-)
-
-REVIEWED_BY = ("manual", "model", "rule", "import", "other")
-
 SOURCE_TYPES = ("website", "social", "news", "stock", "forum", "dataset", "other")
 
 # очередь обхода сайта:
-# NULL = ещё не брали; parsing = сейчас; failed = вылет; parsed = полный успех
+# NULL = ещё не брали; parsing = сейчас; failed = вылет;
+# parsed = полный успех; blocked = пропуск по списку запретов;
+# popup_closed = всплывающая вкладка, не парсим
 LINK_PARSING = "parsing"
 LINK_FAILED = "failed"
 LINK_PARSED = "parsed"
-
-
-def utcnow() -> str:
-    """UTC ISO-8601 с секундами: сортируется как строка, читается человеком."""
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+LINK_BLOCKED = "blocked"
+LINK_POPUP_CLOSED = "popup_closed"
 
 
 @dataclass
@@ -109,13 +87,6 @@ class ImageRecord:
     alt_text: Optional[str] = None
     title: Optional[str] = None
     caption: Optional[str] = None
-
-    # None = не трогать: решение о судьбе картинки принимает человек/модель,
-    # и повторная встреча URL не должна его сбрасывать в 'unknown'
-    keep_status: Optional[str] = None
-    reject_reason: Optional[str] = None
-    reviewed_at: Optional[str] = None
-    reviewed_by: Optional[str] = None
 
     metadata: dict[str, Any] = field(default_factory=dict)
 

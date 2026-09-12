@@ -6,14 +6,16 @@ import sqlite3
 from typing import Any, Iterable, Iterator, Optional, Sequence
 
 from .. import urls
+from ..activity import log as activity_log
 from .connection import SUPPORTS_RETURNING, Database
 from .models import (
     DOWNLOAD_DELETED,
     DOWNLOAD_DOWNLOADED,
     DOWNLOAD_FAILED,
     DOWNLOAD_PENDING,
+    LINK_BLOCKED,
+    LINK_POPUP_CLOSED,
     ImageRecord,
-    KEEP_REJECT,
     utcnow,
 )
 
@@ -58,11 +60,14 @@ class ImageRepository:
 
     def _prepare(self, record: ImageRecord) -> dict[str, Any]:
         row = record.as_row()
-        source_url = row["source_url"]
+        source_url = urls.stored_http_url(row["source_url"])
+        row["source_url"] = source_url
         row["source_url_key"] = urls.url_key(source_url)
         row.setdefault("image_domain", urls.normalize_domain(source_url))
         page_url = row.get("page_url")
         if page_url:
+            page_url = urls.stored_http_url(page_url)
+            row["page_url"] = page_url
             row.setdefault("page_domain", urls.normalize_domain(page_url))
         # domain = домен страницы, а не CDN: датасет группируется по сайтам-источникам,
         # а картинки одного сайта могут лежать на десятке разных CDN
@@ -164,8 +169,36 @@ class ImageRepository:
 
     # --- чтение --------------------------------------------------------------
 
+    _RECENT_COLUMNS = (
+        "image_id, path, source_url, page_url, domain, download_status, "
+        "width, height, file_size, format, created_at, run_id, duplicate_of, page_title"
+    )
+
     def get(self, image_id: int) -> Optional[sqlite3.Row]:
         return self.db.query_one("SELECT * FROM images WHERE image_id = ?", (image_id,))
+
+    def dashboard_rows(self) -> list[sqlite3.Row]:
+        """Все строки для фильтра и Excel. Порядок как на дашборде."""
+        return self.db.query_all(
+            f"SELECT {self._RECENT_COLUMNS} FROM images ORDER BY image_id DESC"
+        )
+
+    def page(self, *, limit: int = 40, offset: int = 0) -> tuple[list[sqlite3.Row], int]:
+        """Страница таблицы дашборда: свежий SELECT + общее число строк."""
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        total = self.count()
+        rows = self.db.query_all(
+            f"SELECT {self._RECENT_COLUMNS} FROM images "
+            "ORDER BY image_id DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+        return rows, total
+
+    def recent(self, limit: int = 40) -> list[sqlite3.Row]:
+        """Свежие строки для дашборда: каждый вызов — новый SELECT, без кэша."""
+        rows, _ = self.page(limit=limit, offset=0)
+        return rows
 
     def find_by_url(self, source_url: str) -> Optional[sqlite3.Row]:
         return self.db.query_one(
@@ -308,10 +341,7 @@ class ImageRepository:
         self.update(
             image_id,
             duplicate_of=original,
-            keep_status=KEEP_REJECT,
-            reject_reason=reason,
-            reviewed_at=utcnow(),
-            reviewed_by="rule",
+            download_status="duplicate",
         )
 
     def iter_phash_duplicate_groups(
@@ -345,32 +375,6 @@ class ImageRepository:
                 if len(ids) > 1:
                     yield ids[0], ids[1:]
             last = groups[-1]["phash"]
-
-    # --- классификация -------------------------------------------------------
-
-    def update_classification(
-        self,
-        image_id: int,
-        keep_status: str,
-        *,
-        reject_reason: Optional[str] = None,
-        reviewed_by: str = "manual",
-    ) -> None:
-        self.update(
-            image_id,
-            keep_status=keep_status,
-            reject_reason=reject_reason,
-            reviewed_at=utcnow(),
-            reviewed_by=reviewed_by,
-        )
-
-    def update_ml(self, image_id: int, **fields: Any) -> None:
-        """Обогащение ML-полями: has_person, face_count, quality_score, embedding_path…"""
-        if "has_person" in fields and fields["has_person"] is not None:
-            fields["has_person"] = int(bool(fields["has_person"]))
-        if "has_face" in fields and fields["has_face"] is not None:
-            fields["has_face"] = int(bool(fields["has_face"]))
-        self.update(image_id, **fields)
 
     def update_dom_meta(self, meta_by_url: dict[str, dict[str, Any]]) -> int:
         """Дописать alt/title/caption со страницы к уже сохранённым строкам.
@@ -413,9 +417,6 @@ class ImageRepository:
                     """
                     UPDATE images
                        SET download_status = ?,
-                           keep_status = CASE keep_status
-                               WHEN 'unknown' THEN 'reject' ELSE keep_status END,
-                           reject_reason = COALESCE(reject_reason, 'run_deleted'),
                            updated_at = ?
                      WHERE path = ?
                     """,
@@ -437,12 +438,6 @@ class ImageRepository:
                 "SELECT download_status, COUNT(*) AS n FROM images GROUP BY download_status"
             )
         }
-        by_keep = {
-            row["keep_status"]: row["n"]
-            for row in self.db.query_all(
-                "SELECT keep_status, COUNT(*) AS n FROM images GROUP BY keep_status"
-            )
-        }
         top_domains = [
             (row["domain"], row["n"])
             for row in self.db.query_all(
@@ -454,10 +449,30 @@ class ImageRepository:
             "total": self.count(),
             "duplicates": self.count("duplicate_of IS NOT NULL"),
             "need_phash": self.count("phash IS NULL AND download_status = 'downloaded'"),
-            "need_person": self.count("has_person IS NULL AND download_status = 'downloaded'"),
             "by_download_status": by_status,
-            "by_keep_status": by_keep,
             "top_domains": top_domains,
+        }
+
+    def counts_by_run(self) -> dict[int, dict[str, int]]:
+        """Живые счётчики по run_id — для дашборда, пока runs.saved ещё не дописан."""
+        rows = self.db.query_all(
+            """
+            SELECT run_id,
+                   SUM(CASE WHEN download_status = 'downloaded' THEN 1 ELSE 0 END) AS saved,
+                   SUM(CASE WHEN download_status = 'duplicate' THEN 1 ELSE 0 END) AS duplicates,
+                   SUM(CASE WHEN download_status = 'failed' THEN 1 ELSE 0 END) AS failed
+              FROM images
+             WHERE run_id IS NOT NULL
+             GROUP BY run_id
+            """
+        )
+        return {
+            int(row["run_id"]): {
+                "saved": int(row["saved"] or 0),
+                "duplicates": int(row["duplicates"] or 0),
+                "failed": int(row["failed"] or 0),
+            }
+            for row in rows
         }
 
 
@@ -469,7 +484,6 @@ class RunRepository:
         self,
         run_id: int,
         *,
-        out_dir: Optional[str] = None,
         all_dir: Optional[str] = None,
         started_at: Optional[str] = None,
     ) -> int:
@@ -480,11 +494,11 @@ class RunRepository:
         """
         self.db.execute(
             """
-            INSERT INTO runs (run_id, status, out_dir, all_dir, started_at)
-            VALUES (?, 'running', ?, ?, ?)
+            INSERT INTO runs (run_id, status, all_dir, started_at)
+            VALUES (?, 'running', ?, ?)
             ON CONFLICT(run_id) DO NOTHING
             """,
-            (run_id, out_dir, all_dir, started_at or utcnow()),
+            (run_id, all_dir, started_at or utcnow()),
         )
         return run_id
 
@@ -493,23 +507,43 @@ class RunRepository:
         run_id: int,
         *,
         url: str,
-        out_dir: str,
         all_dir: str,
         parser_version: str,
         started_at: Optional[str] = None,
     ) -> int:
         self.db.execute(
             """
-            INSERT INTO runs (run_id, status, url, out_dir, all_dir, parser_version, started_at)
-            VALUES (?, 'running', ?, ?, ?, ?, ?)
+            INSERT INTO runs (run_id, status, url, all_dir, parser_version, started_at)
+            VALUES (?, 'running', ?, ?, ?, ?)
             ON CONFLICT(run_id) DO UPDATE SET
-                status = 'running', url = excluded.url, out_dir = excluded.out_dir,
+                status = 'running', url = excluded.url,
                 all_dir = excluded.all_dir, parser_version = excluded.parser_version,
                 started_at = excluded.started_at
             """,
-            (run_id, url, out_dir, all_dir, parser_version, started_at or utcnow()),
+            (run_id, url, all_dir, parser_version, started_at or utcnow()),
         )
+        activity_log("run_start", url, f"run_id={run_id}", level="ok")
         return run_id
+
+    def update_progress(
+        self,
+        run_id: int,
+        *,
+        saved: int,
+        skipped_duplicates: int,
+        skipped_empty: int,
+        capture_errors: int,
+    ) -> None:
+        """Промежуточные счётчики, пока прогон running. finished_at не трогаем."""
+        self.db.execute(
+            """
+            UPDATE runs
+               SET saved = ?, skipped_duplicates = ?, skipped_empty = ?,
+                   capture_errors = ?
+             WHERE run_id = ? AND status = 'running'
+            """,
+            (saved, skipped_duplicates, skipped_empty, capture_errors, run_id),
+        )
 
     def finish(
         self,
@@ -538,6 +572,13 @@ class RunRepository:
                 run_id,
             ),
         )
+        activity_log(
+            "run_finish",
+            f"run_id={run_id}",
+            f"status={status} saved={saved} dups={skipped_duplicates} "
+            f"empty={skipped_empty} errors={capture_errors}",
+            level="ok" if status == "finished" else "warn",
+        )
 
     def max_run_id(self) -> int:
         row = self.db.query_one("SELECT COALESCE(MAX(run_id), 0) AS n FROM runs")
@@ -549,9 +590,19 @@ class RunRepository:
     def get(self, run_id: int) -> Optional[sqlite3.Row]:
         return self.db.query_one("SELECT * FROM runs WHERE run_id = ?", (run_id,))
 
+    def dashboard_rows(self) -> list[sqlite3.Row]:
+        return self.db.query_all("SELECT * FROM runs ORDER BY run_id DESC")
+
+    def recent(self, limit: int = 20) -> list[sqlite3.Row]:
+        limit = max(1, min(int(limit), 200))
+        return self.db.query_all(
+            "SELECT * FROM runs ORDER BY run_id DESC LIMIT ?",
+            (limit,),
+        )
+
 
 class LinkRepository:
-    """Очередь страниц: NULL / parsing / failed / parsed."""
+    """Очередь страниц: NULL / parsing / failed / parsed / blocked / popup_closed."""
 
     def __init__(self, db: Database):
         self.db = db
@@ -563,6 +614,32 @@ class LinkRepository:
     def next_link_id(self) -> int:
         """Как у фото и прогонов: максимальный существующий + 1, пропуски не заполняются."""
         return self.max_link_id() + 1
+
+    @staticmethod
+    def _stored_page(url: str, source_url: Optional[str] = None) -> tuple[str, str, str]:
+        """(url без меток, url_key, source_url). source_url чистим, только если это http(s)."""
+        stored = urls.stored_http_url(url)
+        key = urls.page_url_key(stored)
+        source = source_url or stored
+        if source.startswith(("http://", "https://", "//")):
+            source = urls.stored_http_url(source)
+        return stored, key, source
+
+    def sanitize_stored_urls(self) -> int:
+        """Убрать tracking из уже лежащих ``url`` / ``source_url``. ``url_key`` не меняется."""
+        rows = self.db.query_all("SELECT link_id, url, source_url FROM links")
+        touched = 0
+        with self.db.transaction():
+            for row in rows:
+                stored, _, source = self._stored_page(row["url"], row["source_url"])
+                if stored == row["url"] and source == row["source_url"]:
+                    continue
+                self.db.execute(
+                    "UPDATE links SET url = ?, source_url = ? WHERE link_id = ?",
+                    (stored, source, row["link_id"]),
+                )
+                touched += 1
+        return touched
 
     def add_discovered(
         self,
@@ -576,6 +653,8 @@ class LinkRepository:
 
         ``domain`` у каждой строки — домен самого URL (page_domain), не исходного сайта.
         Так очередь может сначала исчерпать свой сайт, потом внешние.
+        В ``url`` пишется адрес без tracking-меток: ``?ysclid=`` в любом месте query
+        не создаёт вторую строку и не сохраняется.
         """
         from .. import urls as urlmod
 
@@ -584,10 +663,10 @@ class LinkRepository:
         with self.db.transaction():
             next_id = self.next_link_id()
             for url in urls:
-                key = urlmod.page_url_key(url)
+                stored, key, source = self._stored_page(url, source_url)
                 if not key:
                     continue
-                host = urlmod.normalize_domain(url) or domain or ""
+                host = urlmod.normalize_domain(stored) or domain or ""
                 if not host:
                     continue
                 found = self.db.query_one(
@@ -595,8 +674,13 @@ class LinkRepository:
                 )
                 if found:
                     self.db.execute(
-                        "UPDATE links SET depth = MIN(depth, ?) WHERE url_key = ?",
-                        (depth, key),
+                        """
+                        UPDATE links
+                           SET depth = MIN(depth, ?), url = ?,
+                               status = CASE WHEN status = ? THEN NULL ELSE status END
+                         WHERE url_key = ?
+                        """,
+                        (depth, stored, LINK_POPUP_CLOSED, key),
                     )
                     continue
                 self.db.execute(
@@ -605,7 +689,7 @@ class LinkRepository:
                         (link_id, url, source_url, status, url_key, domain, depth, discovered_at)
                     VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
                     """,
-                    (next_id, url, source_url, key, host, depth, now),
+                    (next_id, stored, source, key, host, depth, now),
                 )
                 next_id += 1
         return self.count() - before
@@ -614,12 +698,9 @@ class LinkRepository:
                      depth: int = 0, domain: Optional[str] = None,
                      allow_reparse: bool = False) -> None:
         """Страница сейчас в работе. Не трогает уже parsed, если не ``allow_reparse``."""
-        from .. import urls as urlmod
-
-        key = urlmod.page_url_key(url)
+        stored, key, source = self._stored_page(url, source_url)
         now = utcnow()
-        domain = domain or urlmod.normalize_domain(url)
-        source = source_url or url
+        domain = domain or urls.normalize_domain(stored)
         found = self.db.query_one(
             "SELECT link_id, status FROM links WHERE url_key = ?", (key,)
         )
@@ -627,8 +708,12 @@ class LinkRepository:
             if found["status"] == "parsed" and not allow_reparse:
                 return
             self.db.execute(
-                "UPDATE links SET status = 'parsing', parsed_at = NULL WHERE url_key = ?",
-                (key,),
+                """
+                UPDATE links
+                   SET status = 'parsing', parsed_at = NULL, url = ?
+                 WHERE url_key = ?
+                """,
+                (stored, key),
             )
             return
         self.db.execute(
@@ -637,37 +722,116 @@ class LinkRepository:
                 (link_id, url, source_url, status, url_key, domain, depth, discovered_at)
             VALUES (?, ?, ?, 'parsing', ?, ?, ?, ?)
             """,
-            (self.next_link_id(), url, source, key, domain, depth, now),
+            (self.next_link_id(), stored, source, key, domain, depth, now),
         )
 
     def mark_failed(self, url: str) -> None:
         """Вылет при разборе. Не трогает уже parsed."""
-        from .. import urls as urlmod
-
+        stored, key, _ = self._stored_page(url)
         self.db.execute(
             """
             UPDATE links
-               SET status = 'failed', parsed_at = NULL
+               SET status = 'failed', parsed_at = NULL, url = ?
              WHERE url_key = ? AND (status IS NULL OR status IN ('parsing', 'failed'))
             """,
-            (urlmod.page_url_key(url),),
+            (stored, key),
         )
+
+    def mark_blocked(
+        self,
+        url: str,
+        *,
+        source_url: Optional[str] = None,
+        depth: int = 0,
+        domain: Optional[str] = None,
+    ) -> None:
+        """Страницу пропустили по блоклисту. Не затирает parsed."""
+        stored, key, source = self._stored_page(url, source_url)
+        now = utcnow()
+        domain = domain or urls.normalize_domain(stored)
+        found = self.db.query_one(
+            "SELECT link_id, status FROM links WHERE url_key = ?", (key,)
+        )
+        if found:
+            if found["status"] == "parsed":
+                return
+            self.db.execute(
+                """
+                UPDATE links
+                   SET status = ?, parsed_at = NULL, url = ?
+                 WHERE url_key = ?
+                """,
+                (LINK_BLOCKED, stored, key),
+            )
+            return
+        self.db.execute(
+            """
+            INSERT INTO links
+                (link_id, url, source_url, status, url_key, domain, depth, discovered_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (self.next_link_id(), stored, source, LINK_BLOCKED, key, domain, depth, now),
+        )
+
+    def mark_popup_closed(
+        self,
+        url: str,
+        *,
+        source_url: Optional[str] = None,
+        depth: int = 1,
+        domain: Optional[str] = None,
+    ) -> bool:
+        """Запомнить URL всплывающей вкладки. Не парсим и не затираем уже известные."""
+        raw = (url or "").strip()
+        if not raw.startswith(("http://", "https://")):
+            return False
+        stored, key, source = self._stored_page(raw, source_url)
+        if not key:
+            return False
+        now = utcnow()
+        domain = domain or urls.normalize_domain(stored)
+        if not domain:
+            return False
+        found = self.db.query_one(
+            "SELECT link_id, status FROM links WHERE url_key = ?", (key,)
+        )
+        if found:
+            return False
+        self.db.execute(
+            """
+            INSERT INTO links
+                (link_id, url, source_url, status, url_key, domain, depth, discovered_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                self.next_link_id(),
+                stored,
+                source,
+                LINK_POPUP_CLOSED,
+                key,
+                domain,
+                depth,
+                now,
+            ),
+        )
+        return True
 
     def mark_parsed(self, url: str, *, source_url: Optional[str] = None,
                     depth: int = 0, domain: Optional[str] = None) -> None:
-        from .. import urls as urlmod
-
-        key = urlmod.page_url_key(url)
+        stored, key, source = self._stored_page(url, source_url)
         now = utcnow()
-        domain = domain or urlmod.normalize_domain(url)
-        source = source_url or url
+        domain = domain or urls.normalize_domain(stored)
         found = self.db.query_one(
             "SELECT link_id FROM links WHERE url_key = ?", (key,)
         )
         if found:
             self.db.execute(
-                "UPDATE links SET status = 'parsed', parsed_at = ? WHERE url_key = ?",
-                (now, key),
+                """
+                UPDATE links
+                   SET status = 'parsed', parsed_at = ?, url = ?
+                 WHERE url_key = ?
+                """,
+                (now, stored, key),
             )
             return
         self.db.execute(
@@ -676,7 +840,7 @@ class LinkRepository:
                 (link_id, url, source_url, status, url_key, domain, depth, discovered_at, parsed_at)
             VALUES (?, ?, ?, 'parsed', ?, ?, ?, ?, ?)
             """,
-            (self.next_link_id(), url, source, key, domain, depth, now, now),
+            (self.next_link_id(), stored, source, key, domain, depth, now, now),
         )
 
     def is_parsed(self, url: str) -> bool:
@@ -687,35 +851,146 @@ class LinkRepository:
         )
         return bool(row and row["status"] == "parsed")
 
+    def reset_links(
+        self,
+        *,
+        domain: Optional[str] = None,
+        url: Optional[str] = None,
+    ) -> int:
+        """Вернуть в очередь (status NULL). Нужен domain или url."""
+        from .. import urls as urlmod
+        from ..block.lists import domain_covers_host
+
+        if url:
+            cursor = self.db.execute(
+                "UPDATE links SET status = NULL, parsed_at = NULL WHERE url_key = ?",
+                (urlmod.page_url_key(url),),
+            )
+            n = cursor.rowcount or 0
+            activity_log("link_reset", url, f"count={n}")
+            return n
+        if domain:
+            host = urlmod.normalize_domain(domain) or domain.strip().lower()
+            if not host:
+                activity_log("link_reset", domain, "count=0")
+                return 0
+            rows = self.db.query_all("SELECT link_id, domain FROM links")
+            ids = [
+                row["link_id"]
+                for row in rows
+                if domain_covers_host(host, (row["domain"] or ""))
+            ]
+            if not ids:
+                activity_log("link_reset", domain, "count=0")
+                return 0
+            placeholders = ",".join("?" * len(ids))
+            cursor = self.db.execute(
+                f"UPDATE links SET status = NULL, parsed_at = NULL "
+                f"WHERE link_id IN ({placeholders})",
+                ids,
+            )
+            n = cursor.rowcount or 0
+            activity_log("link_reset", domain, f"count={n}")
+            return n
+        raise ValueError("нужен domain= или url=")
+
+    def drop_new_unparsed(self, keep_ids: Iterable[int]) -> int:
+        """Удалить ссылки, появившиеся после снимка и так и не ставшие parsed.
+
+        Уже разобранные (и старая очередь с id из ``keep_ids``) не трогаем.
+        """
+        keep = {int(i) for i in keep_ids}
+        rows = self.db.query_all("SELECT link_id, status FROM links")
+        drop = [
+            int(row["link_id"])
+            for row in rows
+            if int(row["link_id"]) not in keep and row["status"] != "parsed"
+        ]
+        if not drop:
+            return 0
+        placeholders = ",".join("?" * len(drop))
+        self.db.execute(
+            f"DELETE FROM links WHERE link_id IN ({placeholders})",
+            drop,
+        )
+        activity_log("link_rollback", "links", f"count={len(drop)}", level="warn")
+        return len(drop)
+
+    def reopen_unblocked(self, policy: Any) -> int:
+        """blocked, которые больше не в запрете (или allow=true) → снова очередь."""
+        rows = self.db.query_all(
+            "SELECT link_id, url FROM links WHERE status = ?", (LINK_BLOCKED,)
+        )
+        opened = 0
+        for row in rows:
+            hit = policy.evaluate(row["url"])
+            if hit.skip:
+                continue
+            self.db.execute(
+                "UPDATE links SET status = NULL, parsed_at = NULL WHERE link_id = ?",
+                (row["link_id"],),
+            )
+            opened += 1
+        return opened
+
+    def iter_queue(self) -> list[Any]:
+        """Ссылки, которые ещё нужно разобрать: очередь, обрыв, ошибка.
+
+        Не parsed, не blocked и не popup_closed.
+        """
+        return self.db.query_all(
+            """
+            SELECT * FROM links
+             WHERE status IS NULL OR status IN ('parsing', 'failed')
+             ORDER BY depth, link_id
+            """
+        )
+
+    def next_queued(
+        self,
+        domain: str,
+        include_keys: Iterable[str],
+        exclude_keys: Iterable[str] = (),
+    ) -> Optional[sqlite3.Row]:
+        """Следующая ссылка из снимка очереди: сначала тот же domain, любой depth."""
+        allowed = set(include_keys)
+        skipped = set(exclude_keys)
+        if not allowed:
+            return None
+        rows = self.db.query_all(
+            """
+            SELECT * FROM links
+             WHERE (status IS NULL OR status IN ('parsing', 'failed'))
+             ORDER BY CASE WHEN domain = ? THEN 0 ELSE 1 END, depth, link_id
+            """,
+            (domain or "",),
+        )
+        for row in rows:
+            key = row["url_key"]
+            if key in allowed and key not in skipped:
+                return row
+        return None
+
     def next_unparsed(
         self,
         domain: str,
         max_depth: int,
         exclude_keys: Iterable[str] = (),
         *,
-        reparse_domain: bool = False,
-        reparse_all: bool = False,
         same_domain_only: bool = False,
         start_domain: Optional[str] = None,
     ) -> Optional[sqlite3.Row]:
-        """Следующая страница: сначала тот же domain (page_domain), потом внешние.
+        """Следующая страница: сначала тот же domain, потом внешние.
 
-        В очередь: ``NULL``, ``parsing`` (прерванный), ``failed`` (повтор). ``parsed`` — нет,
-        кроме ``reparse_domain`` (стартовый домен) / ``reparse_all``.
-
-        Пока на ``domain`` есть такие ссылки (глубина, не из exclude_keys) — внешние
-        не возвращаются. Когда свой сайт исчерпан — ближайшая внешняя ссылка.
-
-        ``exclude_keys`` — url_key, которые уже пробовали в этом запуске:
-        в этом прогоне повторять нельзя.
+        В очередь: ``NULL``, ``parsing`` (прерванный), ``failed``.
+        ``parsed``, ``blocked`` и ``popup_closed`` не берутся.
+        ``blocked`` возвращает ``reopen_unblocked``.
         """
-        origin = start_domain or domain
         same = self._next_unparsed_row(
             max_depth,
             exclude_keys,
             "domain = ?",
             (domain,),
-            include_parsed=reparse_all or (reparse_domain and domain == origin),
         )
         if same is not None:
             return same
@@ -726,7 +1001,6 @@ class LinkRepository:
             exclude_keys,
             "domain != ?",
             (domain,),
-            include_parsed=reparse_all,
         )
 
     def _next_unparsed_row(
@@ -735,8 +1009,6 @@ class LinkRepository:
         exclude_keys: Iterable[str],
         domain_sql: str,
         domain_params: Sequence[Any],
-        *,
-        include_parsed: bool = False,
     ) -> Optional[sqlite3.Row]:
         params: list[Any] = [*domain_params, max_depth]
         exclude_sql = ""
@@ -744,12 +1016,7 @@ class LinkRepository:
             placeholders = ",".join("?" * len(exclude_keys))
             exclude_sql = f" AND url_key NOT IN ({placeholders})"
             params.extend(exclude_keys)
-        if include_parsed:
-            status_sql = (
-                "(status IS NULL OR status IN ('parsing', 'failed', 'parsed'))"
-            )
-        else:
-            status_sql = "(status IS NULL OR status IN ('parsing', 'failed'))"
+        status_sql = "(status IS NULL OR status IN ('parsing', 'failed'))"
         return self.db.query_one(
             f"""
             SELECT * FROM links
@@ -782,6 +1049,10 @@ class LinkRepository:
                 "parsing": self.count("domain = ? AND status = 'parsing'", (domain,)),
                 "failed": self.count("domain = ? AND status = 'failed'", (domain,)),
                 "pending": self.count("domain = ? AND status IS NULL", (domain,)),
+                "blocked": self.count("domain = ? AND status = 'blocked'", (domain,)),
+                "popup_closed": self.count(
+                    "domain = ? AND status = 'popup_closed'", (domain,)
+                ),
             }
         return {
             "total": self.count(),
@@ -789,7 +1060,39 @@ class LinkRepository:
             "parsing": self.count("status = 'parsing'"),
             "failed": self.count("status = 'failed'"),
             "pending": self.count("status IS NULL"),
+            "blocked": self.count("status = 'blocked'"),
+            "popup_closed": self.count("status = 'popup_closed'"),
         }
+
+    def dashboard_rows(self) -> list[sqlite3.Row]:
+        return self.db.query_all(
+            """
+            SELECT link_id, url, source_url, status, domain, depth,
+                   discovered_at, parsed_at
+              FROM links
+             ORDER BY link_id DESC
+            """
+        )
+
+    def page(self, *, limit: int = 50, offset: int = 0) -> tuple[list[sqlite3.Row], int]:
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        total = self.count()
+        rows = self.db.query_all(
+            """
+            SELECT link_id, url, source_url, status, domain, depth,
+                   discovered_at, parsed_at
+              FROM links
+             ORDER BY link_id DESC
+             LIMIT ? OFFSET ?
+            """,
+            (limit, offset),
+        )
+        return rows, total
+
+    def recent(self, limit: int = 50) -> list[sqlite3.Row]:
+        rows, _ = self.page(limit=limit, offset=0)
+        return rows
 
 
 class BlockedAttemptRepository:
@@ -807,28 +1110,34 @@ class BlockedAttemptRepository:
         by_url: bool = False,
         by_pattern: bool = False,
         matched_pattern: Optional[str] = None,
+        matched_lines: Optional[Sequence[str]] = None,
         parsed_anyway: bool = False,
     ) -> int:
         """Каждая попытка — новая строка: повторные заходы тоже нужны в истории."""
         now = utcnow()
-        key = urls.page_url_key(url)
-        domain = urls.normalize_domain(url) or None
+        stored = urls.stored_http_url(url)
+        key = urls.page_url_key(stored)
+        domain = urls.normalize_domain(stored) or None
+        lines = [line.strip() for line in (matched_lines or ()) if str(line).strip()]
+        if not lines and matched_pattern:
+            lines = [matched_pattern]
         cursor = self.db.execute(
             """
             INSERT INTO blocked_attempts
                 (run_id, url, url_key, domain, by_domain, by_url,
-                 by_pattern, matched_pattern, parsed_anyway, attempted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 by_pattern, matched_pattern, matched_lines, parsed_anyway, attempted_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
-                url,
+                stored,
                 key,
                 domain,
                 int(bool(by_domain)),
                 int(bool(by_url)),
                 int(bool(by_pattern)),
                 matched_pattern,
+                "\n".join(lines) or None,
                 int(bool(parsed_anyway)),
                 now,
             ),
@@ -850,3 +1159,15 @@ class BlockedAttemptRepository:
             "by_url": self.count("by_url = 1"),
             "by_pattern": self.count("by_pattern = 1"),
         }
+
+    def dashboard_rows(self) -> list[sqlite3.Row]:
+        return self.db.query_all(
+            "SELECT * FROM blocked_attempts ORDER BY attempt_id DESC"
+        )
+
+    def recent(self, limit: int = 40) -> list[sqlite3.Row]:
+        limit = max(1, min(int(limit), 200))
+        return self.db.query_all(
+            "SELECT * FROM blocked_attempts ORDER BY attempt_id DESC LIMIT ?",
+            (limit,),
+        )

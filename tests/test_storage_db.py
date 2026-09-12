@@ -1,4 +1,4 @@
-"""ImageStore + SQLite: dual-write, numbering, dedup, run deletion, enrichment."""
+"""ImageStore + SQLite: raw_all, numbering, dedup, enrichment."""
 
 from __future__ import annotations
 
@@ -8,18 +8,11 @@ import pytest
 from conftest import make_png
 
 from parser import config
-from parser.storage import (
-    ImageStore,
-    delete_run,
-    next_image_number,
-    next_run_number,
-    run_dir_name,
-)
+from parser.storage import ImageStore, next_image_number, next_run_number
 
 
 def store_for(run_no: int, images=None, **kwargs) -> ImageStore:
-    out = os.path.join(config.runs_dir(), run_dir_name(run_no))
-    return ImageStore(out, run_no=run_no, images=images, **kwargs)
+    return ImageStore(run_no=run_no, images=images, **kwargs)
 
 
 def add(store: ImageStore, body: bytes, url: str, page_url="https://example.com/page"):
@@ -28,14 +21,13 @@ def add(store: ImageStore, body: bytes, url: str, page_url="https://example.com/
     )
 
 
-def test_photo_is_written_to_run_and_global_dirs(dataset, images):
+def test_photo_is_written_to_raw_all(dataset, images):
     store = store_for(1, images)
     item = add(store, make_png(), "https://cdn.example.com/a.png")
-    store.write_manifest()
+    store.flush()
 
-    assert os.path.isfile(item.path) and os.path.isfile(item.global_path)
-    assert os.path.basename(item.path) == os.path.basename(item.global_path)
-    assert "images" not in os.listdir(store.out_dir)
+    assert os.path.isfile(item.path) and item.path == item.global_path
+    assert os.path.dirname(item.global_path) == config.raw_all_dir()
 
 
 def test_one_by_one_beacon_is_not_saved(dataset, images):
@@ -110,10 +102,10 @@ def test_svg_failure_is_not_recorded(dataset, images):
     assert images.count() == 0
 
 
-def test_manifest_carries_db_id(dataset, images):
+def test_flush_assigns_db_id(dataset, images):
     store = store_for(1, images)
     item = add(store, make_png(), "https://cdn.example.com/a.png")
-    store.write_manifest()
+    store.flush()
     assert item.db_id == images.find_by_url("https://cdn.example.com/a.png")["image_id"]
 
 
@@ -160,7 +152,6 @@ def test_duplicate_within_run_is_recorded_not_written(dataset, images):
     copy = images.find_by_url("https://cdn.example.com/a-copy.png")
     assert copy["download_status"] == "duplicate"
     assert copy["duplicate_of"] == original.db_id
-    assert copy["keep_status"] == "reject" and copy["reject_reason"] == "duplicate"
 
 
 def test_same_url_seen_twice_stays_a_single_downloaded_row(dataset, images):
@@ -169,46 +160,45 @@ def test_same_url_seen_twice_stays_a_single_downloaded_row(dataset, images):
     body = make_png(color=(9, 8, 7))
     item = add(store, body, "https://cdn.example.com/a.png")
     assert add(store, body, "https://cdn.example.com/a.png?utm_source=feed") is None
-    store.write_manifest()
+    store.flush()
 
     assert images.count() == 1
     row = images.get(item.db_id)
     assert row["download_status"] == "downloaded"
-    assert row["duplicate_of"] is None and row["keep_status"] == "unknown"
+    assert row["duplicate_of"] is None
 
 
 def test_recrawl_of_same_url_keeps_row_intact(dataset, images):
     body = make_png(color=(3, 3, 3))
     first = store_for(1, images)
     item = add(first, body, "https://cdn.example.com/a.png")
-    first.write_manifest()
+    first.flush()
 
     second = store_for(2, images)
     assert add(second, body, "https://cdn.example.com/a.png") is None
-    second.write_manifest()
+    second.flush()
 
     assert images.count() == 1
     row = images.get(item.db_id)
     assert row["download_status"] == "downloaded"
-    assert row["duplicate_of"] is None and row["keep_status"] == "unknown"
+    assert row["duplicate_of"] is None
 
 
 def test_cross_run_duplicate_is_linked_not_rewritten(dataset, images):
     body = make_png(color=(1, 2, 3))
     first = store_for(1, images)
     original = add(first, body, "https://cdn.example.com/a.png")
-    first.write_manifest()
+    first.flush()
 
     second = store_for(2, images)
     assert add(second, body, "https://other.example.org/mirror.png") is None
-    second.write_manifest()
+    second.flush()
 
     # второй файл на диск не пишется
     assert len(os.listdir(config.raw_all_dir())) == 1
     # но URL сохранён отдельной строкой со ссылкой на оригинал
     mirror = images.find_by_url("https://other.example.org/mirror.png")
     assert mirror["duplicate_of"] == original.db_id
-    assert mirror["keep_status"] == "reject" and mirror["reject_reason"] == "duplicate"
     assert mirror["path"] == images.get(original.db_id)["path"]
     # статус отличается от downloaded: своей копии у этой строки нет
     assert mirror["download_status"] == "duplicate"
@@ -220,11 +210,11 @@ def test_duplicate_status_is_not_counted_as_downloaded(dataset, images):
     body = make_png(color=(4, 5, 6))
     first = store_for(1, images)
     add(first, body, "https://cdn.example.com/a.png")
-    first.write_manifest()
+    first.flush()
 
     second = store_for(2, images)
     add(second, body, "https://cdn.example.com/mirror.png")
-    second.write_manifest()
+    second.flush()
 
     # ровно один файл и ровно одна строка с собственной копией
     assert images.count("download_status = 'downloaded'") == 1
@@ -245,21 +235,33 @@ def test_global_numbering_skips_gaps(dataset, images):
     assert item.image_id == f"{9:020d}"
 
 
-def test_run_numbering_skips_gaps(dataset):
-    runs_dir = config.runs_dir()
-    for number in (3, 7):
-        os.makedirs(os.path.join(runs_dir, run_dir_name(number)), exist_ok=True)
-    assert next_run_number() == 8
+def test_run_numbering_uses_database_max(dataset, runs):
+    assert next_run_number(runs=runs) == 1
+    runs.start(7, url="https://example.com", all_dir="y", parser_version="test")
+    assert next_run_number(runs=runs) == 8
 
 
-def test_run_number_is_not_reused_after_run_deletion(dataset, images, runs):
-    runs.start(1, url="https://example.com", out_dir="x", all_dir="y", parser_version="test")
+def test_run_progress_updates_before_finish(dataset, images, runs):
+    store = store_for(1, images)
+    assert runs.get(1)["status"] == "running"
+    assert runs.get(1)["saved"] == 0
+    add(store, make_png(), "https://cdn.example.com/a.png")
+    row = runs.get(1)
+    assert row["status"] == "running" and row["finished_at"] is None
+    assert row["saved"] == 1
+    add(store, make_png(color=(10, 20, 30)), "https://cdn.example.com/b.png")
+    assert runs.get(1)["saved"] == 2
+    runs.finish(1, saved=2, skipped_duplicates=0, skipped_empty=0, capture_errors=0)
+    store._sync_run_progress()
+    assert runs.get(1)["status"] == "finished" and runs.get(1)["saved"] == 2
+
+
+def test_run_number_is_not_reused_after_failed_run(dataset, images, runs):
+    runs.start(1, url="https://example.com", all_dir="y", parser_version="test")
     store = store_for(1, images)
     add(store, make_png(), "https://cdn.example.com/a.png")
-    store.write_manifest()
-    delete_run(1, images=images, runs=runs)
-
-    # папки прогона больше нет, но номер занят: на него ссылаются строки images
+    store.flush()
+    runs.finish(1, saved=1, skipped_duplicates=0, skipped_empty=0, capture_errors=0, status="failed")
     assert next_run_number(runs=runs) == 2
 
 
@@ -331,52 +333,10 @@ def test_flush_restores_pending_on_db_error(dataset, images):
     assert len(store._pending) == 1
 
 
-def test_delete_run_marks_rows_even_if_files_already_gone(dataset, images, runs):
-    runs.start(1, url="https://example.com", out_dir="x", all_dir="y", parser_version="test")
-    store = store_for(1, images)
-    item = add(store, make_png(), "https://cdn.example.com/a.png")
-    store.write_manifest()
-    os.remove(item.global_path)
-
-    delete_run(1, images=images, runs=runs)
-    row = images.get(item.db_id)
-    assert row["download_status"] == "deleted"
-
-
-def test_delete_run_removes_files_but_keeps_rows(dataset, images, runs):
-    runs.start(1, url="https://example.com", out_dir="x", all_dir="y", parser_version="test")
-    store = store_for(1, images)
-    item = add(store, make_png(), "https://cdn.example.com/a.png")
-    store.write_manifest()
-
-    run_dir, removed = delete_run(1, images=images, runs=runs)
-
-    assert removed == 1
-    assert not os.path.exists(run_dir)
-    assert not os.path.exists(item.global_path)
-    row = images.get(item.db_id)
-    assert row is not None and row["download_status"] == "deleted"
-    assert runs.get(1)["status"] == "deleted"
-
-
-def test_deleted_file_is_downloaded_again_on_next_run(dataset, images, runs):
-    body = make_png(color=(7, 7, 7))
-    first = store_for(1, images)
-    add(first, body, "https://cdn.example.com/a.png")
-    first.write_manifest()
-    delete_run(1, images=images, runs=runs)
-
-    second = store_for(2, images)
-    item = add(second, body, "https://cdn.example.com/a.png")
-    second.write_manifest()
-    # файла на диске больше не было, значит копия пишется заново
-    assert item is not None and os.path.isfile(item.global_path)
-
-
 def test_store_works_without_database(dataset):
     store = store_for(1, None)
     item = add(store, make_png(), "https://cdn.example.com/a.png")
-    store.write_manifest()
+    store.flush()
     assert item is not None and os.path.isfile(item.global_path)
     assert not os.path.exists(config.db_path())
 
@@ -387,7 +347,7 @@ def test_phash_enrichment_fills_null_fields(dataset, images):
     store = store_for(1, images)
     add(store, make_png(color=(10, 20, 30)), "https://cdn.example.com/a.png")
     add(store, make_png(color=(200, 100, 50)), "https://cdn.example.com/b.png")
-    store.write_manifest()
+    store.flush()
     assert images.count("phash IS NULL") == 2
 
     processed = enrich_phash(images, verbose=False)

@@ -8,8 +8,6 @@ from parser.db import (
     DOWNLOAD_DOWNLOADED,
     DOWNLOAD_FAILED,
     ImageRecord,
-    KEEP_KEEP,
-    KEEP_REJECT,
 )
 
 
@@ -37,10 +35,10 @@ def test_domains_are_normalised(images):
 
 def test_nullable_fields_stay_null(images):
     row = images.get(images.save(record()))
-    for column in ("sha256", "phash", "duplicate_of", "has_person", "downloaded_at", "error"):
+    for column in ("sha256", "phash", "duplicate_of", "downloaded_at", "error"):
         assert row[column] is None
     assert row["download_status"] == "pending"
-    assert row["keep_status"] == "unknown"
+    assert "keep_status" not in row.keys()
 
 
 def test_find_by_url_ignores_tracking_params_and_scheme(images):
@@ -51,6 +49,19 @@ def test_find_by_url_ignores_tracking_params_and_scheme(images):
     assert images.find_by_url("https://cdn.example.com/img/a.jpg?w=300") is None
 
 
+def test_image_row_is_saved_without_tracking_marks(images):
+    image_id = images.save(
+        record(
+            "https://cdn.example.com/img/a.jpg?w=1200&ysclid=abc&utm_source=ya",
+            page_url="https://example.com/news?id=5&yclid=1",
+        )
+    )
+    row = images.get(image_id)
+    assert row["source_url"] == "https://cdn.example.com/img/a.jpg?w=1200"
+    assert row["page_url"] == "https://example.com/news?id=5"
+    assert images.find_by_url("https://cdn.example.com/img/a.jpg?w=1200&fbclid=z") is not None
+
+
 def test_same_url_twice_updates_single_row(images):
     first = images.save(record(sha256="b" * 64))
     second = images.save(record(sha256="b" * 64, file_size=999))
@@ -59,14 +70,11 @@ def test_same_url_twice_updates_single_row(images):
     assert images.get(first)["file_size"] == 999
 
 
-def test_reencountering_url_keeps_classification(images):
+def test_reencountering_url_updates_technical_fields(images):
     image_id = images.save(record())
-    images.update_classification(image_id, KEEP_REJECT, reject_reason="watermark")
-
-    images.save(record(sha256="f" * 64))  # парсер встретил тот же URL в новом прогоне
+    images.save(record(sha256="f" * 64))
     row = images.get(image_id)
-    assert row["keep_status"] == KEEP_REJECT and row["reject_reason"] == "watermark"
-    assert row["sha256"] == "f" * 64  # технические поля при этом обновились
+    assert row["sha256"] == "f" * 64
 
 
 def test_attempts_accumulate_across_runs(images):
@@ -151,40 +159,6 @@ def test_record_failure_does_not_double_count_attempts(images):
     assert row["http_status"] == 403
 
 
-def test_update_classification(images):
-    image_id = images.save(record())
-    images.update_classification(image_id, KEEP_KEEP)
-    assert images.get(image_id)["keep_status"] == KEEP_KEEP
-
-    images.update_classification(
-        image_id, KEEP_REJECT, reject_reason="watermark", reviewed_by="manual"
-    )
-    row = images.get(image_id)
-    assert row["keep_status"] == KEEP_REJECT
-    assert row["reject_reason"] == "watermark"
-    assert row["reviewed_by"] == "manual" and row["reviewed_at"]
-
-
-def test_invalid_keep_status_is_rejected_by_check_constraint(images):
-    from parser.db import DatabaseError
-
-    image_id = images.save(record())
-    with pytest.raises(DatabaseError):
-        images.update(image_id, keep_status="maybe")
-
-
-def test_update_ml_fields(images):
-    image_id = images.save(record())
-    images.update_ml(image_id, has_person=True, person_count=2, has_face=1, face_count=3)
-    images.update_ml(image_id, quality_score=0.82, blur_score=0.1,
-                     embedding_path="embeddings/1.npy")
-    row = images.get(image_id)
-    assert row["has_person"] == 1 and row["person_count"] == 2
-    assert row["has_face"] == 1 and row["face_count"] == 3
-    assert row["quality_score"] == pytest.approx(0.82)
-    assert row["embedding_path"] == "embeddings/1.npy"
-
-
 def test_updated_at_changes_on_update(images):
     image_id = images.save(record())
     before = images.get(image_id)["updated_at"]
@@ -199,7 +173,7 @@ def test_mark_duplicate_sets_reject_and_avoids_cycles(images):
 
     row = images.get(copy)
     assert row["duplicate_of"] == original
-    assert row["keep_status"] == KEEP_REJECT and row["reject_reason"] == "duplicate"
+    assert row["download_status"] == "duplicate"
 
     # копия копии ссылается на корень, а не на промежуточную запись
     third = images.save(record("https://cdn.example.com/copy2.jpg", sha256="e" * 64))
@@ -248,7 +222,6 @@ def test_mark_files_deleted_keeps_rows(images):
     assert touched == 1
     assert row is not None
     assert row["download_status"] == "deleted"
-    assert row["reject_reason"] == "run_deleted"
 
 
 def test_fill_missing_page_titles_from_siblings(images):
@@ -283,13 +256,23 @@ def test_stats_summarises_table(images):
 
 
 def test_run_lifecycle(runs, images):
-    runs.start(7, url="https://example.com", out_dir="data/collector/raw_run/run_7",
+    runs.start(7, url="https://example.com",
                all_dir="data/collector/raw_all", parser_version="test")
     assert runs.get(7)["status"] == "running"
+
+    runs.update_progress(
+        7, saved=1, skipped_duplicates=0, skipped_empty=0, capture_errors=0
+    )
+    mid = runs.get(7)
+    assert mid["status"] == "running" and mid["saved"] == 1 and mid["finished_at"] is None
 
     runs.finish(7, saved=3, skipped_duplicates=1, skipped_empty=0, capture_errors=0)
     row = runs.get(7)
     assert row["status"] == "finished" and row["saved"] == 3 and row["finished_at"]
+    runs.update_progress(
+        7, saved=99, skipped_duplicates=0, skipped_empty=0, capture_errors=0
+    )
+    assert runs.get(7)["saved"] == 3
 
     runs.mark_deleted(7)
     assert runs.get(7)["status"] == "deleted"

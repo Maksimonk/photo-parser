@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import time
 from types import SimpleNamespace
@@ -18,6 +17,8 @@ from parser.browser import (
     parser_profile_dir,
     system_chrome_user_data_dir,
 )
+from parser.stopkey import PageStop
+from parser.tabs import set_popup_recorder
 from parser.crawl import crawl_site
 from parser.db import (
     BlockedAttemptRepository,
@@ -30,30 +31,30 @@ from parser.envfile import load_dotenv
 from parser.enrich import enrich_phash, fill_page_titles, link_phash_duplicates
 from parser.menu import run_clean_all, run_menu, run_set_clean_password
 from parser.network_capture import NetworkImageCapture
-from parser.settings import UNLIMITED_DEPTH
-from parser.storage import (
-    ImageStore,
-    delete_run,
-    next_run_number,
-    run_dir_name,
-)
+from parser.settings import UNLIMITED_DEPTH, load_settings
+from parser.activity import log as activity_log
+from parser.queuefile import import_queue, print_import_result
+from parser.console import install as install_console
+from parser.dashboard import launch_dashboard, wait_until_interrupt
+from parser.errors import dump_to_terminal, report, report_exc
+from parser.storage import ImageStore, next_run_number
 
 
 def print_db_stats(images: ImageRepository, links: Optional[LinkRepository] = None) -> None:
     stats = images.stats()
     print(f"[+] Картинок в БД: {stats['total']} (дубликаты: {stats['duplicates']})")
     print(f"    статусы скачивания: {stats['by_download_status']}")
-    print(f"    keep_status: {stats['by_keep_status']}")
     if stats["top_domains"]:
         top = ", ".join(f"{domain}={n}" for domain, n in stats["top_domains"][:5])
         print(f"    топ доменов: {top}")
-    print(f"    ждут phash: {stats['need_phash']}, разметки человека: {stats['need_person']}")
+    print(f"    ждут phash: {stats['need_phash']}")
     if links is not None:
         link_stats = links.stats()
         print(
             f"[+] Ссылки: всего {link_stats['total']} "
             f"(parsed={link_stats['parsed']}, pending={link_stats['pending']}, "
-            f"failed={link_stats['failed']}, parsing={link_stats['parsing']})"
+            f"failed={link_stats['failed']}, parsing={link_stats['parsing']}, "
+            f"blocked={link_stats['blocked']}, popup_closed={link_stats['popup_closed']})"
         )
     blocked = BlockedAttemptRepository(images.db).stats()
     if blocked["total"]:
@@ -78,18 +79,6 @@ def main() -> int:
     )
     ap.add_argument("--url", help="URL страницы")
     ap.add_argument(
-        "--delete-run",
-        type=int,
-        metavar="N",
-        help="Удалить прогон N: его папку в data/collector/raw_run и фото из data/collector/raw_all "
-             "(записи в БД сохраняются со статусом deleted)",
-    )
-    ap.add_argument(
-        "--out",
-        default="",
-        help="Каталог результата (по умолчанию data/collector/raw_run/run_<номер>)",
-    )
-    ap.add_argument(
         "--db",
         default="",
         help=f"Файл SQLite (по умолчанию {config.db_path()}, "
@@ -98,12 +87,17 @@ def main() -> int:
     ap.add_argument(
         "--no-db",
         action="store_true",
-        help="Не писать метаданные в SQLite (только файлы и manifest.jsonl)",
+        help="Не писать метаданные в SQLite (только файлы в raw_all)",
     )
     ap.add_argument(
         "--db-stats",
         action="store_true",
         help="Показать сводку по базе и выйти",
+    )
+    ap.add_argument(
+        "--errors",
+        action="store_true",
+        help="Показать журнал ошибок (errors.log) и выйти",
     )
     ap.add_argument(
         "--menu",
@@ -118,7 +112,7 @@ def main() -> int:
     ap.add_argument(
         "--clean-all",
         action="store_true",
-        help="Удалить БД и папки raw_all/raw_run/sorted_by_categories после ввода пароля из .env",
+        help="Удалить обе SQLite, журналы и raw_all после ввода пароля из .env",
     )
     ap.add_argument(
         "--enrich-phash",
@@ -220,8 +214,32 @@ def main() -> int:
     ap.add_argument("--crawl-depth", type=int, default=0)
     ap.add_argument("--max-pages", type=int, default=200)
     ap.add_argument("--crawl-whole-site", dest="crawl_whole_site", action="store_true")
-    ap.add_argument("--reparse-domain", action="store_true")
-    ap.add_argument("--reparse-all", action="store_true")
+    ap.add_argument(
+        "--reset-domain",
+        metavar="HOST",
+        help="Сбросить очередь ссылок домена (status → NULL) и выйти, если нет --url",
+    )
+    ap.add_argument(
+        "--reset-url",
+        metavar="URL",
+        help="Сбросить одну ссылку в очередь (status → NULL) и выйти, если нет --url",
+    )
+    ap.add_argument(
+        "--parse-queue",
+        action="store_true",
+        help="Разобрать уже собранные ссылки в очереди "
+             "(не parsed, не blocked, не popup_closed). "
+             "Настройки — из settings.json, как у обычного сбора",
+    )
+    ap.add_argument(
+        "--import-queue",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="FILE",
+        help="Добавить ссылки из txt в очередь (по умолчанию data/database/queue.txt). "
+             "Один URL на строку, как block/urls.txt",
+    )
     ap.add_argument(
         "--time-limit-seconds",
         type=int,
@@ -230,23 +248,80 @@ def main() -> int:
         dest="time_limit_seconds",
         help="Лимит секунд на весь прогон (по умолчанию без лимита)",
     )
+    ap.add_argument(
+        "--dashboard",
+        action="store_true",
+        help="Только веб-дашборд (Ctrl+C — выход); с --url просто включает его явно",
+    )
+    ap.add_argument(
+        "--no-dashboard",
+        action="store_true",
+        help="Не поднимать веб-дашборд",
+    )
+    ap.add_argument(
+        "--dashboard-port",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help=f"Порт дашборда (по умолчанию {config.DEFAULT_DASHBOARD_PORT} "
+             "или PHOTO_PARSER_DASHBOARD_PORT)",
+    )
     ap.set_defaults(captcha_assist=True, humanize=True)
     args = ap.parse_args()
     load_dotenv()
+    install_console()
     config.ensure_data_layout()
+    activity_log("cli_start", "main", " ".join(sys.argv[1:]) or "меню")
+
+    def want_dashboard() -> bool:
+        if args.no_dashboard:
+            return False
+        if args.dashboard:
+            return True
+        return config.dashboard_enabled()
+
+    def start_live_dashboard() -> None:
+        if want_dashboard():
+            launch_dashboard(db_path=args.db or None, port=args.dashboard_port)
 
     has_action = bool(
         args.url
-        or args.delete_run is not None
+        or args.parse_queue
+        or args.import_queue is not None
+        or args.reset_domain
+        or args.reset_url
         or args.db_stats
+        or args.errors
         or args.set_clean_password
         or args.clean_all
         or args.enrich_phash
         or args.enrich_page_title
         or args.link_duplicates
         or args.menu
+        or args.dashboard
     )
+    dashboard_only = bool(
+        args.dashboard
+        and not args.url
+        and not args.parse_queue
+        and args.import_queue is None
+        and not args.menu
+        and not args.reset_domain
+        and not args.reset_url
+        and not args.db_stats
+        and not args.errors
+        and not args.set_clean_password
+        and not args.clean_all
+        and not args.enrich_phash
+        and not args.enrich_page_title
+        and not args.link_duplicates
+    )
+    if dashboard_only:
+        start_live_dashboard()
+        wait_until_interrupt()
+        return 0
     if args.menu or not has_action:
+        start_live_dashboard()
         return run_menu(
             db_path=args.db or None,
             print_db_stats=print_db_stats,
@@ -258,6 +333,8 @@ def main() -> int:
         return 0 if run_set_clean_password() else 1
     if args.clean_all:
         return 0 if run_clean_all() else 1
+    if args.errors:
+        return dump_to_terminal()
 
     db = None
     images = None
@@ -287,17 +364,37 @@ def main() -> int:
                 link_phash_duplicates(images)
             return 0
 
-        if args.delete_run is not None:
-            try:
-                run_dir, removed = delete_run(args.delete_run, images=images, runs=runs)
-            except FileNotFoundError as e:
-                print(f"[!] {e}")
-                return 1
-            print(f"[+] Удалён прогон: {run_dir}")
-            print(f"[+] Удалено фото из накопительной папки: {removed}")
-            if images is not None:
-                print("[+] Записи в БД сохранены со статусом download_status='deleted'")
-            return 0
+        if args.reset_domain or args.reset_url:
+            if links is None:
+                ap.error("сброс очереди требует БД")
+            if args.reset_domain:
+                n = links.reset_links(domain=args.reset_domain)
+                print(f"[+] Сброшено в очередь по домену {args.reset_domain}: {n}")
+            if args.reset_url:
+                n = links.reset_links(url=args.reset_url)
+                print(f"[+] Сброшено в очередь: {args.reset_url} ({n})")
+            if not args.url and not args.parse_queue and args.import_queue is None:
+                return 0
+
+        if args.import_queue is not None:
+            if links is None:
+                ap.error("--import-queue требует БД")
+            print_import_result(
+                import_queue(links, path=args.import_queue or None)
+            )
+            if not args.parse_queue and not args.url:
+                return 0
+
+        if args.parse_queue:
+            if links is None:
+                ap.error("--parse-queue требует БД")
+            load_settings().apply_to_args(args)
+            args.queue_only = True
+            if not args.url:
+                args.url = "очередь"
+            if not args.no_db:
+                start_live_dashboard()
+            return run_capture(args, images, runs, links)
 
         if not args.url:
             ap.error("нужен --url")
@@ -305,6 +402,8 @@ def main() -> int:
         if args.crawl_depth > 0 and args.no_db:
             ap.error("--crawl-depth требует БД: таблица links хранит parsed/NULL")
 
+        if not args.no_db:
+            start_live_dashboard()
         return run_capture(args, images, runs, links)
     finally:
         if db is not None:
@@ -340,39 +439,39 @@ def run_capture(args, images, runs, links) -> int:
     elif user_data_dir is None:
         user_data_dir = ""
 
-    crawl = None
-    try:
-        from parser.settings import load_settings
-
-        crawl = load_settings().resolve_crawl()
-    except Exception:  # noqa: BLE001
-        crawl = None
     crawl_depth = getattr(args, "crawl_depth", 0)
     max_pages = getattr(args, "max_pages", 200)
     same_domain_only = bool(
         getattr(args, "crawl_whole_site", False) or getattr(args, "same_domain_only", False)
     )
-    reparse_domain = bool(getattr(args, "reparse_domain", False))
-    reparse_all = bool(getattr(args, "reparse_all", False))
     time_limit = getattr(args, "time_limit_seconds", None)
+    queue_only = bool(getattr(args, "queue_only", False))
     if getattr(args, "crawl_whole_site", False):
         same_domain_only = True
         if crawl_depth == 0:
             crawl_depth = UNLIMITED_DEPTH
+    if queue_only and links is not None and not links.iter_queue():
+        print("[*] очередь пуста: нет неспарсенных ссылок")
+        activity_log("parse_queue", "links", "empty")
+        return 0
 
     run_no = next_run_number(runs=runs)
-    out = args.out or os.path.join(config.runs_dir(), run_dir_name(run_no))
-    store = ImageStore(out, run_no=run_no, images=images, batch_size=args.db_batch_size)
+    store = ImageStore(run_no=run_no, images=images, batch_size=args.db_batch_size)
     if runs is not None:
         runs.start(
             run_no,
             url=args.url,
-            out_dir=out,
             all_dir=store.all_dir,
             parser_version=config.PARSER_VERSION,
             started_at=store.started_at,
         )
     capture = NetworkImageCapture(store, page_url=args.url)
+    activity_log(
+        "capture_start",
+        args.url,
+        f"run_id={run_no} depth={crawl_depth} pages={max_pages} "
+        f"same_domain={same_domain_only} queue_only={queue_only}",
+    )
     started = time.monotonic()
     blocked_attempts = (
         BlockedAttemptRepository(images.db) if images is not None else None
@@ -405,20 +504,35 @@ def run_capture(args, images, runs, links) -> int:
             profile_directory=args.profile_directory,
             cdp_url=args.cdp,
         ) as page:
+            ctx = getattr(page, "context", None)
+            if links is not None and ctx is not None:
+                def record_popup(url: str, source_url: str) -> None:
+                    if links.mark_popup_closed(url, source_url=source_url or url):
+                        print(f"[*] popup в links: {url}")
+
+                set_popup_recorder(ctx, record_popup)
 
             def visit(url: str, depth: int, is_first: bool, record_hrefs=None):
+                nonlocal page
                 if time_limit is not None and time.monotonic() - started >= time_limit:
                     print("[*] Лимит времени прогона исчерпан")
                     return []
                 capture.page_url = url
                 print(f"[*] Страница {depth}/{crawl_depth}: {url}")
-                _run_capture_on_page(
+
+                def remember(next_page) -> None:
+                    nonlocal page
+                    page = next_page
+
+                page = _run_capture_on_page(
                     page,
                     url,
                     store,
                     capture,
                     pause_after_load=bool(is_first and args.pause_after_load),
-                    attach=is_first,
+                    attach=True,
+                    new_tab=not is_first,
+                    on_page=remember,
                     on_hrefs=record_hrefs,
                     **page_kwargs,
                 )
@@ -427,6 +541,9 @@ def run_capture(args, images, runs, links) -> int:
                 return hrefs
 
             if links is None:
+                if queue_only:
+                    print("[!] --parse-queue требует БД")
+                    return 1
                 hit = policy.evaluate(args.url)
                 notify_blocked(
                     args.url, hit, attempts=blocked_attempts, run_id=run_no
@@ -436,33 +553,36 @@ def run_capture(args, images, runs, links) -> int:
                 else:
                     visit(args.url, 0, True)
             else:
-                crawl_stats = crawl_site(
-                    args.url,
-                    visit=visit,
-                    links=links,
-                    crawl_depth=crawl_depth,
-                    max_pages=max_pages,
-                    same_domain_only=same_domain_only,
-                    reparse_domain=reparse_domain,
-                    reparse_all=reparse_all,
-                    time_limit_seconds=time_limit,
-                    block_policy=policy,
-                    blocked_attempts=blocked_attempts,
-                    run_id=run_no,
-                    stop=lambda: bool(
-                        (args.max_images and len(store.saved) >= args.max_images)
-                        or (
-                            time_limit is not None
-                            and time.monotonic() - started >= time_limit
-                        )
-                    ),
-                )
-        manifest = store.write_manifest()
+                stopper = PageStop()
+                with stopper:
+                    crawl_stats = crawl_site(
+                        args.url,
+                        visit=visit,
+                        links=links,
+                        crawl_depth=crawl_depth,
+                        max_pages=max_pages,
+                        same_domain_only=same_domain_only,
+                        time_limit_seconds=time_limit,
+                        block_policy=policy,
+                        blocked_attempts=blocked_attempts,
+                        run_id=run_no,
+                        queue_only=queue_only,
+                        abort_requested=lambda: stopper.requested,
+                        confirm_abort=stopper.ask,
+                        stop=lambda: bool(
+                            (args.max_images and len(store.saved) >= args.max_images)
+                            or (
+                                time_limit is not None
+                                and time.monotonic() - started >= time_limit
+                            )
+                        ),
+                    )
+        store.flush()
     except BaseException:
         try:
             store.close()
         except Exception as flush_error:  # noqa: BLE001
-            print(f"[!] Не удалось сбросить буфер в БД: {flush_error}")
+            report_exc("db_flush", f"run_id={run_no}", flush_error)
         if runs is not None:
             try:
                 runs.finish(
@@ -474,10 +594,8 @@ def run_capture(args, images, runs, links) -> int:
                     status="failed",
                 )
             except Exception as finish_error:  # noqa: BLE001
-                print(f"[!] Не удалось закрыть прогон: {finish_error}")
-        print(
-            f"[!] Прогон №{run_no} прерван, помечен failed: {out}"
-        )
+                report_exc("db_finish_run", f"run_id={run_no}", finish_error)
+        report("run_failed", f"run_id={run_no}", "прогон прерван, status=failed")
         raise
     store.close()
     if runs is not None:
@@ -495,14 +613,27 @@ def run_capture(args, images, runs, links) -> int:
         f"трекеры: {store.skipped_trackers}, svg: {store.skipped_svg}, "
         f"ошибки capture: {capture.errors})"
     )
-    print(f"[+] Манифест: {manifest}")
-    print(f"[+] Каталог: {out}")
+    print(f"[+] Каталог: {store.all_dir}")
+    activity_log(
+        "capture_finish",
+        args.url,
+        f"run_id={run_no} saved={len(store.saved)} "
+        f"dups={store.skipped_duplicates} empty={store.skipped_empty} "
+        f"trackers={store.skipped_trackers} svg={store.skipped_svg} "
+        f"errors={capture.errors}",
+        level="ok",
+    )
     if crawl_stats is not None:
         print(
             f"[+] Страниц обойдено: {crawl_stats.pages} "
             f"(ошибок страниц: {crawl_stats.visit_errors}, "
             f"новых ссылок: {crawl_stats.links_stored})"
         )
+        if crawl_stats.aborted:
+            print(
+                f"[+] Прогон остановлен после страницы, "
+                f"откатил новых неспарсенных: {crawl_stats.rolled_back}"
+            )
         if crawl_stats.blocked_skipped or crawl_stats.blocked_warned:
             print(
                 f"[+] Запрещённые URL: пропущено {crawl_stats.blocked_skipped}, "

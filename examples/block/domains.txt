@@ -5,3 +5,33 @@
 
 ads.example.com
 tracker.net
+
+# Google Ads / AdSense / DoubleClick
+adsense.com
+doubleclick.net
+googleadservices.com
+googlesyndication.com
+googletagservices.com
+
+# Яндекс.Директ / РСЯ / AdFox
+adfox.ru
+adfox.yandex.ru
+ads.yandex.ru
+an.yandex.com
+an.yandex.ru
+yandexadexchange.net
+
+# VK / myTarget
+ads.vk.com
+target.my.com
+
+# рекламные сети
+adhigh.net
+betweenx.com
+buzzoola.com
+criteo.com
+mgid.com
+otm-r.com
+outbrain.com
+relap.io
+taboola.com

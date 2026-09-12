@@ -1,0 +1,6 @@
+# Тот же формат, что у рабочего файла data/database/queue.txt.
+# Обычный путь — править сразу его, не этот образец.
+# Загрузка отсюда: python main.py --import-queue examples/queue.txt
+
+https://example.com/
+https://example.com/gallery

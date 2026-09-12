@@ -9,15 +9,19 @@ import sys
 import time
 from contextlib import contextmanager
 from typing import Callable, Iterator, Optional, Sequence
-from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlunparse
 
+from .activity import log as activity_log
 from .captcha import bind_session, handle_if_captcha, unbind_session
+from .errors import report
 from .filters import is_image
 from .humanize import Humanize, click_locator, from_flag, human_scroll_down
 from .humanize.pointer import CURSOR_OVERLAY_JS
 from .humanize.timing import scale_ms
 from .network_capture import NetworkImageCapture
 from .storage import ImageStore
+from .stopkey import pause_keys
+from .tabs import BLOCK_WINDOW_OPEN_JS, install_popup_guard, open_url_in_new_tab, owned_new_page
 
 DEFAULT_VIEWPORT = {"width": 1920, "height": 1080}
 # спекулятивные URL из srcset/ресайза: без потолка 20 с × N легко съедают весь прогон
@@ -49,6 +53,10 @@ def _prepare_stealth_context(context) -> None:
         context.add_init_script(_HIDE_WEBDRIVER)
     except Exception:  # noqa: BLE001
         pass
+    try:
+        context.add_init_script(BLOCK_WINDOW_OPEN_JS)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _show_parser_cursor(page) -> None:
@@ -63,6 +71,10 @@ def _prepare_headed_context(context, page=None) -> None:
     try:
         # add_init_script выполняет исходник как скрипт, не как функцию
         context.add_init_script(f"({CURSOR_OVERLAY_JS.strip()})()")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        context.add_init_script(BLOCK_WINDOW_OPEN_JS)
     except Exception:  # noqa: BLE001
         pass
     if page is not None:
@@ -154,9 +166,19 @@ def adaptive_scroll(
     while scrolls < max_scrolls:
         if max_seconds and time.monotonic() - started > max_seconds:
             print(f"[*] Стоп: лимит времени {max_seconds} с")
+            activity_log(
+                "scroll_stop",
+                page.url,
+                f"reason=time limit={max_seconds}s scrolls={scrolls} images={len(store.saved)}",
+            )
             break
         if max_images and len(store.saved) >= max_images:
             print(f"[*] Стоп: набрано {len(store.saved)} картинок (лимит {max_images})")
+            activity_log(
+                "scroll_stop",
+                page.url,
+                f"reason=images limit={max_images} scrolls={scrolls}",
+            )
             break
 
         # шагаем по одному экрану: прыжок сразу вниз пропускает lazy-картинки
@@ -188,11 +210,24 @@ def adaptive_scroll(
         if got_new or grew:
             idle = 0
         elif at_bottom:
+            more = click_load_more(
+                page, store, on_hrefs=on_hrefs, humanize=humanize, max_clicks=1
+            )
+            if more:
+                idle = 0
+                last_height = max(last_height, page_scroll_height(page))
+                last_count = len(store.saved)
+                continue
             # дно достигнуто и лента больше ничего не подгружает
             idle += 1
             if idle >= idle_rounds:
                 print(f"[*] Стоп: конец ленты, {idle_rounds} проверки подряд без нового "
                       f"(прокруток: {scrolls}, картинок: {count})")
+                activity_log(
+                    "scroll_stop",
+                    page.url,
+                    f"reason=end scrolls={scrolls} images={count}",
+                )
                 break
             page.wait_for_timeout(pause_ms)
 
@@ -204,6 +239,11 @@ def adaptive_scroll(
         last_height = max(height, last_height)
     else:
         print(f"[*] Стоп: достигнут лимит прокруток {max_scrolls}")
+        activity_log(
+            "scroll_stop",
+            page.url,
+            f"reason=max_scrolls limit={max_scrolls} images={len(store.saved)}",
+        )
 
     _safe_emit_hrefs(page, on_hrefs)
     page.evaluate("window.scrollTo(0, 0)")
@@ -242,6 +282,19 @@ MAX_SLIDE_STEPS = 10
 CAROUSEL_IDLE_STOP = 2
 CAROUSEL_PAUSE_MS = scale_ms(280)
 REVEAL_PAUSE_MS = scale_ms(700)
+MAX_LOAD_MORE_CLICKS = 40
+LOAD_MORE_IDLE_STOP = 2
+LOAD_MORE_PAUSE_MS = scale_ms(900)
+
+_LOAD_MORE_TEXT = re.compile(
+    r"показать\s*ещ[её]|загрузить\s*ещ[её]|load\s*more|show\s*more|"
+    r"more\s*(posts|articles|items)|ещ[её]\s*↓",
+    re.I,
+)
+_LOAD_MORE_CLASS = re.compile(
+    r"show-more|load-more|loadmore|showmore|show_more|load_more|more-btn",
+    re.I,
+)
 
 _CAROUSEL_PREV = re.compile(
     r"назад|prev|previous|back|(?:^|[^a-zа-я])left(?:$|[^a-zа-я])",
@@ -262,6 +315,30 @@ _CAROUSEL_ARROW = re.compile(r"arrow|button-next|--next|--right", re.I)
 def skip_reveal_label(text: str) -> bool:
     """Не жать CTA/логин/cookies — только переключатели контента."""
     return bool(text and _SKIP_REVEAL.search(text.strip()))
+
+
+def is_load_more_control(label: str = "", class_name: str = "", *, slug: str = "") -> bool:
+    """Кнопка догрузки ленты: «Показать ещё», .postlist__show-more-btn, data-slug=more."""
+    if skip_reveal_label(label):
+        return False
+    if _LOAD_MORE_TEXT.search(label or "") or _LOAD_MORE_CLASS.search(class_name or ""):
+        return True
+    return (slug or "").strip().lower() == "more"
+
+
+def load_more_stays_on_page(href: str, page_url: str) -> bool:
+    """Кликать <a> только если это не уход на другой путь. Иначе ссылку заберёт обход."""
+    href = (href or "").strip()
+    if not href or href == "#" or href.startswith("#") or href.lower().startswith("javascript:"):
+        return True
+    try:
+        target = urlparse(href if "://" in href else urljoin(page_url, href))
+        here = urlparse(page_url)
+    except ValueError:
+        return False
+    if target.scheme and target.scheme not in ("http", "https"):
+        return False
+    return (target.netloc or here.netloc) == here.netloc and target.path == here.path
 
 
 def is_carousel_next_control(label: str = "", class_name: str = "", elem_id: str = "") -> bool:
@@ -395,7 +472,132 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
             pass
     if total:
         print(f"[*] Слайдер: нажал «вперёд» {total} раз")
+        activity_log("slider", page.url, f"clicks={total}")
     return total
+
+
+_MARK_LOAD_MORE_JS = """() => {
+  const textRe = /показать\\s*ещ[её]|загрузить\\s*ещ[её]|load\\s*more|show\\s*more|more\\s*(posts|articles|items)|ещ[её]\\s*↓/i;
+  const classRe = /show-more|load-more|loadmore|showmore|show_more|load_more|more-btn/i;
+  const skip = /запис|купить|оплат|отправ|войти|login|sign.?in|logout|cookie|согласи|закрыть|удалить|скачать|download/i;
+  let n = 0;
+  for (const el of document.querySelectorAll('button, [role="button"], a[href]')) {
+    el.removeAttribute('data-parser-more');
+    if (el.getAttribute('data-parser-more-done') === '1') continue;
+    const label = ((el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '')
+      .replace(/\\s+/g, ' ').trim());
+    const cls = (typeof el.className === 'string' ? el.className : '').toString();
+    const slug = (el.getAttribute('data-slug') || '').toLowerCase();
+    if (skip.test(label)) continue;
+    const looks = textRe.test(label) || classRe.test(cls) || slug === 'more'
+      || el.hasAttribute('data-load-more');
+    if (!looks) continue;
+    if (el.tagName === 'A') {
+      const href = el.getAttribute('href') || '';
+      if (href && href !== '#' && !href.startsWith('#') && !href.toLowerCase().startsWith('javascript:')) {
+        try {
+          const u = new URL(href, location.href);
+          if (u.origin !== location.origin || u.pathname !== location.pathname) continue;
+        } catch (e) { continue; }
+      }
+    }
+    el.setAttribute('data-parser-more', '1');
+    n += 1;
+  }
+  return n;
+}"""
+
+
+def _dom_href_count(page) -> int:
+    try:
+        return int(page.evaluate("document.querySelectorAll('a[href]').length") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _load_more_progress(page, store: Optional[ImageStore]) -> tuple[int, int, int]:
+    saved = len(store.saved) if store is not None else 0
+    return page_scroll_height(page), saved, _dom_href_count(page)
+
+
+def click_load_more(
+    page,
+    store=None,
+    *,
+    on_hrefs=None,
+    humanize: Optional[Humanize] = None,
+    max_clicks: int = MAX_LOAD_MORE_CLICKS,
+    pause_ms: int = LOAD_MORE_PAUSE_MS,
+) -> int:
+    """Жмёт «Показать ещё», пока растут лента, фото или ссылки.
+
+    ``<a href="/other">`` не кликаем: это другой URL, его заберёт очередь обхода.
+    """
+    clicked = 0
+    idle = 0
+    while clicked < max_clicks:
+        try:
+            found = int(page.evaluate(_MARK_LOAD_MORE_JS) or 0)
+        except Exception:  # noqa: BLE001
+            break
+        if found <= 0:
+            break
+        loc = page.locator("[data-parser-more='1']")
+        try:
+            n = loc.count()
+        except Exception:  # noqa: BLE001
+            break
+        target = None
+        for i in range(n):
+            btn = loc.nth(i)
+            try:
+                if btn.is_visible() and not _control_disabled(btn):
+                    target = btn
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        if target is None:
+            break
+        before = _load_more_progress(page, store)
+        try:
+            target.scroll_into_view_if_needed(timeout=1500)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if humanize is not None and humanize.enabled:
+                if not click_locator(page, target, humanize.rng):
+                    break
+            else:
+                target.click(timeout=2000)
+        except Exception:  # noqa: BLE001
+            try:
+                target.evaluate("el => el.setAttribute('data-parser-more-done', '1')")
+            except Exception:  # noqa: BLE001
+                pass
+            idle += 1
+            if idle >= LOAD_MORE_IDLE_STOP:
+                break
+            continue
+        clicked += 1
+        page.wait_for_timeout(pause_ms)
+        after = _load_more_progress(page, store)
+        grew = after > before
+        if grew:
+            idle = 0
+            _safe_emit_hrefs(page, on_hrefs)
+            print(f"[*] «Показать ещё»: клик {clicked}, лента выросла")
+        else:
+            try:
+                target.evaluate("el => el.setAttribute('data-parser-more-done', '1')")
+            except Exception:  # noqa: BLE001
+                pass
+            idle += 1
+            if idle >= LOAD_MORE_IDLE_STOP:
+                break
+    if clicked:
+        print(f"[*] «Показать ещё»: нажал {clicked} раз")
+        activity_log("load_more", page.url, f"clicks={clicked}", level="ok")
+    return clicked
 
 
 def reveal_hidden_panels(page, store=None, *, pause_ms: int = REVEAL_PAUSE_MS,
@@ -435,6 +637,7 @@ def reveal_hidden_panels(page, store=None, *, pause_ms: int = REVEAL_PAUSE_MS,
             continue
     if clicked:
         print(f"[*] Переключил вкладок: {clicked}")
+        activity_log("reveal_tabs", page.url, f"count={clicked}")
     return clicked
 
 
@@ -463,6 +666,7 @@ def try_accept_cookies(page) -> None:
                 target.click(timeout=1500)
                 page.wait_for_timeout(500)
                 print(f"[*] Нажал кнопку cookies: «{label}»")
+                activity_log("cookies", page.url, f"label={label}")
                 return
             except Exception:  # noqa: BLE001
                 continue
@@ -658,21 +862,38 @@ def _run_capture_on_page(
     headed: bool = True,
     humanize: bool = True,
     on_hrefs: Optional[Callable[[Sequence[str]], None]] = None,
-) -> None:
-    if attach:
-        capture.attach(page)
+    new_tab: bool = False,
+    on_page: Optional[Callable] = None,
+):
     print(f"[*] Открываю: {url}")
+    activity_log("page_open", url)
     try:
-        page.bring_to_front()
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        if new_tab:
+            page = open_url_in_new_tab(
+                page,
+                url,
+                timeout_ms=timeout_ms,
+                on_created=capture.attach if attach else None,
+            )
+        else:
+            if attach:
+                capture.attach(page)
+            try:
+                page.bring_to_front()
+            except Exception:  # noqa: BLE001
+                pass
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as e:  # noqa: BLE001
-        print(f"[!] Не удалось открыть страницу: {type(e).__name__}: {e}")
-        print(f"[!] Текущий URL вкладки: {page.url}")
+        report(
+            "page_open",
+            url,
+            f"{type(e).__name__}: {e}; вкладка={getattr(page, 'url', '')}",
+        )
         raise
+    if on_page is not None:
+        on_page(page)
     print(f"[*] Загружено: {page.url}")
+    activity_log("page_loaded", page.url, f"requested={url}", level="ok")
     if headed:
         _show_parser_cursor(page)
 
@@ -717,7 +938,8 @@ def _run_capture_on_page(
         print("[!] Пауза: залогиньтесь / примите cookies / пройдите капчу в окне браузера.")
         print("[!] Затем нажмите Enter в этом терминале, чтобы продолжить сбор…")
         try:
-            input()
+            with pause_keys():
+                input()
         except EOFError:
             print("[!] Enter недоступен (нет TTY) — жду 60 с")
             page.wait_for_timeout(60000)
@@ -755,11 +977,13 @@ def _run_capture_on_page(
             # слайдеры часто ниже первого экрана и оживают только после скролла
             if reveal_tabs:
                 advance_carousels(page, store, humanize=motion)
+            click_load_more(page, store, on_hrefs=on_hrefs, humanize=motion)
             wait_until_quiet(page, capture, quiet_ms=quiet_ms)
             _safe_emit_hrefs(page, on_hrefs)
     else:
         if reveal_tabs:
             advance_carousels(page, store)
+        click_load_more(page, store, on_hrefs=on_hrefs, humanize=motion)
         _safe_emit_hrefs(page, on_hrefs)
 
     if wait_ms > 0:
@@ -768,6 +992,12 @@ def _run_capture_on_page(
     wait_until_quiet(page, capture, quiet_ms=quiet_ms)
     _safe_emit_hrefs(page, on_hrefs)
     print(f"[*] После загрузки страницы собрано: {len(store.saved)}")
+    activity_log(
+        "page_done",
+        page.url,
+        f"saved={len(store.saved)} requested={url}",
+        level="ok",
+    )
 
     dom_meta = collect_dom_image_meta(page)
     if dom_meta:
@@ -778,7 +1008,7 @@ def _run_capture_on_page(
     try:
         raw_candidates = collect_largest_srcset_urls(page)
     except Exception as e:  # noqa: BLE001 — DOM уже разобран, картинки собраны
-        print(f"[!] Не удалось разобрать srcset: {type(e).__name__}: {e}")
+        report("srcset", url, f"{type(e).__name__}: {e}")
         raw_candidates = []
     candidates = [u for u in upgrade_candidates(raw_candidates) if u not in capture.seen_urls]
     if len(candidates) > MAX_HIRES_CANDIDATES:
@@ -787,8 +1017,11 @@ def _run_capture_on_page(
     print(f"[*] Кандидатов на догрузку: {len(candidates)}")
     extra = fetch_hires_candidates(page, candidates, store, url)
     print(f"[*] Догружено крупных версий: {extra}")
+    if extra:
+        activity_log("hires", url, f"extra={extra} candidates={len(candidates)}")
     wait_until_quiet(page, capture, quiet_ms=quiet_ms)
     _safe_emit_hrefs(page, on_hrefs)
+    return page
 
 
 def collect_site_links(page) -> list[str]:
@@ -820,7 +1053,7 @@ def browser_session(
     profile_directory: str = "Default",
     cdp_url: str = "",
 ) -> Iterator:
-    """Один браузер на весь обход сайта: вкладка переиспользуется между страницами."""
+    """Один браузер на весь обход: следующая ссылка — новая вкладка, старая закрывается."""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -835,7 +1068,8 @@ def browser_session(
                 print(f"[*] Подключаюсь к Chrome по CDP: {cdp_url}")
                 browser = p.chromium.connect_over_cdp(cdp_url)
                 context = browser.contexts[0] if browser.contexts else browser.new_context()
-                page = context.new_page()
+                install_popup_guard(context)
+                page = owned_new_page(context)
                 close_page = True
                 print("[*] CDP: headed=как у вас, dpr контекста может отличаться")
                 _prepare_headed_context(context, page)
@@ -883,7 +1117,8 @@ def browser_session(
                     context_kwargs["channel"] = channel
                 context = p.chromium.launch_persistent_context(user_data_dir, **context_kwargs)
                 close_context = True
-                page = context.pages[0] if context.pages else context.new_page()
+                install_popup_guard(context)
+                page = context.pages[0] if context.pages else owned_new_page(context)
                 if headed:
                     _prepare_headed_context(context, page)
                 else:
@@ -919,11 +1154,12 @@ def browser_session(
                 context_kwargs["viewport"] = DEFAULT_VIEWPORT
                 context_kwargs["device_scale_factor"] = device_scale_factor
             context = browser.new_context(**context_kwargs)
+            install_popup_guard(context)
             if headed:
                 _prepare_headed_context(context)
             else:
                 _prepare_stealth_context(context)
-            page = context.new_page()
+            page = owned_new_page(context)
             if headed:
                 _show_parser_cursor(page)
             bind_session(playwright=p, headed=headed, channel=channel)

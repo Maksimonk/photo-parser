@@ -2,17 +2,85 @@
 
 from __future__ import annotations
 
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-# tracking-параметры не влияют на содержимое файла, но плодят «разные» URL
-TRACKING_PREFIXES = ("utm_", "pk_", "mtm_", "at_")
+# Рекламные и аналитические query-метки не меняют страницу/файл, но плодят
+# «разные» URL: одна статья с ?ysclid= в начале, середине или в конце query
+# — та же страница. Список по семействам; регистр не важен.
+# Не трогаем значимые параметры (?id=, ?w=, ?page=, ?q=): они меняют ответ.
+TRACKING_PREFIXES = (
+    "utm_",   # Google Analytics / произвольная разметка кампаний
+    "pk_",    # Matomo / Piwik
+    "mtm_",   # Matomo
+    "at_",    # Adobe Analytics
+    "hsa_",   # HubSpot ads
+    "gad_",   # Google Ads (gad_source, gad_campaignid, …)
+    "oly_",   # Omeda
+    "vero_",  # Vero
+)
+
 TRACKING_KEYS = {
-    "fbclid", "gclid", "dclid", "yclid", "ysclid", "igshid", "igsh", "mc_cid",
-    "mc_eid", "_ga", "_gl", "ref", "ref_src", "referrer", "share_id", "spm",
-    "from", "source",
+    # Google Ads / Search
+    "gclid",
+    "gclsrc",
+    "dclid",
+    "wbraid",
+    "gbraid",
+    "srsltid",
+    "_ga",
+    "_gl",
+    # Яндекс: Директ, Поиск, Метрика. ysclid часто не в конце строки.
+    "yclid",
+    "ysclid",
+    "ymclid",
+    "yadclid",
+    "etext",
+    "_openstat",
+    "erid",
+    # Meta / Instagram
+    "fbclid",
+    "fb_action_ids",
+    "fb_action_types",
+    "fb_source",
+    "igshid",
+    "igsh",
+    # прочие click-id рекламных сетей
+    "msclkid",
+    "ttclid",
+    "twclid",
+    "li_fat_id",
+    "epik",
+    "sccid",
+    "rdt_cid",
+    "tblci",
+    "irclickid",
+    "mc_cid",
+    "mc_eid",
+    "_hsenc",
+    "_hsmi",
+    "mkt_tok",
+    "wickedid",
+    # общие referrer-метки (уже снимались раньше)
+    "ref",
+    "ref_src",
+    "referrer",
+    "share_id",
+    "spm",
+    "from",
+    "source",
 }
 
 DEFAULT_PORTS = {"http": "80", "https": "443"}
+
+
+def is_tracking_param(name: str) -> bool:
+    """Query-ключ — рекламная/аналитическая метка, а не содержимое страницы."""
+    key = (name or "").lower()
+    if not key:
+        return False
+    if key in TRACKING_KEYS:
+        return True
+    return any(key.startswith(prefix) for prefix in TRACKING_PREFIXES)
 
 
 def host_of(url: str) -> str:
@@ -37,16 +105,47 @@ def normalize_domain(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
-def _clean_query(query: str) -> str:
+def _kept_query_pairs(query: str, *, sort: bool) -> list[tuple[str, str]]:
+    """Оставить значимые параметры. Порядок в строке не важен — метка может быть где угодно."""
     kept = [
-        (k, v)
-        for k, v in parse_qsl(query, keep_blank_values=True)
-        if k.lower() not in TRACKING_KEYS
-        and not any(k.lower().startswith(p) for p in TRACKING_PREFIXES)
+        (key, value)
+        for key, value in parse_qsl(query, keep_blank_values=True)
+        if not is_tracking_param(key)
     ]
-    # порядок параметров не меняет ресурс — сортируем, чтобы ключ был стабилен
-    kept.sort()
-    return urlencode(kept)
+    if sort:
+        kept.sort()
+    return kept
+
+
+def _clean_query(query: str) -> str:
+    return urlencode(_kept_query_pairs(query, sort=True))
+
+
+def strip_tracking_url(url: str) -> str:
+    """Тот же http(s) URL, но без tracking-меток и `#якоря`.
+
+    Схему, хост и путь не трогаем: это адрес для записи в БД и для открытия.
+    Query разбирается целиком (`parse_qsl`), поэтому `ysclid=` в начале,
+    середине или в конце даёт один результат. Оставшиеся параметры
+    сохраняют исходный порядок. Не http(s) (data:, mailto:) — как есть.
+    """
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return url
+    scheme = (parsed.scheme or "").lower()
+    if scheme and scheme not in ("http", "https"):
+        return url
+    query = urlencode(_kept_query_pairs(parsed.query, sort=False))
+    return urlunparse(parsed._replace(query=query, fragment=""))
+
+
+def stored_http_url(url: str) -> str:
+    """URL для колонок `links.url` / `images.source_url`: без меток, либо исходная строка."""
+    cleaned = strip_tracking_url(url)
+    return cleaned or url
 
 
 def url_key(url: str) -> str:

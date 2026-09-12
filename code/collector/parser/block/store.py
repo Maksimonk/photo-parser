@@ -8,11 +8,13 @@ import shutil
 from typing import Optional
 
 from .. import config, urls
+from ..errors import report
 from .lists import (
     Blocklist,
     normalize_listed_domain,
     normalize_listed_pattern,
     normalize_listed_url,
+    sorted_blocklist_items,
 )
 
 LIST_FILES = ("domains", "urls", "patterns")
@@ -109,7 +111,7 @@ def _load_json(path: str) -> Blocklist:
         try:
             pattern = normalize_listed_pattern(str(item))
         except ValueError:
-            print(f"[!] blocklist: пропускаю некорректный шаблон в {path}: {item}")
+            report("blocklist_pattern", path, f"пропуск некорректного шаблона: {item}")
             continue
         if pattern and pattern not in seen_p:
             patterns.append(pattern)
@@ -132,7 +134,7 @@ def _normalize_loaded_lines(kind: str, lines: list[str], *, source: str) -> list
                 item = normalize_listed_pattern(line)
                 key = item
         except ValueError as e:
-            print(f"[!] blocklist: {source}: {e}")
+            report("blocklist_pattern", source, str(e))
             continue
         if item and key and key not in seen:
             out.append(item)
@@ -179,9 +181,9 @@ def save_blocklist(blocklist: Blocklist, path: Optional[str] = None) -> str:
     directory = path or blocklist_path()
     if os.path.isfile(directory) or directory.endswith(".json"):
         payload = {
-            "domains": list(blocklist.domains),
-            "urls": list(blocklist.urls),
-            "patterns": list(blocklist.patterns),
+            "domains": sorted_blocklist_items(blocklist.domains),
+            "urls": sorted_blocklist_items(blocklist.urls),
+            "patterns": sorted_blocklist_items(blocklist.patterns),
         }
         parent = os.path.dirname(os.path.abspath(directory))
         if parent:
@@ -192,11 +194,19 @@ def save_blocklist(blocklist: Blocklist, path: Optional[str] = None) -> str:
         return directory
     os.makedirs(directory, exist_ok=True)
     _write_list_file(
-        os.path.join(directory, "domains.txt"), "domains", blocklist.domains
+        os.path.join(directory, "domains.txt"),
+        "domains",
+        sorted_blocklist_items(blocklist.domains),
     )
-    _write_list_file(os.path.join(directory, "urls.txt"), "urls", blocklist.urls)
     _write_list_file(
-        os.path.join(directory, "patterns.txt"), "patterns", blocklist.patterns
+        os.path.join(directory, "urls.txt"),
+        "urls",
+        sorted_blocklist_items(blocklist.urls),
+    )
+    _write_list_file(
+        os.path.join(directory, "patterns.txt"),
+        "patterns",
+        sorted_blocklist_items(blocklist.patterns),
     )
     return directory
 

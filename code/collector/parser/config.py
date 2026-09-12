@@ -4,14 +4,20 @@
 (или ключом в ``.env``, который ``main.py`` подгружает при старте).
 
     PHOTO_PARSER_DATA_DIR   корень ``data/`` (по умолчанию ./data)
-    PHOTO_PARSER_DB         файл SQLite (по умолчанию <data>/database/database.sqlite)
+    PHOTO_PARSER_DB         файл SQLite коллектора (по умолчанию <data>/database/database.sqlite)
+    PHOTO_PARSER_ANALYSIS_DB файл SQLite анализа (по умолчанию <data>/database/analysis.sqlite)
     PHOTO_PARSER_RAW_ALL    накопительная папка (по умолчанию <data>/collector/raw_all)
-    PHOTO_PARSER_RUNS       папка прогонов (по умолчанию <data>/collector/raw_run)
     PHOTO_PARSER_ENV        путь к .env (по умолчанию ./.env)
     PHOTO_PARSER_CLEAN_PASSWORD_HASH  хеш пароля для --clean-all
     PHOTO_PARSER_SETTINGS   JSON настроек меню (по умолчанию <data>/database/settings.json)
     PHOTO_PARSER_BLOCKLIST  каталог списков запретов (по умолчанию <data>/database/block)
     PHOTO_PARSER_CAPTCHA    доп. селекторы капчи (по умолчанию <data>/captcha; папка не создаётся сама)
+    PHOTO_PARSER_DASHBOARD  1/0 — поднимать веб-дашборд (по умолчанию 1)
+    PHOTO_PARSER_DASHBOARD_PORT  порт дашборда (по умолчанию 8765)
+    PHOTO_PARSER_ERRORS     журнал ошибок (по умолчанию <data>/database/errors.log)
+    PHOTO_PARSER_CONSOLE    копия вывода терминала (по умолчанию <data>/database/console.log)
+    PHOTO_PARSER_ACTIVITY   журнал действий (по умолчанию <data>/database/activity.log)
+    PHOTO_PARSER_QUEUE      список ссылок на разбор (по умолчанию <data>/database/queue.txt)
 
 Пути возвращают функции, а не константы: тесты и CLI меняют окружение на ходу.
 """
@@ -27,12 +33,17 @@ DEFAULT_DATA_DIR = "data"
 COLLECTOR_DIRNAME = "collector"
 DATABASE_DIRNAME = "database"
 RAW_ALL_DIRNAME = "raw_all"
-RUNS_DIRNAME = "raw_run"
-SORTED_DIRNAME = "sorted_by_categories"
 DB_FILENAME = "database.sqlite"
+ANALYSIS_DB_FILENAME = "analysis.sqlite"
 SETTINGS_FILENAME = "settings.json"
 BLOCK_DIRNAME = "block"
 CAPTCHA_DIRNAME = "captcha"
+DASHBOARD_LOCK_FILENAME = "dashboard.lock"
+ERRORS_FILENAME = "errors.log"
+CONSOLE_FILENAME = "console.log"
+ACTIVITY_FILENAME = "activity.log"
+QUEUE_FILENAME = "queue.txt"
+DEFAULT_DASHBOARD_PORT = 8765
 
 
 def data_root() -> str:
@@ -62,19 +73,15 @@ def raw_all_dir() -> str:
     )
 
 
-def runs_dir() -> str:
-    return os.environ.get("PHOTO_PARSER_RUNS") or os.path.join(
-        collector_dir(), RUNS_DIRNAME
-    )
-
-
-def sorted_dir() -> str:
-    return os.path.join(collector_dir(), SORTED_DIRNAME)
-
-
 def db_path() -> str:
     return os.environ.get("PHOTO_PARSER_DB") or os.path.join(
         database_dir(), DB_FILENAME
+    )
+
+
+def analysis_db_path() -> str:
+    return os.environ.get("PHOTO_PARSER_ANALYSIS_DB") or os.path.join(
+        database_dir(), ANALYSIS_DB_FILENAME
     )
 
 
@@ -97,19 +104,76 @@ def captcha_dir() -> str:
     )
 
 
+def errors_log_path() -> str:
+    return os.environ.get("PHOTO_PARSER_ERRORS") or os.path.join(
+        database_dir(), ERRORS_FILENAME
+    )
+
+
+def console_log_path() -> str:
+    return os.environ.get("PHOTO_PARSER_CONSOLE") or os.path.join(
+        database_dir(), CONSOLE_FILENAME
+    )
+
+
+def activity_log_path() -> str:
+    return os.environ.get("PHOTO_PARSER_ACTIVITY") or os.path.join(
+        database_dir(), ACTIVITY_FILENAME
+    )
+
+
+def queue_file_path() -> str:
+    return os.environ.get("PHOTO_PARSER_QUEUE") or os.path.join(
+        database_dir(), QUEUE_FILENAME
+    )
+
+
+def dashboard_lock_path() -> str:
+    return os.environ.get("PHOTO_PARSER_DASHBOARD_LOCK") or os.path.join(
+        database_dir(), DASHBOARD_LOCK_FILENAME
+    )
+
+
+def dashboard_port() -> int:
+    raw = (os.environ.get("PHOTO_PARSER_DASHBOARD_PORT") or "").strip()
+    if raw:
+        try:
+            port = int(raw)
+            if 1 <= port <= 65535:
+                return port
+        except ValueError:
+            pass
+    return DEFAULT_DASHBOARD_PORT
+
+
+def dashboard_enabled() -> bool:
+    raw = (os.environ.get("PHOTO_PARSER_DASHBOARD") or "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
 def ensure_data_layout() -> None:
     """Создать пустые каталоги новой раскладки и перенести старые пути, если они ещё на месте."""
     migrate_legacy_layout()
     for directory in (
         raw_all_dir(),
-        runs_dir(),
-        sorted_dir(),
         database_dir(),
         blocklist_path() if not os.path.isfile(blocklist_path()) else database_dir(),
     ):
         if directory.endswith(".json") or os.path.isfile(directory):
             continue
         os.makedirs(directory, exist_ok=True)
+    from .analysis_db import ensure_analysis_database
+
+    ensure_analysis_database()
+    queue = queue_file_path()
+    if not os.path.isfile(queue):
+        os.makedirs(os.path.dirname(os.path.abspath(queue)), exist_ok=True)
+        with open(queue, "w", encoding="utf-8") as fh:
+            fh.write(
+                "# Ссылки на разбор — один URL на строку.\n"
+                "# Не путать с data/database/block/urls.txt (это запреты).\n"
+                "# python main.py --import-queue\n\n"
+            )
 
 
 def migrate_legacy_layout() -> None:
@@ -117,7 +181,6 @@ def migrate_legacy_layout() -> None:
     root = data_root()
     moves = (
         (os.path.join(root, RAW_ALL_DIRNAME), raw_all_dir()),
-        (os.path.join(root, RUNS_DIRNAME), runs_dir()),
         (os.path.join(root, DB_FILENAME), db_path()),
         (os.path.join(root, SETTINGS_FILENAME), settings_file()),
         (os.path.join(root, BLOCK_DIRNAME), blocklist_path()),

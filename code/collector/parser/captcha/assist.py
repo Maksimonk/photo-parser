@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from ..activity import log as activity_log
+from ..stopkey import pause_keys
 from .detect import page_captcha_reason
 
 DEFAULT_TIMEOUT_SECONDS = 300
@@ -158,6 +160,11 @@ def handle_if_captcha(
         return False
     print(f"[!] Капча: {reason}")
     try:
+        where = page.url
+    except Exception:  # noqa: BLE001
+        where = ""
+    activity_log("captcha", where, reason, level="warn")
+    try:
         page.bring_to_front()
     except Exception:  # noqa: BLE001
         pass
@@ -173,11 +180,13 @@ def handle_if_captcha(
         wait_s = None
     else:
         wait_s = timeout_seconds
-    if is_headed:
-        wait_for_captcha_clear(page, timeout_seconds=wait_s)
-    else:
-        _open_headed_solver(page, timeout_seconds=wait_s)
+    with pause_keys():
+        if is_headed:
+            wait_for_captcha_clear(page, timeout_seconds=wait_s)
+        else:
+            _open_headed_solver(page, timeout_seconds=wait_s)
     still = page_captcha_reason(page)
     if still:
         print(f"[!] Капча всё ещё видна ({still}) — сбор идёт дальше")
+        activity_log("captcha_still", where, still, level="warn")
     return True

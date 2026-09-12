@@ -1,0 +1,1037 @@
+"""Локальный HTTP-дашборд: каждый запрос открывает SQLite заново.
+
+Порт прошлого запуска освобождается: lock-файл + /api/health. Чужой процесс
+на том же порту не трогаем — берём следующий свободный.
+"""
+
+from __future__ import annotations
+
+import atexit
+import json
+import mimetypes
+import os
+import signal
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+from .. import activity as activity_journal
+from .. import analysis_db, clock, config, console
+from .filters import apply_filters, facets_for, parse_filters
+from .xlsx import build_xlsx
+from ..block import load_blocklist
+from ..errors import count_entries, read_entries
+from ..settings import load_settings
+from ..db import (
+    BlockedAttemptRepository,
+    ImageRepository,
+    LinkRepository,
+    RunRepository,
+    initialize_database,
+)
+from ..db.connection import Database
+
+APP_NAME = "photo-parser-dashboard"
+HOST = "127.0.0.1"
+PORT_SPAN = 20
+_STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+_start_lock = threading.Lock()
+_handle: Optional["DashboardHandle"] = None
+
+
+@dataclass
+class DashboardHandle:
+    url: str
+    port: int
+    db_path: str
+    data_dir: str
+    server: ThreadingHTTPServer
+    thread: threading.Thread
+
+    @property
+    def alive(self) -> bool:
+        return self.thread.is_alive()
+
+    def stop(self) -> None:
+        stop_dashboard(self)
+
+
+def start_dashboard(
+    *,
+    db_path: Optional[str] = None,
+    data_dir: Optional[str] = None,
+    analysis_path: Optional[str] = None,
+    port: Optional[int] = None,
+) -> DashboardHandle:
+    """Поднять сервер в фоне. Повторный вызов в том же процессе возвращает тот же handle."""
+    global _handle
+    with _start_lock:
+        if _handle is not None and _handle.alive:
+            return _handle
+
+        db_path = os.path.abspath(db_path or config.db_path())
+        data_dir = os.path.abspath(data_dir or config.data_dir())
+        analysis_path = os.path.abspath(analysis_path or config.analysis_db_path())
+        preferred = int(port) if port else config.dashboard_port()
+        if not (1 <= preferred <= 65535):
+            preferred = config.DEFAULT_DASHBOARD_PORT
+
+        os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+        bootstrap = initialize_database(db_path)
+        bootstrap.close()
+
+        _reclaim_previous(preferred)
+        server, bound = _bind_server(preferred)
+
+        ctx = _DashboardContext(
+            db_path=db_path,
+            data_dir=data_dir,
+            analysis_path=analysis_path,
+            port=bound,
+        )
+        server.RequestHandlerClass = _make_handler(ctx)
+        thread = threading.Thread(
+            target=server.serve_forever,
+            name="photo-parser-dashboard",
+            daemon=True,
+        )
+        thread.start()
+        _write_lock(pid=os.getpid(), port=bound, db_path=db_path)
+        handle = DashboardHandle(
+            url=f"http://{HOST}:{bound}/",
+            port=bound,
+            db_path=db_path,
+            data_dir=data_dir,
+            server=server,
+            thread=thread,
+        )
+        _handle = handle
+        atexit.register(stop_dashboard)
+        return handle
+
+
+def stop_dashboard(handle: Optional[DashboardHandle] = None) -> None:
+    global _handle
+    target = handle or _handle
+    if target is None:
+        return
+    try:
+        target.server.shutdown()
+    except Exception:
+        pass
+    try:
+        target.server.server_close()
+    except Exception:
+        pass
+    target.thread.join(timeout=2.0)
+    _remove_our_lock(target.port)
+    if _handle is target:
+        _handle = None
+
+
+# --- lock / leftover port ----------------------------------------------------
+
+
+def _lock_path() -> str:
+    return config.dashboard_lock_path()
+
+
+def _read_lock() -> Optional[dict[str, Any]]:
+    path = _lock_path()
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_lock(*, pid: int, port: int, db_path: str) -> None:
+    path = _lock_path()
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = {
+        "app": APP_NAME,
+        "pid": pid,
+        "port": port,
+        "db_path": db_path,
+        "started_at": clock.stamp(),
+    }
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    os.replace(tmp, path)
+
+
+def _remove_our_lock(port: int) -> None:
+    lock = _read_lock()
+    if not lock:
+        return
+    if lock.get("pid") == os.getpid() and int(lock.get("port") or 0) == port:
+        try:
+            os.remove(_lock_path())
+        except OSError:
+            pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _stop_pid(pid: int) -> None:
+    if pid <= 0 or pid == os.getpid():
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        return
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    deadline = time.time() + 1.0
+    while time.time() < deadline and _pid_alive(pid):
+        time.sleep(0.05)
+
+
+def _probe_health(port: int, timeout: float = 0.4) -> Optional[dict[str, Any]]:
+    url = f"http://{HOST}:{port}/api/health"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get("app") == APP_NAME:
+        return data
+    return None
+
+
+def _reclaim_previous(preferred: int) -> None:
+    """Остановить наш дашборд с прошлого запуска; чужой порт не занимаем силой."""
+    pids: set[int] = set()
+    lock = _read_lock()
+    if lock:
+        try:
+            lock_pid = int(lock.get("pid") or 0)
+        except (TypeError, ValueError):
+            lock_pid = 0
+        if lock_pid and lock_pid != os.getpid() and _pid_alive(lock_pid):
+            lock_port = int(lock.get("port") or 0)
+            health = _probe_health(lock_port) if lock_port else None
+            if health is None or health.get("pid") == lock_pid:
+                pids.add(lock_pid)
+    for port in {preferred, int(lock.get("port") or 0) if lock else 0}:
+        if not port:
+            continue
+        health = _probe_health(port)
+        if not health:
+            continue
+        try:
+            other = int(health.get("pid") or 0)
+        except (TypeError, ValueError):
+            other = 0
+        if other and other != os.getpid():
+            pids.add(other)
+    for pid in pids:
+        _stop_pid(pid)
+    if pids:
+        time.sleep(0.15)
+
+
+class _DashboardServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _bind_server(preferred: int) -> tuple[ThreadingHTTPServer, int]:
+    last_error: Optional[OSError] = None
+    for port in range(preferred, preferred + PORT_SPAN):
+        try:
+            return _DashboardServer((HOST, port), BaseHTTPRequestHandler), port
+        except OSError as exc:
+            last_error = exc
+            continue
+    raise RuntimeError(
+        f"Не удалось занять порт дашборда {preferred}–{preferred + PORT_SPAN - 1}: {last_error}"
+    )
+
+
+# --- live queries ------------------------------------------------------------
+
+
+_TIME_KEYS = frozenset(
+    {
+        "started_at",
+        "finished_at",
+        "discovered_at",
+        "parsed_at",
+        "created_at",
+        "updated_at",
+        "downloaded_at",
+        "applied_at",
+        "attempted_at",
+        "at",
+    }
+)
+
+_EXPORT_KINDS = frozenset({"images", "links", "runs", "blocked", "activity"})
+_XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _row_dict(row: Any) -> dict[str, Any]:
+    item = {key: row[key] for key in row.keys()}
+    for key in _TIME_KEYS:
+        if item.get(key):
+            item[key] = clock.display(str(item[key]))
+    return item
+
+
+def _image_view(item: dict[str, Any]) -> dict[str, Any]:
+    width, height = item.get("width"), item.get("height")
+    item["size"] = f"{width}×{height}" if width and height else ""
+    return item
+
+
+def _link_view(item: dict[str, Any]) -> dict[str, Any]:
+    if item.get("status") in (None, ""):
+        item["status"] = "очередь"
+    return item
+
+
+def _blocked_view(item: dict[str, Any]) -> dict[str, Any]:
+    how = [
+        name
+        for flag, name in (
+            (item.get("by_domain"), "domain"),
+            (item.get("by_url"), "url"),
+            (item.get("by_pattern"), "pattern"),
+        )
+        if flag
+    ]
+    item["how"] = ", ".join(how)
+    item["anyway"] = "да" if item.get("parsed_anyway") else "нет"
+    item["rule"] = (
+        (item.get("matched_lines") or item.get("matched_pattern") or "").strip()
+    )
+    return item
+
+
+def _page_of(
+    rows: list[dict[str, Any]],
+    filters: dict[str, Any],
+    *,
+    limit: Optional[int],
+    offset: int,
+) -> tuple[list[dict[str, Any]], int]:
+    matched = apply_filters(rows, filters)
+    if limit is None:
+        return matched[offset:], len(matched)
+    return matched[offset : offset + max(1, limit)], len(matched)
+
+
+def _filters_of(query: dict[str, list[str]]) -> dict[str, Any]:
+    return parse_filters((query.get("filters") or [None])[0])
+
+
+def resolve_photo_path(data_dir: str, rel_path: Optional[str]) -> Optional[str]:
+    """Путь к файлу только внутри data/: без .. и абсолютных путей снаружи."""
+    if not rel_path or not isinstance(rel_path, str):
+        return None
+    rel_path = rel_path.strip()
+    if not rel_path or os.path.isabs(rel_path):
+        return None
+    root = os.path.realpath(data_dir)
+    candidate = os.path.realpath(os.path.join(root, rel_path))
+    if candidate != root and not candidate.startswith(root + os.sep):
+        return None
+    if not os.path.isfile(candidate):
+        return None
+    return candidate
+
+
+def _clamp_limit(raw: Optional[str], default: int, ceiling: int = 200) -> int:
+    try:
+        value = int(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, ceiling))
+
+
+def _parse_page_limit(raw: Optional[str], default: int = 50) -> Optional[int]:
+    """``all`` — без потолка (экран). Число режется 200. Выгрузка Excel этим не пользуется."""
+    text = "" if raw is None else str(raw).strip().lower()
+    if text in ("all", "*"):
+        return None
+    try:
+        value = int(text) if text else default
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, 200))
+
+
+def _clamp_offset(raw: Optional[str]) -> int:
+    try:
+        value = int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        value = 0
+    return max(0, value)
+
+
+def _empty_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, Any]:
+    return {
+        "generated_at": clock.stamp(),
+        "db_path": db_path,
+        "data_dir": data_dir,
+        "analysis_db_path": analysis_path,
+        "db_exists": os.path.isfile(db_path),
+        "images": {
+            "total": 0,
+            "duplicates": 0,
+            "need_phash": 0,
+            "by_download_status": {},
+            "top_domains": [],
+        },
+        "links": {
+            "total": 0,
+            "parsed": 0,
+            "parsing": 0,
+            "failed": 0,
+            "pending": 0,
+            "blocked": 0,
+            "popup_closed": 0,
+        },
+        "blocked_attempts": {
+            "total": 0,
+            "skipped": 0,
+            "parsed_anyway": 0,
+            "by_domain": 0,
+            "by_url": 0,
+            "by_pattern": 0,
+        },
+        "analysis": {"total": 0},
+        "errors": {"total": 0, "path": config.errors_log_path()},
+        "activity": {"total": 0, "path": config.activity_log_path()},
+        "console": {"path": config.console_log_path()},
+        "current_run": None,
+        "runs_total": 0,
+        "readonly": True,
+        "blocklist": {
+            "path": config.blocklist_path(),
+            "domains": 0,
+            "urls": 0,
+            "patterns": 0,
+        },
+    }
+
+
+def _open_collector(db_path: str) -> Optional[Database]:
+    if not os.path.isfile(db_path):
+        return None
+    return Database(db_path)
+
+
+def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, Any]:
+    payload = _empty_overview(db_path, data_dir, analysis_path)
+    db = _open_collector(db_path)
+    if db is None:
+        payload["analysis"]["total"] = analysis_db.count_rows(analysis_path)
+        payload["errors"]["total"] = count_entries()
+        payload["activity"]["total"] = activity_journal.count_entries()
+        payload["blocklist"] = _blocklist_counts()
+        return payload
+    try:
+        images = ImageRepository(db)
+        links = LinkRepository(db)
+        runs = RunRepository(db)
+        blocked = BlockedAttemptRepository(db)
+        payload["images"] = images.stats()
+        payload["links"] = links.stats()
+        payload["blocked_attempts"] = blocked.stats()
+        payload["runs_total"] = runs.max_run_id()
+        latest = runs.recent(1)
+        payload["current_run"] = (
+            _with_live_run_counts(_row_dict(latest[0]), images.counts_by_run())
+            if latest
+            else None
+        )
+        payload["analysis"]["total"] = analysis_db.count_rows(analysis_path)
+        payload["errors"]["total"] = count_entries()
+        payload["activity"]["total"] = activity_journal.count_entries()
+        payload["blocklist"] = _blocklist_counts()
+        return payload
+    finally:
+        db.close()
+
+
+def _collect_images(db_path: str, data_dir: str) -> list[dict[str, Any]]:
+    db = _open_collector(db_path)
+    if db is None:
+        return []
+    try:
+        items = []
+        for row in ImageRepository(db).dashboard_rows():
+            item = _image_view(_row_dict(row))
+            path = resolve_photo_path(data_dir, item.get("path"))
+            item["has_file"] = path is not None
+            item["thumb"] = f"/photo/{item['image_id']}" if path else None
+            items.append(item)
+        return items
+    finally:
+        db.close()
+
+
+def live_images(
+    db_path: str,
+    data_dir: str,
+    limit: Optional[int],
+    offset: int = 0,
+    filters: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    empty = {"items": [], "total": 0, "limit": limit, "offset": offset}
+    filters = filters or {}
+    if not filters and limit is not None:
+        db = _open_collector(db_path)
+        if db is None:
+            return empty
+        try:
+            rows, total = ImageRepository(db).page(limit=limit, offset=offset)
+            items = []
+            for row in rows:
+                item = _image_view(_row_dict(row))
+                path = resolve_photo_path(data_dir, item.get("path"))
+                item["has_file"] = path is not None
+                item["thumb"] = f"/photo/{item['image_id']}" if path else None
+                items.append(item)
+            return {"items": items, "total": total, "limit": limit, "offset": offset}
+        finally:
+            db.close()
+    page, total = _page_of(_collect_images(db_path, data_dir), filters, limit=limit, offset=offset)
+    return {"items": page, "total": total, "limit": limit, "offset": offset}
+
+
+def _collect_links(db_path: str) -> list[dict[str, Any]]:
+    db = _open_collector(db_path)
+    if db is None:
+        return []
+    try:
+        return [_link_view(_row_dict(row)) for row in LinkRepository(db).dashboard_rows()]
+    finally:
+        db.close()
+
+
+def live_links(
+    db_path: str,
+    limit: Optional[int],
+    offset: int = 0,
+    filters: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    empty = {"items": [], "total": 0, "limit": limit, "offset": offset}
+    filters = filters or {}
+    if not filters and limit is not None:
+        db = _open_collector(db_path)
+        if db is None:
+            return empty
+        try:
+            rows, total = LinkRepository(db).page(limit=limit, offset=offset)
+            return {
+                "items": [_link_view(_row_dict(row)) for row in rows],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
+        finally:
+            db.close()
+    page, total = _page_of(_collect_links(db_path), filters, limit=limit, offset=offset)
+    return {"items": page, "total": total, "limit": limit, "offset": offset}
+
+
+def _with_live_run_counts(
+    item: dict[str, Any], by_run: dict[int, dict[str, int]]
+) -> dict[str, Any]:
+    """Для running берём saved/дубли из images — они пишутся сразу, runs — в конце."""
+    try:
+        run_id = int(item.get("run_id") or 0)
+    except (TypeError, ValueError):
+        return item
+    live = by_run.get(run_id)
+    if not live:
+        return item
+    if item.get("status") == "running":
+        item["saved"] = live["saved"]
+        item["skipped_duplicates"] = live["duplicates"]
+        item["capture_errors"] = max(int(item.get("capture_errors") or 0), live["failed"])
+    return item
+
+
+def _collect_runs(db_path: str) -> list[dict[str, Any]]:
+    db = _open_collector(db_path)
+    if db is None:
+        return []
+    try:
+        by_run = ImageRepository(db).counts_by_run()
+        return [
+            _with_live_run_counts(_row_dict(row), by_run)
+            for row in RunRepository(db).dashboard_rows()
+        ]
+    finally:
+        db.close()
+
+
+def live_runs(
+    db_path: str,
+    limit: Optional[int],
+    offset: int = 0,
+    filters: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    filters = filters or {}
+    rows = _collect_runs(db_path)
+    page, total = _page_of(rows, filters, limit=limit, offset=offset)
+    return {"items": page, "total": total, "limit": limit, "offset": offset}
+
+
+def live_console(limit: int = 400) -> dict[str, Any]:
+    lines = console.read_tail(limit)
+    return {
+        "path": config.console_log_path(),
+        "items": [
+            {
+                "text": line,
+                "plain": console.strip_ansi(line),
+                "html": console.ansi_to_html(line),
+                "kind": console.line_kind(line),
+            }
+            for line in lines
+        ],
+        "total": console.count_lines(),
+        "limit": limit,
+    }
+
+
+def live_errors(limit: int = 200) -> dict[str, Any]:
+    items = read_entries(limit=limit)
+    items.reverse()
+    for item in items:
+        item["at"] = clock.display(item.get("at"))
+    return {
+        "path": config.errors_log_path(),
+        "items": items,
+        "total": count_entries(),
+        "limit": limit,
+    }
+
+
+def _collect_activity() -> list[dict[str, Any]]:
+    items = activity_journal.read_entries(limit=None)
+    items.reverse()
+    for item in items:
+        item["at"] = clock.display(item.get("at"))
+    return items
+
+
+def live_activity(
+    limit: Optional[int] = 50,
+    offset: int = 0,
+    filters: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    filters = filters or {}
+    items = _collect_activity()
+    page, total = _page_of(items, filters, limit=limit, offset=offset)
+    return {
+        "path": config.activity_log_path(),
+        "items": page,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+def _blocklist_counts() -> dict[str, Any]:
+    lists = live_block_lists()
+    return {
+        "path": lists["path"],
+        "domains": len(lists["lists"]["domains"]),
+        "urls": len(lists["lists"]["urls"]),
+        "patterns": len(lists["lists"]["patterns"]),
+    }
+
+
+def live_block_lists() -> dict[str, Any]:
+    """Текущие файлы data/database/block/ — не снимок и не таблица попыток."""
+    blocklist = load_blocklist()
+    settings = load_settings()
+    return {
+        "path": config.blocklist_path(),
+        "lists": {
+            "domains": list(blocklist.domains),
+            "urls": list(blocklist.urls),
+            "patterns": list(blocklist.patterns),
+        },
+        "allow": {
+            "domains": settings.allow_blocked_domains,
+            "urls": settings.allow_blocked_urls,
+            "patterns": settings.allow_blocked_patterns,
+        },
+    }
+
+
+def _collect_blocked(db_path: str) -> list[dict[str, Any]]:
+    db = _open_collector(db_path)
+    if db is None:
+        return []
+    try:
+        return [_blocked_view(_row_dict(row)) for row in BlockedAttemptRepository(db).dashboard_rows()]
+    finally:
+        db.close()
+
+
+def live_blocked(
+    db_path: str,
+    limit: Optional[int],
+    offset: int = 0,
+    filters: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    payload = live_block_lists()
+    filters = filters or {}
+    rows = _collect_blocked(db_path)
+    page, total = _page_of(rows, filters, limit=limit, offset=offset)
+    payload["items"] = page
+    payload["total"] = total
+    payload["limit"] = limit
+    payload["offset"] = offset
+    return payload
+
+
+_TABLE_FACETS = {
+    "images": ("download_status", "domain", "size", "page_url", "created_at"),
+    "links": ("status", "depth", "domain", "url", "discovered_at"),
+    "runs": ("status", "url", "saved", "skipped_duplicates", "capture_errors", "started_at", "finished_at"),
+    "blocked": ("domain", "url", "how", "rule", "anyway", "attempted_at"),
+    "activity": ("at", "level", "action", "where", "detail"),
+}
+
+_EXPORT_COLUMNS = {
+    "images": (
+        ("image_id", "id"),
+        ("download_status", "статус"),
+        ("domain", "домен"),
+        ("size", "размер"),
+        ("page_url", "страница"),
+        ("source_url", "картинка"),
+        ("path", "файл"),
+        ("format", "формат"),
+        ("file_size", "байты"),
+        ("run_id", "прогон"),
+        ("created_at", "время"),
+        ("page_title", "title"),
+    ),
+    "links": (
+        ("link_id", "id"),
+        ("status", "статус"),
+        ("depth", "глубина"),
+        ("domain", "домен"),
+        ("url", "url"),
+        ("source_url", "откуда"),
+        ("discovered_at", "найдена"),
+        ("parsed_at", "разобрана"),
+    ),
+    "runs": (
+        ("run_id", "id"),
+        ("status", "статус"),
+        ("url", "url"),
+        ("saved", "saved"),
+        ("skipped_duplicates", "дубли"),
+        ("capture_errors", "ошибки"),
+        ("started_at", "начало"),
+        ("finished_at", "конец"),
+    ),
+    "blocked": (
+        ("attempt_id", "id"),
+        ("domain", "домен"),
+        ("url", "url"),
+        ("how", "как"),
+        ("rule", "запрет"),
+        ("anyway", "всё равно"),
+        ("run_id", "прогон"),
+        ("attempted_at", "время"),
+    ),
+    "activity": (
+        ("at", "время"),
+        ("level", "уровень"),
+        ("action", "действие"),
+        ("where", "место"),
+        ("detail", "суть"),
+    ),
+}
+
+_EXPORT_SHEETS = {
+    "images": "Картинки",
+    "links": "Очередь",
+    "runs": "Прогоны",
+    "blocked": "Попытки запретов",
+    "activity": "Журнал",
+}
+
+
+def live_facets(kind: str, db_path: str, data_dir: str) -> dict[str, Any]:
+    columns = _TABLE_FACETS[kind]
+    rows = _rows_for_kind(kind, db_path, data_dir)
+    return {"kind": kind, "facets": facets_for(rows, columns)}
+
+
+def _rows_for_kind(kind: str, db_path: str, data_dir: str) -> list[dict[str, Any]]:
+    if kind == "images":
+        return _collect_images(db_path, data_dir)
+    if kind == "links":
+        return _collect_links(db_path)
+    if kind == "runs":
+        return _collect_runs(db_path)
+    if kind == "blocked":
+        return _collect_blocked(db_path)
+    if kind == "activity":
+        return _collect_activity()
+    return []
+
+
+def export_xlsx(
+    kind: str,
+    db_path: str,
+    data_dir: str,
+    filters: Optional[dict[str, Any]] = None,
+) -> tuple[str, bytes]:
+    """Без фильтров — все строки; с фильтрами — только подходящие."""
+    rows = apply_filters(_rows_for_kind(kind, db_path, data_dir), filters or {})
+    columns = _EXPORT_COLUMNS[kind]
+    headers = [title for _, title in columns]
+    data = [[row.get(key) for key, _ in columns] for row in rows]
+    name = f"photo-parser-{kind}.xlsx"
+    return name, build_xlsx(headers, data, sheet_name=_EXPORT_SHEETS[kind])
+
+
+# --- HTTP --------------------------------------------------------------------
+
+
+@dataclass
+class _DashboardContext:
+    db_path: str
+    data_dir: str
+    analysis_path: str
+    port: int
+
+
+def _make_handler(ctx: _DashboardContext):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            self._reject_write()
+
+        def do_PUT(self) -> None:
+            self._reject_write()
+
+        def do_DELETE(self) -> None:
+            self._reject_write()
+
+        def do_PATCH(self) -> None:
+            self._reject_write()
+
+        def _reject_write(self) -> None:
+            self._send_json({"error": "read-only"}, status=405)
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            query = parse_qs(parsed.query)
+
+            if path in ("/", "/index.html"):
+                self._send_static("index.html", "text/html; charset=utf-8")
+                return
+            if path == "/api/health":
+                self._send_json(
+                    {
+                        "app": APP_NAME,
+                        "ok": True,
+                        "pid": os.getpid(),
+                        "port": ctx.port,
+                        "db_path": ctx.db_path,
+                        "data_dir": ctx.data_dir,
+                        "readonly": True,
+                    }
+                )
+                return
+            if path == "/api/console":
+                limit = _clamp_limit((query.get("limit") or [None])[0], 400, 2000)
+                self._send_json(live_console(limit))
+                return
+            if path == "/api/errors":
+                limit = _clamp_limit((query.get("limit") or [None])[0], 200, 500)
+                self._send_json(live_errors(limit))
+                return
+            if path == "/api/activity":
+                limit = _parse_page_limit((query.get("limit") or [None])[0])
+                offset = _clamp_offset((query.get("offset") or [None])[0])
+                self._send_json(live_activity(limit, offset, _filters_of(query)))
+                return
+            if path == "/api/overview":
+                self._send_json(live_overview(ctx.db_path, ctx.data_dir, ctx.analysis_path))
+                return
+            if path == "/api/images":
+                limit = _parse_page_limit((query.get("limit") or [None])[0])
+                offset = _clamp_offset((query.get("offset") or [None])[0])
+                self._send_json(
+                    live_images(
+                        ctx.db_path, ctx.data_dir, limit, offset, _filters_of(query)
+                    )
+                )
+                return
+            if path == "/api/links":
+                limit = _parse_page_limit((query.get("limit") or [None])[0])
+                offset = _clamp_offset((query.get("offset") or [None])[0])
+                self._send_json(
+                    live_links(ctx.db_path, limit, offset, _filters_of(query))
+                )
+                return
+            if path == "/api/runs":
+                limit = _parse_page_limit((query.get("limit") or [None])[0])
+                offset = _clamp_offset((query.get("offset") or [None])[0])
+                self._send_json(live_runs(ctx.db_path, limit, offset, _filters_of(query)))
+                return
+            if path == "/api/blocked":
+                limit = _parse_page_limit((query.get("limit") or [None])[0])
+                offset = _clamp_offset((query.get("offset") or [None])[0])
+                self._send_json(
+                    live_blocked(ctx.db_path, limit, offset, _filters_of(query))
+                )
+                return
+            if path.startswith("/api/facets/"):
+                kind = path[len("/api/facets/") :]
+                if kind not in _EXPORT_KINDS:
+                    self._send_error(404, "not found")
+                    return
+                self._send_json(live_facets(kind, ctx.db_path, ctx.data_dir))
+                return
+            if path.startswith("/api/export/"):
+                kind = path[len("/api/export/") :].removesuffix(".xlsx")
+                if kind not in _EXPORT_KINDS:
+                    self._send_error(404, "not found")
+                    return
+                filename, body = export_xlsx(
+                    kind, ctx.db_path, ctx.data_dir, _filters_of(query)
+                )
+                self._send(
+                    200,
+                    _XLSX_TYPE,
+                    body,
+                    extra={
+                        "Content-Disposition": f'attachment; filename="{filename}"',
+                    },
+                )
+                return
+            if path.startswith("/photo/"):
+                self._send_photo(path[len("/photo/") :])
+                return
+            self._send_error(404, "not found")
+
+        def _send_photo(self, raw_id: str) -> None:
+            try:
+                image_id = int(raw_id)
+            except ValueError:
+                self._send_error(404, "not found")
+                return
+            db = _open_collector(ctx.db_path)
+            if db is None:
+                self._send_error(404, "not found")
+                return
+            try:
+                row = ImageRepository(db).get(image_id)
+            finally:
+                db.close()
+            if row is None:
+                self._send_error(404, "not found")
+                return
+            photo = resolve_photo_path(ctx.data_dir, row["path"])
+            if photo is None:
+                self._send_error(404, "not found")
+                return
+            mime = mimetypes.guess_type(photo)[0] or "application/octet-stream"
+            try:
+                body = open(photo, "rb").read()
+            except OSError:
+                self._send_error(404, "not found")
+                return
+            self._send(200, mime, body)
+
+        def _send_static(self, name: str, content_type: str) -> None:
+            path = os.path.join(_STATIC_DIR, name)
+            real = os.path.realpath(path)
+            if not real.startswith(os.path.realpath(_STATIC_DIR) + os.sep):
+                self._send_error(404, "not found")
+                return
+            try:
+                body = open(real, "rb").read()
+            except OSError:
+                self._send_error(404, "not found")
+                return
+            self._send(200, content_type, body)
+
+        def _send_json(self, payload: Any, status: int = 200) -> None:
+            body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+            self._send(status, "application/json; charset=utf-8", body)
+
+        def _send_error(self, status: int, message: str) -> None:
+            self._send_json({"error": message}, status=status)
+
+        def _send(
+            self,
+            status: int,
+            content_type: str,
+            body: bytes,
+            extra: Optional[dict[str, str]] = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            if status == 405:
+                self.send_header("Allow", "GET, HEAD")
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+def wait_until_interrupt() -> None:
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        print("\n[*] дашборд остановлен")

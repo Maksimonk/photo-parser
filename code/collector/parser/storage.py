@@ -1,27 +1,24 @@
-"""Save captured image bytes with sha256 dedup; dual-write to run + global library.
+"""Save captured image bytes with sha256 dedup into the global library.
 
-Файлы лежат в файловой системе, метаданные — в SQLite (см. parser/db).
-БД необязательна: без репозитория класс работает точно как раньше.
+Файлы лежат в ``raw_all``, метаданные — в SQLite (см. parser/db).
+БД необязательна: без репозитория класс пишет только файлы.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
-import shutil
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass
 from typing import Any, Optional
 
-from . import config, imageinfo, urls
+from . import clock, config, imageinfo, urls
+from .activity import log as activity_log
 from .db import (
     DOWNLOAD_DOWNLOADED,
     DOWNLOAD_DUPLICATE,
     ImageRecord,
     ImageRepository,
-    KEEP_REJECT,
     RunRepository,
 )
 from .filters import ext_for, is_svg, is_tiny_beacon
@@ -29,9 +26,8 @@ from .filters import ext_for, is_svg, is_tiny_beacon
 NUM_WIDTH = 20
 DEFAULT_BATCH_SIZE = 1
 
-# digits + optional legacy ``_raw`` + extension (skips manifest/summary)
+# digits + optional legacy ``_raw`` + extension
 _PHOTO_NAME_RE = re.compile(r"^(\d+)(?:_raw)?\.[^.]+$")
-_RUN_DIR_RE = re.compile(r"^run_(\d+)$")
 
 
 @dataclass
@@ -122,18 +118,11 @@ def next_image_number(all_dir: Optional[str] = None) -> int:
     return _max_number(all_dir or config.raw_all_dir(), _PHOTO_NAME_RE) + 1
 
 
-def next_run_number(
-    runs_dir: Optional[str] = None, runs: Optional[RunRepository] = None
-) -> int:
-    """Next global run number: max existing + 1, gaps are never reused.
-
-    Учитывается и БД: папку прогона могли удалить (``--delete-run``, упавший
-    запуск), но номер переиспользовать нельзя — на него ссылаются images.run_id.
-    """
-    highest = _max_number(runs_dir or config.runs_dir(), _RUN_DIR_RE, dirs_only=True)
-    if runs is not None:
-        highest = max(highest, runs.max_run_id())
-    return highest + 1
+def next_run_number(runs: Optional[RunRepository] = None) -> int:
+    """Следующий run_id: MAX из таблицы runs + 1. Папок прогона больше нет."""
+    if runs is None:
+        return 1
+    return runs.max_run_id() + 1
 
 
 def _atomic_write(path: str, body: bytes) -> None:
@@ -160,95 +149,9 @@ def _atomic_write(path: str, body: bytes) -> None:
         raise
 
 
-def _clone_file(src: str, dst: str) -> None:
-    """Вторая ссылка на уже записанный файл: hardlink, а где нельзя — копия."""
-    try:
-        os.link(src, dst)
-    except OSError:  # другая ФС, FAT/exFAT или dst уже существует
-        shutil.copyfile(src, dst)
-
-
-def run_dir_name(run_no: int) -> str:
-    return f"run_{run_no:0{NUM_WIDTH}d}"
-
-
-def find_run_dir(run_no: int, runs_dir: Optional[str] = None) -> Optional[str]:
-    """Locate a run directory by number, tolerating any zero padding width."""
-    runs_dir = runs_dir or config.runs_dir()
-    if not os.path.isdir(runs_dir):
-        return None
-    for name in sorted(os.listdir(runs_dir)):
-        m = _RUN_DIR_RE.match(name)
-        path = os.path.join(runs_dir, name)
-        if m and int(m.group(1)) == run_no and os.path.isdir(path):
-            return path
-    return None
-
-
-def _run_image_names(run_dir: str) -> list[str]:
-    """Filenames this run contributed to the global library."""
-    manifest_path = os.path.join(run_dir, "manifest.jsonl")
-    names: list[str] = []
-    if os.path.isfile(manifest_path):
-        with open(manifest_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                ref = item.get("global_path") or item.get("path") or ""
-                if ref:
-                    names.append(os.path.basename(ref))
-    if names:
-        return names
-    # manifest missing — fall back to numbered photos in the run folder
-    return [n for n in os.listdir(run_dir) if _PHOTO_NAME_RE.match(n)]
-
-
-def delete_run(
-    run_no: int,
-    runs_dir: Optional[str] = None,
-    all_dir: Optional[str] = None,
-    *,
-    images: Optional[ImageRepository] = None,
-    runs: Optional[RunRepository] = None,
-) -> tuple[str, int]:
-    """Drop a run directory and every photo it added to the global library.
-
-    Файлы удаляются, строки в БД — нет: они получают ``download_status='deleted'``,
-    чтобы история обнаружения URL не потерялась. Возвращает каталог и число файлов.
-    """
-    runs_dir = runs_dir or config.runs_dir()
-    all_dir = all_dir or config.raw_all_dir()
-    run_dir = find_run_dir(run_no, runs_dir)
-    if not run_dir:
-        raise FileNotFoundError(f"Прогон {run_no} не найден в {runs_dir}")
-    names = _run_image_names(run_dir)
-    # помечаем по именам из манифеста даже если файлов уже нет: иначе после
-    # прерванного удаления строки остаются downloaded без файла
-    if images is not None and names:
-        images.mark_files_deleted(
-            config.relative_to_dataset(os.path.join(all_dir, name)) for name in names
-        )
-    removed = 0
-    for name in names:
-        target = os.path.join(all_dir, name)
-        if os.path.isfile(target):
-            os.remove(target)
-            removed += 1
-    shutil.rmtree(run_dir)
-    if runs is not None:
-        runs.mark_deleted(run_no)
-    return run_dir, removed
-
-
 class ImageStore:
     def __init__(
         self,
-        out_dir: str,
         all_dir: Optional[str] = None,
         run_no: Optional[int] = None,
         *,
@@ -256,14 +159,12 @@ class ImageStore:
         source_type: str = "website",
         batch_size: int = DEFAULT_BATCH_SIZE,
     ):
-        self.out_dir = out_dir
         self.all_dir = all_dir or config.raw_all_dir()
         self.run_no = run_no
         self.images = images
         self.source_type = source_type
         self.batch_size = max(1, batch_size)
         self.page_title: Optional[str] = None
-        os.makedirs(self.out_dir, exist_ok=True)
         os.makedirs(self.all_dir, exist_ok=True)
         self.known_sha: dict[str, _Original] = {}
         self.saved: list[CapturedImage] = []
@@ -272,13 +173,12 @@ class ImageStore:
         self.skipped_trackers = 0
         self.skipped_svg = 0
         self.recorded_failures = 0
-        self.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.started_at = clock.stamp()
         self._counter = next_image_number(self.all_dir) - 1
         self._pending: list[_Pending] = []
         if self.images is not None and self.run_no is not None:
             RunRepository(self.images.db).ensure(
                 self.run_no,
-                out_dir=self.out_dir,
                 all_dir=self.all_dir,
                 started_at=self.started_at,
             )
@@ -299,14 +199,22 @@ class ImageStore:
     ) -> Optional[CapturedImage]:
         if not body:
             self.skipped_empty += 1
+            activity_log("image_skip_empty", url, f"page={page_url}")
             return None
         if self._skip_svg(url, content_type):
+            activity_log("image_skip_svg", url, f"page={page_url}")
             return None
         info = imageinfo.probe(body)
         if self._skip_svg(url, content_type, info.format):
+            activity_log("image_skip_svg", url, f"page={page_url} format={info.format}")
             return None
         if is_tiny_beacon(info.width, info.height):
             self.skipped_trackers += 1
+            activity_log(
+                "image_skip_tracker",
+                url,
+                f"page={page_url} {info.width}x{info.height}",
+            )
             return None
         digest = hashlib.sha256(body).hexdigest()
         original = self.known_sha.get(digest) or self._known_copy(digest, url)
@@ -323,6 +231,12 @@ class ImageStore:
                 digest=digest,
                 frame_url=frame_url,
             )
+            activity_log(
+                "image_duplicate",
+                url,
+                f"page={page_url} sha256={digest[:12]} path={original.path}",
+                level="ok",
+            )
             return None
 
         self._counter += 1
@@ -331,19 +245,11 @@ class ImageStore:
         if ext == ".jpeg":
             ext = ".jpg"
         filename = f"{image_id}{ext}"
-        path = os.path.join(self.out_dir, filename)
         global_path = os.path.join(self.all_dir, filename)
-        # канонический файл — в накопительной библиотеке (на него смотрит БД),
-        # копия в папке прогона — жёсткая ссылка: байты на диске один раз
         _atomic_write(global_path, body)
-        try:
-            _clone_file(global_path, path)
-        except OSError:
-            # накопительная копия важнее папки прогона: БД смотрит на raw_all
-            path = global_path
         item = CapturedImage(
             image_id=image_id,
-            path=path,
+            path=global_path,
             global_path=global_path,
             url=url,
             page_url=page_url,
@@ -384,6 +290,12 @@ class ImageStore:
             ),
             item,
         )
+        activity_log(
+            "image_saved",
+            url,
+            f"file={filename} {info.width}x{info.height} size={len(body)} page={page_url}",
+            level="ok",
+        )
         return item
 
     def record_failure(
@@ -419,6 +331,12 @@ class ImageStore:
             None,
         )
         self.recorded_failures += 1
+        activity_log(
+            "image_fail",
+            url,
+            f"http={http_status} {error or status} page={page_url}",
+            level="warn",
+        )
 
     def set_page_title(self, title: Optional[str], *, page_url: Optional[str] = None) -> None:
         """Заголовок часто появляется после первых image-ответов: дописываем в буфер и БД."""
@@ -505,10 +423,6 @@ class ImageStore:
         )
         if original.image_id is not None:
             record.duplicate_of = self.images.resolve_original(original.image_id)
-            record.keep_status = KEEP_REJECT
-            record.reject_reason = "duplicate"
-            record.reviewed_at = self._now()
-            record.reviewed_by = "rule"
             self._queue(record, None)
         else:
             # оригинал ещё не в БД — ссылку доставим в flush, когда получим его id
@@ -533,6 +447,7 @@ class ImageStore:
                 with self.images.db.transaction():
                     for duplicate_id, original_id in links:
                         self.images.mark_duplicate(duplicate_id, original_id)
+            self._sync_run_progress()
             return len(ids)
         except Exception:
             # диск/БД отказали: вернём пачку в очередь — close() или следующий
@@ -540,7 +455,23 @@ class ImageStore:
             self._pending = batch + self._pending
             raise
 
+    def _sync_run_progress(self) -> None:
+        """Чтобы дашборд видел saved/дубли до конца прогона, а не только после finish."""
+        if self.images is None or self.run_no is None:
+            return
+        RunRepository(self.images.db).update_progress(
+            self.run_no,
+            saved=len(self.saved),
+            skipped_duplicates=self.skipped_duplicates,
+            skipped_empty=self.skipped_empty,
+            capture_errors=self.recorded_failures,
+        )
+
     def close(self) -> None:
+        self.flush()
+
+    def write_manifest(self) -> None:
+        """Совместимость: раньше писал manifest.jsonl. Теперь только flush в БД."""
         self.flush()
 
     def _known_copy(self, digest: str, url: str) -> Optional[_Original]:
@@ -564,30 +495,4 @@ class ImageStore:
 
     @staticmethod
     def _now() -> str:
-        return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-    # --- артефакты прогона ---------------------------------------------------
-
-    def write_manifest(self) -> str:
-        self.flush()
-        manifest_path = os.path.join(self.out_dir, "manifest.jsonl")
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            for item in self.saved:
-                f.write(json.dumps(asdict(item), ensure_ascii=False) + "\n")
-        summary = {
-            "run_no": self.run_no,
-            "started_at": self.started_at,
-            "saved": len(self.saved),
-            "skipped_duplicates": self.skipped_duplicates,
-            "skipped_empty": self.skipped_empty,
-            "skipped_trackers": self.skipped_trackers,
-            "skipped_svg": self.skipped_svg,
-            "recorded_failures": self.recorded_failures,
-            "out_dir": self.out_dir,
-            "all_dir": self.all_dir,
-            "manifest": manifest_path,
-        }
-        summary_path = os.path.join(self.out_dir, "summary.json")
-        with open(summary_path, "w", encoding="utf-8") as f:
-            json.dump(summary, f, ensure_ascii=False, indent=2)
-        return manifest_path
+        return clock.stamp()

@@ -1,0 +1,1024 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>photo-parser</title>
+  <style>
+    :root {
+      --bg: #ececec;
+      --paper: #fff;
+      --line: #c8c8c8;
+      --ink: #222;
+      --muted: #666;
+      --link: #0b57d0;
+      --ok: #0b7a2b;
+      --bad: #b42318;
+      --warn: #8a5a00;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--ink); }
+    body {
+      font: 13px/1.45 system-ui, "Segoe UI", Tahoma, sans-serif;
+      min-height: 100vh;
+    }
+    .mono, code, table, .kpi-n, .console {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    header {
+      display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+      padding: 10px 16px 8px;
+      background: var(--paper);
+      border-bottom: 1px solid var(--line);
+    }
+    h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    h1 span { color: var(--muted); font-weight: 400; }
+    .live { color: var(--muted); font-size: 12px; }
+    .meta { color: var(--muted); font-size: 12px; margin-left: auto; }
+    .meta.bad { color: var(--bad); }
+    nav {
+      display: flex; gap: 0; padding: 0 16px;
+      background: var(--paper);
+      border-bottom: 1px solid var(--line);
+    }
+    nav button {
+      background: transparent; color: var(--ink);
+      border: 0; border-bottom: 2px solid transparent;
+      border-radius: 0; padding: 8px 12px; cursor: pointer; font: inherit;
+    }
+    nav button:hover { background: #f3f3f3; }
+    nav button.active { border-bottom-color: var(--ink); font-weight: 600; }
+    main { padding: 14px 16px 36px; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+    .kpi {
+      background: var(--paper); border: 1px solid var(--line);
+      padding: 8px 10px;
+    }
+    .kpi-l { color: var(--muted); font-size: 12px; }
+    .kpi-n { font-size: 22px; line-height: 1.15; margin-top: 2px; }
+    .kpi-s { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .kpi.warn .kpi-n { color: var(--bad); }
+    .grid2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 8px; margin-top: 8px; }
+    .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }
+    @media (max-width: 900px) {
+      .grid2, .grid3 { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--paper); border: 1px solid var(--line); padding: 10px 12px;
+    }
+    h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+    .bar { display: flex; height: 8px; overflow: hidden; background: #ddd; margin: 6px 0 10px; }
+    .bar > i { display: block; height: 100%; }
+    .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; color: var(--muted); font-size: 12px; }
+    .legend b { color: var(--ink); font-weight: 600; }
+    .dot { display: inline-block; width: 7px; height: 7px; margin-right: 4px; }
+    .thumbs {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px;
+    }
+    .thumbs a {
+      display: block; aspect-ratio: 1; background: #f3f3f3;
+      border: 1px solid var(--line);
+    }
+    .thumbs img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .thumbs .miss {
+      display: grid; place-items: center; height: 100%; color: var(--muted); font-size: 11px; padding: 6px;
+    }
+    header, nav, .toolbar, .pager, .kpis, .live, .meta { user-select: none; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 5px 7px; border-bottom: 1px solid #ddd; vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; background: #f6f6f6; }
+    td.url {
+      word-break: break-all; max-width: 420px;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .st { font-family: inherit; }
+    .st-downloaded, .st-parsed { color: var(--ok); }
+    .st-duplicate { color: var(--warn); }
+    .st-pending, .st-null { color: var(--muted); }
+    .st-parsing, .st-running, .st-downloading { color: var(--link); }
+    .st-failed, .st-blocked { color: var(--bad); }
+    .st-popup_closed { color: var(--muted); }
+    .st-skipped, .st-deleted { color: var(--muted); }
+    .empty { color: var(--muted); padding: 14px 2px; }
+    .runline { color: var(--muted); }
+    .runline strong { color: var(--ink); }
+    .toolbar {
+      display: flex; align-items: baseline; justify-content: space-between;
+      gap: 10px; flex-wrap: wrap; margin-bottom: 8px;
+    }
+    .toolbar h2 { margin: 0; }
+    .toolbar-actions {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto;
+    }
+    .toolbar-actions button, .xls-btn {
+      background: var(--paper); color: var(--ink); border: 1px solid var(--line);
+      padding: 3px 10px; font: inherit; cursor: pointer; text-decoration: none;
+    }
+    .xls-btn { display: inline-block; }
+    .toolbar-actions button:hover, .xls-btn:hover { background: #f3f3f3; }
+    th.filterable { white-space: nowrap; }
+    .fbtn {
+      margin-left: 4px; padding: 0 4px; border: 1px solid transparent;
+      background: transparent; color: var(--muted); cursor: pointer; font: inherit;
+      line-height: 1;
+    }
+    .fbtn:hover, .fbtn.on { border-color: var(--line); color: var(--ink); background: #f3f3f3; }
+    .fbtn.on { color: var(--link); font-weight: 700; }
+    #filter-pop {
+      position: fixed; z-index: 20; width: 240px; max-height: 360px;
+      overflow: auto; background: var(--paper); border: 1px solid var(--line);
+      padding: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.12);
+    }
+    #filter-pop[hidden] { display: none; }
+    #filter-pop .f-search { width: 100%; margin-bottom: 6px; padding: 3px 6px; font: inherit; border: 1px solid var(--line); }
+    #filter-pop .f-values { max-height: 180px; overflow: auto; margin: 6px 0; }
+    #filter-pop label { display: block; font-size: 12px; padding: 2px 0; }
+    #filter-pop .f-time label { margin-top: 6px; color: var(--muted); }
+    #filter-pop .f-time input { width: 100%; margin-top: 2px; padding: 3px 6px; font: inherit; border: 1px solid var(--line); }
+    #filter-pop .f-apply { margin-top: 8px; width: 100%; }
+    .pager { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+    .pager button, .pager select {
+      background: var(--paper); color: var(--ink); border: 1px solid var(--line);
+      padding: 3px 8px; font: inherit; cursor: pointer;
+    }
+    .pager button:disabled { opacity: 0.45; cursor: default; }
+    .table-wrap {
+      max-height: calc(100vh - 190px); overflow: auto;
+      border: 1px solid var(--line);
+      user-select: contain;
+      -webkit-user-select: text;
+    }
+    .table-wrap table { margin: 0; }
+    .table-wrap thead th { position: sticky; top: 0; z-index: 1; }
+    .thumb-cell { width: 40px; }
+    .thumb-cell img, .thumb-cell .miss {
+      width: 36px; height: 36px; object-fit: cover;
+      display: block; background: #f3f3f3; border: 1px solid var(--line);
+    }
+    .thumb-cell .miss { font-size: 9px; line-height: 36px; text-align: center; color: var(--muted); }
+    td.rules { white-space: pre-line; word-break: break-all; }
+    .readonly { color: var(--muted); font-size: 12px; }
+    .console {
+      margin: 0; padding: 8px 10px;
+      min-height: 280px; max-height: calc(100vh - 190px);
+      overflow: auto; background: #fafafa;
+      border: 1px solid var(--line);
+      font-size: 12px; line-height: 1.4;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .console.compact { min-height: 120px; max-height: 200px; }
+    .console .ln-error { color: var(--bad); }
+    .console .ln-ok { color: var(--ok); }
+    .console .ln-info { color: var(--ink); }
+    .console .ln-plain { color: var(--ink); }
+    .ansi-red { color: var(--bad); }
+    .ansi-green { color: var(--ok); }
+    .ansi-yellow { color: var(--warn); }
+    .ansi-blue { color: var(--link); }
+    .ansi-magenta { color: #7a2e8a; }
+    .ansi-cyan { color: #0b6e75; }
+    .ansi-gray, .ansi-black { color: var(--muted); }
+    .err-list { font-size: 12px; }
+    .err-list div { padding: 5px 0; border-bottom: 1px solid #ddd; }
+    .err-list .code { color: var(--bad); }
+    .lvl-ok { color: var(--ok); }
+    .lvl-warn { color: var(--warn); }
+    .lvl-error { color: var(--bad); }
+    .lvl-info { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>photo-parser <span>сбор</span></h1>
+    <div class="live">только просмотр</div>
+    <div class="meta mono" id="meta">подключение…</div>
+  </header>
+  <nav>
+    <button class="active" data-tab="overview">Обзор</button>
+    <button data-tab="activity">Журнал</button>
+    <button data-tab="console">Просмотр терминала</button>
+    <button data-tab="errors">Ошибки</button>
+    <button data-tab="images">Картинки</button>
+    <button data-tab="links">Очередь</button>
+    <button data-tab="runs">Прогоны</button>
+    <button data-tab="blocklist">Запреты</button>
+    <button data-tab="blocked">Попытки запретов</button>
+  </nav>
+  <main>
+    <section id="overview" class="panel active">
+      <div class="kpis" id="kpis"></div>
+      <div class="grid2">
+        <div class="card">
+          <h2>Статусы скачивания</h2>
+          <div class="bar" id="img-bar"></div>
+          <div class="legend" id="img-legend"></div>
+          <h2 style="margin-top:16px">Очередь ссылок</h2>
+          <div class="bar" id="link-bar"></div>
+          <div class="legend" id="link-legend"></div>
+        </div>
+        <div class="card">
+          <h2>Текущий прогон</h2>
+          <div id="current-run" class="runline">нет прогонов</div>
+          <h2 style="margin-top:16px">Домены</h2>
+          <div id="domains" class="legend"></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:8px">
+        <h2>Последние фото</h2>
+        <div class="thumbs" id="overview-thumbs"></div>
+      </div>
+      <div class="grid3">
+        <div class="card">
+          <h2>Просмотр терминала</h2>
+          <pre id="overview-console" class="console compact"></pre>
+        </div>
+        <div class="card">
+          <h2>Журнал</h2>
+          <div id="overview-activity" class="err-list"></div>
+        </div>
+        <div class="card">
+          <h2>Ошибки</h2>
+          <div id="overview-errors" class="err-list"></div>
+        </div>
+      </div>
+    </section>
+    <section id="activity" class="panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2>Журнал действий</h2>
+          <div class="toolbar-actions">
+            <button type="button" data-reset="activity">Сбросить фильтры</button>
+            <button type="button" class="xls-btn" data-export="activity">Скачать Excel · вся база по фильтрам (all: 0)</button>
+            <div class="pager" data-kind="activity">
+              <button type="button" data-step="-1">←</button>
+              <span class="pager-info">0 из 0</span>
+              <button type="button" data-step="1">→</button>
+              <select class="page-size">
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+                <option value="all">all</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div id="activity-path" class="readonly mono"></div>
+        <div class="table-wrap"><table id="activity-table"></table></div>
+      </div>
+    </section>
+    <section id="console" class="panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2>Просмотр терминала</h2>
+        </div>
+        <pre id="console-log" class="console"></pre>
+      </div>
+    </section>
+    <section id="errors" class="panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2>Ошибки</h2>
+          <span id="errors-path" class="readonly mono"></span>
+        </div>
+        <div class="table-wrap"><table id="error-table"></table></div>
+      </div>
+    </section>
+    <section id="images" class="panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2>Все картинки</h2>
+          <div class="toolbar-actions">
+            <button type="button" data-reset="images">Сбросить фильтры</button>
+            <button type="button" class="xls-btn" data-export="images">Скачать Excel · вся база по фильтрам (all: 0)</button>
+            <div class="pager" data-kind="images">
+              <button type="button" data-step="-1">←</button>
+              <span class="pager-info">0 из 0</span>
+              <button type="button" data-step="1">→</button>
+              <select class="page-size">
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+                <option value="all">all</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap"><table id="image-table"></table></div>
+      </div>
+    </section>
+    <section id="links" class="panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2>Все ссылки</h2>
+          <div class="toolbar-actions">
+            <button type="button" data-reset="links">Сбросить фильтры</button>
+            <button type="button" class="xls-btn" data-export="links">Скачать Excel · вся база по фильтрам (all: 0)</button>
+            <div class="pager" data-kind="links">
+              <button type="button" data-step="-1">←</button>
+              <span class="pager-info">0 из 0</span>
+              <button type="button" data-step="1">→</button>
+              <select class="page-size">
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+                <option value="all">all</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap"><table id="link-table"></table></div>
+      </div>
+    </section>
+    <section id="runs" class="panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2>Прогоны</h2>
+          <div class="toolbar-actions">
+            <button type="button" data-reset="runs">Сбросить фильтры</button>
+            <button type="button" class="xls-btn" data-export="runs">Скачать Excel · вся база по фильтрам (all: 0)</button>
+            <div class="pager" data-kind="runs">
+              <button type="button" data-step="-1">←</button>
+              <span class="pager-info">0 из 0</span>
+              <button type="button" data-step="1">→</button>
+              <select class="page-size">
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+                <option value="all">all</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap"><table id="run-table"></table></div>
+      </div>
+    </section>
+    <section id="blocklist" class="panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2>Списки запретов</h2>
+          <span id="blocklist-path" class="readonly mono"></span>
+        </div>
+        <div id="blocklist-allow" class="readonly"></div>
+        <div class="grid3">
+          <div>
+            <h2>Домены</h2>
+            <div class="table-wrap"><table id="block-domains"></table></div>
+          </div>
+          <div>
+            <h2>Ссылки</h2>
+            <div class="table-wrap"><table id="block-urls"></table></div>
+          </div>
+          <div>
+            <h2>Шаблоны</h2>
+            <div class="table-wrap"><table id="block-patterns"></table></div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="blocked" class="panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2>Попытки запретов</h2>
+          <div class="toolbar-actions">
+            <button type="button" data-reset="blocked">Сбросить фильтры</button>
+            <button type="button" class="xls-btn" data-export="blocked">Скачать Excel · вся база по фильтрам (all: 0)</button>
+            <div class="pager" data-kind="blocked">
+              <button type="button" data-step="-1">←</button>
+              <span class="pager-info">0 из 0</span>
+              <button type="button" data-step="1">→</button>
+              <select class="page-size">
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+                <option value="all">all</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap"><table id="blocked-table"></table></div>
+      </div>
+    </section>
+  </main>
+  <div id="filter-pop" hidden>
+    <input class="f-search" type="search" placeholder="поиск значения" autocomplete="off">
+    <label><input type="checkbox" class="f-all" checked> все</label>
+    <div class="f-values"></div>
+    <div class="f-time" hidden>
+      <label>Больше, чем<input class="f-gt" type="text" placeholder="12.09.2026 00:00:00 UTC" autocomplete="off"></label>
+      <label>Меньше, чем<input class="f-lt" type="text" placeholder="12.09.2026 23:59:59 UTC" autocomplete="off"></label>
+    </div>
+    <button type="button" class="f-apply">Применить</button>
+  </div>
+  <script>
+    const PREVIEW_ROWS = 5;
+    const THUMB_MIN = 96;
+    const THUMB_GAP = 6;
+    const PREVIEW_LIMIT_MAX = 200;
+
+    function previewLimit() {
+      const el = document.getElementById("overview-thumbs");
+      const main = document.querySelector("main");
+      const width = (el && el.clientWidth)
+        || (main ? Math.max(0, main.clientWidth - 24) : 0)
+        || 960;
+      const cols = Math.max(1, Math.floor((width + THUMB_GAP) / (THUMB_MIN + THUMB_GAP)));
+      return Math.min(PREVIEW_LIMIT_MAX, cols * PREVIEW_ROWS);
+    }
+
+    const COLORS = {
+      downloaded: "#0b7a2b", duplicate: "#8a5a00", pending: "#888",
+      downloading: "#0b57d0", failed: "#b42318", skipped: "#888",
+      deleted: "#888", parsed: "#0b7a2b", parsing: "#0b57d0",
+      blocked: "#b42318", popup_closed: "#888", null: "#888"
+    };
+    const state = { tab: "overview" };
+    const pages = {
+      images: { offset: 0, limit: 50, total: 0 },
+      links: { offset: 0, limit: 50, total: 0 },
+      runs: { offset: 0, limit: 50, total: 0 },
+      blocked: { offset: 0, limit: 50, total: 0 },
+      activity: { offset: 0, limit: 50, total: 0 },
+    };
+    const EMPTY = "(пусто)";
+    const tableFilters = { images: {}, links: {}, runs: {}, blocked: {}, activity: {} };
+    const COLS = {
+      activity: [
+        { key: "at", title: "время", time: true },
+        { key: "level", title: "уровень" },
+        { key: "action", title: "действие" },
+        { key: "where", title: "место" },
+        { key: "detail", title: "суть" },
+      ],
+      images: [
+        { title: "" },
+        { key: "image_id", title: "id" },
+        { key: "download_status", title: "статус" },
+        { key: "domain", title: "домен" },
+        { key: "size", title: "размер" },
+        { key: "page_url", title: "страница" },
+        { key: "created_at", title: "время", time: true },
+      ],
+      links: [
+        { key: "link_id", title: "id" },
+        { key: "status", title: "статус" },
+        { key: "depth", title: "глубина" },
+        { key: "domain", title: "домен" },
+        { key: "url", title: "url" },
+        { key: "discovered_at", title: "время", time: true },
+      ],
+      runs: [
+        { key: "run_id", title: "id" },
+        { key: "status", title: "статус" },
+        { key: "url", title: "url" },
+        { key: "saved", title: "saved" },
+        { key: "skipped_duplicates", title: "дубли" },
+        { key: "capture_errors", title: "ошибки" },
+        { key: "started_at", title: "начало", time: true },
+        { key: "finished_at", title: "конец", time: true },
+      ],
+      blocked: [
+        { key: "attempt_id", title: "id" },
+        { key: "domain", title: "домен" },
+        { key: "url", title: "url" },
+        { key: "how", title: "как" },
+        { key: "rule", title: "запрет" },
+        { key: "anyway", title: "всё равно" },
+        { key: "attempted_at", title: "время", time: true },
+      ],
+    };
+
+    document.querySelectorAll("nav button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.tab = btn.dataset.tab;
+        document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === state.tab));
+        refresh();
+      });
+    });
+    document.querySelectorAll(".pager").forEach((pager) => {
+      const kind = pager.dataset.kind;
+      pager.querySelectorAll("button[data-step]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const size = pages[kind].limit;
+          if (!size) return;
+          const next = pages[kind].offset + Number(btn.dataset.step) * size;
+          if (next < 0 || next >= pages[kind].total) return;
+          pages[kind].offset = next;
+          refresh();
+        });
+      });
+      pager.querySelector(".page-size").addEventListener("change", (event) => {
+        pages[kind].limit = parsePageLimit(event.target.value);
+        pages[kind].offset = 0;
+        refresh();
+      });
+    });
+
+    function esc(value) {
+      return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[ch]));
+    }
+    function statusChip(value) {
+      if (value === "очередь") return `<span class="st st-pending">очередь</span>`;
+      const key = value == null || value === "" ? "null" : String(value);
+      return `<span class="st st-${esc(key)}">${esc(key === "null" ? "pending" : key)}</span>`;
+    }
+    function bar(el, parts) {
+      const total = parts.reduce((s, p) => s + p.n, 0) || 1;
+      el.innerHTML = parts.map((p) =>
+        `<i style="width:${(p.n / total) * 100}%;background:${p.color}"></i>`
+      ).join("");
+    }
+    function legend(el, parts) {
+      el.innerHTML = parts.map((p) =>
+        `<span><i class="dot" style="background:${p.color}"></i>${esc(p.label)} <b>${p.n}</b></span>`
+      ).join("");
+    }
+    function fillConsole(el, items, pinBottom) {
+      const pin = pinBottom && (el.scrollHeight - el.scrollTop - el.clientHeight < 48);
+      if (!items.length) {
+        el.innerHTML = `<span class="ln-plain">нет вывода</span>`;
+        return;
+      }
+      el.innerHTML = items.map((item) => {
+        const kind = item.kind || "plain";
+        const body = item.html || esc(item.plain || item.text);
+        return `<div class="ln-${esc(kind)}">${body}</div>`;
+      }).join("");
+      if (pin || (pinBottom && el.dataset.ready !== "1")) {
+        el.scrollTop = el.scrollHeight;
+      }
+      el.dataset.ready = "1";
+    }
+    function thumbs(el, items) {
+      if (!items.length) { el.innerHTML = `<div class="empty">нет фото</div>`; return; }
+      el.innerHTML = items.map((item) => {
+        const title = esc(item.page_title || item.source_url || item.image_id);
+        if (item.thumb) {
+          return `<a href="${esc(item.thumb)}" target="_blank" title="${title}">
+            <img src="${esc(item.thumb)}" alt=""></a>`;
+        }
+        return `<a href="#" title="${title}"><div class="miss">${esc(item.download_status || "нет файла")}</div></a>`;
+      }).join("");
+    }
+    function filterActive(kind, key) {
+      const spec = tableFilters[kind][key];
+      return Boolean(spec && (spec.in || spec.gt || spec.lt));
+    }
+    function headerCell(kind, col) {
+      if (!col.key) return `<th>${esc(col.title || "")}</th>`;
+      const on = filterActive(kind, col.key) ? " on" : "";
+      const time = col.time ? ' data-time="1"' : "";
+      return `<th class="filterable">${esc(col.title)}<button type="button" class="fbtn${on}" data-kind="${esc(kind)}" data-key="${esc(col.key)}"${time} aria-label="фильтр">▾</button></th>`;
+    }
+    function table(el, kind, cols, rows) {
+      const head = `<thead><tr>${cols.map((col) => headerCell(kind, col)).join("")}</tr></thead>`;
+      const html = !rows.length
+        ? `${head}<tbody><tr><td class="empty" colspan="${Math.max(cols.length, 1)}">нет записей</td></tr></tbody>`
+        : `${head}<tbody>${rows.join("")}</tbody>`;
+      if (el.dataset.snap === html) return;
+      el.dataset.snap = html;
+      const wrap = el.closest(".table-wrap");
+      const top = wrap ? wrap.scrollTop : 0;
+      el.innerHTML = html;
+      if (wrap) wrap.scrollTop = top;
+    }
+    function filtersQuery(kind) {
+      const spec = tableFilters[kind];
+      if (!spec || !Object.keys(spec).length) return "";
+      return "&filters=" + encodeURIComponent(JSON.stringify(spec));
+    }
+    function parsePageLimit(value) {
+      return value === "all" ? 0 : Number(value) || 50;
+    }
+    function apiLimit(page) {
+      return page.limit ? String(page.limit) : "all";
+    }
+    function exportHref(kind) {
+      const spec = tableFilters[kind];
+      const q = spec && Object.keys(spec).length
+        ? "?filters=" + encodeURIComponent(JSON.stringify(spec))
+        : "";
+      return `/api/export/${kind}.xlsx${q}`;
+    }
+    function exportCaption(kind) {
+      const n = pages[kind] ? pages[kind].total : 0;
+      return `Скачать Excel · вся база по фильтрам (all: ${n})`;
+    }
+    function paintExportButtons() {
+      document.querySelectorAll("[data-export]").forEach((btn) => {
+        btn.textContent = exportCaption(btn.dataset.export);
+        btn.title = "Скачивается вся выборка по фильтрам, не текущая страница";
+      });
+    }
+    function resetFilterPopUi() {
+      if (!filterPop.el) return;
+      filterPop.gen = (filterPop.gen || 0) + 1;
+      filterPop.kind = "";
+      filterPop.key = "";
+      filterPop.time = false;
+      filterPop.values = [];
+      filterPop.el.querySelector(".f-search").value = "";
+      filterPop.el.querySelector(".f-gt").value = "";
+      filterPop.el.querySelector(".f-lt").value = "";
+      filterPop.el.querySelector(".f-all").checked = true;
+      filterPop.el.querySelector(".f-time").hidden = true;
+      filterPop.el.querySelector(".f-values").innerHTML = "";
+    }
+    function clearFilters(kind) {
+      tableFilters[kind] = {};
+      if (pages[kind]) pages[kind].offset = 0;
+      resetFilterPopUi();
+      hideFilterPop();
+      refresh({ force: true });
+    }
+    function setPager(kind, total) {
+      const page = pages[kind];
+      page.total = total;
+      const size = page.limit || total || 1;
+      if (page.offset >= total && total > 0) {
+        page.offset = page.limit ? Math.floor((total - 1) / page.limit) * page.limit : 0;
+      }
+      const from = total ? page.offset + 1 : 0;
+      const to = Math.min(page.offset + size, total);
+      const pager = document.querySelector(`.pager[data-kind="${kind}"]`);
+      pager.querySelector(".pager-info").textContent = `${from}–${to} из ${total}`;
+      pager.querySelector("[data-step='-1']").disabled = page.offset <= 0;
+      pager.querySelector("[data-step='1']").disabled = !page.limit || page.offset + page.limit >= total;
+      paintExportButtons();
+    }
+    async function getJSON(url) {
+      const resp = await fetch(url, { cache: "no-store" });
+      if (!resp.ok) throw new Error(url);
+      return resp.json();
+    }
+    function parseUtc(value) {
+      const text = String(value || "").trim();
+      if (!text) return NaN;
+      const match = text.match(/^(\d{2})\.(\d{2})\.(\d{4}) (\d{2}):(\d{2}):(\d{2}) UTC$/);
+      if (match) {
+        return Date.UTC(+match[3], +match[2] - 1, +match[1], +match[4], +match[5], +match[6]);
+      }
+      return Date.parse(text);
+    }
+    function elapsed(iso) {
+      const start = parseUtc(iso);
+      if (!Number.isFinite(start)) return "—";
+      const sec = Math.max(0, Math.floor((Date.now() - start) / 1000));
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      if (h) return `${h}ч ${String(m).padStart(2, "0")}м`;
+      if (m) return `${m}м ${String(s).padStart(2, "0")}с`;
+      return `${s}с`;
+    }
+
+    const refreshing = { busy: false, again: false };
+    const filterPop = {
+      el: document.getElementById("filter-pop"),
+      kind: "",
+      key: "",
+      time: false,
+      values: [],
+      gen: 0,
+    };
+
+    function hasTextSelection() {
+      const sel = window.getSelection();
+      return Boolean(sel && String(sel).length);
+    }
+    function filterPopOpen() {
+      return Boolean(filterPop.el && !filterPop.el.hidden);
+    }
+    function hideFilterPop() {
+      if (filterPop.el) filterPop.el.hidden = true;
+    }
+    function currentChecked() {
+      return [...filterPop.el.querySelectorAll(".f-values input:checked")].map((box) => box.value);
+    }
+    function columnFilterSpec(kind, key) {
+      const bag = tableFilters[kind] || {};
+      return bag[key] || {};
+    }
+    function paintFilterValues(query) {
+      const q = (query || "").trim().toLowerCase();
+      const spec = columnFilterSpec(filterPop.kind, filterPop.key);
+      const selected = spec.in
+        ? new Set(spec.in.map((v) => (v === "" ? EMPTY : v)))
+        : null;
+      const shown = filterPop.values.filter((item) => !q || item.toLowerCase().includes(q));
+      filterPop.el.querySelector(".f-values").innerHTML = shown.map((item) => {
+        const checked = !selected || selected.has(item);
+        return `<label><input type="checkbox" value="${esc(item)}"${checked ? " checked" : ""}> ${esc(item)}</label>`;
+      }).join("") || `<div class="empty">нет значений</div>`;
+      const boxes = [...filterPop.el.querySelectorAll(".f-values input")];
+      filterPop.el.querySelector(".f-all").checked = boxes.length > 0 && boxes.every((box) => box.checked);
+    }
+    function applyFilterPop() {
+      const spec = {};
+      const checked = currentChecked();
+      const visible = [...filterPop.el.querySelectorAll(".f-values input")].map((box) => box.value);
+      if (filterPop.el.querySelector(".f-search").value.trim()) {
+        const previous = columnFilterSpec(filterPop.kind, filterPop.key).in;
+        const base = previous
+          ? previous.map((v) => (v === "" ? EMPTY : v))
+          : filterPop.values.slice();
+        const next = new Set(base);
+        visible.forEach((item) => {
+          if (checked.includes(item)) next.add(item);
+          else next.delete(item);
+        });
+        if (next.size !== filterPop.values.length) {
+          spec.in = [...next].map((v) => (v === EMPTY ? "" : v));
+        }
+      } else if (checked.length !== filterPop.values.length) {
+        spec.in = checked.map((v) => (v === EMPTY ? "" : v));
+      }
+      if (filterPop.time) {
+        const gt = filterPop.el.querySelector(".f-gt").value.trim();
+        const lt = filterPop.el.querySelector(".f-lt").value.trim();
+        if (gt) spec.gt = gt;
+        if (lt) spec.lt = lt;
+      }
+      if (spec.in || spec.gt || spec.lt) tableFilters[filterPop.kind][filterPop.key] = spec;
+      else delete tableFilters[filterPop.kind][filterPop.key];
+      if (pages[filterPop.kind]) pages[filterPop.kind].offset = 0;
+      hideFilterPop();
+      refresh();
+    }
+    async function openFilterPop(btn) {
+      const kind = btn.dataset.kind;
+      const key = btn.dataset.key;
+      const gen = (filterPop.gen || 0) + 1;
+      filterPop.gen = gen;
+      filterPop.kind = kind;
+      filterPop.key = key;
+      filterPop.time = btn.dataset.time === "1";
+      filterPop.el.querySelector(".f-search").value = "";
+      filterPop.el.querySelector(".f-all").checked = true;
+      filterPop.el.querySelector(".f-values").innerHTML = "";
+      const spec = columnFilterSpec(kind, key);
+      filterPop.el.querySelector(".f-time").hidden = !filterPop.time;
+      filterPop.el.querySelector(".f-gt").value = spec.gt || "";
+      filterPop.el.querySelector(".f-lt").value = spec.lt || "";
+      const data = await getJSON(`/api/facets/${kind}`);
+      if (filterPop.gen !== gen) return;
+      filterPop.values = (data.facets && data.facets[key]) || [];
+      paintFilterValues("");
+      const rect = btn.getBoundingClientRect();
+      filterPop.el.hidden = false;
+      const left = Math.min(rect.left, document.documentElement.clientWidth - 260);
+      filterPop.el.style.left = `${Math.max(8, left)}px`;
+      filterPop.el.style.top = `${rect.bottom + 4}px`;
+    }
+
+    document.addEventListener("click", (event) => {
+      const reset = event.target.closest("[data-reset]");
+      if (reset) {
+        clearFilters(reset.dataset.reset);
+        return;
+      }
+      const exp = event.target.closest("[data-export]");
+      if (exp) {
+        const kind = exp.dataset.export;
+        const n = pages[kind] ? pages[kind].total : 0;
+        exp.textContent = `Скачиваю всю базу по фильтрам (all: ${n})…`;
+        window.location.href = exportHref(kind);
+        setTimeout(paintExportButtons, 1500);
+        return;
+      }
+      const fbtn = event.target.closest(".fbtn");
+      if (fbtn) {
+        event.preventDefault();
+        openFilterPop(fbtn);
+        return;
+      }
+      if (filterPopOpen() && !event.target.closest("#filter-pop")) hideFilterPop();
+    });
+    filterPop.el.querySelector(".f-search").addEventListener("input", (event) => {
+      paintFilterValues(event.target.value);
+    });
+    filterPop.el.querySelector(".f-all").addEventListener("change", (event) => {
+      filterPop.el.querySelectorAll(".f-values input").forEach((box) => {
+        box.checked = event.target.checked;
+      });
+    });
+    filterPop.el.querySelector(".f-apply").addEventListener("click", applyFilterPop);
+    filterPop.el.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") applyFilterPop();
+      if (event.key === "Escape") hideFilterPop();
+    });
+
+    async function refresh(opts) {
+      const force = Boolean(opts && opts.force);
+      if (refreshing.busy) {
+        if (force) refreshing.again = true;
+        return;
+      }
+      if (!force && (document.hidden || hasTextSelection() || filterPopOpen())) return;
+      refreshing.busy = true;
+      try {
+        const imgPage = pages.images;
+        const linkPage = pages.links;
+        const runPage = pages.runs;
+        const blockPage = pages.blocked;
+        const actPage = pages.activity;
+        const [overview, previewResp, imagesResp, linksResp, runsResp, blockedResp, consoleResp, errorsResp, activityResp] = await Promise.all([
+          getJSON("/api/overview"),
+          getJSON(`/api/images?limit=${previewLimit()}&offset=0`),
+          getJSON(`/api/images?limit=${apiLimit(imgPage)}&offset=${imgPage.offset}${filtersQuery("images")}`),
+          getJSON(`/api/links?limit=${apiLimit(linkPage)}&offset=${linkPage.offset}${filtersQuery("links")}`),
+          getJSON(`/api/runs?limit=${apiLimit(runPage)}&offset=${runPage.offset}${filtersQuery("runs")}`),
+          getJSON(`/api/blocked?limit=${apiLimit(blockPage)}&offset=${blockPage.offset}${filtersQuery("blocked")}`),
+          getJSON("/api/console?limit=400"),
+          getJSON("/api/errors?limit=200"),
+          getJSON(`/api/activity?limit=${apiLimit(actPage)}&offset=${actPage.offset}${filtersQuery("activity")}`),
+        ]);
+        const preview = previewResp.items || [];
+        const images = imagesResp.items || [];
+        const linkItems = linksResp.items || [];
+        const runItems = runsResp.items || [];
+        const blockedItems = blockedResp.items || [];
+        const consoleItems = consoleResp.items || [];
+        const errorItems = errorsResp.items || [];
+        const activityItems = activityResp.items || [];
+        setPager("images", imagesResp.total || 0);
+        setPager("links", linksResp.total || 0);
+        setPager("runs", runsResp.total || 0);
+        setPager("blocked", blockedResp.total || 0);
+        setPager("activity", activityResp.total || 0);
+
+        const img = overview.images;
+        const links = overview.links;
+        const by = img.by_download_status || {};
+        const errTotal = (overview.errors && overview.errors.total) || 0;
+        const actTotal = (overview.activity && overview.activity.total) || 0;
+        document.getElementById("kpis").innerHTML = [
+          ["картинки", img.total, `дубли ${img.duplicates}`, ""],
+          ["скачано", by.downloaded || 0, `ждут phash ${img.need_phash}`, ""],
+          ["ссылки", links.total, `в очереди ${links.pending}`, ""],
+          ["разбор", links.parsed, `ошибки ${links.failed}`, ""],
+          ["запреты", (overview.blocklist && (overview.blocklist.domains + overview.blocklist.urls + overview.blocklist.patterns)) || 0, `попыток ${overview.blocked_attempts.total}`, ""],
+          ["прогоны", overview.runs_total, `анализ ${overview.analysis.total}`, ""],
+          ["журнал", actTotal, "вкладка Журнал", ""],
+          ["ошибки", errTotal, errTotal ? "вкладка Ошибки" : "нет записей", errTotal ? "warn" : ""],
+        ].map(([l, n, s, extra]) =>
+          `<div class="kpi${extra ? " " + extra : ""}"><div class="kpi-l">${l}</div><div class="kpi-n">${n}</div><div class="kpi-s">${s}</div></div>`
+        ).join("");
+
+        const imgParts = Object.entries(by).map(([k, n]) => ({
+          label: k, n, color: COLORS[k] || "#888"
+        }));
+        bar(document.getElementById("img-bar"), imgParts);
+        legend(document.getElementById("img-legend"), imgParts);
+
+        const linkParts = [
+          ["pending", links.pending], ["parsing", links.parsing], ["parsed", links.parsed],
+          ["failed", links.failed], ["blocked", links.blocked],
+          ["popup_closed", links.popup_closed || 0],
+        ].map(([k, n]) => ({ label: k, n, color: COLORS[k] }));
+        bar(document.getElementById("link-bar"), linkParts);
+        legend(document.getElementById("link-legend"), linkParts);
+
+        const run = overview.current_run;
+        document.getElementById("current-run").innerHTML = run
+          ? `<strong>#${esc(run.run_id)}</strong> ${statusChip(run.status)}
+             ${run.status === "running" ? "· " + esc(elapsed(run.started_at)) : ""}<br>
+             ${esc(run.url || "")}<br>
+             сохранено ${esc(run.saved)} · дубли ${esc(run.skipped_duplicates)} · ошибки ${esc(run.capture_errors)}<br>
+             ${esc(run.started_at || "")}${run.finished_at ? " → " + esc(run.finished_at) : ""}`
+          : "нет прогонов";
+
+        const domains = (img.top_domains || []).map(([d, n]) =>
+          `<span>${esc(d || "—")} <b>${n}</b></span>`
+        ).join("") || `<span class="empty">нет данных</span>`;
+        document.getElementById("domains").innerHTML = domains;
+
+        const meta = document.getElementById("meta");
+        meta.classList.remove("bad");
+        meta.textContent = `${overview.db_path} · ${new Date().toLocaleTimeString()}`;
+
+        fillConsole(document.getElementById("overview-console"), consoleItems.slice(-12), true);
+        fillConsole(document.getElementById("console-log"), consoleItems, true);
+        document.getElementById("overview-errors").innerHTML = errorItems.length
+          ? errorItems.slice(0, 6).map((it) =>
+              `<div><span class="code">${esc(it.code)}</span> · ${esc(it.where)}<br>${esc(it.error)}</div>`
+            ).join("")
+            : `<div class="empty">нет записей</div>`;
+        document.getElementById("overview-activity").innerHTML = activityItems.length
+          ? activityItems.slice(0, 8).map((it) =>
+              `<div><span class="lvl-${esc(it.level || "info")}">${esc(it.action)}</span> · ${esc(it.where)}<br>${esc(it.detail)}</div>`
+            ).join("")
+            : `<div class="empty">нет записей</div>`;
+        document.getElementById("errors-path").textContent =
+          `${errorsResp.path || ""} · ${errorsResp.total || 0}`;
+        document.getElementById("activity-path").textContent =
+          `${activityResp.path || ""} · ${activityResp.total || 0}`;
+        table(document.getElementById("activity-table"), "activity", COLS.activity,
+          activityItems.map((it) => `<tr>
+            <td class="mono">${esc(it.at)}</td>
+            <td class="lvl-${esc(it.level || "info")}">${esc(it.level)}</td>
+            <td class="mono">${esc(it.action)}</td>
+            <td class="url">${esc(it.where)}</td>
+            <td class="url">${esc(it.detail)}</td>
+          </tr>`));
+        table(document.getElementById("error-table"), "errors",
+          [{ title: "время" }, { title: "код" }, { title: "место" }, { title: "ошибка" }],
+          errorItems.map((it) => `<tr>
+            <td class="mono">${esc(it.at)}</td>
+            <td class="mono">${esc(it.code)}</td>
+            <td class="url">${esc(it.where)}</td>
+            <td class="url">${esc(it.error)}</td>
+          </tr>`));
+
+        thumbs(document.getElementById("overview-thumbs"), preview);
+        table(document.getElementById("image-table"), "images", COLS.images,
+          images.map((it) => `<tr>
+            <td class="thumb-cell">${it.thumb
+              ? `<a href="${esc(it.thumb)}" target="_blank"><img src="${esc(it.thumb)}" alt=""></a>`
+              : `<div class="miss">нет</div>`}</td>
+            <td class="mono">${esc(it.image_id)}</td>
+            <td>${statusChip(it.download_status)}</td>
+            <td>${esc(it.domain)}</td>
+            <td class="mono">${esc(it.size || "—")}</td>
+            <td class="url">${esc(it.page_url || it.source_url)}</td>
+            <td class="mono">${esc(it.created_at || "")}</td>
+          </tr>`));
+        table(document.getElementById("link-table"), "links", COLS.links,
+          linkItems.map((it) => `<tr>
+            <td class="mono">${esc(it.link_id)}</td>
+            <td>${statusChip(it.status)}</td>
+            <td class="mono">${esc(it.depth)}</td>
+            <td>${esc(it.domain)}</td>
+            <td class="url">${esc(it.url)}</td>
+            <td class="mono">${esc(it.discovered_at || "")}</td>
+          </tr>`));
+        table(document.getElementById("run-table"), "runs", COLS.runs,
+          runItems.map((it) => `<tr>
+            <td class="mono">${esc(it.run_id)}</td>
+            <td>${statusChip(it.status)}</td>
+            <td class="url">${esc(it.url)}</td>
+            <td class="mono">${esc(it.saved)}</td>
+            <td class="mono">${esc(it.skipped_duplicates)}</td>
+            <td class="mono">${esc(it.capture_errors)}</td>
+            <td class="mono">${esc(it.started_at || "")}</td>
+            <td class="mono">${esc(it.finished_at || "")}</td>
+          </tr>`));
+        const lists = blockedResp.lists || { domains: [], urls: [], patterns: [] };
+        const allow = blockedResp.allow || {};
+        function allowText(value) {
+          return value === true ? "парсить" : "не парсить";
+        }
+        document.getElementById("blocklist-path").textContent = blockedResp.path || "";
+        document.getElementById("blocklist-allow").textContent =
+          `домены: ${allowText(allow.domains)} · ссылки: ${allowText(allow.urls)} · шаблоны: ${allowText(allow.patterns)}`;
+        function listRows(values) {
+          return values.map((item) => `<tr><td class="url">${esc(item)}</td></tr>`);
+        }
+        const listCols = [{ title: "значение" }];
+        table(document.getElementById("block-domains"), "blocklist", listCols, listRows(lists.domains || []));
+        table(document.getElementById("block-urls"), "blocklist", listCols, listRows(lists.urls || []));
+        table(document.getElementById("block-patterns"), "blocklist", listCols, listRows(lists.patterns || []));
+        table(document.getElementById("blocked-table"), "blocked", COLS.blocked,
+          blockedItems.map((it) => `<tr>
+            <td class="mono">${esc(it.attempt_id)}</td>
+            <td>${esc(it.domain)}</td>
+            <td class="url">${esc(it.url)}</td>
+            <td>${esc(it.how || "—")}</td>
+            <td class="url rules">${esc(it.rule || "—")}</td>
+            <td>${esc(it.anyway || "нет")}</td>
+            <td class="mono">${esc(it.attempted_at || "")}</td>
+          </tr>`));
+      } catch (err) {
+        const meta = document.getElementById("meta");
+        meta.classList.add("bad");
+        meta.textContent = "нет связи с дашбордом — перезапустите парсер";
+      } finally {
+        refreshing.busy = false;
+        if (refreshing.again) {
+          refreshing.again = false;
+          refresh({ force: true });
+        }
+      }
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (!["images", "links", "runs", "blocked", "activity"].includes(state.tab)) return;
+      if (event.target && ["INPUT", "SELECT", "TEXTAREA"].includes(event.target.tagName)) return;
+      if (event.key === "ArrowLeft") {
+        document.querySelector(`.pager[data-kind="${state.tab}"] [data-step='-1']`).click();
+      }
+      if (event.key === "ArrowRight") {
+        document.querySelector(`.pager[data-kind="${state.tab}"] [data-step='1']`).click();
+      }
+    });
+    refresh();
+    setInterval(refresh, 1000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  </script>
+</body>
+</html>

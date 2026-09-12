@@ -18,10 +18,18 @@ def dataset(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_DATA_DIR", str(root))
     monkeypatch.delenv("PHOTO_PARSER_DB", raising=False)
     monkeypatch.delenv("PHOTO_PARSER_RAW_ALL", raising=False)
-    monkeypatch.delenv("PHOTO_PARSER_RUNS", raising=False)
     monkeypatch.delenv("PHOTO_PARSER_BLOCKLIST", raising=False)
     monkeypatch.delenv("PHOTO_PARSER_CAPTCHA", raising=False)
     monkeypatch.delenv("PHOTO_PARSER_SETTINGS", raising=False)
+    monkeypatch.delenv("PHOTO_PARSER_ANALYSIS_DB", raising=False)
+    monkeypatch.delenv("PHOTO_PARSER_ERRORS", raising=False)
+    monkeypatch.delenv("PHOTO_PARSER_CONSOLE", raising=False)
+    monkeypatch.delenv("PHOTO_PARSER_ACTIVITY", raising=False)
+    monkeypatch.delenv("PHOTO_PARSER_QUEUE", raising=False)
+    monkeypatch.delenv("PHOTO_PARSER_DASHBOARD_PORT", raising=False)
+    monkeypatch.delenv("PHOTO_PARSER_DASHBOARD_LOCK", raising=False)
+    # тесты CLI не должны поднимать HTTP: порт и поток мешают параллельному pytest
+    monkeypatch.setenv("PHOTO_PARSER_DASHBOARD", "0")
     return root
 
 
