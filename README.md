@@ -222,11 +222,11 @@ python main.py --parse-queue
 
 ```bash
 # первый раз: войти вручную, затем Enter в терминале
-python main.py --url "https://www.instagram.com/mr_masya" \
+python main.py --url "https://www.instagram.com/..." \
   --channel chrome --user-data-dir --pause-after-load
 
 # дальше сессия уже есть
-python main.py --url "https://www.instagram.com/mr_masya" --channel chrome --user-data-dir
+python main.py --url "https://www.instagram.com/..." --channel chrome --user-data-dir
 ```
 
 `--user-data-dir` без значения = `~/.photo-parser/chrome-profile`.
@@ -277,7 +277,7 @@ python main.py --url "https://..." --cdp http://127.0.0.1:9222 --pause-after-loa
 
 ```bash
 # длинный профиль: до 40 минут и до 2000 прокруток
-python main.py --url "https://www.instagram.com/mr_masya" \
+python main.py --url "https://www.instagram.com/..." \
   --channel chrome --user-data-dir \
   --max-scrolls 2000 --max-scroll-seconds 2400 --idle-rounds 5
 
