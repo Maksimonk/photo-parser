@@ -704,13 +704,59 @@
       const bag = tableFilters[kind] || {};
       return bag[key] || {};
     }
-    function paintFilterValues(query) {
+    const TRACKING_EXACT = new Set([
+      "gclid", "gclsrc", "dclid", "wbraid", "gbraid", "srsltid", "_ga", "_gl",
+      "yclid", "ysclid", "ymclid", "yadclid", "etext", "_openstat", "erid",
+      "fbclid", "fb_action_ids", "fb_action_types", "fb_source", "igshid", "igsh",
+      "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+      "msclkid", "ttclid", "twclid", "ref", "ref_src", "referrer",
+    ]);
+    function isTrackingParam(name) {
+      const key = String(name || "").toLowerCase();
+      if (!key) return false;
+      if (TRACKING_EXACT.has(key)) return true;
+      return /^(utm_|pk_|mtm_|at_|hsa_|gad_|oly_|vero_)/.test(key);
+    }
+    function stripTrackingUrl(text) {
+      const raw = String(text || "").trim().split("#")[0];
+      if (!raw) return "";
+      try {
+        const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw);
+        const u = new URL(hasScheme ? raw : "https://" + raw.replace(/^\/\//, ""));
+        const kept = [];
+        u.searchParams.forEach((value, key) => {
+          if (!isTrackingParam(key)) kept.push([key, value]);
+        });
+        const host = (u.hostname || "").replace(/^www\./i, "").toLowerCase();
+        const path = (u.pathname || "").replace(/\/+$/, "");
+        let out = host + path;
+        if (kept.length) {
+          kept.sort((a, b) => a[0].localeCompare(b[0]));
+          out += "?" + kept.map(([k, v]) => `${k}=${v}`).join("&");
+        }
+        return out.toLowerCase();
+      } catch {
+        return raw.toLowerCase().replace(
+          /[?&](utm_[^=&#]*|ysclid|yclid|gclid|fbclid|igshid|igsh)=[^&#]*/gi,
+          "",
+        );
+      }
+    }
+    function valueMatchesQuery(item, query) {
       const q = (query || "").trim().toLowerCase();
+      if (!q) return true;
+      const label = String(item || "");
+      if (label.toLowerCase().includes(q)) return true;
+      const a = stripTrackingUrl(label);
+      const b = stripTrackingUrl(query);
+      return Boolean(a && b && (a === b || a.includes(b) || b.includes(a)));
+    }
+    function paintFilterValues(query) {
       const spec = columnFilterSpec(filterPop.kind, filterPop.key);
       const selected = spec.in
         ? new Set(spec.in.map((v) => (v === "" ? EMPTY : v)))
         : null;
-      const shown = filterPop.values.filter((item) => !q || item.toLowerCase().includes(q));
+      const shown = filterPop.values.filter((item) => valueMatchesQuery(item, query));
       filterPop.el.querySelector(".f-values").innerHTML = shown.map((item) => {
         const checked = !selected || selected.has(item);
         return `<label><input type="checkbox" value="${esc(item)}"${checked ? " checked" : ""}> ${esc(item)}</label>`;

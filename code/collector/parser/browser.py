@@ -98,6 +98,37 @@ def parser_profile_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".photo-parser", "chrome-profile")
 
 
+def resolve_launch_profile(
+    *,
+    user_data_dir: Optional[str],
+    system_profile: bool = False,
+    no_user_data_dir: bool = False,
+    channel: str = "chromium",
+) -> tuple[str, str]:
+    """Каталог профиля и канал браузера.
+
+    По умолчанию — ``~/.photo-parser/chrome-profile`` и Google Chrome: сессия
+    и сохранённые пароли переживают перезапуск. Обычный Chrome можно не
+    закрывать. ``system_profile`` — повседневный профиль (Chrome должен быть
+    закрыт). ``no_user_data_dir`` / ``off`` — одноразовое окно.
+    """
+    ch = channel or "chromium"
+    if no_user_data_dir:
+        return "", ch
+    if system_profile:
+        if ch == "chromium":
+            ch = "chrome"
+        return system_chrome_user_data_dir(), ch
+    raw = "" if user_data_dir is None else str(user_data_dir).strip()
+    if raw.lower() in ("off", "ephemeral"):
+        return "", ch
+    if raw.upper() in ("", "AUTO"):
+        if ch == "chromium":
+            ch = "chrome"
+        return parser_profile_dir(), ch
+    return os.path.expanduser(raw), ch
+
+
 _CHROME_PROCESS_PATTERNS = {
     "darwin": "Google Chrome.app/Contents/MacOS/Google Chrome",
     "linux": "(^|/)(google-)?chrome( |$)",
@@ -343,6 +374,7 @@ def adaptive_scroll(
         _safe_emit_hrefs(page, on_hrefs)
         return 0, False
 
+    try_dismiss_auth(page)
     while True:
         if scrolls >= scroll_budget:
             print(f"[*] Стоп: достигнут лимит прокруток {scroll_budget}")
@@ -441,6 +473,9 @@ def adaptive_scroll(
         last_count = count
         last_height = max(height, last_height)
 
+        if scrolls == 1 or scrolls % 5 == 0:
+            try_dismiss_auth(page)
+
     _safe_emit_hrefs(page, on_hrefs)
     page.evaluate("window.scrollTo(0, 0)")
     page.wait_for_timeout(scale_ms(500))
@@ -461,6 +496,77 @@ COOKIE_SELECTORS = (
     ".cookie-accept, .cookies-accept, .accept-cookies",
 )
 
+AUTH_SKIP_LABELS = (
+    "Not now", "Not Now", "Не сейчас", "Позже",
+    "Skip", "Пропустить", "Maybe later",
+    "No thanks", "Нет, спасибо", "Не надо",
+)
+
+AUTH_CLOSE_SELECTORS = (
+    '[role="dialog"] [aria-label="Close"]',
+    '[role="dialog"] [aria-label="Закрыть"]',
+    '[aria-modal="true"] [aria-label="Close"]',
+    '[aria-modal="true"] [aria-label="Закрыть"]',
+    'div[role="presentation"] [aria-label="Close"]',
+    'div[role="presentation"] [aria-label="Закрыть"]',
+)
+
+_AUTH_DIALOG_RE = re.compile(
+    r"log\s*in|sign\s*up|войти|войдите|входа|регистрац|password|пароль|"
+    r"username|имя пользователя|create (an )?account|создайте аккаунт|"
+    r"facebook|продолжить как|mail\.ru",
+    re.I,
+)
+_AUTH_CLOSE_LABEL_RE = re.compile(r"^(close|закрыть|dismiss|закрыть окно|×|✕)$", re.I)
+
+
+def is_auth_skip_label(label: str) -> bool:
+    text = (label or "").strip()
+    if not text:
+        return False
+    return any(text.lower() == item.lower() or item.lower() in text.lower()
+               for item in AUTH_SKIP_LABELS)
+
+
+def looks_like_auth_dialog(text: str) -> bool:
+    """Оверлей входа/регистрации, а не просмотрщик фото."""
+    return bool(text and _AUTH_DIALOG_RE.search(text[:2500]))
+
+
+def is_auth_close_label(label: str) -> bool:
+    return bool(label and _AUTH_CLOSE_LABEL_RE.match(label.strip()))
+
+
+_DISMISS_AUTH_CLOSE_JS = """() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 6 && r.height > 6 && s.visibility !== 'hidden'
+      && s.display !== 'none' && Number(s.opacity) > 0.1;
+  };
+  const authRe = /log\\s*in|sign\\s*up|войти|войдите|входа|регистрац|password|пароль|username|имя пользователя|create (an )?account|создайте аккаунт|facebook|продолжить как/i;
+  const closeRe = /^(close|закрыть|dismiss|закрыть окно)$/i;
+  const roots = [];
+  document.querySelectorAll('[role="dialog"], [aria-modal="true"], div[role="presentation"]').forEach((el) => {
+    const blob = ((el.innerText || '') + (el.querySelector('input[type="password"]') ? ' password' : '')).slice(0, 2500);
+    if (vis(el) && authRe.test(blob)) roots.push(el);
+  });
+  document.querySelectorAll('input[type="password"]').forEach((inp) => {
+    const root = inp.closest('[role="dialog"], [aria-modal="true"], div[role="presentation"]');
+    if (root && vis(root) && !roots.includes(root)) roots.push(root);
+  });
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('button, [role="button"], svg[aria-label], [aria-label]')) {
+      const label = (el.getAttribute('aria-label') || '').trim();
+      if (!closeRe.test(label) || !vis(el)) continue;
+      (el.closest('button, [role="button"]') || el).click();
+      return label;
+    }
+  }
+  return null;
+}"""
+
 
 # вкладки / переключатели панелей: кликаем, чтобы lazy-img в скрытом блоке загрузились
 REVEAL_TAB_SELECTOR = (
@@ -475,8 +581,21 @@ MAX_REVEAL_CLICKS = 24
 # слайдеры: мало каруселей × мало шагов, стоп если картинки не растут
 MAX_CAROUSELS = 6
 MAX_SLIDE_STEPS = 10
+# альбом в посте: до 20 фото; стрелка одна и та же, DOM после клика пересобирается
+MAX_ALBUM_SLIDES = 20
+# сторис/хайлайт: до 100 кадров; на вебе листается стрелкой / ArrowRight
+MAX_STORY_STEPS = 100
+MAX_INSTAGRAM_SLIDES = MAX_ALBUM_SLIDES
+MAX_INSTAGRAM_STORY_STEPS = MAX_STORY_STEPS
 CAROUSEL_IDLE_STOP = 2
 CAROUSEL_PAUSE_MS = scale_ms(280)
+ALBUM_SLIDE_PAUSE_MS = scale_ms(650)
+STORY_PAUSE_MS = scale_ms(800)
+INSTAGRAM_SLIDE_PAUSE_MS = ALBUM_SLIDE_PAUSE_MS
+INSTAGRAM_STORY_PAUSE_MS = STORY_PAUSE_MS
+# хеши Instagram (сейчас next=_9zm2, prev=_9zm0); если сменятся — останется aria-label
+_IG_NEXT_CLASSES = frozenset({"_9zm2"})
+_IG_PREV_CLASSES = frozenset({"_9zm0"})
 REVEAL_PAUSE_MS = scale_ms(700)
 MAX_LOAD_MORE_CLICKS = 40
 LOAD_MORE_IDLE_STOP = 2
@@ -537,8 +656,187 @@ def load_more_stays_on_page(href: str, page_url: str) -> bool:
     return (target.netloc or here.netloc) == here.netloc and target.path == here.path
 
 
+_SOCIAL_HOST_SUFFIXES = (
+    "instagram.com",
+    "cdninstagram.com",
+    "facebook.com",
+    "fb.com",
+    "fb.watch",
+    "messenger.com",
+    "threads.net",
+    "threads.com",
+    "vk.com",
+    "vk.ru",
+    "vk.me",
+    "ok.ru",
+    "tiktok.com",
+    "twitter.com",
+    "x.com",
+    "t.me",
+    "telegram.org",
+    "telegram.me",
+    "snapchat.com",
+    "pinterest.com",
+    "pinterest.ru",
+    "linkedin.com",
+    "youtube.com",
+    "youtu.be",
+    "tumblr.com",
+    "bsky.app",
+    "reddit.com",
+    "whatsapp.com",
+    "weibo.com",
+    "xiaohongshu.com",
+    "xhslink.com",
+)
+
+
+def _hostname(url: str) -> str:
+    host = (urlparse(url or "").hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _host_is(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
+
+
+def is_social_host(url: str) -> bool:
+    host = _hostname(url)
+    return bool(host) and any(_host_is(host, domain) for domain in _SOCIAL_HOST_SUFFIXES)
+
+
+def is_instagram_host(url: str) -> bool:
+    return _host_is(_hostname(url), "instagram.com")
+
+
+def is_instagram_post_path(url: str) -> bool:
+    return is_social_album_path(url) and is_instagram_host(url)
+
+
+def is_stories_path(url: str) -> bool:
+    """Сторис/хайлайт: /stories/, /highlights/id, VK /story123_456, аналог в других сетях."""
+    path = urlparse(url or "").path.lower()
+    if re.search(r"/stories(?:/|$)", path):
+        return True
+    if is_social_host(url) and re.search(
+        r"/highlights/\d+|/(?:story|highlight|moments)(?:/|$)|/story[\d_-]",
+        path,
+    ):
+        return True
+    return False
+
+
+def is_instagram_stories_path(url: str) -> bool:
+    return is_instagram_host(url) and is_stories_path(url)
+
+
+def is_social_album_path(url: str) -> bool:
+    """Мультифото поста: IG /p|/reel, FB photo.php, VK /photo, Threads /post/…"""
+    parsed = urlparse(url or "")
+    path = parsed.path.lower()
+    if re.search(r"/(?:p|reel|reels|tv)/[^/]+", path):
+        return True
+    if not is_social_host(url):
+        return False
+    if re.search(r"/(?:photo|photos|album|albums|clips|shorts)/", path):
+        return True
+    if re.search(r"/photo[\d_-]", path):
+        return True
+    if "photo.php" in path:
+        return True
+    if re.search(r"/(?:post|posts)/[^/]+", path):
+        return True
+    return False
+
+
+def story_highlight_id(url: str) -> str:
+    parsed = urlparse(url or "")
+    path = parsed.path
+    for pattern in (
+        r"/highlights/(\d+)",
+        r"/stories/(\d+)",
+        r"/story[\-_]?(\d+)",
+        r"/stories/[^/]+/(\d+)",
+    ):
+        match = re.search(pattern, path, re.I)
+        if match:
+            return match.group(1)
+    query = {key.lower(): value for key, value in parse_qsl(parsed.query)}
+    for key in ("story_id", "highlight_id", "highlightid"):
+        value = (query.get(key) or "").strip()
+        if value.isdigit():
+            return value
+    return ""
+
+
+def instagram_highlight_id(url: str) -> str:
+    return story_highlight_id(url)
+
+
+def should_advance_media_viewer(url: str) -> bool:
+    """Альбом или сторис в соцсети — не лента клиники и не случайный /post/ блога."""
+    return is_social_host(url) or is_stories_path(url) or is_social_album_path(url)
+
+
+_STORY_OPEN_RE = re.compile(
+    r"просмотреть\s*профиль|посмотреть\s*профиль|view\s*profile|"
+    r"view\s*stor(?:y|ies)|watch\s*stor(?:y|ies)|see\s*stor(?:y|ies)|"
+    r"open\s*stor(?:y|ies)|play\s*stor(?:y|ies)|"
+    r"смотреть\s*истор|посмотреть\s*истор|просмотреть\s*истор|открыть\s*истор|"
+    r"смотреть\s*сторис|посмотреть\s*сторис|"
+    r"watch\s*highlight|view\s*highlight|see\s*highlight|"
+    r"смотреть\s*хайлайт|посмотреть\s*хайлайт|"
+    r"^(смотреть|watch)$",
+    re.I,
+)
+_STORY_OPEN_SKIP_RE = re.compile(
+    r"войти|log\s*in|sign\s*up|регистрац|password|пароль|facebook",
+    re.I,
+)
+STORY_OPEN_LABELS = (
+    "Просмотреть профиль",
+    "Посмотреть профиль",
+    "View profile",
+    "View story",
+    "Watch story",
+    "See story",
+    "Open story",
+    "Play story",
+    "Смотреть историю",
+    "Посмотреть историю",
+    "Просмотреть историю",
+    "Открыть историю",
+    "Смотреть сторис",
+    "View highlight",
+    "Watch highlight",
+)
+
+
+def is_story_open_label(text: str) -> bool:
+    """CTA перед просмотрщиком: «Просмотреть профиль», View story, не логин."""
+    blob = re.sub(r"\s+", " ", (text or "").strip())
+    if not blob or len(blob) > 80:
+        return False
+    if _STORY_OPEN_SKIP_RE.search(blob):
+        return False
+    return bool(_STORY_OPEN_RE.search(blob))
+
+
+def is_instagram_story_open_label(text: str) -> bool:
+    return is_story_open_label(text)
+
+
+def is_instagram_next_class(class_name: str) -> bool:
+    classes = {part for part in (class_name or "").split() if part}
+    if classes & _IG_PREV_CLASSES:
+        return False
+    return bool(classes & _IG_NEXT_CLASSES)
+
+
 def is_carousel_next_control(label: str = "", class_name: str = "", elem_id: str = "") -> bool:
     """Стрелка «вперёд», не «назад». Без next-признака — не кликаем."""
+    if is_instagram_next_class(class_name):
+        return True
     blob = f"{label} {class_name} {elem_id}"
     if _CAROUSEL_PREV.search(blob) and not _CAROUSEL_NEXT.search(blob):
         return False
@@ -577,6 +875,188 @@ _MARK_CAROUSEL_NEXT_JS = """() => {
 }"""
 
 
+_STORY_VIEWER_OPEN_JS = """() => {
+  /* data-parser-story-viewer data-parser-ig-story-viewer */
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 6 && r.height > 6 && s.visibility !== 'hidden'
+      && s.display !== 'none' && Number(s.opacity) > 0.05;
+  };
+  const path = (location.pathname || '');
+  const isStories = /\\/stories(?:\\/|$)|\\/highlights\\/\\d+|\\/story(?:\\/|$)|\\/story[\\d_-]|\\/moments(?:\\/|$)|\\/highlight(?:\\/|$)/.test(path);
+  if (!isStories) return false;
+  for (const el of document.querySelectorAll('video')) {
+    const r = el.getBoundingClientRect();
+    if (vis(el) && r.width > 120 && r.height > 120) return true;
+  }
+  const nextRe = /^(next|go to next|go forward|next story|next card|следующ|далее)/i;
+  for (const el of document.querySelectorAll('button, [role="button"], svg[aria-label], [aria-label]')) {
+    const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+    if (!nextRe.test(label)) continue;
+    const target = el.closest('button, [role="button"]') || el;
+    if (vis(target) || vis(el)) return true;
+  }
+  return false;
+}"""
+
+_CLICK_STORY_OPEN_JS = """() => {
+  /* data-parser-story-open data-parser-ig-story-open */
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 6 && r.height > 6 && s.visibility !== 'hidden'
+      && s.display !== 'none' && Number(s.opacity) > 0.1;
+  };
+  const fullBleed = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > window.innerWidth * 0.9 && r.height > window.innerHeight * 0.9;
+  };
+  const profileRe = /просмотреть\\s*профиль|посмотреть\\s*профиль|view\\s*profile/i;
+  const storyRe = /view\\s*stor|watch\\s*stor|see\\s*stor|open\\s*stor|play\\s*stor|смотреть\\s*истор|посмотреть\\s*истор|просмотреть\\s*истор|открыть\\s*истор|смотреть\\s*сторис|посмотреть\\s*сторис|watch\\s*highlight|view\\s*highlight|see\\s*highlight|смотреть\\s*хайлайт|^\\s*(смотреть|watch)\\s*$/i;
+  const skip = /войти|log\\s*in|sign\\s*up|регистрац|password|пароль|facebook/i;
+  const roots = [];
+  document.querySelectorAll('[role="dialog"], [aria-modal="true"], div[role="presentation"]').forEach((el) => {
+    if (!vis(el)) return;
+    if ((el.getAttribute('role') || '') === 'presentation' && fullBleed(el)) return;
+    roots.push(el);
+  });
+  if (!roots.length) roots.push(document.body);
+  const found = [];
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('button, [role="button"], a[href], div[tabindex]')) {
+      const aria = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+      const text = ((el.innerText || '') + '').replace(/\\s+/g, ' ').trim();
+      const blob = (text + ' ' + aria).trim();
+      if (!blob || blob.length > 80 || skip.test(blob) || !vis(el)) continue;
+      if (!storyRe.test(blob) && !profileRe.test(blob)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 64 || r.height < 24) continue;
+      found.push({ el, area: r.width * r.height, blob: blob.slice(0, 80) });
+    }
+  }
+  if (!found.length) return null;
+  found.sort((a, b) => a.area - b.area);
+  found[0].el.click();
+  return found[0].blob;
+}"""
+
+_CLICK_HIGHLIGHT_JS = """(id) => {
+  /* data-parser-highlight data-parser-ig-highlight */
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 6 && r.height > 6 && s.visibility !== 'hidden'
+      && s.display !== 'none' && Number(s.opacity) > 0.1;
+  };
+  const needle = String(id || '');
+  if (!needle) return null;
+  for (const a of document.querySelectorAll('a[href]')) {
+    const href = a.getAttribute('href') || '';
+    if (!href.includes(needle)) continue;
+    if (!/highlights\\//.test(href) && !/\\/stories\\//.test(href) && !/\\/story/.test(href)) continue;
+    if (!vis(a)) continue;
+    a.click();
+    return href;
+  }
+  return null;
+}"""
+
+_STORY_MEDIA_JS = """() => {
+  /* data-parser-story-media data-parser-ig-story-media */
+  let best = null, bestArea = 0;
+  for (const el of document.querySelectorAll('video, img')) {
+    const r = el.getBoundingClientRect();
+    const area = r.width * r.height;
+    if (r.width > 80 && r.height > 80 && area > bestArea) {
+      best = el;
+      bestArea = area;
+    }
+  }
+  if (!best) return '';
+  return String(best.currentSrc || best.src || '');
+}"""
+
+_STORY_TAP_JS = """() => {
+  /* data-parser-story-tap data-parser-ig-story-tap */
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 6 && r.height > 6 && s.visibility !== 'hidden'
+      && s.display !== 'none' && Number(s.opacity) > 0.05;
+  };
+  let best = null;
+  let bestArea = 0;
+  for (const el of document.querySelectorAll('video, img')) {
+    if (!vis(el)) continue;
+    const r = el.getBoundingClientRect();
+    const area = r.width * r.height;
+    if (r.width > 80 && r.height > 80 && area > bestArea) {
+      best = r;
+      bestArea = area;
+    }
+  }
+  if (!best) return 0;
+  const x = best.left + best.width * 0.82;
+  const y = best.top + best.height * 0.45;
+  const hit = document.elementFromPoint(x, y);
+  (hit || document.body).click();
+  return 1;
+}"""
+
+_MARK_ALBUM_NEXT_JS = """() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 6 && r.height > 6 && s.visibility !== 'hidden'
+      && s.display !== 'none' && Number(s.opacity) > 0.05;
+  };
+  document.querySelectorAll('[data-parser-ig-next], [data-parser-slide-next]').forEach((el) => {
+    el.removeAttribute('data-parser-ig-next');
+    el.removeAttribute('data-parser-slide-next');
+  });
+  const path = (location.pathname || '');
+  const isAlbum = /\\/(p|reel|reels|tv|photo|photos|album|albums|clips|shorts)\\/|\\/photo[\\d_-]|photo\\.php/.test(path)
+    || /\\/(post|posts)\\/[^/]+/.test(path);
+  const isStories = /\\/stories(?:\\/|$)|\\/highlights\\/\\d+|\\/story(?:\\/|$)|\\/story[\\d_-]|\\/moments(?:\\/|$)|\\/highlight(?:\\/|$)/.test(path);
+  const inDialog = !!document.querySelector(
+    '[role="dialog"] img, [role="dialog"] video'
+  );
+  if (!isAlbum && !isStories && !inDialog) return 0;
+
+  const skip = isStories
+    ? /prev|previous|back|назад|close|закрыть|comment|like|share/i
+    : /prev|previous|back|назад|close|закрыть|comment|like|share|story|highlight|сторис|истор/i;
+  const nextRe = /^(next|go to next|go forward|next story|next card|следующ|далее)/i;
+
+  const mark = (el) => {
+    const target = el.closest('button, [role="button"]') || el;
+    if (!vis(target) && !vis(el)) return false;
+    target.setAttribute('data-parser-slide-next', '1');
+    target.setAttribute('data-parser-ig-next', '1');
+    return true;
+  };
+
+  for (const el of document.querySelectorAll('button, [role="button"], svg[aria-label], [aria-label]')) {
+    const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+    if (!label || skip.test(label) || !nextRe.test(label)) continue;
+    if (mark(el)) return 1;
+  }
+
+  for (const el of document.querySelectorAll('._9zm2')) {
+    if (mark(el)) return 1;
+  }
+  return 0;
+}"""
+
+_MARK_INSTAGRAM_NEXT_JS = _MARK_ALBUM_NEXT_JS
+
+
 def _control_disabled(btn) -> bool:
     try:
         if btn.get_attribute("disabled") is not None:
@@ -604,6 +1084,235 @@ def _in_viewport(btn, pad: int = 80) -> bool:
         return False
 
 
+def _page_wait(page, ms: int) -> None:
+    try:
+        page.wait_for_timeout(ms)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _story_viewer_open(page) -> bool:
+    try:
+        return bool(page.evaluate(_STORY_VIEWER_OPEN_JS))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _click_story_open_js(page) -> str:
+    try:
+        return str(page.evaluate(_CLICK_STORY_OPEN_JS) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _click_story_open_role(page) -> str:
+    roots: list = []
+    try:
+        dialog = page.get_by_role("dialog")
+        if dialog.count():
+            roots.append(dialog)
+    except Exception:  # noqa: BLE001
+        pass
+    if not roots:
+        roots.append(page)
+    for root in roots:
+        for name in STORY_OPEN_LABELS:
+            try:
+                loc = root.get_by_role("button", name=name, exact=True)
+                if loc.count() == 0:
+                    loc = root.get_by_role("button", name=name, exact=False)
+                if loc.count() == 0:
+                    continue
+                target = loc.first
+                try:
+                    if not target.is_visible():
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
+                target.click(timeout=1500)
+                return name
+            except Exception:  # noqa: BLE001
+                continue
+    return ""
+
+
+def _click_story_highlight(page, highlight_id: str) -> str:
+    if not highlight_id:
+        return ""
+    try:
+        return str(page.evaluate(_CLICK_HIGHLIGHT_JS, highlight_id) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def open_story_viewer(page) -> str:
+    """На сторис/хайлайте жмёт «Просмотреть профиль» / View story, если лента ещё не открыта."""
+    try:
+        url = page.url or ""
+    except Exception:  # noqa: BLE001
+        url = ""
+    if not is_stories_path(url):
+        return ""
+    highlight_id = story_highlight_id(url)
+    last = ""
+    for _ in range(3):
+        if _story_viewer_open(page):
+            return last or "viewer"
+        if last:
+            return last
+        label = _click_story_open_js(page) or _click_story_open_role(page)
+        if label:
+            last = label
+            print(f"[*] Сторис: нажал «{label}»")
+            activity_log("story_open", url, f"label={label}")
+            _page_wait(page, STORY_PAUSE_MS)
+            continue
+        href = _click_story_highlight(page, highlight_id)
+        if href:
+            last = href
+            print("[*] Сторис: открыл хайлайт с профиля")
+            activity_log("story_open", url, f"highlight={highlight_id}")
+            _page_wait(page, STORY_PAUSE_MS)
+            continue
+        _page_wait(page, scale_ms(400))
+    return last
+
+
+def open_instagram_story_viewer(page) -> str:
+    return open_story_viewer(page)
+
+
+def _story_media_key(page) -> str:
+    try:
+        return str(page.evaluate(_STORY_MEDIA_JS) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _advance_story_step(page) -> bool:
+    try:
+        page.keyboard.press("ArrowRight")
+        return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return bool(page.evaluate(_STORY_TAP_JS))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _left_story_viewer(start_url: str, now: str) -> bool:
+    if is_stories_path(start_url) and not is_stories_path(now):
+        return True
+    start_id = story_highlight_id(start_url)
+    now_id = story_highlight_id(now)
+    return bool(start_id and now_id and start_id != now_id)
+
+
+def advance_social_slides(
+    page,
+    store=None,
+    *,
+    pause_ms: int = ALBUM_SLIDE_PAUSE_MS,
+    in_viewport_only: bool = False,
+) -> int:
+    """Листает альбом или сторис, пока есть «вперёд».
+
+    Стрелка часто хешированная (Instagram ``_9zm2``) или только aria-label
+    Next / Next story. Кнопка после клика часто новая — ищем заново.
+    На сторис сначала CTA «Просмотреть профиль» / View story, затем
+    все кадры (стрелка, иначе ArrowRight).
+    """
+    try:
+        url = page.url or ""
+    except Exception:  # noqa: BLE001
+        url = ""
+    if not should_advance_media_viewer(url):
+        return 0
+    stories = is_stories_path(url)
+    if stories:
+        open_story_viewer(page)
+        if pause_ms > 0:
+            pause_ms = max(pause_ms, STORY_PAUSE_MS)
+        in_viewport_only = False
+    clicks = 0
+    idle = 0
+    limit = MAX_STORY_STEPS if stories else MAX_ALBUM_SLIDES
+    for _ in range(limit):
+        try_dismiss_auth(page)
+        try:
+            now = page.url or ""
+        except Exception:  # noqa: BLE001
+            now = url
+        if stories and _left_story_viewer(url, now):
+            break
+        try:
+            found = int(page.evaluate(_MARK_ALBUM_NEXT_JS) or 0)
+        except Exception:  # noqa: BLE001
+            break
+        if found > 0:
+            loc = page.locator("[data-parser-slide-next='1'], [data-parser-ig-next='1']")
+            try:
+                if loc.count() == 0:
+                    found = 0
+                else:
+                    btn = loc.first
+                    if not btn.is_visible():
+                        found = 0
+                    elif in_viewport_only and not _in_viewport(btn):
+                        break
+                    else:
+                        try:
+                            btn.click(timeout=1500)
+                        except Exception:  # noqa: BLE001
+                            btn.click(timeout=800, force=True)
+                        clicks += 1
+                        idle = 0
+                        page.wait_for_timeout(pause_ms)
+                        continue
+            except Exception:  # noqa: BLE001
+                found = 0
+        if stories:
+            before = _story_media_key(page)
+            if not _advance_story_step(page):
+                break
+            clicks += 1
+            page.wait_for_timeout(pause_ms)
+            after = _story_media_key(page)
+            try:
+                now = page.url or ""
+            except Exception:  # noqa: BLE001
+                now = url
+            if _left_story_viewer(url, now):
+                break
+            if after == before:
+                idle += 1
+                if idle >= 2:
+                    break
+            else:
+                idle = 0
+            continue
+        break
+    if clicks:
+        kind = "сторис" if stories else "альбом"
+        event = "story_advance" if stories else "album_carousel"
+        print(f"[*] {kind.capitalize()}: пролистал, «вперёд» {clicks} раз")
+        activity_log(event, url, f"clicks={clicks}")
+    return clicks
+
+
+def advance_instagram_slides(
+    page,
+    store=None,
+    *,
+    pause_ms: int = ALBUM_SLIDE_PAUSE_MS,
+    in_viewport_only: bool = False,
+) -> int:
+    return advance_social_slides(
+        page, store, pause_ms=pause_ms, in_viewport_only=in_viewport_only
+    )
+
+
 def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
                       in_viewport_only: bool = False,
                       humanize: Optional[Humanize] = None) -> int:
@@ -613,20 +1322,23 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
     без scrollIntoView (иначе сбивается позиция прокрутки). Уже пройденные
     помечаются и на следующих шагах пропускаются.
     """
+    ig = advance_instagram_slides(
+        page, store, in_viewport_only=in_viewport_only
+    )
     try:
         found = int(page.evaluate(_MARK_CAROUSEL_NEXT_JS) or 0)
     except Exception:  # noqa: BLE001
-        return 0
+        return ig
     if found <= 0:
-        return 0
+        return ig
     loc = page.locator("[data-parser-next='1']")
     try:
         n = loc.count()
     except Exception:  # noqa: BLE001
-        return 0
-    total = 0
+        return ig
     saved = lambda: len(store.saved) if store is not None else 0
     limit = min(n, MAX_CAROUSELS)
+    generic = 0
     for i in range(limit):
         btn = loc.nth(i)
         try:
@@ -652,7 +1364,7 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
                         break
                 else:
                     btn.click(timeout=1200)
-                total += 1
+                generic += 1
                 page.wait_for_timeout(pause_ms)
                 if saved() <= before:
                     idle += 1
@@ -666,10 +1378,10 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
             btn.evaluate("el => el.setAttribute('data-parser-carousel-done', '1')")
         except Exception:  # noqa: BLE001
             pass
-    if total:
-        print(f"[*] Слайдер: нажал «вперёд» {total} раз")
-        activity_log("slider", page.url, f"clicks={total}")
-    return total
+    if generic:
+        print(f"[*] Слайдер: нажал «вперёд» {generic} раз")
+        activity_log("slider", page.url, f"clicks={generic}")
+    return ig + generic
 
 
 _MARK_LOAD_MORE_JS = """() => {
@@ -866,6 +1578,52 @@ def try_accept_cookies(page) -> None:
                 return
             except Exception:  # noqa: BLE001
                 continue
+
+
+def try_dismiss_auth(page) -> int:
+    """Закрыть оверлей входа (крестик / «Не сейчас»), не нажимая «Войти».
+
+    Как cookies: часть ленты часто доступна без регистрации, если убрать модалку.
+    Крестик жмём только у диалога, который похож на логин — не у просмотрщика фото.
+    """
+    clicked = 0
+    frames = [page]
+    try:
+        frames.extend(page.frames)
+    except Exception:  # noqa: BLE001
+        pass
+    for frame in frames:
+        for label in AUTH_SKIP_LABELS:
+            try:
+                loc = frame.get_by_role("button", name=label, exact=False)
+                if loc.count() == 0:
+                    continue
+                target = loc.first
+                try:
+                    if not target.is_visible():
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
+                target.click(timeout=1500)
+                page.wait_for_timeout(400)
+                print(f"[*] Закрыл окно входа: «{label}»")
+                activity_log("auth_dismiss", page.url, f"label={label}")
+                clicked += 1
+                break
+            except Exception:  # noqa: BLE001
+                continue
+        if clicked:
+            break
+    try:
+        label = page.evaluate(_DISMISS_AUTH_CLOSE_JS)
+    except Exception:  # noqa: BLE001
+        label = None
+    if label:
+        page.wait_for_timeout(400)
+        print(f"[*] Закрыл окно входа (крестик «{label}»)")
+        activity_log("auth_dismiss", page.url, f"close={label}")
+        clicked += 1
+    return clicked
 
 
 def wait_until_quiet(page, capture: NetworkImageCapture, quiet_ms: int = 2500,
@@ -1121,6 +1879,8 @@ def _run_capture_on_page(
         pass
     grab_title()
     try_accept_cookies(page)
+    if not pause_after_load:
+        try_dismiss_auth(page)
     motion = from_flag(humanize)
     handle_if_captcha(
         page,
@@ -1146,9 +1906,11 @@ def _run_capture_on_page(
             timeout_seconds=captcha_timeout,
             headed=headed,
         )
+        try_dismiss_auth(page)
         _safe_emit_hrefs(page, on_hrefs)
 
     if reveal_tabs:
+        advance_instagram_slides(page, store)
         reveal_hidden_panels(page, store=store, humanize=motion)
         _safe_emit_hrefs(page, on_hrefs)
 
@@ -1156,6 +1918,9 @@ def _run_capture_on_page(
         print(f"[*] Даю странице догрузиться {settle_ms} ms …")
         page.wait_for_timeout(settle_ms)
         grab_title()
+        try_dismiss_auth(page)
+        if reveal_tabs:
+            advance_carousels(page, store, humanize=motion)
         _safe_emit_hrefs(page, on_hrefs)
 
     if scroll:
@@ -1299,6 +2064,11 @@ def browser_session(
                 is_system_profile = os.path.abspath(user_data_dir) == os.path.abspath(
                     system_chrome_user_data_dir()
                 )
+                if os.path.abspath(user_data_dir) == os.path.abspath(parser_profile_dir()):
+                    print(
+                        "[*] Логины и сохранённые пароли остаются в этом профиле; "
+                        "обычный Chrome закрывать не нужно"
+                    )
                 if is_system_profile and system_chrome_is_running():
                     raise RuntimeError(
                         "Google Chrome сейчас запущен, а вы просите его системный профиль.\n"

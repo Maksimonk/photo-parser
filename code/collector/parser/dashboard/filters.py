@@ -7,10 +7,11 @@ import re
 from datetime import datetime
 from typing import Any, Iterable, Optional, Sequence
 
-from .. import clock
+from .. import clock, urls
 
 EMPTY = "(пусто)"
 _DATE_ONLY = re.compile(r"^\d{2}\.\d{2}\.\d{4}$")
+_URL_FIELDS = frozenset({"url", "page_url", "source_url"})
 
 
 def parse_filters(raw: Optional[str]) -> dict[str, dict[str, Any]]:
@@ -71,12 +72,20 @@ def cell_key(value: Any) -> str:
     return str(value)
 
 
+def _in_selected(field: str, text: str, selected: Sequence[str]) -> bool:
+    if text in selected:
+        return True
+    if field not in _URL_FIELDS:
+        return False
+    return any(item != "" and urls.same_page_url(text, item) for item in selected)
+
+
 def row_matches(row: dict[str, Any], filters: dict[str, dict[str, Any]]) -> bool:
     for field, spec in filters.items():
         raw = row.get(field)
         text = cell_key(raw)
         selected = spec.get("in")
-        if selected is not None and text not in selected:
+        if selected is not None and not _in_selected(field, text, selected):
             return False
         if "gt" in spec or "lt" in spec:
             moment = clock.parse(str(raw)) if raw not in (None, "") else None

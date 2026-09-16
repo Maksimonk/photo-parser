@@ -36,6 +36,31 @@ def test_parse_filters_and_time_bounds():
     assert row_matches(row, both)
 
 
+def test_url_filter_ignores_utm_source():
+    row = {"url": "https://www.instagram.com/djharps/"}
+    dirty = {
+        "url": {
+            "in": [
+                "https://www.instagram.com/djharps/"
+                "?utm_source=ig_web_copy_link&igsh=1"
+            ]
+        }
+    }
+    assert row_matches(row, dirty)
+    assert row_matches(
+        {"url": "https://www.instagram.com/djharps/?utm_source=ig_web_copy_link"},
+        {"url": {"in": ["https://www.instagram.com/djharps/"]}},
+    )
+    assert not row_matches(
+        {"url": "https://www.instagram.com/miley/"},
+        {"url": {"in": ["https://www.instagram.com/djharps/?utm_source=x"]}},
+    )
+    assert not row_matches(
+        {"domain": "instagram.com"},
+        {"domain": {"in": ["https://www.instagram.com/djharps/?utm_source=x"]}},
+    )
+
+
 def test_xlsx_is_zip_excel_can_open():
     body = build_xlsx(["id", "url"], [[1, "https://example.com/a"]], sheet_name="Очередь")
     assert body[:2] == b"PK"

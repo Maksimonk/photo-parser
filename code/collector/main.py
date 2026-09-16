@@ -14,8 +14,7 @@ from parser.browser import (
     _run_capture_on_page,
     browser_session,
     collect_site_links,
-    parser_profile_dir,
-    system_chrome_user_data_dir,
+    resolve_launch_profile,
 )
 from parser.stopkey import PageStop
 from parser.tabs import set_popup_recorder
@@ -158,8 +157,13 @@ def main() -> int:
         "--user-data-dir",
         nargs="?",
         const="",
-        default=None,
-        help="Профиль браузера (без значения = профиль парсера)",
+        default="",
+        help="Профиль браузера (без значения = ~/.photo-parser/chrome-profile)",
+    )
+    ap.add_argument(
+        "--no-user-data-dir",
+        action="store_true",
+        help="Одноразовый браузер: не сохранять логины и cookies",
     )
     ap.add_argument(
         "--system-profile",
@@ -433,17 +437,12 @@ def run_capture(args, images, runs, links) -> int:
         )
 
     channel = args.channel
-    user_data_dir = args.user_data_dir
-    if args.system_profile:
-        user_data_dir = system_chrome_user_data_dir()
-        if not channel or channel == "chromium":
-            channel = "chrome"
-    elif user_data_dir == "":
-        user_data_dir = parser_profile_dir()
-        if not channel or channel == "chromium":
-            channel = "chrome"
-    elif user_data_dir is None:
-        user_data_dir = ""
+    user_data_dir, channel = resolve_launch_profile(
+        user_data_dir=getattr(args, "user_data_dir", ""),
+        system_profile=bool(getattr(args, "system_profile", False)),
+        no_user_data_dir=bool(getattr(args, "no_user_data_dir", False)),
+        channel=channel,
+    )
 
     crawl_depth = getattr(args, "crawl_depth", 0)
     max_pages = getattr(args, "max_pages", 200)

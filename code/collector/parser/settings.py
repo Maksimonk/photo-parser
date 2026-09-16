@@ -129,14 +129,17 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec(
         "channel", "channel", "channel",
         "Браузер Playwright: chromium, chrome, chrome-beta, msedge. "
-        "None = chromium (для профиля Chrome код сам переключит на chrome).",
+        "None = chromium; при профиле парсера (по умолчанию) код сам "
+        "переключит на chrome, чтобы работали сохранённые пароли Google Chrome.",
         group="browser", default="chromium",
     ),
     SettingSpec(
         "user_data_dir", "user_data_dir", "str",
-        "Каталог профиля браузера. AUTO = профиль парсера. Пустая строка = без профиля. "
-        "None = как в CLI.",
-        group="browser", default='""',
+        "Каталог профиля браузера. AUTO и пустая строка = "
+        "~/.photo-parser/chrome-profile (логины и пароли сохраняются, "
+        "обычный Chrome можно не закрывать). off = одноразовое окно. "
+        "None = как в CLI (тоже профиль парсера).",
+        group="browser", default="AUTO",
     ),
     SettingSpec(
         "system_profile", "system_profile", "bool",
@@ -425,6 +428,12 @@ def parse_setting_value(spec: SettingSpec, raw: str) -> Any:
     if spec.kind == "channel":
         if text not in CHANNELS:
             raise ValueError(f"{spec.key}: {', '.join(CHANNELS)}")
+        return text
+    if spec.field == "user_data_dir":
+        if text.upper() == "AUTO":
+            return ""
+        if text.lower() in ("off", "ephemeral"):
+            return "off"
         return text
     return text
 

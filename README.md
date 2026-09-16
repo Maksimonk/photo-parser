@@ -219,22 +219,31 @@ python main.py --parse-queue
 
 ## Авторизация (сайты за логином)
 
-Рекомендуемый способ — **отдельный профиль парсера**: логинитесь один раз вручную,
-сессия сохраняется, обычный Chrome закрывать не нужно.
+По умолчанию парсер открывает **Google Chrome с отдельным профилем**
+`~/.photo-parser/chrome-profile`: логин и сохранённые пароли остаются
+после перезапуска. Обычный Chrome закрывать не нужно — это не тот профиль.
+
+Первый раз войдите в окне парсера (при необходимости `--pause-after-load`
+и Enter в терминале). Дальше сессия уже есть, флаги профиля можно не писать:
 
 ```bash
 # первый раз: войти вручную, затем Enter в терминале
-python main.py --url "https://www.instagram.com/..." \
-  --channel chrome --user-data-dir --pause-after-load
+python main.py --url "https://www.instagram.com/..." --pause-after-load
 
-# дальше сессия уже есть
-python main.py --url "https://www.instagram.com/..." --channel chrome --user-data-dir
+# дальше сессия уже в профиле парсера
+python main.py --url "https://www.instagram.com/..."
 ```
 
-`--user-data-dir` без значения = `~/.photo-parser/chrome-profile`.
+`--user-data-dir` без значения — тот же профиль парсера. Другой каталог —
+`--user-data-dir /path`. Одноразовое окно без сохранения: `--no-user-data-dir`.
+
+Если поверх ленты всплывает вход (Instagram и подобные), парсер жмёт
+**крестик** или «Не сейчас» / «Not now» — как с cookies. «Войти» не нажимает:
+часть фото часто доступна и без регистрации.
 
 `--pause-after-load` — после открытия страницы парсер ждёт **Enter** в терминале:
-успеете войти / принять cookies / пройти капчу вручную.
+успеете войти / принять cookies / пройти капчу вручную. Крестик входа
+в этот момент не трогаем, чтобы не закрыть форму, в которую вы пишете.
 
 Если при обходе вылезла **капча**, парсер сам это замечает (reCAPTCHA, hCaptcha, Turnstile, Cloudflare, Yandex). В окне (`headed`) он ждёт, пока капча исчезнет, либо Enter. В `--headless` то же окно «включить» нельзя — открывается **отдельный Chrome**, cookies копируются туда и обратно, страница в headless перезагружается. Выключить: `captcha_assist=false` или `--no-captcha-assist`. Таймаут: `captcha_timeout=300` (0 = без лимита). Свои CSS (необязательно): `data/captcha/selectors.txt` (образец `examples/captcha/`). Код: `code/collector/parser/captcha/`.
 
@@ -309,6 +318,17 @@ python main.py --url "https://..." --max-images 500
 Слайдеры: на каждом шаге скролла — только карусель **в кадре**, и только пока
 не пройдена. После прохода — добор. «Назад» не жмёт.
 
+Альбомы и сторис в соцсетях (Instagram, Facebook, VK, Threads, TikTok и
+похожие URL) листаются одним методом: стрелка «вперёд» / Next / хеш вроде
+Instagram `_9zm2`, иначе ArrowRight. Примеры альбома:
+[miley/p/CO1fBB6J7l7](https://www.instagram.com/miley/p/CO1fBB6J7l7/).
+Парсер ищет кнопку заново после каждого клика — DOM часто пересобирается.
+
+Хайлайты и сторис (`/stories/`, `/stories/highlights/…`, VK `/story…`):
+часто сначала спрашивают «Просмотреть профиль» / View story. Парсер жмёт
+эту кнопку и листает **все** кадры, пока лента не кончится. Пример:
+[instagram.com/stories/highlights/17930999009588070](https://www.instagram.com/stories/highlights/17930999009588070/).
+
 У дна ленты жмётся **«Показать ещё» / Load more** (кнопка или `a` на ту же
 страницу), пока растут посты, фото или ссылки. Ссылка на другой путь
 (`<a href="/news">`) не кликается — её заберёт очередь обхода.
@@ -321,8 +341,9 @@ python main.py --url "https://..." --max-images 500
 | Флаг | Значение |
 |------|----------|
 | `--headed` / `--headless` | Показывать окно браузера (по умолчанию показывать) |
-| `--channel chrome` | Запустить ваш Google Chrome вместо Chrome for Testing |
-| `--user-data-dir` | Постоянный профиль (без значения = `~/.photo-parser/chrome-profile`) |
+| `--channel chrome` | Google Chrome вместо Chrome for Testing (при профиле парсера включается сам) |
+| `--user-data-dir` | Постоянный профиль (по умолчанию `~/.photo-parser/chrome-profile`) |
+| `--no-user-data-dir` | Одноразовый браузер: логины не сохранять |
 | `--system-profile` | Профиль повседневного Chrome (Chrome должен быть закрыт) |
 | `--profile-directory` | Default / Profile 1 / … |
 | `--cdp URL` | Подключиться к уже запущенному Chrome |
@@ -688,9 +709,9 @@ tracking вычищается, остальные параметры сорти�
 |-----------|----------------|
 | Google | `gclid`, `dclid`, `gclsrc`, `wbraid`, `gbraid`, `srsltid`, `gad_*`, `_ga`, `_gl` |
 | Яндекс | `yclid` (Директ), `ysclid` (Поиск), `ymclid` (Метрика), `yadclid`, `etext`, `_openstat`, `erid` |
-| Meta / Instagram | `fbclid`, `fb_action_ids`, `igshid`, `igsh` |
+| Meta / Instagram | `fbclid`, `igshid`, `igsh`, `utm_source` (шаринг `ig_web_copy_link`) |
 | другие сети | `msclkid`, `ttclid`, `twclid`, `li_fat_id`, `epik`, `mc_cid`, `mc_eid`, `_hsenc` |
-| кампании | любой ключ с префиксом `utm_`, `pk_`, `mtm_`, `at_`, `hsa_`, `oly_`, `vero_` |
+| кампании | любой ключ с префиксом `utm_` (`utm_medium`, `utm_campaign`, …), `pk_`, `mtm_`, `at_`, `hsa_`, `oly_`, `vero_` |
 
 Не снимаются параметры, от которых зависит ответ сервера: `id`, `w`/`h`, `page`,
 `q`, путь, хост. Код: `code/collector/parser/urls.py`.

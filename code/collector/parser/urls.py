@@ -37,13 +37,20 @@ TRACKING_KEYS = {
     "etext",
     "_openstat",
     "erid",
-    # Meta / Instagram
+    # Meta / Instagram (шаринг: ?utm_source=ig_web_copy_link)
     "fbclid",
     "fb_action_ids",
     "fb_action_types",
     "fb_source",
     "igshid",
     "igsh",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+    "utm_referrer",
     # прочие click-id рекламных сетей
     "msclkid",
     "ttclid",
@@ -187,3 +194,10 @@ def page_url_key(url: str) -> str:
         path = path.rstrip("/") or path
         return f"{path}?{query}"
     return key.rstrip("/") or key
+
+
+def same_page_url(left: str, right: str) -> bool:
+    """Одна страница: без www, без конечного ``/``, без tracking (``utm_source``, ``ysclid``, …)."""
+    a = page_url_key(left)
+    b = page_url_key(right)
+    return bool(a) and a == b

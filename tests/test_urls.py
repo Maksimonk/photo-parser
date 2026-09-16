@@ -122,3 +122,18 @@ def test_garbage_input_does_not_crash():
 def test_page_url_key_treats_trailing_slash_as_same_page():
     assert page_url_key("https://example.com") == page_url_key("https://www.example.com/")
     assert page_url_key("https://example.com/a/") == "example.com/a"
+
+
+def test_instagram_share_utm_source_is_the_same_page():
+    from parser.urls import same_page_url
+
+    share = (
+        "https://www.instagram.com/djharps/"
+        "?utm_source=ig_web_copy_link&utm_campaign=share&igsh=abc"
+    )
+    clean = "https://www.instagram.com/djharps/"
+    assert strip_tracking_url(share) == "https://www.instagram.com/djharps/"
+    assert page_url_key(share) == page_url_key(clean)
+    assert same_page_url(share, clean)
+    assert same_page_url(share, "https://instagram.com/djharps")
+    assert not same_page_url(share, "https://www.instagram.com/miley/")
