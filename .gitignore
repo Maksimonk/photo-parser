@@ -10,3 +10,19 @@ data/
 .env
 .env.local
 
+
+# --- overnight run: локальные артефакты, не для git ---
+.venv/
+data/
+export/
+models/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.onnx
+*.log
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
