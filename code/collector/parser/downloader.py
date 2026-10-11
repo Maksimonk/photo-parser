@@ -10,6 +10,8 @@
 * таймауты раздельно: соединение и чтение; редиректов не больше 5, петли ловит httpx;
 * тело читается потоком с лимитом размера; обрыв (меньше Content-Length) — повтор;
 * 404/410 — ``gone`` навсегда (отрицательный кэш), 429/503 — ``Retry-After``,
+  догадки об «оригинале» на домене, где ни одна не подтвердилась (``GUESS_MISS_LIMIT``
+  промахов подряд), дальше не запрашиваются — вежливость и экономия;
   5xx/таймаут/обрыв — экспоненциальный повтор, после N попыток — ``dead``;
 * cookies сайта копируются из браузера (в главном потоке) — те же сессии;
 * проверка байтов и запись — тем же ``ImageStore`` (по содержимому, одна транзакция).
@@ -33,6 +35,11 @@ from .outcomes import parse_retry_after
 from .throttle import DomainThrottle
 
 SPECULATIVE = "speculative"
+# догадки об «оригинале»: адрес выведен из миниатюры или из <a href="….jpg"> вокруг
+# картинки (на MediaWiki это HTML-страница File:…). Вид — как в _DOM_CANDIDATES_JS.
+GUESS_KINDS = frozenset({SPECULATIVE, "href-original"})
+# столько промахов без единого попадания — и домен в этом прогоне больше не гадаем
+GUESS_MISS_LIMIT = 5
 DEFAULT_WORKERS = 4
 RETRY_BASE_SECONDS = 30.0
 
@@ -77,6 +84,10 @@ class HttpDownloader:
         self._busy_lock = threading.Lock()
         self.stats = {"done": 0, "gone": 0, "failed": 0, "skipped": 0, "dead": 0, "bytes": 0}
         self._stats_lock = threading.Lock()
+        # домен → промахи догадок; домены, где догадка хоть раз подтвердилась
+        self._guess_misses: dict[str, int] = {}
+        self._guess_hits: set[str] = set()
+        self._guess_lock = threading.Lock()
 
     # --- жизненный цикл --------------------------------------------------------
 
@@ -217,11 +228,47 @@ class HttpDownloader:
         with self._stats_lock:
             self.stats[key] = self.stats.get(key, 0) + n
 
+    # --- догадки об «оригинале» ----------------------------------------------
+
+    @staticmethod
+    def _guess_domain(row) -> Optional[str]:
+        if row["kind"] not in GUESS_KINDS:
+            return None
+        return row["domain"] or urls.normalize_domain(row["source_url"]) or None
+
+    def _guessing_off(self, domain: str) -> bool:
+        with self._guess_lock:
+            return (domain not in self._guess_hits
+                    and self._guess_misses.get(domain, 0) >= GUESS_MISS_LIMIT)
+
+    def _note_guess(self, row, *, hit: bool) -> None:
+        domain = self._guess_domain(row)
+        if domain is None:
+            return
+        with self._guess_lock:
+            if hit:
+                self._guess_hits.add(domain)
+                return
+            misses = self._guess_misses.get(domain, 0) + 1
+            self._guess_misses[domain] = misses
+            turned_off = misses == GUESS_MISS_LIMIT and domain not in self._guess_hits
+        if turned_off:
+            activity_log("guess_off", domain,
+                         f"{GUESS_MISS_LIMIT} промахов догадок, ни одного попадания — "
+                         "дальше в этом прогоне не гадаем", level="info")
+
     def _process(self, row) -> None:
         import httpx
 
         url = row["source_url"]
         speculative = row["kind"] == SPECULATIVE
+        guess_domain = self._guess_domain(row)
+        if guess_domain is not None and self._guessing_off(guess_domain):
+            # ни запроса, ни паузы домена: догадки на этом хосте не работают
+            self.repo.mark_skipped(row["download_id"], http_status=None,
+                                   error=f"guess_off: {GUESS_MISS_LIMIT} misses on {guess_domain}")
+            self._count("skipped")
+            return
         domain = self.throttle.acquire(url)
         ok = False
         throttled = False
@@ -236,6 +283,7 @@ class HttpDownloader:
                     if status in (404, 410):
                         self.repo.mark_gone(row["download_id"], http_status=status, error=f"HTTP {status}")
                         self._count("gone")
+                        self._note_guess(row, hit=False)
                         ok = True  # сервер ответил штатно — домен не тормозим
                         return
                     if status in (429, 503):
@@ -248,6 +296,7 @@ class HttpDownloader:
                             # догадка «оригинала» не подтвердилась — не ошибка
                             self.repo.mark_gone(row["download_id"], http_status=status, error=f"HTTP {status}")
                             self._count("gone")
+                            self._note_guess(row, hit=False)
                             ok = True
                             return
                         self._failed(row, status, f"HTTP {status}", throttled=False)
@@ -258,6 +307,7 @@ class HttpDownloader:
                         self.repo.mark_skipped(row["download_id"], http_status=status,
                                                error=f"not an image: {content_type[:60]}")
                         self._count("skipped")
+                        self._note_guess(row, hit=False)
                         ok = True
                         return
                     declared = int(resp.headers.get("content-length") or 0)
@@ -308,6 +358,7 @@ class HttpDownloader:
         if reason is not None:
             self.repo.mark_skipped(row["download_id"], http_status=status, error=reason)
             self._count("skipped")
+            self._note_guess(row, hit=False)  # битые/крошечные байты — догадка не дала фото
             return
         image_id = item.db_id if item is not None else None
         sha = item.sha256 if item is not None else None
@@ -317,6 +368,7 @@ class HttpDownloader:
                 image_id, sha = int(found["image_id"]), found["sha256"]
         self.repo.mark_done(row["download_id"], http_status=status, image_id=image_id, sha256=sha)
         self._count("done")
+        self._note_guess(row, hit=True)
         self._count("bytes", len(body))
         activity_log("download_ok", url, f"kind={row['kind']} bytes={len(body)}", level="ok")
 

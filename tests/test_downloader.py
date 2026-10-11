@@ -145,3 +145,57 @@ def test_orphaned_own_lease_is_processed_by_drain(site, db):
         dl.stop()
     assert _status(repo, url)["status"] == "done"
     assert repo.owned_in_progress(owner) == 0
+
+
+def _one_worker(store, repo):
+    return HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner="test:guess",
+                          workers=1, read_timeout=5.0, max_attempts=2).start()
+
+
+def test_guessing_stops_on_a_host_where_no_guess_ever_hits(site, db):
+    """Догадки об «оригинале» на хосте, где ни одна не подтвердилась, после
+    GUESS_MISS_LIMIT промахов больше не запрашиваются; обычные картинки — качаются."""
+    from parser.downloader import GUESS_MISS_LIMIT
+
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    dl = _one_worker(store, repo)
+    try:
+        page = site.url("/page.html")
+        guesses = [(site.url(f"/status/404?guess={i}"), "speculative") for i in range(4)]
+        # <a href="….jpg"> на HTML-страницу (как File: на MediaWiki) и «картинка»-обманка
+        guesses += [(site.url(f"/special/html-ct.jpg?file={i}"), "href-original") for i in range(2)]
+        guesses += [(site.url(f"/special/html.jpg?file={i}"), "href-original") for i in range(2)]
+        site.stats.reset()
+        dl.enqueue(guesses, page_url=page, run_id=1)
+        assert dl.drain(timeout=60)
+        hits = site.stats.snapshot()
+        fetched = sum(hits.get(p, 0) for p in ("/status/404", "/special/html-ct.jpg", "/special/html.jpg"))
+        assert fetched == GUESS_MISS_LIMIT
+        off = [_status(repo, url) for url, _ in guesses[GUESS_MISS_LIMIT:]]
+        assert all(r["status"] == "skipped" and r["last_error"].startswith("guess_off") for r in off)
+        # обычная картинка того же хоста не страдает
+        dl.enqueue([(site.url("/img/after-guess-off.jpg"), "img")], page_url=page, run_id=1)
+        assert dl.drain(timeout=30)
+        assert _status(repo, site.url("/img/after-guess-off.jpg"))["status"] == "done"
+    finally:
+        dl.stop()
+
+
+def test_one_confirmed_guess_keeps_guessing_on(site, db):
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    dl = _one_worker(store, repo)
+    try:
+        page = site.url("/page.html")
+        guesses = [(site.url("/img/guess-ok.jpg"), "speculative")]
+        guesses += [(site.url(f"/status/404?miss={i}"), "speculative") for i in range(7)]
+        site.stats.reset()
+        dl.enqueue(guesses, page_url=page, run_id=1)
+        assert dl.drain(timeout=60)
+        assert _status(repo, site.url("/img/guess-ok.jpg"))["status"] == "done"
+        assert site.stats.snapshot().get("/status/404", 0) == 7
+    finally:
+        dl.stop()
