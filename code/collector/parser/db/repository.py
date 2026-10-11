@@ -617,6 +617,21 @@ class RunRepository:
         activity_log("run_start", url, f"run_id={run_id}", level="ok")
         return run_id
 
+    def allocate(self, *, all_dir: Optional[str] = None, started_at: Optional[str] = None) -> int:
+        """Новый run_id без гонки: MAX+1 и вставка в одной транзакции BEGIN IMMEDIATE.
+
+        Нужен воркерам, которые стартуют одновременно (MAX+1 «на глаз» дал бы обоим
+        один и тот же номер).
+        """
+        with self.db.transaction():
+            row = self.db.query_one("SELECT COALESCE(MAX(run_id), 0) + 1 AS n FROM runs")
+            run_id = int(row["n"])
+            self.db.execute(
+                "INSERT INTO runs (run_id, status, all_dir, started_at) VALUES (?, 'running', ?, ?)",
+                (run_id, all_dir, started_at or utcnow()),
+            )
+        return run_id
+
     def heartbeat(self, run_id: int, stats_json: Optional[str] = None) -> None:
         self.db.execute(
             "UPDATE runs SET heartbeat_at = ?, stats_json = COALESCE(?, stats_json) "
@@ -773,6 +788,31 @@ _DOMAIN_READY_SQL = (
 MAX_BACKOFF_SECONDS = 6 * 3600
 
 
+def owner_alive(owner: Optional[str]) -> bool:
+    """Владелец аренды ``host:pid`` жив? Чужой хост считаем живым (не знаем)."""
+    import os
+    import socket
+
+    if not owner or ":" not in owner:
+        return False
+    host, _, pid = owner.rpartition(":")
+    if host != socket.gethostname():
+        return True
+    try:
+        pid_value = int(pid)
+    except ValueError:
+        return False
+    if pid_value == os.getpid():
+        return True
+    try:
+        os.kill(pid_value, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def backoff_delay(attempts: int, base: float, *, rng: Any = None) -> float:
     """Экспоненциальная задержка с джиттером ±20 %: base · 2^(attempts-1), потолок 6 ч."""
     import random
@@ -893,7 +933,8 @@ class LinkRepository:
                      allow_reparse: bool = False,
                      owner: Optional[str] = None,
                      lease_seconds: Optional[float] = None,
-                     run_id: Optional[int] = None) -> int:
+                     run_id: Optional[int] = None,
+                     exclusive: bool = False) -> int:
         """Страница сейчас в работе: аренда ``owner`` на ``lease_seconds``, попытка +1.
 
         Не трогает уже parsed, если не ``allow_reparse``. Возвращает номер попытки
@@ -912,6 +953,17 @@ class LinkRepository:
             if found:
                 if found["status"] == "parsed" and not allow_reparse:
                     return 0
+                if exclusive and found["status"] == "parsing":
+                    lease = self.db.query_one(
+                        "SELECT lease_owner, lease_expires_at FROM links WHERE url_key = ?", (key,)
+                    )
+                    held = (
+                        lease["lease_owner"] not in (None, owner)
+                        and lease["lease_expires_at"] is not None
+                        and lease["lease_expires_at"] >= ts
+                    )
+                    if held:
+                        return 0  # страницу уже взял другой воркер
                 attempts = int(found["attempts"] or 0) + 1
                 self.db.execute(
                     """
@@ -965,21 +1017,29 @@ class LinkRepository:
         )
 
     def reclaim_stale(self, owner: Optional[str] = None) -> int:
-        """После kill -9: все ``parsing`` чужих/мёртвых владельцев — снова в очередь.
+        """После kill -9: ``parsing`` мёртвых владельцев и просроченные — снова в очередь.
 
-        Вызывается под блокировкой единственного экземпляра, поэтому любой
-        ``parsing``, кроме своего, — брошенный. Попытка остаётся засчитанной.
+        Аренды живых соседей (другие воркеры того же прогона) не трогаются.
+        Попытка остаётся засчитанной.
         """
-        cursor = self.db.execute(
-            """
-            UPDATE links
-               SET status = NULL, lease_owner = NULL, lease_expires_at = NULL
-             WHERE status = 'parsing'
-               AND (lease_owner IS NULL OR lease_owner IS NOT ? OR lease_expires_at < ?)
-            """,
-            (owner, _now()),
+        now = _now()
+        rows = self.db.query_all(
+            "SELECT link_id, lease_owner, lease_expires_at FROM links WHERE status = 'parsing'"
         )
-        return cursor.rowcount or 0
+        stale = [
+            int(r["link_id"]) for r in rows
+            if r["lease_owner"] is None
+            or (r["lease_expires_at"] is not None and r["lease_expires_at"] < now)
+            or (r["lease_owner"] != owner and not owner_alive(r["lease_owner"]))
+        ]
+        for start in range(0, len(stale), 500):
+            chunk = stale[start:start + 500]
+            self.db.execute(
+                f"UPDATE links SET status = NULL, lease_owner = NULL, lease_expires_at = NULL "
+                f"WHERE link_id IN ({','.join('?' * len(chunk))})",
+                chunk,
+            )
+        return len(stale)
 
     def mark_failed(
         self,
@@ -1319,6 +1379,7 @@ class LinkRepository:
         run_id: Optional[int] = None,
         min_depth: int = 1,
         allowed_domains: Optional[Sequence[str]] = None,
+        busy_owner: Optional[str] = None,
     ) -> Optional[sqlite3.Row]:
         """Следующая страница: сначала тот же domain, потом внешние.
 
@@ -1338,6 +1399,7 @@ class LinkRepository:
             run_id,
             min_depth,
             allowed_domains,
+            busy_owner,
         )
         if same is not None:
             return same
@@ -1351,6 +1413,7 @@ class LinkRepository:
             run_id,
             min_depth,
             allowed_domains,
+            busy_owner,
         )
 
     def _next_unparsed_row(
@@ -1362,6 +1425,7 @@ class LinkRepository:
         run_id: Optional[int] = None,
         min_depth: int = 1,
         allowed_domains: Optional[Sequence[str]] = None,
+        busy_owner: Optional[str] = None,
     ) -> Optional[sqlite3.Row]:
         now = _now()
         params: list[Any] = [*domain_params, now, now, now, max_depth, min_depth]
@@ -1370,6 +1434,13 @@ class LinkRepository:
             allowed = list(allowed_domains) or [""]
             exclude_sql += f" AND domain IN ({','.join('?' * len(allowed))})"
             params.extend(allowed)
+        if busy_owner is not None:
+            # вежливость между воркерами: на домене не больше одной страницы сразу
+            exclude_sql += (
+                " AND (domain IS NULL OR domain NOT IN (SELECT domain FROM links"
+                " WHERE status = 'parsing' AND lease_owner IS NOT ? AND lease_expires_at >= ?))"
+            )
+            params.extend([busy_owner, now])
         exclude = list(exclude_keys or ())
         if run_id is not None:
             # «уже пробовали в этом прогоне» — колонкой, а не списком NOT IN на тысячи ключей
@@ -1392,6 +1463,15 @@ class LinkRepository:
             """,
             params,
         )
+
+    def others_busy(self, owner: Optional[str]) -> bool:
+        """Есть ли страницы в работе у других живых воркеров (они могут найти ещё ссылки)."""
+        rows = self.db.query_all(
+            "SELECT DISTINCT lease_owner FROM links WHERE status = 'parsing' "
+            "AND lease_owner IS NOT ? AND lease_expires_at >= ?",
+            (owner, _now()),
+        )
+        return any(owner_alive(r["lease_owner"]) for r in rows)
 
     def seed_domains(self) -> list[str]:
         """Домены стартовых страниц (depth 0) — «свои» сайты для режима «весь сайт»."""
@@ -1745,12 +1825,25 @@ class DownloadRepository:
 
     def release_stale(self, owner: Optional[str] = None) -> int:
         """После kill -9: брошенные in_progress снова в очередь (попытка засчитана)."""
-        cursor = self.db.execute(
-            "UPDATE downloads SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL "
-            "WHERE status = 'in_progress' AND (lease_owner IS NULL OR lease_owner IS NOT ?)",
-            (owner,),
+        now = _now()
+        rows = self.db.query_all(
+            "SELECT download_id, lease_owner, lease_expires_at FROM downloads "
+            "WHERE status = 'in_progress'"
         )
-        return cursor.rowcount or 0
+        stale = [
+            int(r["download_id"]) for r in rows
+            if r["lease_owner"] is None
+            or (r["lease_expires_at"] is not None and r["lease_expires_at"] < now)
+            or (r["lease_owner"] != owner and not owner_alive(r["lease_owner"]))
+        ]
+        for start in range(0, len(stale), 500):
+            chunk = stale[start:start + 500]
+            self.db.execute(
+                "UPDATE downloads SET status = 'pending', lease_owner = NULL, "
+                f"lease_expires_at = NULL WHERE download_id IN ({','.join('?' * len(chunk))})",
+                chunk,
+            )
+        return len(stale)
 
     def pending_count(self) -> int:
         now = _now()

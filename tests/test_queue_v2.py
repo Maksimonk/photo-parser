@@ -44,7 +44,10 @@ def test_live_lease_hides_page_expired_lease_returns_it(db):
 def test_reclaim_stale_returns_abandoned_parsing(db):
     links = LinkRepository(db)
     seed(links, "https://example.com/a", "https://example.com/b")
-    links.mark_parsing("https://example.com/a", depth=1, owner="dead:1", lease_seconds=600)
+    import socket
+
+    dead_owner = f"{socket.gethostname()}:999999999"  # этот хост, процесса уже нет
+    links.mark_parsing("https://example.com/a", depth=1, owner=dead_owner, lease_seconds=600)
     links.mark_parsing("https://example.com/b", depth=1)  # старый формат без аренды
     assert links.reclaim_stale("me:2") == 2
     row = links.get("https://example.com/a")
@@ -319,3 +322,40 @@ def test_restart_after_kill_reconciles_and_resumes(dataset, monkeypatch):
     finally:
         db.close()
     assert os.path.isfile(config.collector_lock_path())
+
+
+def test_reclaim_spares_live_sibling_workers(db):
+    """Аренда живого соседа-воркера (тот же хост, живой pid) не отбирается."""
+    import os
+    import socket
+
+    links = LinkRepository(db)
+    seed(links, "https://example.com/a")
+    sibling = f"{socket.gethostname()}:{os.getppid()}"  # заведомо живой процесс
+    links.mark_parsing("https://example.com/a", depth=1, owner=sibling, lease_seconds=600)
+    assert links.reclaim_stale(f"{socket.gethostname()}:{os.getpid()}") == 0
+    assert links.get("https://example.com/a")["status"] == "parsing"
+
+
+def test_exclusive_claim_and_busy_domains(db):
+    import os
+    import socket
+
+    links = LinkRepository(db)
+    seed(links, "https://example.com/a", "https://example.com/b", "https://other.org/c")
+    me = f"{socket.gethostname()}:{os.getpid()}"
+    sibling = f"{socket.gethostname()}:{os.getppid()}"
+    assert links.mark_parsing("https://example.com/a", depth=1, owner=sibling,
+                              lease_seconds=600, exclusive=True) == 1
+    # та же страница уже у соседа — второй захват не проходит
+    assert links.mark_parsing("https://example.com/a", depth=1, owner=me,
+                              lease_seconds=600, exclusive=True) == 0
+    # домен занят соседом — берём другой
+    nxt = links.next_unparsed("example.com", max_depth=1, busy_owner=me)
+    assert nxt["url"].startswith("https://other.org")
+    assert links.others_busy(me)
+
+
+def test_run_ids_are_allocated_atomically(db):
+    runs = RunRepository(db)
+    assert [runs.allocate(), runs.allocate(), runs.allocate()] == [1, 2, 3]

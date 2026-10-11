@@ -131,10 +131,91 @@ def cmd_run(ns: argparse.Namespace) -> int:
             state = row["status"] if row is not None else None
             print(f"[*] {url}: {'новая' if added else f'уже в базе ({state or 'в очереди'})'}")
         args = build_run_args(ns, db)
+        slot = getattr(ns, "slot", None)
+        if slot is not None:
+            args.worker_slot = int(slot)
+            args.url = f"воркер {slot}"
+        workers = int(getattr(ns, "workers", 1) or 1)
+        if workers > 1 and slot is None:
+            db.close()
+            db = None
+            return _run_workers(ns, args, workers)
         activity_log("scraper_run", args.url, f"depth={args.crawl_depth} urls={len(ns.urls)}")
         return collector_main.run_capture(args, images, runs, links)
     finally:
-        db.close()
+        if db is not None:
+            db.close()
+
+
+def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int) -> int:
+    """Родитель: держит главный lock сбора и запускает N процессов-воркеров.
+
+    Каждый воркер — свой Chromium (сторож убивает только своих потомков), свой
+    слот-lock, общая очередь в SQLite через аренды; на домене одна страница за раз.
+    Настройки (глубина, лимиты) вычислены здесь один раз и переданы явно.
+    SIGTERM/SIGINT пересылаются воркерам; код выхода — худший из воркеров.
+    """
+    import signal
+    import subprocess
+
+    import main as collector_main
+
+    from .locks import LockBusy, ProcessLock
+
+    try:
+        lock = ProcessLock(config.collector_lock_path(), purpose=f"coordinator x{workers}").acquire()
+    except LockBusy as busy:
+        print(f"[!] Сбор этого датасета уже идёт: pid={busy.holder.get('pid')}")
+        return collector_main.EXIT_BUSY
+    common: list[str] = ["--depth", str(args.crawl_depth), "--max-pages", str(args.max_pages)]
+    if ns.db:
+        common = ["--db", ns.db, *common]
+    for flag, enabled in (("--fast", ns.fast), ("--headed", ns.headed), ("--whole-site", ns.whole_site)):
+        if enabled:
+            common.append(flag)
+    if ns.time_limit is not None:
+        common += ["--time-limit", str(ns.time_limit)]
+    if ns.max_attempts is not None:
+        common += ["--max-attempts", str(ns.max_attempts)]
+    # один профиль Chrome нельзя открыть двумя процессами — воркерам одноразовые
+    common.append("--no-profile")
+    procs: list[subprocess.Popen] = []
+    previous = {}
+
+    def forward(signum, frame):  # noqa: ARG001
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        previous[sig] = signal.signal(sig, forward)
+    print(f"[*] Запускаю воркеров: {workers} (на домене — одна страница за раз)")
+    activity_log("scraper_workers", "run", f"workers={workers}", level="ok")
+    try:
+        for slot in range(workers):
+            db_flag = ["--db", ns.db] if ns.db else []
+            rest = [a for a in common if a not in db_flag] if db_flag else common
+            cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *rest]
+            procs.append(subprocess.Popen(cmd))
+        codes = []
+        for proc in procs:
+            while True:
+                try:
+                    codes.append(proc.wait())
+                    break
+                except KeyboardInterrupt:
+                    forward(signal.SIGTERM, None)
+    finally:
+        for sig, old in previous.items():
+            signal.signal(sig, old)
+        lock.release()
+    if any(code == collector_main.EXIT_INTERRUPTED for code in codes):
+        return collector_main.EXIT_INTERRUPTED
+    bad = [code for code in codes if code not in (0, collector_main.EXIT_INTERRUPTED)]
+    return max(bad) if bad else 0
 
 
 def cmd_status(ns: argparse.Namespace) -> int:
@@ -289,7 +370,19 @@ def build_parser() -> argparse.ArgumentParser:
                      help="одноразовый Chromium вместо профиля ~/.photo-parser/chrome-profile")
     run.add_argument("--fast", action="store_true", help="без фиксированных пауз (ждём по факту сети)")
     run.add_argument("--force", action="store_true", help="разобрать стартовые URL заново")
+    run.add_argument("--workers", type=int, default=1,
+                     help="процессов-браузеров параллельно (на домене всё равно одна страница)")
     run.set_defaults(func=cmd_run)
+
+    worker = sub.add_parser("worker", help=argparse.SUPPRESS)
+    worker.add_argument("--slot", type=int, required=True)
+    for flag in ("--headed", "--no-profile", "--fast", "--whole-site"):
+        worker.add_argument(flag, action="store_true")
+    worker.add_argument("--depth", type=int, default=None)
+    worker.add_argument("--max-pages", type=int, default=None)
+    worker.add_argument("--time-limit", type=int, default=None)
+    worker.add_argument("--max-attempts", type=int, default=None)
+    worker.set_defaults(func=cmd_run, urls=[], force=False, workers=1)
 
     resume = sub.add_parser("resume", help="продолжить очередь (= run без URL)")
     for flag in ("--headed", "--no-profile", "--fast", "--whole-site"):
@@ -298,6 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--max-pages", type=int, default=None)
     resume.add_argument("--time-limit", type=int, default=None)
     resume.add_argument("--max-attempts", type=int, default=None)
+    resume.add_argument("--workers", type=int, default=1)
     resume.set_defaults(func=cmd_run, urls=[], force=False)
 
     st = sub.add_parser("status", help="очередь, прогоны, паузы доменов")

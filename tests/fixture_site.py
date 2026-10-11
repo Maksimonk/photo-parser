@@ -149,19 +149,27 @@ class SiteStats:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.hits: Counter[str] = Counter()
+        # тот же путь под разными именами хоста (127.0.0.1 / localhost) — разные домены
+        self.host_hits: Counter[str] = Counter()
         self.started = time.monotonic()
 
-    def hit(self, path: str) -> None:
+    def hit(self, path: str, host: str = "") -> None:
         with self._lock:
             self.hits[path] += 1
+            self.host_hits[f"{host.split(':')[0]}{path}"] += 1
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return dict(self.hits)
 
+    def snapshot_hosts(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self.host_hits)
+
     def reset(self) -> None:
         with self._lock:
             self.hits.clear()
+            self.host_hits.clear()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -199,7 +207,7 @@ class _Handler(BaseHTTPRequestHandler):
         path = unquote(parsed.path)
         query = parse_qs(parsed.query)
         stats: SiteStats = self.server.stats  # type: ignore[attr-defined]
-        stats.hit(path)
+        stats.hit(path, self.headers.get("Host", ""))
 
         if path == "/__stats":
             body = json.dumps(stats.snapshot()).encode("utf-8")

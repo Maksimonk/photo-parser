@@ -99,7 +99,10 @@ def test_size_cap(site, db):
 def test_abandoned_in_progress_returns_to_queue(db):
     repo = DownloadRepository(db)
     repo.enqueue([("https://cdn.example.com/a.jpg", "img")], page_url=None, run_id=1)
-    claimed = repo.claim("dead:1", lease_seconds=3600)
+    import socket
+
+    dead_owner = f"{socket.gethostname()}:999999999"  # этот хост, процесса уже нет
+    claimed = repo.claim(dead_owner, lease_seconds=3600)
     assert claimed is not None and repo.claim("me:2") is None  # живая аренда
     assert repo.release_stale("me:2") == 1
     again = repo.claim("me:2")

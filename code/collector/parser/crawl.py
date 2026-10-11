@@ -212,6 +212,8 @@ def crawl_site(
     on_outcome: Optional[Callable[[str, PageOutcome], None]] = None,
     resume: bool = False,
     robots: Optional[Callable[[str], Optional[str]]] = None,
+    worker_mode: bool = False,
+    idle_wait_seconds: float = 2.0,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -245,6 +247,10 @@ def crawl_site(
     ``robots(url)`` — причина запрета robots.txt или None. Найденные обходом
     ссылки с запретом получают статус ``robots``; явно заданные человеком
     (стартовая, depth 0) открываются с предупреждением.
+    ``worker_mode`` — один из нескольких процессов-воркеров над общей очередью:
+    захват страницы эксклюзивный (``mark_parsing(exclusive=True)``), домены,
+    где уже работает сосед, пропускаются (одна страница на домен за раз), а
+    пустая очередь при живых соседях — повод подождать: они могут найти ссылки.
     ``resume`` — продолжить очередь без стартовой страницы: все не разобранные
     ссылки глубиной 0…``crawl_depth`` (включая прерванные стартовые), новые
     ссылки в пределах глубины тоже берутся — до пустой очереди.
@@ -417,7 +423,10 @@ def crawl_site(
             owner=owner,
             lease_seconds=lease_seconds,
             run_id=run_id,
+            exclusive=worker_mode,
         )
+        if worker_mode and attempt == 0:
+            return  # страницу перехватил другой воркер
 
         def record_hrefs(raw_hrefs: Sequence[str]) -> None:
             followable = [
@@ -550,8 +559,13 @@ def crawl_site(
                 run_id=run_id,
                 min_depth=0 if resume else 1,
                 allowed_domains=resume_domains,
+                busy_owner=owner if worker_mode else None,
             )
         if nxt is None:
+            if worker_mode and links.others_busy(owner):
+                # соседи ещё разбирают страницы и могут добавить ссылки — подождём
+                time.sleep(idle_wait_seconds)
+                continue
             break
         url = nxt["url"]
         depth = int(nxt["depth"])

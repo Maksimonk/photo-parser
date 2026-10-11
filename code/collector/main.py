@@ -616,7 +616,12 @@ def run_capture(args, images, runs, links) -> int:
 
 
 def _run_capture_with_lock(args, images, runs, links) -> int:
-    lock = ProcessLock(config.collector_lock_path(), purpose="collector")
+    slot = getattr(args, "worker_slot", None)
+    # воркер N держит свой слот; главный lock держит родитель (python -m scraper run --workers)
+    lock_path = config.collector_lock_path() if slot is None else (
+        f"{config.collector_lock_path()}.w{int(slot)}"
+    )
+    lock = ProcessLock(lock_path, purpose="collector" if slot is None else f"worker {slot}")
     try:
         lock.acquire()
     except LockBusy as busy:
@@ -671,6 +676,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
     min_free_mb = int(getattr(args, "min_free_disk_mb", None) or 0)
     owner = owner_id()
 
+    worker_mode = getattr(args, "worker_slot", None) is not None
     # --- сверка после прошлого обрыва (kill -9, сбой питания) -----------------
     if runs is not None:
         stale = runs.reconcile_stale()
@@ -687,7 +693,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
         activity_log("parse_queue", "links", "empty")
         return EXIT_OK
 
-    run_no = next_run_number(runs=runs)
+    # номер прогона — атомарно: воркеры стартуют одновременно
+    run_no = runs.allocate() if runs is not None else next_run_number(runs=runs)
     store = ImageStore(
         run_no=run_no,
         images=images,
@@ -935,6 +942,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     on_outcome=on_outcome,
                     resume=bool(getattr(args, "resume", False)),
                     robots=robots.disallow_reason if respect_robots else None,
+                    worker_mode=worker_mode,
                 )
         if downloader is not None:
             drain_s = float(getattr(args, "download_drain_seconds", None) or 600)
