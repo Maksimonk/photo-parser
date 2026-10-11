@@ -6,7 +6,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
-from ..clock import stamp as utcnow
+from ..clock import stamp as utcnow  # noqa: F401 — реэкспорт для repository и db/__init__
 
 # --- словари статусов ------------------------------------------------------
 # Значения намеренно строковые: читаются глазами в SQL и расширяются миграцией,

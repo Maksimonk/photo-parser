@@ -76,6 +76,10 @@ class ImageRepository:
         row.setdefault("discovered_at", now)
         row["created_at"] = row.get("created_at") or now
         row["updated_at"] = now
+        if row.get("download_status") == DOWNLOAD_DOWNLOADED:
+            # своя копия файла: строка больше не дубликат (тот же URL мог раньше
+            # отдавать чужие байты) — устаревший duplicate_of сбрасываем явно
+            row["duplicate_of"] = None
         return row
 
     def _upsert(self, row: dict[str, Any]) -> int:
@@ -113,6 +117,63 @@ class ImageRepository:
             "SELECT image_id FROM images WHERE source_url_key = ?", (row["source_url_key"],)
         )
         return int(existing["image_id"]) if existing else 0
+
+    # --- реестр содержимого (image_files) и вхождения на страницах ---------
+
+    def register_file(
+        self,
+        *,
+        sha256: str,
+        path: str,
+        file_size: Optional[int],
+        width: Optional[int],
+        height: Optional[int],
+        format: Optional[str],
+        phash: Optional[str] = None,
+        phash_algo: Optional[str] = None,
+    ) -> None:
+        """Файл с этим содержимым лежит по ``path`` (проверено вызывающим).
+
+        Идемпотентно: повторная регистрация того же sha256 только обновляет путь
+        и время проверки — например, если старый файл пропал и записан заново.
+        """
+        import time as _time
+
+        self.db.execute(
+            """
+            INSERT INTO image_files
+                (sha256, path, file_size, width, height, format, phash, phash_algo,
+                 first_seen_at, verified_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sha256) DO UPDATE SET
+                path = excluded.path,
+                verified_at = excluded.verified_at,
+                phash = COALESCE(image_files.phash, excluded.phash),
+                phash_algo = COALESCE(image_files.phash_algo, excluded.phash_algo)
+            """,
+            (sha256, path, file_size, width, height, format, phash, phash_algo,
+             utcnow(), _time.time()),
+        )
+
+    def file_for_sha(self, sha256: str) -> Optional[sqlite3.Row]:
+        if not sha256:
+            return None
+        return self.db.query_one("SELECT * FROM image_files WHERE sha256 = ?", (sha256,))
+
+    def add_occurrence(self, image_id: int, page_url: Optional[str], run_id: Optional[int]) -> None:
+        """Картинка встретилась на странице (повтор той же пары ничего не меняет)."""
+        if not page_url:
+            return
+        key = urls.page_url_key(urls.stored_http_url(page_url))
+        if not key:
+            return
+        import time as _time
+
+        self.db.execute(
+            "INSERT OR IGNORE INTO image_occurrences "
+            "(image_id, page_key, page_url, run_id, first_seen_at) VALUES (?, ?, ?, ?, ?)",
+            (image_id, key, page_url, run_id, _time.time()),
+        )
 
     def update(self, image_id: int, **fields: Any) -> None:
         """Частичный апдейт. Пустой вызов — no-op, чтобы не плодить проверок у вызывающих."""

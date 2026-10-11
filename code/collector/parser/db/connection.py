@@ -61,7 +61,7 @@ class Database:
             ("synchronous", "NORMAL"),
             # duplicate_of ссылается на images(image_id) — без этого FK не проверяется
             ("foreign_keys", "ON"),
-            (f"busy_timeout", str(busy_timeout_ms)),
+            ("busy_timeout", str(busy_timeout_ms)),
             ("temp_store", "MEMORY"),
             # 64 МБ страничного кэша: хватает на индексы при десятках млн строк
             ("cache_size", "-65536"),

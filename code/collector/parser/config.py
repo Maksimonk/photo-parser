@@ -43,6 +43,9 @@ ERRORS_FILENAME = "errors.log"
 CONSOLE_FILENAME = "console.log"
 ACTIVITY_FILENAME = "activity.log"
 QUEUE_FILENAME = "queue.txt"
+COLLECTOR_LOCK_FILENAME = "collector.lock"
+BACKUPS_DIRNAME = "backups"
+ORPHANS_DIRNAME = "orphans"
 DEFAULT_DASHBOARD_PORT = 8765
 
 
@@ -134,6 +137,23 @@ def dashboard_lock_path() -> str:
     )
 
 
+def collector_lock_path() -> str:
+    """flock единственного процесса сбора (см. parser/locks.py)."""
+    return os.environ.get("PHOTO_PARSER_COLLECTOR_LOCK") or os.path.join(
+        database_dir(), COLLECTOR_LOCK_FILENAME
+    )
+
+
+def backups_dir() -> str:
+    """Резервные копии SQLite перед миграциями схемы."""
+    return os.path.join(database_dir(), BACKUPS_DIRNAME)
+
+
+def orphans_dir() -> str:
+    """Карантин файлов без строк в БД: sweeper переносит, а не удаляет."""
+    return os.path.join(collector_dir(), ORPHANS_DIRNAME)
+
+
 def dashboard_port() -> int:
     raw = (os.environ.get("PHOTO_PARSER_DASHBOARD_PORT") or "").strip()
     if raw:
@@ -211,7 +231,8 @@ def relative_to_dataset(path: str) -> str:
     """Путь для колонки images.path — относительный от корня датасета картинок.
 
     Абсолютные пути ломают переносимость датасета между машинами, поэтому
-    храним `collector/raw_all/00000000000000000001.jpg`, а не абсолютный путь.
+    храним `collector/raw_all/ab/cd/<sha256>.jpg` (или старое 20-значное имя),
+    а не абсолютный путь.
     """
     try:
         return os.path.relpath(os.path.abspath(path), os.path.abspath(data_dir()))

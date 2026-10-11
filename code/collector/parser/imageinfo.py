@@ -167,6 +167,121 @@ def _probe_svg(body: bytes) -> Optional[ImageInfo]:
     )
 
 
+# --- проверка «это действительно картинка» ---------------------------------
+
+PHASH_ALGO = "dhash8"
+DEFAULT_MAX_BYTES = 50 * 1024 * 1024
+# расширение файла по настоящему формату (Pillow), а не по Content-Type
+FORMAT_EXT = {
+    "jpeg": ".jpg",
+    "mpo": ".jpg",
+    "png": ".png",
+    "webp": ".webp",
+    "gif": ".gif",
+    "bmp": ".bmp",
+    "avif": ".avif",
+    "tiff": ".tif",
+    "ico": ".ico",
+    "heif": ".heic",
+}
+
+
+@dataclass
+class Verdict:
+    """Итог проверки байтов ответа.
+
+    ``ok`` — можно сохранять файл. Иначе ``reason`` — машинная причина, а
+    ``row_status`` — что писать в images: ``None`` (строку не заводим: трекер,
+    иконка, пустое тело), ``skipped`` (не картинка / слишком большая) или
+    ``failed`` (картинка обрезана или не декодируется).
+    """
+
+    ok: bool
+    info: ImageInfo
+    reason: Optional[str] = None
+    row_status: Optional[str] = None
+    phash: Optional[str] = None
+    detail: str = ""
+
+
+def _looks_like_text(body: bytes) -> bool:
+    head = body[:512].lstrip().lower()
+    return head.startswith((b"<", b"{", b"[")) or b"<html" in head or b"<!doctype" in head
+
+
+def _dhash_of(im, size: int = 8) -> Optional[str]:
+    try:
+        small = im.convert("L").resize((size + 1, size), Image.Resampling.LANCZOS)
+        pixels = small.tobytes()
+    except Exception:  # noqa: BLE001
+        return None
+    bits = 0
+    for row in range(size):
+        base = row * (size + 1)
+        for col in range(size):
+            bits <<= 1
+            if pixels[base + col] > pixels[base + col + 1]:
+                bits |= 1
+    return f"{bits:016x}"
+
+
+def validate(
+    body: bytes,
+    *,
+    min_side: int = 2,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> Verdict:
+    """Проверить тело ответа до записи на диск.
+
+    Порядок: пусто → размер → SVG → Pillow открывает (иначе «не картинка») →
+    пиксель-трекер 1×N → меньше ``min_side`` → полное декодирование первого кадра
+    (обрезанный JPEG/PNG ловится здесь). JPEG декодируется в режиме ``draft`` —
+    в 8 раз меньше пикселей, но весь поток читается, так что обрыв всё равно виден.
+    Заодно считается dHash: второй раз картинку декодировать не нужно.
+    """
+    if not body:
+        return Verdict(False, ImageInfo(), "empty_body")
+    if max_bytes and len(body) > max_bytes:
+        return Verdict(False, ImageInfo(), "too_large", "skipped", detail=f"{len(body)} bytes")
+    svg = _probe_svg(body)
+    if svg is not None:
+        return Verdict(False, svg, "svg")
+    if not _PIL_OK:
+        # без Pillow проверить нельзя — сохраняем как раньше, формат неизвестен
+        return Verdict(True, ImageInfo())
+    try:
+        with _quiet_pillow(), Image.open(io.BytesIO(body)) as im:
+            fmt = (im.format or "").lower() or None
+            frames = getattr(im, "n_frames", 1)
+            info = ImageInfo(
+                width=im.width,
+                height=im.height,
+                format=fmt,
+                color_mode=im.mode or None,
+                frame_count=int(frames) if frames else 1,
+            )
+            if min(im.width, im.height) <= 1:
+                return Verdict(False, info, "tracker")
+            if min_side and min(im.width, im.height) < min_side:
+                return Verdict(False, info, "too_small", detail=f"{im.width}x{im.height}")
+            if fmt == "jpeg":
+                im.draft("RGB", (max(1, im.width // 8), max(1, im.height // 8)))
+            try:
+                im.load()
+            except Exception as exc:  # noqa: BLE001 — обрыв потока, битые данные
+                return Verdict(False, info, "truncated", "failed", detail=f"{type(exc).__name__}: {exc}"[:200])
+            return Verdict(True, info, phash=_dhash_of(im))
+    except Image.DecompressionBombError as exc:
+        return Verdict(False, ImageInfo(), "too_many_pixels", "skipped", detail=str(exc)[:200])
+    except Exception:  # noqa: BLE001 — Pillow не узнал формат
+        kind = "text" if _looks_like_text(body) else "binary"
+        return Verdict(False, ImageInfo(), "not_an_image", "skipped", detail=kind)
+
+
+def ext_for_format(fmt: Optional[str]) -> Optional[str]:
+    return FORMAT_EXT.get((fmt or "").lower())
+
+
 def mime_for_format(fmt: Optional[str], fallback: str = "") -> Optional[str]:
     if fmt and fmt in FORMAT_TO_MIME:
         return FORMAT_TO_MIME[fmt]

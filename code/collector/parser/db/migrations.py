@@ -16,6 +16,9 @@ class Migration:
     statements: tuple[str, ...] = ()
     # для перестройки таблицы: нужен свой контроль над PRAGMA и транзакцией
     run: Optional[Callable[[Database], None]] = field(default=None, compare=False)
+    # True: run() и запись в schema_migrations — одна транзакция (kill посередине
+    # не оставит применённую, но не записанную миграцию)
+    atomic: bool = False
 
 
 # Индексы вынесены в константы: их придётся создавать заново, если таблицу
@@ -56,7 +59,7 @@ _IMAGES_TECHNICAL_COLUMNS = (
     "title, caption, metadata_json, created_at, updated_at"
 )
 
-_IMAGES_TECHNICAL_TABLE = f"""
+_IMAGES_TECHNICAL_TABLE = """
     CREATE TABLE images_new (
         image_id            INTEGER PRIMARY KEY,
         run_id              INTEGER REFERENCES runs(run_id) ON DELETE SET NULL,
@@ -334,6 +337,199 @@ def _run_004_split_analysis(db: Database) -> None:
         db.execute("PRAGMA foreign_keys = ON")
 
 
+# --- 008+: отказоустойчивая очередь и хранилище по содержимому ---------------
+# Новые машинные метки времени (аренды, повторы, heartbeat) — epoch REAL (UTC):
+# их сравнивают в SQL (``next_retry_at <= ?``), а строки «12.09.2026 …» не сортируются.
+
+LINK_STATUSES_V8 = (
+    "parsing", "parsed", "failed", "blocked", "popup_closed",
+    # новые: капча/антибот, 404/410, исчерпаны попытки, запрет robots.txt
+    "captcha", "gone", "dead", "robots",
+)
+
+_LINKS_V8 = f"""
+    CREATE TABLE links_new (
+        link_id          INTEGER PRIMARY KEY,
+        url              TEXT    NOT NULL,
+        source_url       TEXT    NOT NULL,
+        status           TEXT
+                         CHECK (status IS NULL OR status IN
+                             ({", ".join(repr(s) for s in LINK_STATUSES_V8)})),
+        url_key          TEXT    NOT NULL,
+        domain           TEXT,
+        depth            INTEGER NOT NULL DEFAULT 1,
+        discovered_at    TEXT    NOT NULL,
+        parsed_at        TEXT,
+        attempts         INTEGER NOT NULL DEFAULT 0,
+        last_error       TEXT,
+        http_status      INTEGER,
+        final_url        TEXT,
+        next_retry_at    REAL,
+        lease_owner      TEXT,
+        lease_expires_at REAL,
+        last_attempt_at  REAL,
+        last_run_id      INTEGER
+    )
+"""
+
+_LINKS_V8_INDEXES = (
+    *_LINKS_INDEXES,
+    "CREATE INDEX IF NOT EXISTS idx_links_retry ON links(status, next_retry_at)",
+    "CREATE INDEX IF NOT EXISTS idx_links_lease ON links(lease_expires_at) "
+    "WHERE status = 'parsing'",
+)
+
+
+def _run_008_links_job_queue(db: Database) -> None:
+    """links: попытки, last_error, аренда, повтор по времени и новые статусы.
+
+    На links не ссылается ни один внешний ключ, поэтому перестройка идёт без
+    отключения foreign_keys — внутри общей транзакции с записью версии.
+    """
+    db.execute(_LINKS_V8)
+    db.execute(_LINKS_COPY)
+    db.execute("DROP TABLE links")
+    db.execute("ALTER TABLE links_new RENAME TO links")
+    for statement in _LINKS_V8_INDEXES:
+        db.execute(statement)
+
+
+_RUNS_OWNER = (
+    "ALTER TABLE runs ADD COLUMN pid INTEGER",
+    "ALTER TABLE runs ADD COLUMN host TEXT",
+    "ALTER TABLE runs ADD COLUMN heartbeat_at REAL",
+    "ALTER TABLE runs ADD COLUMN stop_reason TEXT",
+    "ALTER TABLE runs ADD COLUMN config_json TEXT",
+    "ALTER TABLE runs ADD COLUMN stats_json TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status)",
+)
+
+_IMAGE_FILES = (
+    # реестр содержимого: один sha256 — один файл на диске (как images в ТЗ)
+    """
+    CREATE TABLE IF NOT EXISTS image_files (
+        sha256        TEXT PRIMARY KEY,
+        path          TEXT NOT NULL,
+        file_size     INTEGER,
+        width         INTEGER,
+        height        INTEGER,
+        format        TEXT,
+        phash         TEXT,
+        phash_algo    TEXT,
+        first_seen_at TEXT NOT NULL,
+        verified_at   REAL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_image_files_path ON image_files(path)",
+    "CREATE INDEX IF NOT EXISTS idx_image_files_phash ON image_files(phash) "
+    "WHERE phash IS NOT NULL",
+    # перенос уже скачанного: самая ранняя строка с файлом — владелец содержимого
+    """
+    INSERT OR IGNORE INTO image_files
+        (sha256, path, file_size, width, height, format, phash, phash_algo, first_seen_at)
+    SELECT sha256, path, file_size, width, height, format, phash, phash_algo, created_at
+      FROM images
+     WHERE download_status = 'downloaded' AND sha256 IS NOT NULL AND path IS NOT NULL
+     ORDER BY image_id
+    """,
+)
+
+DOWNLOAD_STATUSES_V11 = ("pending", "in_progress", "done", "failed", "gone", "skipped", "dead")
+
+_DOWNLOADS = (
+    # очередь прямых HTTP-загрузок (кандидаты из DOM, hi-res), отдельно от браузера
+    f"""
+    CREATE TABLE IF NOT EXISTS downloads (
+        download_id      INTEGER PRIMARY KEY,
+        source_url       TEXT    NOT NULL,
+        source_url_key   TEXT    NOT NULL UNIQUE,
+        page_url         TEXT,
+        domain           TEXT,
+        kind             TEXT    NOT NULL DEFAULT 'dom',
+        status           TEXT    NOT NULL DEFAULT 'pending'
+                         CHECK (status IN ({", ".join(repr(s) for s in DOWNLOAD_STATUSES_V11)})),
+        attempts         INTEGER NOT NULL DEFAULT 0,
+        http_status      INTEGER,
+        last_error       TEXT,
+        next_retry_at    REAL,
+        lease_owner      TEXT,
+        lease_expires_at REAL,
+        image_id         INTEGER REFERENCES images(image_id) ON DELETE SET NULL,
+        sha256           TEXT,
+        run_id           INTEGER,
+        created_at       REAL    NOT NULL,
+        updated_at       REAL    NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_downloads_queue ON downloads(status, next_retry_at)",
+    "CREATE INDEX IF NOT EXISTS idx_downloads_domain ON downloads(domain, status)",
+)
+
+_SITES = (
+    # домен: robots.txt, вежливость (AIMD), бэкофф после 429/503/капчи
+    """
+    CREATE TABLE IF NOT EXISTS sites (
+        domain             TEXT PRIMARY KEY,
+        base_url           TEXT,
+        robots_txt         TEXT,
+        robots_status      INTEGER,
+        robots_fetched_at  REAL,
+        crawl_delay        REAL,
+        delay_s            REAL,
+        max_concurrency    INTEGER,
+        backoff_until      REAL,
+        consecutive_errors INTEGER NOT NULL DEFAULT 0,
+        captcha_hits       INTEGER NOT NULL DEFAULT 0,
+        pages_ok           INTEGER NOT NULL DEFAULT 0,
+        pages_failed       INTEGER NOT NULL DEFAULT 0,
+        status             TEXT    NOT NULL DEFAULT 'active',
+        settings_json      TEXT,
+        updated_at         REAL
+    )
+    """,
+)
+
+_OCCURRENCES = """
+    CREATE TABLE IF NOT EXISTS image_occurrences (
+        image_id      INTEGER NOT NULL REFERENCES images(image_id) ON DELETE CASCADE,
+        page_key      TEXT    NOT NULL,
+        page_url      TEXT,
+        run_id        INTEGER,
+        first_seen_at REAL    NOT NULL,
+        PRIMARY KEY (image_id, page_key)
+    ) WITHOUT ROWID
+"""
+
+
+def _run_012_image_occurrences(db: Database) -> None:
+    """На каких страницах встречалась картинка; заполняем из images.page_url."""
+    import time
+
+    from .. import urls
+
+    db.execute(_OCCURRENCES)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_occurrences_page ON image_occurrences(page_key)")
+    now = time.time()
+    last = 0
+    while True:
+        rows = db.query_all(
+            "SELECT image_id, page_url, run_id FROM images "
+            "WHERE image_id > ? AND page_url IS NOT NULL ORDER BY image_id LIMIT 1000",
+            (last,),
+        )
+        if not rows:
+            break
+        for row in rows:
+            key = urls.page_url_key(row["page_url"])
+            if key:
+                db.execute(
+                    "INSERT OR IGNORE INTO image_occurrences "
+                    "(image_id, page_key, page_url, run_id, first_seen_at) VALUES (?, ?, ?, ?, ?)",
+                    (row["image_id"], key, row["page_url"], row["run_id"], now),
+                )
+        last = int(rows[-1]["image_id"])
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "001_initial_schema", _001_INITIAL),
     Migration(2, "002_blocked_attempts", _BLOCKED_ATTEMPTS),
@@ -357,6 +553,11 @@ MIGRATIONS: tuple[Migration, ...] = (
     ),
     Migration(6, "006_drop_runs_out_dir", run=_run_006_drop_runs_out_dir),
     Migration(7, "007_links_popup_closed", run=_run_007_links_popup_closed),
+    Migration(8, "008_links_job_queue", run=_run_008_links_job_queue, atomic=True),
+    Migration(9, "009_runs_owner", _RUNS_OWNER),
+    Migration(10, "010_image_files", _IMAGE_FILES),
+    Migration(11, "011_downloads_and_sites", (*_DOWNLOADS, *_SITES)),
+    Migration(12, "012_image_occurrences", run=_run_012_image_occurrences, atomic=True),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
@@ -400,7 +601,11 @@ def apply_migrations(
             continue
         if upto is not None and migration.version > upto:
             break
-        if migration.run is not None:
+        if migration.run is not None and migration.atomic:
+            with db.transaction():
+                migration.run(db)
+                _record(db, migration)
+        elif migration.run is not None:
             migration.run(db)
             _record(db, migration)
         else:

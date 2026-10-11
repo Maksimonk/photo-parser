@@ -8,7 +8,7 @@ import pytest
 from conftest import make_png
 
 from parser import config
-from parser.storage import ImageStore, next_image_number, next_run_number
+from parser.storage import ImageStore, content_path, next_run_number
 
 
 def store_for(run_no: int, images=None, **kwargs) -> ImageStore:
@@ -21,13 +21,19 @@ def add(store: ImageStore, body: bytes, url: str, page_url="https://example.com/
     )
 
 
+def files_in(root: str) -> list[str]:
+    """Все файлы под raw_all (каталоги ab/cd/ — не файлы)."""
+    return [os.path.join(b, n) for b, _d, names in os.walk(root) for n in names]
+
+
 def test_photo_is_written_to_raw_all(dataset, images):
     store = store_for(1, images)
     item = add(store, make_png(), "https://cdn.example.com/a.png")
     store.flush()
 
     assert os.path.isfile(item.path) and item.path == item.global_path
-    assert os.path.dirname(item.global_path) == config.raw_all_dir()
+    # хранение по содержимому: raw_all/ab/cd/<sha256>.png
+    assert item.global_path == content_path(config.raw_all_dir(), item.sha256, ".png")
 
 
 def test_one_by_one_beacon_is_not_saved(dataset, images):
@@ -50,7 +56,9 @@ def test_row_is_created_with_technical_metadata(dataset, images):
     assert row["sha256"] == item.sha256 and row["file_size"] == item.size_bytes
     assert row["run_id"] == 1
     # путь относительный от корня датасета — датасет переносим между машинами
-    assert row["path"] == os.path.join("collector", "raw_all", os.path.basename(item.global_path))
+    assert row["path"] == os.path.join(
+        "collector", "raw_all", item.sha256[:2], item.sha256[2:4], f"{item.sha256}.png"
+    )
     assert not os.path.isabs(row["path"])
 
 
@@ -147,7 +155,7 @@ def test_duplicate_within_run_is_recorded_not_written(dataset, images):
 
     assert store.skipped_duplicates == 1
     assert len(store.saved) == 1
-    assert len(os.listdir(config.raw_all_dir())) == 1
+    assert len(files_in(config.raw_all_dir())) == 1
     # второй URL не теряется: он попадает в БД дубликатом первого
     copy = images.find_by_url("https://cdn.example.com/a-copy.png")
     assert copy["download_status"] == "duplicate"
@@ -195,7 +203,7 @@ def test_cross_run_duplicate_is_linked_not_rewritten(dataset, images):
     second.flush()
 
     # второй файл на диск не пишется
-    assert len(os.listdir(config.raw_all_dir())) == 1
+    assert len(files_in(config.raw_all_dir())) == 1
     # но URL сохранён отдельной строкой со ссылкой на оригинал
     mirror = images.find_by_url("https://other.example.org/mirror.png")
     assert mirror["duplicate_of"] == original.db_id
@@ -219,20 +227,23 @@ def test_duplicate_status_is_not_counted_as_downloaded(dataset, images):
     # ровно один файл и ровно одна строка с собственной копией
     assert images.count("download_status = 'downloaded'") == 1
     assert images.count("download_status = 'duplicate'") == 1
-    assert len(os.listdir(config.raw_all_dir())) == 1
+    assert len(files_in(config.raw_all_dir())) == 1
 
 
-def test_global_numbering_skips_gaps(dataset, images):
+def test_existing_numbered_files_are_never_overwritten(dataset, images):
+    """Старые 20-значные файлы лежат рядом и не перезаписываются новыми."""
     all_dir = config.raw_all_dir()
     os.makedirs(all_dir, exist_ok=True)
     for number in (1, 2, 6, 7, 8):
         with open(os.path.join(all_dir, f"{number:020d}.png"), "wb") as f:
             f.write(b"x")
-    assert next_image_number() == 9
 
     store = store_for(1, images)
     item = add(store, make_png(), "https://cdn.example.com/next.png")
-    assert item.image_id == f"{9:020d}"
+    assert item.global_path == content_path(all_dir, item.sha256, ".png")
+    for number in (1, 2, 6, 7, 8):
+        with open(os.path.join(all_dir, f"{number:020d}.png"), "rb") as f:
+            assert f.read() == b"x"
 
 
 def test_run_numbering_uses_database_max(dataset, runs):
@@ -327,7 +338,7 @@ def test_flush_restores_pending_on_db_error(dataset, images):
     def boom(records):
         raise RuntimeError("disk full")
 
-    store.images.save_many = boom  # type: ignore[method-assign]
+    store.images.save = boom  # type: ignore[method-assign]
     with pytest.raises(RuntimeError):
         store.flush()
     assert len(store._pending) == 1
@@ -348,6 +359,9 @@ def test_phash_enrichment_fills_null_fields(dataset, images):
     add(store, make_png(color=(10, 20, 30)), "https://cdn.example.com/a.png")
     add(store, make_png(color=(200, 100, 50)), "https://cdn.example.com/b.png")
     store.flush()
+    # phash теперь считается при сохранении; enrich нужен для старых строк без него
+    assert images.count("phash IS NULL") == 0
+    images.db.execute("UPDATE images SET phash = NULL, phash_algo = NULL")
     assert images.count("phash IS NULL") == 2
 
     processed = enrich_phash(images, verbose=False)

@@ -20,7 +20,8 @@ pytestmark = pytest.mark.browser
 
 def _capture(site, db, path: str, **overrides):
     images = ImageRepository(db)
-    store = ImageStore(images=images, run_no=1)
+    # min_side=32 — как у CLI по умолчанию (настройка min_image_side)
+    store = ImageStore(images=images, run_no=1, min_side=32)
     site.stats.reset()
     capture, hrefs = capture_once(site.url(path), store, **overrides)
     store.flush()
@@ -54,7 +55,7 @@ def test_static_gallery_second_visit_writes_nothing_new(site, chromium, db):
     store1, images, _, _ = _capture(site, db, "/static_gallery.html")
     files_before = _files_on_disk(store1.all_dir)
     rows_before = images.count()
-    store2 = ImageStore(images=images, run_no=2)
+    store2 = ImageStore(images=images, run_no=2, min_side=32)
     capture_once(site.url("/static_gallery.html"), store2)
     store2.flush()
     assert len(_files_on_disk(store1.all_dir)) == len(files_before)
@@ -179,13 +180,13 @@ def test_edge_case_images(site, chromium, db):
         assert rows.get(path, {}).get("download_status") != "downloaded", path
 
 
-@pytest.mark.xfail(strict=True, reason="BACKLOG Ф4: HTML с Content-Type image/jpeg сохраняется как фото")
 def test_html_body_with_image_content_type_is_not_saved(site, chromium, db):
     store, images, _, _ = _capture(site, db, "/broken_images.html")
     assert "/special/html.jpg" not in saved_paths(store)
+    row = db_rows(images)["/special/html.jpg"]
+    assert row["download_status"] == "skipped" and row["error"].startswith("not_an_image")
 
 
-@pytest.mark.xfail(strict=True, reason="BACKLOG Ф4: нет фильтра минимального размера (иконки 16×16)")
 def test_tiny_icon_is_not_saved_as_photo(site, chromium, db):
     store, _, _, _ = _capture(site, db, "/broken_images.html")
     assert "/special/icon.png" not in saved_paths(store)
