@@ -348,14 +348,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--download-workers",
         type=int,
-        default=4,
-        help="Потоков прямой загрузки картинок из DOM (4; 0 — по-старому, через браузер)",
+        default=8,
+        help="Фоновых потоков загрузки картинок (8; 0 — без фона, всё через браузер)",
     )
     ap.add_argument(
         "--download-drain-seconds",
         type=int,
-        default=600,
-        help="Сколько ждать докачки очереди в конце прогона (600; остаток — в следующий run)",
+        default=0,
+        help="Потолок ожидания докачки в конце прогона (0 — нет: ждём, пока есть движение; "
+             "на фото и так до 30 с, 90 с без единой загрузки — выход)",
     )
     ap.set_defaults(captcha_assist=True, humanize=True, log_known_links=False, respect_robots=True)
     return ap
@@ -745,7 +746,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
         crawl_delay=robots.crawl_delay if respect_robots else None,
     )
     downloader = None
-    if images is not None and int(getattr(args, "download_workers", 4) or 0) > 0:
+    if images is not None and int(getattr(args, "download_workers", 8) or 0) > 0:
         download_repo = DownloadRepository(images.db)
         released = download_repo.release_stale(owner)
         if released:
@@ -753,13 +754,18 @@ def _run_capture_locked(args, images, runs, links) -> int:
         downloader = HttpDownloader(
             store,
             download_repo,
+            # картинки — обычно CDN: смелее, чем к страницам; 429/503/таймауты всё
+            # равно вдвое режут параллелизм и удваивают паузу (AIMD)
             DomainThrottle(
-                min_delay=float(getattr(args, "download_min_delay", None) or 0.25),
+                min_delay=float(getattr(args, "download_min_delay", None) or 0.1),
+                start_concurrency=4,
+                max_concurrency=16,
+                grow_every=10,
                 sites=None,
                 crawl_delay=robots.crawl_delay if respect_robots else None,
             ),
             owner=owner,
-            workers=int(getattr(args, "download_workers", 4) or 4),
+            workers=int(getattr(args, "download_workers", 8) or 8),
             max_attempts=max_attempts,
         )
     page_kwargs = dict(
@@ -866,6 +872,18 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 watchdog.disarm()
                 throttle.release(domain, ok=succeeded, throttled=throttled)
                 page_seconds.append(time.monotonic() - page_started)
+                if downloader is not None:
+                    # что делает фон, пока браузер идёт дальше
+                    st = downloader.stats
+                    try:
+                        queued = downloader.repo.remaining(
+                            exclude_domains=sorted(downloader.dead_domains))
+                    except Exception:  # noqa: BLE001
+                        queued = -1
+                    print(f"[*] Страница {page_seconds[-1]:.0f} с · фоновые загрузки: "
+                          f"скачано {st['done']}, в очереди {queued}, ошибки "
+                          f"{st['failed'] + st['dead']} — иду дальше, они качаются параллельно",
+                          flush=True)
                 if len(page_seconds) % 10 == 1:
                     rss = browser_rss_mb()
                     if rss:
@@ -955,12 +973,16 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     worker_mode=worker_mode,
                 )
         if downloader is not None:
-            drain_s = float(getattr(args, "download_drain_seconds", None) or 600)
-            left = downloader.repo.pending_count()
+            cap = float(getattr(args, "download_drain_seconds", None) or 0) or None
+            left = downloader.repo.remaining(retry_within=60.0,
+                                             exclude_domains=sorted(downloader.dead_domains))
             if left:
-                print(f"[*] Докачиваю очередь загрузок: {left} (не дольше {int(drain_s)} с)")
-            if not downloader.drain(timeout=drain_s):
-                print("[*] Очередь загрузок не опустела — остаток докачает следующий run")
+                print(f"[*] Страницы разобраны, докачиваю фоновую очередь: {left} "
+                      f"(до {int(downloader.per_item_seconds)} с на фото, "
+                      f"{downloader.workers} потоков; ждём, пока есть движение)")
+            if downloader.drain(timeout=cap, progress=True):
+                if left:
+                    print("[+] Фоновая очередь загрузок докачана")
         store.flush()
     except (CrawlInterrupted, KeyboardInterrupt) as exc:
         # мягкая остановка: всё собранное уже в БД, ссылка вернулась в очередь

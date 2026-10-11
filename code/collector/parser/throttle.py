@@ -125,6 +125,13 @@ class DomainThrottle:
                     finally:
                         self._lock.acquire()
 
+    def busy_domains(self) -> list[str]:
+        """Домены, к которым сейчас без ожидания нельзя: заняты все слоты или идёт пауза."""
+        now = self.clock()
+        with self._lock:
+            return [d for d, s in self._state.items()
+                    if s.in_flight >= s.concurrency or s.last_request + s.delay > now]
+
     def release(self, domain: str, *, ok: bool, throttled: bool = False) -> None:
         """Итог запроса: успех ускоряет домен, троттлинг — резко тормозит."""
         with self._lock:

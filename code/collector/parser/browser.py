@@ -2082,6 +2082,90 @@ def upgrade_candidates(urls: list[str]) -> list[str]:
     return out
 
 
+# Догрузка кандидатов самим браузером в текущей вкладке: new Image() с пулом.
+# Сеть браузера (его TLS, HTTP/2, cookies) — защиты вроде Akamai, которые «вешают»
+# не-браузерные клиенты, её пропускают. Тело ловит NetworkImageCapture.
+_LOAD_IN_PAGE_JS = """
+async ({urls, ms, parallel}) => {
+  const out = {};
+  let next = 0;
+  const one = (u) => new Promise((resolve) => {
+    const img = new Image();
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      img.onload = img.onerror = null;
+      img.removeAttribute('src');  // отпустить память и оборвать незавершённую загрузку
+      out[u] = result;
+      resolve();
+    };
+    const timer = setTimeout(() => finish('timeout'), ms);
+    img.onload = () => finish('load');
+    img.onerror = () => finish('error');
+    img.src = u;
+  });
+  const worker = async () => {
+    while (next < urls.length) {
+      const u = urls[next++];
+      await one(u);
+    }
+  };
+  await Promise.all(Array.from({length: Math.min(parallel, urls.length)}, worker));
+  return out;
+}
+"""
+
+IN_PAGE_PARALLEL = 16
+IN_PAGE_CHUNK = 48
+IN_PAGE_PER_IMAGE_MS = 30000
+
+
+def load_in_page(page, capture: NetworkImageCapture, urls: list[str], *,
+                 per_image_ms: int = IN_PAGE_PER_IMAGE_MS,
+                 parallel: int = IN_PAGE_PARALLEL) -> list[str]:
+    """Докачать кандидатов браузером в этой же вкладке. Вернуть то, что не вышло.
+
+    До ``per_image_ms`` на картинку, ``parallel`` одновременно; готовая сразу
+    уступает место следующей. Отдаются фоновому загрузчику только оборванные по
+    времени и не пойманные перехватом; ``error`` (404, HTML вместо картинки) — нет.
+    Порция целиком без единой картинки — сайт браузеру не отдаёт, дальше не ждём.
+    """
+    leftovers: list[str] = []
+    loaded_urls: list[str] = []
+    total = len(urls)
+    loaded = failed = 0
+    started = time.monotonic()
+    for start in range(0, total, IN_PAGE_CHUNK):
+        chunk = urls[start:start + IN_PAGE_CHUNK]
+        try:
+            result = page.evaluate(_LOAD_IN_PAGE_JS,
+                                   {"urls": chunk, "ms": per_image_ms, "parallel": parallel}) or {}
+        except Exception as exc:  # noqa: BLE001 — вкладка ушла: остаток — загрузчику
+            if is_browser_dead(exc):
+                raise
+            leftovers.extend(urls[start:])
+            break
+        loaded_urls.extend(u for u in chunk if result.get(u) == "load")
+        ok = sum(1 for u in chunk if result.get(u) == "load")
+        loaded += ok
+        failed += sum(1 for u in chunk if result.get(u) == "error")
+        leftovers.extend(u for u in chunk if result.get(u) not in ("load", "error"))
+        done = min(start + len(chunk), total)
+        print(f"[*] Браузер докачивает: {done}/{total} (есть {loaded}, нет {failed}, "
+              f"не успели {len(leftovers)}) · {time.monotonic() - started:.0f} с", flush=True)
+        if ok == 0 and len(chunk) >= 4 and all(result.get(u) == "timeout" for u in chunk):
+            print("[!] Сайт не отдаёт картинки браузеру — остаток фоновому загрузчику")
+            leftovers.extend(urls[start + len(chunk):])
+            break
+    # ответы приходят событиями: дать перехвату дописать тела
+    wait_until_quiet(page, capture, quiet_ms=500, max_ms=5000)
+    # загрузилось, но перехват не сохранил (тело вытеснено из буфера браузера) — загрузчику
+    leftovers.extend(u for u in loaded_urls if u not in capture.seen_urls)
+    return list(dict.fromkeys(leftovers))
+
+
 def fetch_hires_candidates(page, urls: list[str], store: ImageStore, page_url: str,
                            timeout_ms: int = 20000) -> int:
     """Догрузить кандидатов из srcset тем же контекстом (те же cookies).
@@ -2377,15 +2461,22 @@ def _capture_page(
     raw_candidates = [u for u, _kind in dom_candidates]
     candidates = [u for u in upgrade_candidates(raw_candidates) if u not in capture.seen_urls]
     if downloader is not None:
-        # быстрая часть: очередь downloads + пул HTTP-загрузок параллельно с обходом
+        candidates = candidates[:MAX_QUEUED_CANDIDATES]
+        if candidates:
+            # сначала сам браузер, в этой же вкладке и параллельно: его сеть пропускают
+            # защиты, которые «вешают» не-браузерные клиенты; остаток — фоновому HTTP-пулу
+            print(f"[*] Докачиваю найденное в DOM в браузере: {len(candidates)} "
+                  f"(до {IN_PAGE_PER_IMAGE_MS // 1000} с на фото, {IN_PAGE_PARALLEL} одновременно)")
+            candidates = load_in_page(page, capture, candidates)
         kinds = dict(dom_candidates)
-        pairs = [(u, kinds.get(u, "speculative")) for u in candidates[:MAX_QUEUED_CANDIDATES]]
+        pairs = [(u, kinds.get(u, "speculative")) for u in candidates]
         try:
             cookies = page.context.cookies()
         except Exception:  # noqa: BLE001
             cookies = []
         added = downloader.enqueue(pairs, page_url=url, run_id=store.run_no, cookies=cookies)
-        print(f"[*] В очередь загрузок: {added} новых из {len(pairs)} кандидатов")
+        if pairs:
+            print(f"[*] Фоновому загрузчику: {added} новых из {len(pairs)} не докачанных браузером")
         if added:
             activity_log("hires_queued", url, f"added={added} candidates={len(pairs)}")
     else:

@@ -110,7 +110,8 @@ def test_abandoned_in_progress_returns_to_queue(db):
 
 
 def test_downloader_path_in_real_page_capture(site, chromium, db):
-    """Страница целиком: DOM-кандидаты уходят в очередь и докачиваются пулом."""
+    """Страница целиком: DOM-кандидаты сначала докачивает сам браузер в этой же
+    вкладке; фоновому пулу достаётся только то, что браузер не смог."""
     from e2e_support import capture_once, saved_paths
 
     images = ImageRepository(db)
@@ -125,7 +126,9 @@ def test_downloader_path_in_real_page_capture(site, chromium, db):
     got = saved_paths(store)
     for path in ("/img/og-image.jpg", "/img/noscript-01.jpg", "/img/orig-01.jpg?w=1600&h=1200"):
         assert path in got, path
-    assert repo.stats().get("done", 0) >= 3
+    stats = repo.stats()
+    # браузер всё забрал сам: в фоне ничего не висит
+    assert stats.get("pending", 0) == 0 and stats.get("in_progress", 0) == 0
 
 
 def test_orphaned_own_lease_is_processed_by_drain(site, db):
@@ -199,3 +202,28 @@ def test_one_confirmed_guess_keeps_guessing_on(site, db):
         assert site.stats.snapshot().get("/status/404", 0) == 7
     finally:
         dl.stop()
+
+
+def test_dead_domain_does_not_block_other_domains(site, db):
+    """Домен, который «вешает» загрузчик, не держит потоки: после 3 сетевых отказов
+    без единого фото он выключается, а картинки других доменов качаются."""
+    from parser import downloader as D
+
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner="t:dead",
+                        workers=3, read_timeout=1.0, max_attempts=5)
+    dl.per_item_seconds = 2.0
+    dl.start()
+    try:
+        slow = [(site.url(f"/slow/3000/img/slow-{i}.jpg"), "img") for i in range(6)]
+        fast = [(site.url(f"/img/fast-{i}.jpg").replace("127.0.0.1", "localhost"), "img") for i in range(6)]
+        dl.enqueue(slow + fast, page_url=site.url("/p"), run_id=1)
+        assert dl.drain(timeout=60, stall_seconds=20) is True
+    finally:
+        dl.stop()
+    assert "127.0.0.1" in dl.dead_domains
+    for url, _ in fast:
+        assert _status(repo, url)["status"] == "done"
+    assert D.DEAD_DOMAIN_FAILURES == 3

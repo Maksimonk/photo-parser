@@ -1744,8 +1744,17 @@ class DownloadRepository:
                 added += cursor.rowcount or 0
         return added
 
-    def claim(self, owner: str, *, lease_seconds: float = 300.0) -> Optional[sqlite3.Row]:
+    def claim(self, owner: str, *, lease_seconds: float = 300.0,
+              exclude_domains: Sequence[str] = ()) -> Optional[sqlite3.Row]:
+        """Взять задание. ``exclude_domains`` — домены, к которым сейчас нельзя
+        (заняты, пауза темпа, не отвечают): поток берёт работу на других, а не ждёт."""
         now = _now()
+        skip = ""
+        params: list[Any] = [owner, now + lease_seconds, now, now, now]
+        excluded = [d for d in exclude_domains if d]
+        if excluded:
+            skip = f" AND (domain IS NULL OR domain NOT IN ({','.join('?' * len(excluded))}))"
+            params.extend(excluded)
         rows = self.db.execute_returning(
             f"""
             UPDATE downloads
@@ -1753,14 +1762,30 @@ class DownloadRepository:
                    attempts = attempts + 1, updated_at = ?
              WHERE download_id = (
                    SELECT download_id FROM downloads
-                    WHERE {self._CLAIMABLE_SQL}
+                    WHERE {self._CLAIMABLE_SQL}{skip}
                     ORDER BY (status = 'pending') DESC, download_id
                     LIMIT 1)
             RETURNING *
             """,
-            (owner, now + lease_seconds, now, now, now),
+            params,
         )
         return rows[0] if rows else None
+
+    def remaining(self, *, retry_within: float = 0.0, exclude_domains: Sequence[str] = ()) -> int:
+        """Сколько ещё есть работы: в очереди, в работе и повторы в ближайшие ``retry_within`` с."""
+        now = _now()
+        skip = ""
+        params: list[Any] = [now + retry_within]
+        excluded = [d for d in exclude_domains if d]
+        if excluded:
+            skip = f" AND (domain IS NULL OR domain NOT IN ({','.join('?' * len(excluded))}))"
+            params.extend(excluded)
+        row = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM downloads WHERE (status IN ('pending', 'in_progress')"
+            " OR (status = 'failed' AND (next_retry_at IS NULL OR next_retry_at <= ?)))" + skip,
+            params,
+        )
+        return int(row["n"]) if row else 0
 
     def owned_in_progress(self, owner: str) -> int:
         row = self.db.query_one(

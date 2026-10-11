@@ -40,6 +40,11 @@ SPECULATIVE = "speculative"
 GUESS_KINDS = frozenset({SPECULATIVE, "href-original"})
 # столько промахов без единого попадания — и домен в этом прогоне больше не гадаем
 GUESS_MISS_LIMIT = 5
+# на одно фото целиком (соединение + тело); раньше — готово, место следующему
+PER_ITEM_SECONDS = 30.0
+# сетевых отказов подряд (таймаут, обрыв) без единой загрузки — домен «вешает»
+# не-браузерные клиенты: в этом прогоне его больше не трогаем, потоки — другим
+DEAD_DOMAIN_FAILURES = 3
 DEFAULT_WORKERS = 4
 RETRY_BASE_SECONDS = 30.0
 
@@ -84,6 +89,11 @@ class HttpDownloader:
         self._busy_lock = threading.Lock()
         self.stats = {"done": 0, "gone": 0, "failed": 0, "skipped": 0, "dead": 0, "bytes": 0}
         self._stats_lock = threading.Lock()
+        # домен → сетевые отказы подряд; домены с удачной загрузкой; «не отвечает»
+        self._net_fail: dict[str, int] = {}
+        self._net_ok: set[str] = set()
+        self.dead_domains: set[str] = set()
+        self.per_item_seconds = PER_ITEM_SECONDS
         # домен → промахи догадок; домены, где догадка хоть раз подтвердилась
         self._guess_misses: dict[str, int] = {}
         self._guess_hits: set[str] = set()
@@ -120,14 +130,25 @@ class HttpDownloader:
     def wake(self) -> None:
         self._wake.set()
 
-    def drain(self, timeout: Optional[float] = None) -> bool:
-        """Дождаться, пока очередь опустеет. False — вышло время (остаток — в БД).
+    def drain(self, timeout: Optional[float] = None, *, stall_seconds: float = 90.0,
+              retry_within: float = 60.0, progress_every: float = 5.0,
+              progress: bool = False) -> bool:
+        """Докачать очередь. True — работы не осталось; False — застой/лимит (остаток в БД).
+
+        Общего лимита по умолчанию нет: ждём, пока есть движение. Каждое фото и так
+        ограничено ``per_item_seconds``. Повторы, назначенные в ближайшие
+        ``retry_within`` с, тоже дожидаемся (зачем ждать следующего прогона).
+        Ни одной завершённой загрузки за ``stall_seconds`` — выходим. Домены «не
+        отвечает» не ждём. ``timeout`` — необязательный общий потолок.
 
         Свои ``in_progress`` при простаивающем пуле — осиротевшие аренды (захват
-        прошёл, а до обработки дело не дошло): они возвращаются в очередь, иначе
-        «законченный» прогон оставил бы недокачанные картинки до следующего запуска.
+        прошёл, а до обработки дело не дошло): они возвращаются в очередь.
         """
-        deadline = time.monotonic() + timeout if timeout else None
+        started = time.monotonic()
+        deadline = started + timeout if timeout else None
+        last_progress = started
+        last_print = started
+        finished = self._finished()
         self.wake()
         while True:
             with self._busy_lock:
@@ -138,12 +159,32 @@ class HttpDownloader:
                 if still_idle and self.repo.release_owned(self.owner):
                     self.wake()
                     continue
-            if busy == 0 and self.repo.pending_count() == 0 and not self.repo.owned_in_progress(self.owner):
+            left = self.repo.remaining(retry_within=retry_within,
+                                       exclude_domains=sorted(self.dead_domains))
+            if busy == 0 and left == 0:
                 return True
-            if deadline is not None and time.monotonic() >= deadline:
+            now = time.monotonic()
+            done_now = self._finished()
+            if done_now != finished:
+                finished, last_progress = done_now, now
+            if progress and now - last_print >= progress_every:
+                last_print = now
+                st = self.stats
+                print(f"[*] Загрузки: осталось {left}, в работе {busy}, скачано {st['done']}, "
+                      f"нет/пропуск {st['gone'] + st['skipped']}, ошибки {st['failed'] + st['dead']}"
+                      f" · {now - started:.0f} с", flush=True)
+            if now - last_progress >= stall_seconds:
+                print(f"[!] Загрузки: {stall_seconds:.0f} с без движения — остаток {left} "
+                      "в очереди до следующего прогона", flush=True)
+                return False
+            if deadline is not None and now >= deadline:
                 return False
             self.wake()
             time.sleep(0.2)
+
+    def _finished(self) -> int:
+        st = self.stats
+        return st["done"] + st["gone"] + st["skipped"] + st["failed"] + st["dead"]
 
     def stop(self) -> None:
         self._stop.set()
@@ -207,13 +248,15 @@ class HttpDownloader:
             with self._busy_lock:
                 self._busy += 1
             try:
-                row = self.repo.claim(self.owner)
+                # занятые темпом и «не отвечающие» домены — мимо: поток берёт другую работу
+                skip = set(self.throttle.busy_domains()) | self.dead_domains
+                row = self.repo.claim(self.owner, exclude_domains=sorted(skip))
             except Exception:  # noqa: BLE001 — БД занята: подождём
                 row = None
             if row is None:
                 with self._busy_lock:
                     self._busy -= 1
-                self._wake.wait(timeout=1.0)
+                self._wake.wait(timeout=0.25)
                 self._wake.clear()
                 continue
             try:
@@ -318,7 +361,10 @@ class HttpDownloader:
                         ok = True
                         return
                     body = bytearray()
+                    deadline = time.monotonic() + self.per_item_seconds
                     for chunk in resp.iter_bytes():
+                        if time.monotonic() > deadline:
+                            raise httpx.ReadTimeout(f"дольше {self.per_item_seconds:.0f} с на фото")
                         body.extend(chunk)
                         if self.max_bytes and len(body) > self.max_bytes:
                             self.repo.mark_skipped(row["download_id"], http_status=status,
@@ -328,10 +374,12 @@ class HttpDownloader:
                             return
                     etag = resp.headers.get("etag")
                     last_modified = resp.headers.get("last-modified")
-            except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError) as exc:
+            except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError,
+                    httpx.ConnectError) as exc:
                 # таймаут/обрыв — признак перегрузки или сети: повтор и тормоз домена
                 throttled = isinstance(exc, httpx.TimeoutException)
                 self._failed(row, None, f"{type(exc).__name__}: {exc}"[:300], throttled=throttled)
+                self._note_network(row["domain"] or domain, ok=False)
                 return
             except httpx.TooManyRedirects as exc:
                 self.repo.mark_gone(row["download_id"], http_status=None, error=f"redirect loop: {exc}"[:300])
@@ -344,6 +392,26 @@ class HttpDownloader:
             ok = True
         finally:
             self.throttle.release(domain, ok=ok, throttled=throttled)
+
+    def _note_network(self, domain: Optional[str], *, ok: bool) -> None:
+        if not domain:
+            return
+        with self._guess_lock:
+            if ok:
+                self._net_ok.add(domain)
+                self._net_fail.pop(domain, None)
+                return
+            if domain in self._net_ok:
+                return  # отдавал фото — значит, временный сбой, не «вешает»
+            n = self._net_fail.get(domain, 0) + 1
+            self._net_fail[domain] = n
+            dead = n >= DEAD_DOMAIN_FAILURES and domain not in self.dead_domains
+            if dead:
+                self.dead_domains.add(domain)
+        if dead:
+            print(f"[!] {domain}: {n} отказа подряд, ни одного фото — загрузчику не отвечает; "
+                  "его фото остаются в очереди до следующего прогона", flush=True)
+            activity_log("download_domain_dead", domain, f"failures={n}", level="warn")
 
     def _store(self, row, body: bytes, content_type: str, status: int,
                etag: Optional[str], last_modified: Optional[str], speculative: bool) -> None:
@@ -368,6 +436,7 @@ class HttpDownloader:
                 image_id, sha = int(found["image_id"]), found["sha256"]
         self.repo.mark_done(row["download_id"], http_status=status, image_id=image_id, sha256=sha)
         self._count("done")
+        self._note_network(row["domain"], ok=True)
         self._note_guess(row, hit=True)
         self._count("bytes", len(body))
         activity_log("download_ok", url, f"kind={row['kind']} bytes={len(body)}", level="ok")
