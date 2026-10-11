@@ -1,0 +1,104 @@
+"""Чтение базы коллектора — строго read-only.
+
+Анализ никогда не пишет в ``database.sqlite`` и не накатывает её миграции:
+соединение открывается URI ``file:…?mode=ro`` плюс ``PRAGMA query_only``.
+Коллектор может параллельно собирать фото — WAL позволяет читать на ходу.
+
+Единица работы — уникальное содержимое (sha256): одна картинка, найденная по
+десяти URL, анализируется один раз; представитель — минимальный ``image_id``.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Iterable, Iterator, Optional
+
+
+class CollectorUnavailableError(RuntimeError):
+    """Файла базы коллектора нет или он не открывается на чтение."""
+
+
+@dataclass(frozen=True)
+class WorkUnit:
+    sha256: str
+    image_id: int
+    path: str
+    width: Optional[int] = None
+    height: Optional[int] = None
+    format: Optional[str] = None
+    source_url: Optional[str] = None
+    page_url: Optional[str] = None
+    phash: Optional[str] = None
+
+
+# SQLite: при единственном агрегате MIN() «голые» колонки берутся из той же
+# строки, где достигнут минимум, — path/source_url относятся к MIN(image_id).
+WORK_UNITS_SQL = """
+    SELECT sha256, MIN(image_id) AS image_id, path, width, height, format,
+           source_url, page_url, phash
+      FROM images
+     WHERE download_status = 'downloaded'
+       AND path IS NOT NULL
+       AND sha256 IS NOT NULL
+     GROUP BY sha256
+     ORDER BY image_id
+"""
+
+
+def readonly_uri(path: str) -> str:
+    absolute = os.path.abspath(path)
+    return f"file:{urllib.request.pathname2url(absolute)}?mode=ro"
+
+
+def open_collector_readonly(path: str) -> sqlite3.Connection:
+    """Соединение только на чтение; отсутствующий файл не создаётся."""
+    if not os.path.isfile(path):
+        raise CollectorUnavailableError(f"нет базы коллектора: {os.path.abspath(path)}")
+    try:
+        conn = sqlite3.connect(readonly_uri(path), uri=True, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("SELECT 1 FROM images LIMIT 1").fetchall()
+    except sqlite3.Error as exc:
+        raise CollectorUnavailableError(
+            f"не удалось открыть базу коллектора {path} на чтение: {exc}"
+        ) from exc
+    return conn
+
+
+def iter_work_units(conn: sqlite3.Connection) -> Iterator[WorkUnit]:
+    for row in conn.execute(WORK_UNITS_SQL):
+        yield _unit(row)
+
+
+def _unit(row: Any) -> WorkUnit:
+    return WorkUnit(
+        sha256=str(row["sha256"]),
+        image_id=int(row["image_id"]),
+        path=str(row["path"]),
+        width=row["width"],
+        height=row["height"],
+        format=row["format"],
+        source_url=row["source_url"],
+        page_url=row["page_url"],
+        phash=row["phash"],
+    )
+
+
+def source_rows(conn: sqlite3.Connection, image_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+    """source_url / page_url / path по image_id — для манифеста выгрузки."""
+    ids = sorted({int(i) for i in image_ids})
+    result: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        marks = ", ".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"SELECT image_id, source_url, page_url, path, domain FROM images "
+            f"WHERE image_id IN ({marks})",
+            chunk,
+        ):
+            result[int(row["image_id"])] = dict(row)
+    return result

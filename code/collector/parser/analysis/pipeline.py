@@ -1,0 +1,890 @@
+"""Конвейер анализа: синхронизация с коллектором, этапы по заданиям, сводка.
+
+Порядок: sync → prefilter → detect → quality → embed → cluster → best.
+Каждый этап (кроме best) берёт задания из ``analysis_jobs``; запись строк
+этапа для одной картинки, постановка задания следующего этапа и отметка done
+идут ОДНОЙ транзакцией. Поэтому процесс можно убить в любой момент
+(в том числе SIGKILL) и запустить той же командой: незавершённое повторится,
+завершённое не повторится, полузаписанных лиц не бывает.
+
+Повторный запуск без новых данных ничего не меняет (идемпотентность):
+sync ставит задания через ``ON CONFLICT DO NOTHING``, этапы трогают только
+свои незавершённые задания, best пишет только изменившиеся строки.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Optional, Sequence
+
+import cv2
+import numpy as np
+
+from .. import clock
+from .. import config as base_config
+from ..activity import log as activity_log
+from ..analysis_db import initialize_analysis_database
+from ..db.connection import Database
+from ..errors import report
+from . import cluster as clustering
+from .config import AnalysisConfig, load_config, lock_path
+from .decode import DecodeError, MissingFileError, decode_rgb, dhash_image, read_bytes, to_bgr
+from .dedup import NearDupIndex, decide
+from .detectors import Detection, FaceDetector, create_detector, detect_scaled, landmarks_from_list
+from .embedders import FaceEmbedder, create_embedder, from_blob, to_blob
+from .jobs import (
+    SKIP_DUPLICATE,
+    SKIP_NO_MODEL,
+    STAGE_CLUSTER,
+    STAGE_DETECT,
+    STAGE_EMBED,
+    STAGE_PREFILTER,
+    STAGE_QUALITY,
+    Job,
+    JobQueue,
+    LeaseLostError,
+)
+from .lock import analysis_lock
+from .quality import (
+    REASON_DUPLICATE,
+    REASON_LOW_CONFIDENCE,
+    REASON_NOT_PHOTO,
+    REASON_TOO_SMALL,
+    assess_face,
+    looks_not_photo,
+    most_severe,
+    quality_reject_reason,
+    weights_json,
+)
+from .source import CollectorUnavailableError, iter_work_units, open_collector_readonly
+
+STAGE_BEST = "best"
+ALL_STAGES = (STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY, STAGE_EMBED, STAGE_CLUSTER, STAGE_BEST)
+
+IMAGE_PENDING = "pending"
+IMAGE_DONE = "done"
+IMAGE_REJECTED = "rejected"
+
+# причины отбраковки картинки целиком (analysis_images.reject_reason)
+REASON_MISSING_FILE = "missing_file"
+REASON_DECODE_ERROR = "decode_error"
+REASON_IMAGE_TOO_SMALL = "too_small"
+REASON_NO_FACE = "no_face"
+# не прошли prefilter: в индекс почти-дубликатов не попадают
+PREFILTER_REJECTS = (REASON_MISSING_FILE, REASON_DECODE_ERROR, REASON_IMAGE_TOO_SMALL, REASON_DUPLICATE)
+
+_SYNC_CHUNK = 1000
+
+
+@dataclass
+class StageStats:
+    claimed: int = 0
+    done: int = 0
+    failed: int = 0
+    skipped: int = 0
+    lease_lost: int = 0
+    rejected: Counter = field(default_factory=Counter)
+    faces: Counter = field(default_factory=Counter)
+    note: Optional[str] = None
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "claimed": self.claimed,
+            "done": self.done,
+            "failed": self.failed,
+            "skipped": self.skipped,
+        }
+        if self.lease_lost:
+            data["lease_lost"] = self.lease_lost
+        if self.rejected:
+            data["rejected"] = dict(sorted(self.rejected.items()))
+        if self.faces:
+            data["faces"] = dict(sorted(self.faces.items()))
+        if self.note:
+            data["note"] = self.note
+        return data
+
+
+def _detection_from_row(row: Any) -> Detection:
+    landmarks = None
+    if row["landmarks_json"]:
+        try:
+            landmarks = landmarks_from_list(json.loads(row["landmarks_json"]))
+        except (TypeError, ValueError):
+            landmarks = None
+    return Detection(
+        x=float(row["x"]),
+        y=float(row["y"]),
+        w=float(row["w"]),
+        h=float(row["h"]),
+        score=float(row["det_score"] if row["det_score"] is not None else 0.0),
+        landmarks=landmarks,
+    )
+
+
+class Pipeline:
+    """Обработчики этапов поверх одной открытой analysis.sqlite."""
+
+    def __init__(
+        self,
+        db: Database,
+        cfg: AnalysisConfig,
+        queue: JobQueue,
+        *,
+        data_dir: str,
+        detector: Optional[FaceDetector] = None,
+        embedder: Optional[FaceEmbedder] = None,
+        detector_message: str = "",
+        embedder_message: str = "",
+        now: Callable[[], float] = time.time,
+        log: Callable[[str], None] = print,
+    ):
+        self.db = db
+        self.cfg = cfg
+        self.queue = queue
+        self.data_dir = data_dir
+        self.detector = detector
+        self.embedder = embedder
+        self.detector_message = detector_message
+        self.embedder_message = embedder_message
+        self.now = now
+        self.log = log
+        self._dup_index: Optional[NearDupIndex] = None
+        self._person_index: Optional[clustering.PersonIndex] = None
+
+    # --- синхронизация с коллектором ------------------------------------------------
+
+    def sync(self, collector_path: str) -> dict[str, Any]:
+        """Новые sha256 из коллектора → analysis_images + задания prefilter."""
+        try:
+            conn = open_collector_readonly(collector_path)
+        except CollectorUnavailableError as exc:
+            return {"error": str(exc)}
+        units = added_images = added_jobs = 0
+        try:
+            chunk: list[Any] = []
+            for unit in iter_work_units(conn):
+                units += 1
+                chunk.append(unit)
+                if len(chunk) >= _SYNC_CHUNK:
+                    a, j = self._sync_chunk(chunk)
+                    added_images += a
+                    added_jobs += j
+                    chunk = []
+            if chunk:
+                a, j = self._sync_chunk(chunk)
+                added_images += a
+                added_jobs += j
+        finally:
+            conn.close()
+        return {"units": units, "new_images": added_images, "new_jobs": added_jobs}
+
+    def _sync_chunk(self, units: Sequence[Any]) -> tuple[int, int]:
+        added_images = added_jobs = 0
+        with self.db.transaction():
+            for unit in units:
+                cursor = self.db.execute(
+                    """
+                    INSERT INTO analysis_images (sha256, image_id, path, width, height, status)
+                    VALUES (?, ?, ?, ?, ?, 'pending')
+                    ON CONFLICT(sha256) DO UPDATE SET
+                        image_id = excluded.image_id,
+                        path = excluded.path
+                    WHERE analysis_images.decoded IS NULL
+                      AND analysis_images.status = 'pending'
+                      AND (analysis_images.path IS NOT excluded.path
+                           OR analysis_images.image_id IS NOT excluded.image_id)
+                    """,
+                    (unit.sha256, unit.image_id, unit.path, unit.width, unit.height),
+                )
+                added_images += cursor.rowcount or 0
+                if self.queue.enqueue(unit.sha256, STAGE_PREFILTER):
+                    added_jobs += 1
+        return added_images, added_jobs
+
+    # --- общий цикл этапа ------------------------------------------------------------
+
+    def run_stage(self, stage: str, limit: Optional[int] = None) -> StageStats:
+        handlers: dict[str, Callable[[Job, StageStats], None]] = {
+            STAGE_PREFILTER: self._prefilter,
+            STAGE_DETECT: self._detect,
+            STAGE_QUALITY: self._quality,
+            STAGE_EMBED: self._embed,
+            STAGE_CLUSTER: self._cluster,
+        }
+        handler = handlers[stage]
+        stats = StageStats()
+        if stage == STAGE_DETECT and self.detector is None:
+            # задания остаются pending: появится модель — продолжим с того же места
+            stats.note = self.detector_message or "детектор недоступен"
+            return stats
+        if stage == STAGE_EMBED and self.embedder is not None:
+            requeued = self.queue.requeue_skipped(STAGE_EMBED)
+            if requeued:
+                stats.note = f"возвращено в очередь после появления модели: {requeued}"
+        if stage == STAGE_PREFILTER:
+            self._dup_index = self._load_dup_index()
+        if stage == STAGE_CLUSTER:
+            self._person_index = clustering.PersonIndex.load(self.db)
+        processed = 0
+        batch = max(1, int(self.cfg.batch_size))
+        while limit is None or processed < limit:
+            want = batch if limit is None else min(batch, limit - processed)
+            jobs = self.queue.claim(stage, want)
+            if not jobs:
+                break
+            for job in jobs:
+                stats.claimed += 1
+                try:
+                    handler(job, stats)
+                except LeaseLostError as exc:
+                    stats.lease_lost += 1
+                    self.log(f"[!] analysis_lease: {exc}")
+                except Exception as exc:  # noqa: BLE001 — одно задание не валит прогон
+                    stats.failed += 1
+                    error = f"{type(exc).__name__}: {exc}"
+                    retry_at = self.queue.fail(job, error)
+                    tail = "без повтора (попытки исчерпаны)" if retry_at is None else "повтор позже"
+                    report("analysis_job", f"{stage} {job.sha256[:16]}", f"{error}; {tail}")
+            processed += len(jobs)
+        return stats
+
+    # --- вспомогательное ---------------------------------------------------------------
+
+    def _image_row(self, sha256: str) -> Any:
+        return self.db.query_one("SELECT * FROM analysis_images WHERE sha256 = ?", (sha256,))
+
+    def _abs_path(self, row: Any) -> str:
+        return os.path.join(self.data_dir, row["path"] or "")
+
+    def _complete(self, job: Job) -> None:
+        with self.db.transaction():
+            self.queue.complete(job)
+
+    def _reject_image(
+        self, job: Job, reason: str, stats: StageStats, **fields: Any
+    ) -> None:
+        """Картинка отбракована целиком — строка остаётся, задание done."""
+        values = {"status": IMAGE_REJECTED, "reject_reason": reason, "analyzed_at": self.now()}
+        values.update(fields)
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        with self.db.transaction():
+            self.db.execute(
+                f"UPDATE analysis_images SET {assignments} WHERE sha256 = ?",
+                [*values.values(), job.sha256],
+            )
+            self.queue.complete(job)
+        stats.done += 1
+        stats.rejected[reason] += 1
+
+    def _load_image(self, job: Job, row: Any, stats: StageStats):
+        """Декодировать картинку этапа; сбой файла — отбраковка и None."""
+        try:
+            return decode_rgb(read_bytes(self._abs_path(row)))
+        except MissingFileError:
+            self._reject_image(job, REASON_MISSING_FILE, stats)
+        except DecodeError:
+            self._reject_image(job, REASON_DECODE_ERROR, stats, decoded=0)
+        return None
+
+    def _upsert_legacy(self, image_id: Optional[int], **fields: Any) -> None:
+        """Старая таблица image_analysis: дашборд считает её строки."""
+        if image_id is None:
+            return
+        stamp = clock.stamp()
+        columns = list(fields)
+        placeholders = ", ".join("?" for _ in columns)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in columns)
+        self.db.execute(
+            f"INSERT INTO image_analysis (image_id, {', '.join(columns)}, created_at, updated_at) "
+            f"VALUES (?, {placeholders}, ?, ?) "
+            f"ON CONFLICT(image_id) DO UPDATE SET {updates}, updated_at = excluded.updated_at",
+            [image_id, *fields.values(), stamp, stamp],
+        )
+
+    # --- prefilter ------------------------------------------------------------------
+
+    def _load_dup_index(self) -> NearDupIndex:
+        index = NearDupIndex(self.cfg.phash_threshold)
+        if not index.enabled:
+            return index
+        marks = ", ".join("?" for _ in PREFILTER_REJECTS)
+        rows = self.db.query_all(
+            f"""
+            SELECT sha256, phash, width, height FROM analysis_images
+             WHERE phash IS NOT NULL AND decoded = 1 AND near_dup_of IS NULL
+               AND (reject_reason IS NULL OR reject_reason NOT IN ({marks}))
+            """,
+            PREFILTER_REJECTS,
+        )
+        for row in rows:
+            index.add(row["sha256"], row["phash"], int(row["width"] or 0) * int(row["height"] or 0))
+        return index
+
+    def _prefilter(self, job: Job, stats: StageStats) -> None:
+        row = self._image_row(job.sha256)
+        if row is None:
+            self._complete(job)
+            stats.done += 1
+            return
+        image = self._load_image(job, row, stats)
+        if image is None:
+            return
+        width, height = image.size
+        if min(width, height) < self.cfg.min_side:
+            self._reject_image(
+                job, REASON_IMAGE_TOO_SMALL, stats, width=width, height=height, decoded=1
+            )
+            return
+        phash = dhash_image(image)
+        area = width * height
+        index = self._dup_index
+        matches = index.query(phash, exclude=job.sha256) if index is not None and phash else []
+        decision = decide(job.sha256, area, matches)
+        now = self.now()
+        with self.db.transaction():
+            if decision.canonical:
+                self.db.execute(
+                    """
+                    UPDATE analysis_images
+                       SET width = ?, height = ?, decoded = 1, phash = ?, near_dup_of = ?,
+                           status = 'rejected', reject_reason = ?, analyzed_at = ?
+                     WHERE sha256 = ?
+                    """,
+                    (width, height, phash, decision.canonical, REASON_DUPLICATE, now, job.sha256),
+                )
+            else:
+                self.db.execute(
+                    """
+                    UPDATE analysis_images
+                       SET width = ?, height = ?, decoded = 1, phash = ?, near_dup_of = NULL,
+                           status = 'pending', reject_reason = NULL
+                     WHERE sha256 = ?
+                    """,
+                    (width, height, phash, job.sha256),
+                )
+                if decision.demote:
+                    self._demote(decision.demote, job.sha256, now)
+                self.queue.enqueue(job.sha256, STAGE_DETECT)
+            self.queue.complete(job)
+        stats.done += 1
+        if decision.canonical:
+            stats.rejected[REASON_DUPLICATE] += 1
+            return
+        if index is not None and phash:
+            index.add(job.sha256, phash, area)
+        if decision.demote:
+            stats.rejected[REASON_DUPLICATE] += 1
+            if index is not None:
+                index.remove(decision.demote)
+
+    def _demote(self, old: str, new: str, now: float) -> None:
+        """Бывший канон стал дубликатом новой (более крупной) картинки.
+
+        Его дубликаты переезжают на новый канон, незавершённые задания
+        последующих этапов — в skipped, лица помечаются duplicate и выходят из
+        персон. Ничего не удаляется: строки faces/face_quality остаются.
+        """
+        self.db.execute(
+            "UPDATE analysis_images SET near_dup_of = ? WHERE near_dup_of = ?", (new, old)
+        )
+        self.db.execute(
+            "UPDATE analysis_images SET near_dup_of = ?, status = 'rejected', "
+            "reject_reason = ?, analyzed_at = ? WHERE sha256 = ?",
+            (new, REASON_DUPLICATE, now, old),
+        )
+        self.db.execute(
+            """
+            UPDATE analysis_jobs
+               SET status = 'skipped', last_error = ?, next_retry_at = NULL,
+                   lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+             WHERE sha256 = ? AND stage != ? AND status IN ('pending', 'failed')
+            """,
+            (f"{SKIP_DUPLICATE} {new}", now, old, STAGE_PREFILTER),
+        )
+        face_ids = [
+            int(r["face_id"])
+            for r in self.db.query_all("SELECT face_id FROM faces WHERE sha256 = ?", (old,))
+        ]
+        if face_ids:
+            self.db.execute(
+                "UPDATE faces SET reject_reason = ? WHERE sha256 = ?", (REASON_DUPLICATE, old)
+            )
+            clustering.detach_faces(self.db, face_ids, now)
+
+    # --- detect ----------------------------------------------------------------------
+
+    def _relevance_reason(self, det: Detection, bgr: np.ndarray) -> Optional[str]:
+        """Фильтр «лицо по делу»: уверенность, размер относительно кадра, не рисунок."""
+        height, width = bgr.shape[:2]
+        min_face = max(float(self.cfg.min_face_px), self.cfg.min_face_fraction * min(width, height))
+        reasons = []
+        if det.score < self.cfg.min_det_score:
+            reasons.append(REASON_LOW_CONFIDENCE)
+        if min(det.w, det.h) < min_face:
+            reasons.append(REASON_TOO_SMALL)
+        if looks_not_photo(bgr, det, self.cfg):
+            reasons.append(REASON_NOT_PHOTO)
+        return most_severe(*reasons)
+
+    def _detect(self, job: Job, stats: StageStats) -> None:
+        assert self.detector is not None
+        row = self._image_row(job.sha256)
+        if row is None or row["status"] == IMAGE_REJECTED:
+            self._complete(job)
+            stats.done += 1
+            return
+        existing = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM faces WHERE sha256 = ?", (job.sha256,)
+        )
+        if existing and int(existing["n"]):
+            # лица уже записаны (сюда не попасть без ручной правки) — не дублируем
+            self._complete(job)
+            stats.done += 1
+            return
+        image = self._load_image(job, row, stats)
+        if image is None:
+            return
+        bgr = to_bgr(image)
+        detections = detect_scaled(self.detector, bgr, self.cfg.detect_max_side)
+        detections.sort(key=lambda d: (-d.score, d.x, d.y))
+        faces = [(det, self._relevance_reason(det, bgr)) for det in detections]
+        now = self.now()
+        relevant = sum(1 for _, reason in faces if reason is None)
+        with self.db.transaction():
+            for det, reason in faces:
+                self.db.execute(
+                    """
+                    INSERT INTO faces (sha256, image_id, x, y, w, h, landmarks_json, det_score,
+                                       detector, detector_version, reject_reason, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job.sha256,
+                        row["image_id"],
+                        det.x,
+                        det.y,
+                        det.w,
+                        det.h,
+                        json.dumps(det.landmarks_list()) if det.landmarks is not None else None,
+                        det.score,
+                        self.detector.name,
+                        self.detector.version,
+                        reason,
+                        now,
+                    ),
+                )
+            self.db.execute(
+                """
+                UPDATE analysis_images
+                   SET face_count = ?, detector = ?, detector_version = ?, status = ?,
+                       reject_reason = ?, analyzed_at = ?
+                 WHERE sha256 = ?
+                """,
+                (
+                    len(faces),
+                    self.detector.name,
+                    self.detector.version,
+                    IMAGE_DONE if faces else IMAGE_REJECTED,
+                    None if faces else REASON_NO_FACE,
+                    now,
+                    job.sha256,
+                ),
+            )
+            self._upsert_legacy(
+                row["image_id"],
+                has_face=1 if relevant else 0,
+                face_count=len(faces),
+                metadata_json=json.dumps(
+                    {
+                        "sha256": job.sha256,
+                        "detector": f"{self.detector.name} {self.detector.version}",
+                        "faces_total": len(faces),
+                        "faces_relevant": relevant,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            if faces:
+                self.queue.enqueue(job.sha256, STAGE_QUALITY)
+            self.queue.complete(job)
+        stats.done += 1
+        if not faces:
+            stats.rejected[REASON_NO_FACE] += 1
+        for _, reason in faces:
+            stats.faces[reason or "ok"] += 1
+
+    # --- quality ---------------------------------------------------------------------
+
+    def _faces(self, sha256: str) -> list[Any]:
+        return self.db.query_all(
+            "SELECT * FROM faces WHERE sha256 = ? ORDER BY face_id", (sha256,)
+        )
+
+    def _quality(self, job: Job, stats: StageStats) -> None:
+        row = self._image_row(job.sha256)
+        faces = self._faces(job.sha256)
+        if row is None or row["status"] == IMAGE_REJECTED or not faces:
+            self._complete(job)
+            stats.done += 1
+            return
+        image = self._load_image(job, row, stats)
+        if image is None:
+            return
+        bgr = to_bgr(image)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        results = []
+        for face in faces:
+            det = _detection_from_row(face)
+            quality = assess_face(bgr, det, self.cfg, gray=gray)
+            reason = most_severe(face["reject_reason"], quality_reject_reason(quality, det, self.cfg))
+            results.append((face, quality, reason))
+        now = self.now()
+        weights = weights_json(self.cfg)
+        clean = [q.total for _, q, reason in results if reason is None]
+        image_score = max(clean) if clean else max(q.total for _, q, _ in results)
+        eligible = any(clustering.is_cluster_eligible(reason) for _, _, reason in results)
+        with self.db.transaction():
+            for face, quality, reason in results:
+                self.db.execute(
+                    """
+                    INSERT INTO face_quality (face_id, yaw, pitch, roll, pose_score, sharpness,
+                        sharpness_score, inter_eye_px, resolution_score, exposure_score,
+                        eyes_open_score, occlusion_score, centering_score, total,
+                        weights_json, computed_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(face_id) DO UPDATE SET
+                        yaw = excluded.yaw, pitch = excluded.pitch, roll = excluded.roll,
+                        pose_score = excluded.pose_score, sharpness = excluded.sharpness,
+                        sharpness_score = excluded.sharpness_score,
+                        inter_eye_px = excluded.inter_eye_px,
+                        resolution_score = excluded.resolution_score,
+                        exposure_score = excluded.exposure_score,
+                        eyes_open_score = excluded.eyes_open_score,
+                        occlusion_score = excluded.occlusion_score,
+                        centering_score = excluded.centering_score,
+                        total = excluded.total, weights_json = excluded.weights_json,
+                        computed_at = excluded.computed_at
+                    """,
+                    (
+                        int(face["face_id"]),
+                        quality.yaw,
+                        quality.pitch,
+                        quality.roll,
+                        quality.pose_score,
+                        quality.sharpness,
+                        quality.sharpness_score,
+                        quality.inter_eye_px,
+                        quality.resolution_score,
+                        quality.exposure_score,
+                        quality.eyes_open_score,
+                        quality.occlusion_score,
+                        quality.centering_score,
+                        quality.total,
+                        weights,
+                        now,
+                    ),
+                )
+                if reason != face["reject_reason"]:
+                    self.db.execute(
+                        "UPDATE faces SET reject_reason = ? WHERE face_id = ?",
+                        (reason, int(face["face_id"])),
+                    )
+            if row["image_id"] is not None:
+                self.db.execute(
+                    "UPDATE image_analysis SET quality_score = ?, blur_score = ?, updated_at = ? "
+                    "WHERE image_id = ?",
+                    (
+                        image_score,
+                        max(q.sharpness for _, q, _ in results),
+                        clock.stamp(),
+                        row["image_id"],
+                    ),
+                )
+            if eligible:
+                self.queue.enqueue(job.sha256, STAGE_EMBED)
+            self.queue.complete(job)
+        stats.done += 1
+        for _, _, reason in results:
+            stats.faces[reason or "ok"] += 1
+
+    # --- embed -----------------------------------------------------------------------
+
+    def _embed(self, job: Job, stats: StageStats) -> None:
+        if self.embedder is None:
+            with self.db.transaction():
+                self.queue.skip(job, f"{SKIP_NO_MODEL} {self.embedder_message or 'нет эмбеддера'}")
+            stats.skipped += 1
+            stats.note = self.embedder_message or "эмбеддер недоступен"
+            return
+        row = self._image_row(job.sha256)
+        if row is None or row["status"] == IMAGE_REJECTED:
+            self._complete(job)
+            stats.done += 1
+            return
+        todo = [
+            face
+            for face in self._faces(job.sha256)
+            if face["embedding"] is None and clustering.is_cluster_eligible(face["reject_reason"])
+        ]
+        vectors: list[tuple[int, np.ndarray]] = []
+        if todo:
+            image = self._load_image(job, row, stats)
+            if image is None:
+                return
+            bgr = to_bgr(image)
+            for face in todo:
+                vector = self.embedder.embed(bgr, _detection_from_row(face))
+                if vector is not None:
+                    vectors.append((int(face["face_id"]), vector))
+        with self.db.transaction():
+            for face_id, vector in vectors:
+                self.db.execute(
+                    "UPDATE faces SET embedding = ?, embedder = ?, embedder_version = ?, "
+                    "embedding_dim = ? WHERE face_id = ?",
+                    (to_blob(vector), self.embedder.name, self.embedder.version, int(vector.size), face_id),
+                )
+            ready = self.db.query_one(
+                "SELECT COUNT(*) AS n FROM faces WHERE sha256 = ? AND embedding IS NOT NULL",
+                (job.sha256,),
+            )
+            if ready and int(ready["n"]):
+                self.queue.enqueue(job.sha256, STAGE_CLUSTER)
+            self.queue.complete(job)
+        stats.done += 1
+        stats.faces["embedded"] += len(vectors)
+
+    # --- cluster ---------------------------------------------------------------------
+
+    def _cluster(self, job: Job, stats: StageStats) -> None:
+        index = self._person_index
+        assert index is not None
+        row = self._image_row(job.sha256)
+        if row is None or row["status"] == IMAGE_REJECTED or row["near_dup_of"]:
+            self._complete(job)
+            stats.done += 1
+            return
+        rows = self.db.query_all(
+            """
+            SELECT f.face_id AS face_id, f.embedding AS embedding,
+                   f.embedding_dim AS embedding_dim, f.reject_reason AS reject_reason
+              FROM faces AS f
+              LEFT JOIN face_person AS fp ON fp.face_id = f.face_id
+             WHERE f.sha256 = ? AND f.embedding IS NOT NULL AND fp.face_id IS NULL
+             ORDER BY f.face_id
+            """,
+            (job.sha256,),
+        )
+        face_ids: list[int] = []
+        vectors: list[np.ndarray] = []
+        for face in rows:
+            if not clustering.is_cluster_eligible(face["reject_reason"]):
+                continue
+            vector = from_blob(face["embedding"], face["embedding_dim"])
+            if vector is None or (index.dim is not None and vector.size != index.dim):
+                continue
+            face_ids.append(int(face["face_id"]))
+            vectors.append(vector)
+        plan = clustering.assign_image_faces(
+            face_ids,
+            np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32),
+            index,
+            self.cfg.cluster_threshold,
+        )
+        now = self.now()
+        applied: list[tuple[Optional[int], int, np.ndarray]] = []
+        with self.db.transaction():
+            for assignment, vector in zip(plan, vectors):
+                if assignment.person_id is None:
+                    cursor = self.db.execute(
+                        "INSERT INTO persons (centroid, n_faces, created_at, updated_at) "
+                        "VALUES (?, 1, ?, ?)",
+                        (to_blob(vector), now, now),
+                    )
+                    person_id = int(cursor.lastrowid)
+                    applied.append((None, person_id, vector))
+                else:
+                    person_id = assignment.person_id
+                    centroid, count = index.preview_member(person_id, vector)
+                    self.db.execute(
+                        "UPDATE persons SET centroid = ?, n_faces = ?, updated_at = ? "
+                        "WHERE person_id = ?",
+                        (to_blob(centroid), count, now, person_id),
+                    )
+                    applied.append((person_id, person_id, vector))
+                self.db.execute(
+                    "INSERT INTO face_person (face_id, person_id, similarity, assigned_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (assignment.face_id, person_id, assignment.similarity, now),
+                )
+            self.queue.complete(job)
+        # индекс в памяти — только после успешного COMMIT
+        for existing, person_id, vector in applied:
+            if existing is None:
+                index.add_person(person_id, vector)
+            else:
+                index.add_member(person_id, vector)
+        stats.done += 1
+        stats.faces["new_person"] += sum(1 for a in plan if a.person_id is None)
+        stats.faces["joined"] += sum(1 for a in plan if a.person_id is not None)
+
+    # --- глобальные шаги ---------------------------------------------------------------
+
+    def recluster(self) -> dict[str, Any]:
+        result = clustering.recluster_all(
+            self.db,
+            self.cfg.cluster_threshold,
+            max_faces=self.cfg.recluster_max_faces,
+            now=self.now(),
+        )
+        self._person_index = None
+        return result
+
+    def best(self) -> dict[str, int]:
+        return clustering.update_best_shots(self.db, self.now())
+
+
+def normalize_stages(stages: Iterable[str]) -> list[str]:
+    """«all» → все этапы; иначе — указанные, в каноническом порядке."""
+    wanted = {s.strip().lower() for s in stages if s and s.strip()}
+    if not wanted or "all" in wanted:
+        return list(ALL_STAGES)
+    unknown = wanted - set(ALL_STAGES)
+    if unknown:
+        raise ValueError(f"неизвестные этапы: {', '.join(sorted(unknown))}")
+    return [s for s in ALL_STAGES if s in wanted]
+
+
+def run_analysis(
+    cfg: Optional[AnalysisConfig] = None,
+    stages: Iterable[str] = ("all",),
+    limit: Optional[int] = None,
+    *,
+    detector: Optional[FaceDetector] = None,
+    embedder: Optional[FaceEmbedder] = None,
+    detector_choice: str = "auto",
+    recluster: bool = False,
+    download_models: bool = False,
+    batch: Optional[int] = None,
+    max_attempts: Optional[int] = None,
+    collector_db: Optional[str] = None,
+    analysis_db: Optional[str] = None,
+    data_dir: Optional[str] = None,
+    now: Callable[[], float] = time.time,
+    log: Callable[[str], None] = print,
+    use_lock: bool = True,
+) -> dict[str, Any]:
+    """Прогнать этапы анализа и вернуть сводку (словарь, пригодный для JSON).
+
+    ``detector``/``embedder`` — готовые объекты (тесты подставляют поддельные);
+    не переданы — создаются по ``detector_choice`` и весам в ``models_dir()``.
+    ``limit`` — сколько заданий максимум взять на каждом этапе.
+    Модели качаются только при ``download_models=True``.
+    """
+    # копия: флаги CLI не должны менять объект настроек вызывающего
+    cfg = dataclasses.replace(cfg) if cfg is not None else load_config(warn=log)
+    if batch:
+        cfg.batch_size = int(batch)
+    if max_attempts:
+        cfg.max_attempts = int(max_attempts)
+    stage_list = normalize_stages(stages)
+    collector_path = collector_db or base_config.db_path()
+    analysis_path = analysis_db or base_config.analysis_db_path()
+    dataset_root = data_dir or base_config.data_dir()
+    summary: dict[str, Any] = {
+        "collector_db": os.path.abspath(collector_path),
+        "analysis_db": os.path.abspath(analysis_path),
+        "stages": {},
+        "messages": [],
+    }
+
+    def note(message: str) -> None:
+        summary["messages"].append(message)
+        log(f"[*] {message}")
+
+    def body() -> None:
+        # модели — уже под замком: второй экземпляр не должен качать веса зря
+        active_detector, active_embedder = detector, embedder
+        detector_message = embedder_message = ""
+        if active_detector is None and STAGE_DETECT in stage_list:
+            choice = create_detector(detector_choice, cfg, download=download_models, log=log)
+            active_detector, detector_message = choice.detector, choice.message
+            note(detector_message)
+        if active_embedder is None and STAGE_EMBED in stage_list:
+            made = create_embedder(cfg, download=download_models, log=log)
+            active_embedder, embedder_message = made.embedder, made.message
+            note(embedder_message)
+        summary["detector"] = getattr(active_detector, "name", None)
+        summary["embedder"] = getattr(active_embedder, "name", None)
+        activity_log("analysis_start", analysis_path, ",".join(stage_list))
+        db = initialize_analysis_database(analysis_path)
+        try:
+            queue = JobQueue(
+                db,
+                lease_seconds=cfg.lease_seconds,
+                max_attempts=cfg.max_attempts,
+                retry_base_seconds=cfg.retry_base_seconds,
+                retry_max_seconds=cfg.retry_max_seconds,
+                now=now,
+            )
+            if use_lock:
+                released = queue.release_orphaned_leases()
+                if released:
+                    note(f"осиротевших заданий после прошлого запуска: {released}")
+            pipeline = Pipeline(
+                db,
+                cfg,
+                queue,
+                data_dir=dataset_root,
+                detector=active_detector,
+                embedder=active_embedder,
+                detector_message=detector_message,
+                embedder_message=embedder_message,
+                now=now,
+                log=log,
+            )
+            if STAGE_PREFILTER in stage_list:
+                summary["sync"] = pipeline.sync(collector_path)
+                if "error" in summary["sync"]:
+                    note(f"sync пропущен: {summary['sync']['error']}")
+            for stage in stage_list:
+                if stage == STAGE_BEST:
+                    continue
+                if stage == STAGE_CLUSTER and recluster:
+                    summary["recluster"] = pipeline.recluster()
+                    log(f"[+] recluster: {summary['recluster']}")
+                stats = pipeline.run_stage(stage, limit)
+                summary["stages"][stage] = stats.as_dict()
+                log(f"[+] {stage}: {stats.as_dict()}")
+            if recluster and STAGE_CLUSTER not in stage_list:
+                summary["recluster"] = pipeline.recluster()
+                log(f"[+] recluster: {summary['recluster']}")
+            if STAGE_BEST in stage_list or recluster:
+                summary["best"] = pipeline.best()
+                log(f"[+] best: {summary['best']}")
+            summary["jobs"] = queue.counts()
+            row = db.query_one("SELECT COUNT(*) AS n FROM persons WHERE n_faces > 0")
+            summary["persons"] = int(row["n"]) if row else 0
+        finally:
+            db.close()
+
+    if use_lock:
+        with analysis_lock(lock_path(analysis_path)):
+            body()
+    else:
+        body()
+    activity_log(
+        "analysis_finish",
+        analysis_path,
+        json.dumps(
+            {k: summary.get(k) for k in ("sync", "persons", "detector", "embedder")},
+            ensure_ascii=False,
+        ),
+        level="ok",
+    )
+    return summary

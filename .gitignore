@@ -10,17 +10,15 @@ data/
 .env
 .env.local
 
-
-# --- overnight run: локальные артефакты, не для git ---
-.venv/
-data/
-export/
+# --- локальные артефакты, не для git ---
+# анализ лиц: веса моделей и выгрузка лучших кадров не коммитятся
 models/
+*.onnx
+export/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
 *.db
-*.onnx
 *.log
 .mypy_cache/
 .ruff_cache/

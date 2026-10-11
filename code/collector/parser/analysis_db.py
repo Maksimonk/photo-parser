@@ -2,6 +2,10 @@
 
 Связь с коллектором — тот же ``image_id``. JOIN: ``ATTACH DATABASE``.
 В ``image_analysis`` допустимы только id из ``database.sqlite:images``.
+
+Миграция 002 добавляет таблицы конвейера лиц (``parser/analysis``):
+``analysis_images`` / ``faces`` / ``face_quality`` / ``persons`` /
+``face_person`` / ``analysis_jobs``. Заполняет их только этап анализа.
 """
 
 from __future__ import annotations
@@ -54,8 +58,153 @@ _TOUCH = """
     END
 """
 
+# --- 002: конвейер анализа лиц (parser/analysis) ------------------------------
+# Время в новых таблицах — epoch REAL (UTC): сравнения «просрочена ли аренда»
+# и бэкофф считаются арифметикой, а не разбором строк.
+# Единица работы — уникальное содержимое (sha256), а не URL: одна и та же
+# картинка с десяти адресов анализируется один раз.
+
+_ANALYSIS_IMAGES = """
+    CREATE TABLE IF NOT EXISTS analysis_images (
+        sha256            TEXT    PRIMARY KEY,
+        image_id          INTEGER,
+        path              TEXT,
+        width             INTEGER,
+        height            INTEGER,
+        decoded           INTEGER,
+        phash             TEXT,
+        near_dup_of       TEXT,
+        status            TEXT    NOT NULL DEFAULT 'pending'
+                          CHECK (status IN ('pending','done','rejected')),
+        reject_reason     TEXT,
+        face_count        INTEGER,
+        detector          TEXT,
+        detector_version  TEXT,
+        analyzed_at       REAL
+    )
+"""
+
+_FACES = """
+    CREATE TABLE IF NOT EXISTS faces (
+        face_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        sha256            TEXT    NOT NULL REFERENCES analysis_images(sha256),
+        image_id          INTEGER,
+        x                 REAL,
+        y                 REAL,
+        w                 REAL,
+        h                 REAL,
+        landmarks_json    TEXT,
+        det_score         REAL,
+        detector          TEXT,
+        detector_version  TEXT,
+        embedding         BLOB,
+        embedder          TEXT,
+        embedder_version  TEXT,
+        embedding_dim     INTEGER,
+        reject_reason     TEXT,
+        created_at        REAL
+    )
+"""
+
+_FACE_QUALITY = """
+    CREATE TABLE IF NOT EXISTS face_quality (
+        face_id           INTEGER PRIMARY KEY REFERENCES faces(face_id),
+        yaw               REAL,
+        pitch             REAL,
+        roll              REAL,
+        pose_score        REAL,
+        sharpness         REAL,
+        sharpness_score   REAL,
+        inter_eye_px      REAL,
+        resolution_score  REAL,
+        exposure_score    REAL,
+        eyes_open_score   REAL,
+        occlusion_score   REAL,
+        centering_score   REAL,
+        total             REAL,
+        weights_json      TEXT,
+        computed_at       REAL
+    )
+"""
+
+# best_fallback = 1: у персоны нет ни одного лица без reject_reason,
+# лучшим назначено лучшее из забракованных (см. ANALYSIS.md)
+_PERSONS = """
+    CREATE TABLE IF NOT EXISTS persons (
+        person_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        centroid          BLOB,
+        n_faces           INTEGER NOT NULL DEFAULT 0,
+        best_face_id      INTEGER REFERENCES faces(face_id),
+        best_fallback     INTEGER NOT NULL DEFAULT 0,
+        created_at        REAL,
+        updated_at        REAL
+    )
+"""
+
+_FACE_PERSON = """
+    CREATE TABLE IF NOT EXISTS face_person (
+        face_id              INTEGER PRIMARY KEY REFERENCES faces(face_id),
+        person_id            INTEGER NOT NULL REFERENCES persons(person_id),
+        similarity           REAL,
+        is_best              INTEGER NOT NULL DEFAULT 0,
+        duplicate_of_person  INTEGER NOT NULL DEFAULT 0,
+        assigned_at          REAL
+    )
+"""
+
+_ANALYSIS_JOBS = """
+    CREATE TABLE IF NOT EXISTS analysis_jobs (
+        job_id            INTEGER PRIMARY KEY,
+        sha256            TEXT    NOT NULL,
+        stage             TEXT    NOT NULL,
+        status            TEXT    NOT NULL DEFAULT 'pending'
+                          CHECK (status IN
+                              ('pending','in_progress','done','failed','skipped')),
+        attempts          INTEGER NOT NULL DEFAULT 0,
+        last_error        TEXT,
+        next_retry_at     REAL,
+        lease_owner       TEXT,
+        lease_expires_at  REAL,
+        created_at        REAL,
+        updated_at        REAL,
+        UNIQUE (sha256, stage)
+    )
+"""
+
+_FACE_PIPELINE_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_aimages_status ON analysis_images(status)",
+    "CREATE INDEX IF NOT EXISTS idx_aimages_image_id ON analysis_images(image_id)",
+    "CREATE INDEX IF NOT EXISTS idx_aimages_near_dup ON analysis_images(near_dup_of) "
+    "WHERE near_dup_of IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_faces_sha256 ON faces(sha256)",
+    "CREATE INDEX IF NOT EXISTS idx_faces_image_id ON faces(image_id)",
+    "CREATE INDEX IF NOT EXISTS idx_face_quality_total ON face_quality(total)",
+    "CREATE INDEX IF NOT EXISTS idx_face_person_person ON face_person(person_id)",
+    "CREATE INDEX IF NOT EXISTS idx_face_person_best ON face_person(person_id) "
+    "WHERE is_best = 1",
+    # выборка очереди: stage + status, порядок по job_id
+    "CREATE INDEX IF NOT EXISTS idx_jobs_claim ON analysis_jobs(stage, status, job_id)",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_retry ON analysis_jobs(stage, next_retry_at) "
+    "WHERE status = 'failed'",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_lease ON analysis_jobs(stage, lease_expires_at) "
+    "WHERE status = 'in_progress'",
+)
+
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "001_image_analysis", (_ANALYSIS_TABLE, *_ANALYSIS_INDEXES, _TOUCH)),
+    Migration(
+        2,
+        "002_face_pipeline",
+        (
+            _ANALYSIS_IMAGES,
+            _FACES,
+            _FACE_QUALITY,
+            _PERSONS,
+            _FACE_PERSON,
+            _ANALYSIS_JOBS,
+            *_FACE_PIPELINE_INDEXES,
+        ),
+    ),
 )
 
 
