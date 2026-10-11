@@ -614,7 +614,9 @@ class ImageStore:
                 with self.images.db.transaction():
                     for pending in batch:
                         if pending.file_row is not None:
-                            self.images.register_file(**pending.file_row)
+                            first = self.images.register_file(**pending.file_row)
+                            if not first:
+                                self._yield_to_owner(pending)
                         image_id = self.images.save(pending.record)
                         ids.append(image_id)
                         if pending.item is not None:
@@ -639,6 +641,26 @@ class ImageStore:
                 # flush попробуют ещё раз, а не молча потеряют метаданные
                 self._pending = batch + self._pending
                 raise
+
+    def _yield_to_owner(self, pending: _Pending) -> None:
+        """Те же байты успел сохранить другой писатель (поток загрузчика, другой
+        процесс-воркер): наша строка — дубликат его строки, а не второй «оригинал».
+        Выполняется внутри транзакции flush (BEGIN IMMEDIATE сериализует писателей)."""
+        record = pending.record
+        if record.download_status != DOWNLOAD_DOWNLOADED or not record.sha256:
+            return
+        key = urls.url_key(urls.stored_http_url(record.source_url))
+        owners = [
+            row for row in self.images.find_stored_by_sha256(record.sha256)
+            if row["source_url_key"] != key and row["download_status"] == DOWNLOAD_DOWNLOADED
+        ]
+        if not owners:
+            return
+        owner = owners[0]
+        record.download_status = DOWNLOAD_DUPLICATE
+        record.duplicate_of = self.images.resolve_original(int(owner["image_id"]))
+        record.path = owner["path"]
+        record.downloaded_at = None
 
     def _sync_run_progress(self) -> None:
         """Чтобы дашборд видел saved/дубли до конца прогона, а не только после finish."""

@@ -136,14 +136,17 @@ class ImageRepository:
         format: Optional[str],
         phash: Optional[str] = None,
         phash_algo: Optional[str] = None,
-    ) -> None:
+    ) -> bool:
         """Файл с этим содержимым лежит по ``path`` (проверено вызывающим).
 
         Идемпотентно: повторная регистрация того же sha256 только обновляет путь
         и время проверки — например, если старый файл пропал и записан заново.
+        Возвращает True, если строка реестра создана этим вызовом (мы — первый
+        владелец содержимого), False — если её уже завёл кто-то раньше.
         """
         import time as _time
 
+        existed = self.db.query_one("SELECT 1 AS x FROM image_files WHERE sha256 = ?", (sha256,))
         self.db.execute(
             """
             INSERT INTO image_files
@@ -159,6 +162,7 @@ class ImageRepository:
             (sha256, path, file_size, width, height, format, phash, phash_algo,
              utcnow(), _time.time()),
         )
+        return existed is None
 
     def file_for_sha(self, sha256: str) -> Optional[sqlite3.Row]:
         if not sha256:

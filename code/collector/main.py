@@ -41,7 +41,7 @@ from parser.outcomes import (
     TimeLimitReached,
     graceful_signals,
 )
-from parser.watchdog import PageWatchdog, kill_browser_processes
+from parser.watchdog import PageWatchdog, browser_rss_mb, kill_browser_processes
 from parser.outcomes import PageOutcome
 from parser.robots import RobotsPolicy
 from parser.throttle import DomainThrottle
@@ -788,6 +788,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
         on_open=install_popups,
     )
     watchdog = PageWatchdog(_page_deadline(args))
+    page_seconds: list[float] = []
+    browser_memory_mb: list[float] = []
     crawl_stats = None
     status = "finished"
     stop_reason: Optional[str] = None
@@ -820,6 +822,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 holder.page = next_page
 
             domain = throttle.acquire(url)
+            page_started = time.monotonic()
             succeeded = False
             throttled = False
             watchdog.arm(url)
@@ -845,6 +848,11 @@ def _run_capture_locked(args, images, runs, links) -> int:
             finally:
                 watchdog.disarm()
                 throttle.release(domain, ok=succeeded, throttled=throttled)
+                page_seconds.append(time.monotonic() - page_started)
+                if len(page_seconds) % 10 == 1:
+                    rss = browser_rss_mb()
+                    if rss:
+                        browser_memory_mb.append(rss)
             holder.page = page
             hrefs = HrefList(collect_site_links(page))
             try:
@@ -972,7 +980,9 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 status=status,
                 stop_reason=stop_reason,
                 stats_json=_run_stats_json(store, crawl_stats, holder, time.monotonic() - started,
-                                           downloader=downloader, throttle=throttle),
+                                           downloader=downloader, throttle=throttle,
+                                           page_seconds=page_seconds,
+                                           browser_memory_mb=browser_memory_mb),
             )
         except Exception as finish_error:  # noqa: BLE001
             report_exc("db_finish_run", f"run_id={run_no}", finish_error)
@@ -1037,8 +1047,16 @@ def _config_snapshot(args) -> str:
     return json.dumps({k: getattr(args, k, None) for k in keys}, ensure_ascii=False, default=str)
 
 
+def _percentile(values: list[float], q: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
+    return round(ordered[index], 2)
+
+
 def _run_stats_json(store, crawl_stats, holder, elapsed: float, *, downloader=None,
-                    throttle=None) -> str:
+                    throttle=None, page_seconds=(), browser_memory_mb=()) -> str:
     pages = crawl_stats.pages if crawl_stats is not None else 0
     minutes = max(elapsed / 60.0, 1e-9)
     data = {
@@ -1050,6 +1068,9 @@ def _run_stats_json(store, crawl_stats, holder, elapsed: float, *, downloader=No
         "images_per_min": round(len(store.saved) / minutes, 2),
         "bytes_per_s": round(store.bytes_saved / max(elapsed, 1e-9), 1),
         "browser_restarts": holder.restarts,
+        "page_seconds_p50": _percentile(list(page_seconds), 0.5),
+        "page_seconds_p95": _percentile(list(page_seconds), 0.95),
+        "browser_memory_mb_max": max(browser_memory_mb) if browser_memory_mb else None,
         "outcomes": dict(crawl_stats.outcomes) if crawl_stats is not None else {},
         "visit_errors": crawl_stats.visit_errors if crawl_stats is not None else 0,
         "downloads": dict(downloader.stats) if downloader is not None else {},

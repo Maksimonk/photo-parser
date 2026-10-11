@@ -274,3 +274,23 @@ def test_newer_schema_is_refused(dataset):
     db.close()
     with pytest.raises(SchemaTooNew):
         initialize_database()
+
+
+def test_second_writer_of_same_bytes_becomes_duplicate(dataset, images):
+    """Два писателя (воркеры) сохранили одни байты под разными URL почти одновременно:
+    второй не становится вторым «оригиналом», а получает duplicate_of первого."""
+    db2 = Database(config.db_path())
+    try:
+        body = make_png(30, 30, color=(9, 8, 7))
+        a = ImageStore(run_no=1, images=images, batch_size=10)
+        b = ImageStore(run_no=1, images=ImageRepository(db2), batch_size=10)
+        add(a, body, "https://x.example.com/1.png")
+        add(b, body, "https://y.example.com/2.png")  # b ещё не знает про запись a
+        a.flush()
+        b.flush()
+        first = images.find_by_url("https://x.example.com/1.png")
+        second = images.find_by_url("https://y.example.com/2.png")
+        assert first["download_status"] == "downloaded"
+        assert second["download_status"] == "duplicate" and second["duplicate_of"] == first["image_id"]
+    finally:
+        db2.close()

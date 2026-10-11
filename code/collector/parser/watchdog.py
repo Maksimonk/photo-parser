@@ -70,6 +70,27 @@ def browser_descendants(root_pid: Optional[int] = None) -> list[int]:
     return found
 
 
+def browser_rss_mb(root_pid: Optional[int] = None) -> float:
+    """Суммарная память (RSS, МБ) наших процессов браузера — для метрик прогона."""
+    pids = set(browser_descendants(root_pid))
+    if not pids:
+        return 0.0
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,rss="], capture_output=True,
+                             text=True, timeout=5).stdout
+    except Exception:  # noqa: BLE001
+        return 0.0
+    total_kb = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in pids:
+            try:
+                total_kb += int(parts[1])
+            except ValueError:
+                continue
+    return round(total_kb / 1024.0, 1)
+
+
 def kill_browser_processes(root_pid: Optional[int] = None) -> int:
     """SIGKILL всем нашим процессам браузера. Возвращает, скольким отправили."""
     killed = 0
