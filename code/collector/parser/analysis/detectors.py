@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import math
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Optional, Protocol, Sequence
+from typing import Callable, Iterator, Optional, Protocol, Sequence
 
 import cv2
 import numpy as np
@@ -26,6 +27,30 @@ from . import models
 from .config import AnalysisConfig
 
 N_LANDMARKS = 5
+
+
+@contextmanager
+def quiet_opencv() -> Iterator[None]:
+    """Приглушить WARN OpenCV на время создания сети.
+
+    OpenCV 5 при загрузке ONNX печатает «Targets are not supported by the new
+    graph engine» — к делу не относится и засоряет вывод CLI. Уровень
+    возвращается как был.
+    """
+    logging_api = getattr(getattr(cv2, "utils", None), "logging", None)
+    if logging_api is None:
+        yield
+        return
+    try:
+        previous = logging_api.getLogLevel()
+        logging_api.setLogLevel(logging_api.LOG_LEVEL_ERROR)
+    except Exception:  # noqa: BLE001 — сборка без утилит логирования
+        yield
+        return
+    try:
+        yield
+    finally:
+        logging_api.setLogLevel(previous)
 
 
 @dataclass
@@ -120,9 +145,10 @@ class YuNetDetector:
             raise FileNotFoundError(model_path)
         self.model_path = model_path
         self.version = f"2023mar/opencv-{cv2.__version__}"
-        self._net = cv2.FaceDetectorYN.create(
-            model_path, "", (320, 320), float(score_threshold), float(nms_threshold), int(top_k)
-        )
+        with quiet_opencv():
+            self._net = cv2.FaceDetectorYN.create(
+                model_path, "", (320, 320), float(score_threshold), float(nms_threshold), int(top_k)
+            )
 
     def detect(self, bgr: np.ndarray) -> list[Detection]:
         height, width = bgr.shape[:2]

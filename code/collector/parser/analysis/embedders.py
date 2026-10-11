@@ -20,7 +20,7 @@ import numpy as np
 
 from . import models
 from .config import AnalysisConfig
-from .detectors import Detection
+from .detectors import Detection, quiet_opencv
 
 
 class FaceEmbedder(Protocol):
@@ -63,7 +63,8 @@ class SFaceEmbedder:
             raise FileNotFoundError(model_path)
         self.model_path = model_path
         self.version = f"2021dec/opencv-{cv2.__version__}"
-        self._net = cv2.FaceRecognizerSF.create(model_path, "")
+        with quiet_opencv():
+            self._net = cv2.FaceRecognizerSF.create(model_path, "")
 
     def embed(self, bgr: np.ndarray, detection: Detection) -> Optional[np.ndarray]:
         if not detection.has_full_landmarks():
