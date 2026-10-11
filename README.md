@@ -97,7 +97,10 @@ python main.py --parse-queue
 В меню: **6) Настройки** пишет `data/database/settings.json`. Ввод: `max_pages=2`,
 сброс: `max_pages=none`. `help` вверху раздела — описание каждого ключа
 (`help max_pages` — один). **10) Показать ошибки** — тот же вывод, что
-`python main.py --errors`. Если volume-ключи не трогали, по умолчанию
+`python main.py --errors`. **11) Анализ лиц и лучшие кадры** — то же, что
+`python -m scraper analyze` / `export` / `models` (нужен
+`pip install -r requirements-analysis.txt`; модели скачиваются в пункте «всё сразу»).
+Если volume-ключи не трогали, по умолчанию
 **crawl_depth=0**: только стартовый URL. `time_limit_seconds` по умолчанию бесконечный.
 `log_known_links` по умолчанию выключен: в терминал не сыплются
 «ссылка уже в базе»; включить — `log_known_links=true` или `--log-known-links`.
