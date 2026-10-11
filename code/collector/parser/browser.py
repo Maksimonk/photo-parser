@@ -329,7 +329,14 @@ def adaptive_scroll(
     scrolls = 0
     idle = 0
     limited = False
-    last_count = len(store.saved)
+
+    def page_images() -> int:
+        # новые картинки самой страницы; store.saved растёт и от фонового загрузчика,
+        # из-за чего лента считалась «живой» и крутилась лишние круги
+        responses = getattr(capture, "responses", None)
+        return len(store.saved) if responses is None else responses
+
+    last_count = page_images()
     last_height = page_scroll_height(page)
 
     def batch_stats() -> tuple[int, int, float]:
@@ -458,9 +465,10 @@ def adaptive_scroll(
             )
 
         count = len(store.saved)
+        seen = page_images()
         height = page_scroll_height(page)
         grew = height > last_height
-        got_new = count > last_count
+        got_new = seen > last_count
         try:
             at_bottom = bool(page.evaluate(
                 "(window.innerHeight + window.scrollY) >= "
@@ -478,7 +486,7 @@ def adaptive_scroll(
             if more:
                 idle = 0
                 last_height = max(last_height, page_scroll_height(page))
-                last_count = len(store.saved)
+                last_count = page_images()
                 continue
             # дно достигнуто и лента больше ничего не подгружает
             idle += 1
@@ -497,7 +505,7 @@ def adaptive_scroll(
             print(f"[*] Прокруток: {scrolls}, картинок: {count}, высота: {height}px")
             _safe_emit_hrefs(page, on_hrefs)
 
-        last_count = count
+        last_count = seen
         last_height = max(height, last_height)
 
         if scrolls == 1 or scrolls % 5 == 0:
@@ -1812,22 +1820,34 @@ def try_dismiss_auth(page) -> int:
 
 def wait_until_quiet(page, capture: NetworkImageCapture, quiet_ms: int = 2500,
                      max_ms: int = 20000) -> None:
-    """Wait until no new images arrive for quiet_ms (ads/lazy-load keep trickling in)."""
+    """Ждать, пока страница затихнет: ``quiet_ms`` без новых ответов и без запросов
+    картинок в полёте (реклама и lazy-load подтягиваются не сразу).
+
+    Считается сеть самой страницы (``capture``), а не ``store.saved``: туда же пишет
+    фоновый загрузчик, и раньше каждая его загрузка сбрасывала ожидание браузера.
+    Медленная картинка в полёте теперь держит ожидание (раньше его мог закончить
+    случайный тихий промежуток), а пустая страница отпускается через ``quiet_ms``.
+    """
+    step = 100
     waited = 0
-    last_count = len(capture.store.saved)
     stable_for = 0
-    step = 500
+    last = getattr(capture, "responses", None)
+    if last is None:  # старый объект без счётчиков (тесты-подделки)
+        last = len(capture.store.saved)
     while waited < max_ms:
         page.wait_for_timeout(step)
         waited += step
-        count = len(capture.store.saved)
-        if count == last_count:
+        current = getattr(capture, "responses", None)
+        if current is None:
+            current = len(capture.store.saved)
+        busy = capture.inflight() if hasattr(capture, "inflight") else 0
+        if current == last and busy == 0:
             stable_for += step
             if stable_for >= quiet_ms:
                 return
         else:
             stable_for = 0
-            last_count = count
+            last = current
 
 
 # Атрибуты «ленивой» загрузки у img: значение — URL картинки (без srcset).
