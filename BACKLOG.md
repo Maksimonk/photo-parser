@@ -7,38 +7,38 @@
 ## Фазы
 
 - [x] P0 Фаза 1 — аудит (AUDIT.md), бэклог, замер скорости
-- [ ] P0 Фаза 2 — регрессионная сетка (fixtures, локальный сервер, E2E с настоящим Chromium)
-- [ ] P0 Фаза 3 — отказоустойчивое хранилище, рестарт одной командой
-- [ ] P0 Фаза 4 — укрепление сбора и краевые случаи
+- [x] P0 Фаза 2 — регрессионная сетка (fixtures, локальный сервер, E2E с настоящим Chromium)
+- [~] P0 Фаза 3 — отказоустойчивое хранилище, рестарт одной командой
+- [~] P0 Фаза 4 — укрепление сбора и краевые случаи
 - [ ] P1 Фаза 4b — скорость: метрики, AIMD, бенчмарк, SPEED.md
-- [ ] P1 Фаза 5 — анализ лиц (pipeline + baseline)
+- [~] P1 Фаза 5 — анализ лиц (pipeline + baseline) — в фоне, отдельный worktree
 - [ ] P1 Фаза 6 — LLM_INTEGRATION_PROPOSALS.md (только документ)
 - [ ] P0 Финал — crash-test SIGKILL, README, MORNING_REPORT.md
 
 ## Фаза 2 — регрессионная сетка
 
-- [ ] P0 Фикстура-сайт `tests/fixture_site.py` + страницы `tests/fixtures/site/` (статик, lazy, css-bg, meta/noscript, infinite, load-more, пагинация, карусель, cookie, newsletter, age-gate, captcha, битые картинки, 404/500, редиректы, robots, cp1251)
-- [ ] P0 pytest-маркеры `browser`/`slow`, автопропуск без порта/браузера; автоизоляция `PHOTO_PARSER_DATA_DIR` и `.env` для всех тестов (A: tests/conftest.py:13, envfile.py:28)
-- [ ] P0 E2E: текущее поведение `_run_capture_on_page` на каждой странице (характеризация); известные баги — `xfail(strict=True)` до исправления
-- [ ] P1 CI: ставить chromium в GitHub Actions, флаг «E2E обязателен»
+- [x] P0 Фикстура-сайт `tests/fixture_site.py` + страницы `tests/fixtures/site/` (статик, lazy, css-bg, meta/noscript, infinite, load-more, пагинация, карусель, cookie, newsletter, age-gate, captcha, битые картинки, 404/500, редиректы, robots, cp1251)
+- [x] P0 pytest-маркеры `browser`/`slow`, автопропуск без порта/браузера; автоизоляция `PHOTO_PARSER_DATA_DIR` и `.env` для всех тестов (A: tests/conftest.py:13, envfile.py:28)
+- [x] P0 E2E: текущее поведение `_run_capture_on_page` на каждой странице (характеризация); известные баги — `xfail(strict=True)` до исправления
+- [x] P1 CI: ставить chromium в GitHub Actions, флаг «E2E обязателен»
 
 ## Фаза 3 — хранилище
 
-- [ ] P0 Блокировка единственного экземпляра сборщика (flock `database/collector.lock`) (A: storage.py:116/177, crawl→storage.py:121)
-- [ ] P0 Дашборд не убивает чужие/работающие процессы: kill только при подтверждённом health и без lock сборщика (A: server.py:245/257)
-- [ ] P0 Content-addressed файлы `raw_all/ab/cd/<sha256>.<ext>`; запись идемпотентна; без listdir-счётчика (A: storage.py:116/249)
-- [ ] P0 Таблица `image_files(sha256 UNIQUE)`; дубликат и строка — одной транзакцией (A: storage.py:424)
-- [ ] P0 Очередь `links`: attempts, last_error, http_status, next_retry_at, lease_owner, lease_expires_at, final_url; статусы `captcha`, `gone`, `dead`, `robots`; атомарный claim с lease; reclaim просроченных; backoff с джиттером; max attempts → `dead` (A: repository.py:728/1019)
-- [ ] P0 runs: pid/host/heartbeat; при старте `running` с мёртвым владельцем → `interrupted` (A: main.py:586/589)
-- [ ] P0 SIGINT/SIGTERM: мягкая остановка, lease текущей страницы освобождается, браузер закрывается
-- [ ] P0 Авто-бэкап БД перед новыми миграциями (sqlite backup API), миграции 008+ только добавляют
-- [ ] P0 `python -m scraper run|resume|status|retry-failed|verify|sweep|migrate|analyze|export`; `run` на существующей БД = resume; без интерактивных вопросов
-- [ ] P0 Orphan sweeper: `*.tmp`, файлы без строк (в карантин, не удалять), строки без файлов (`deleted` только по `--apply`)
-- [ ] P0 Миграция старого хранилища: dry-run на копии, сверка (счётчики, sha256 файлов), бэкап
+- [x] P0 Блокировка единственного экземпляра сборщика (flock `database/collector.lock`) (A: storage.py:116/177, crawl→storage.py:121)
+- [x] P0 Дашборд не убивает чужие/работающие процессы: kill только при подтверждённом health и без lock сборщика (A: server.py:245/257)
+- [x] P0 Content-addressed файлы `raw_all/ab/cd/<sha256>.<ext>`; запись идемпотентна; без listdir-счётчика (A: storage.py:116/249)
+- [x] P0 Таблица `image_files(sha256 UNIQUE)`; дубликат и строка — одной транзакцией (A: storage.py:424)
+- [x] P0 Очередь `links`: attempts, last_error, http_status, next_retry_at, lease_owner, lease_expires_at, final_url; статусы `captcha`, `gone`, `dead`, `robots`; атомарный claim с lease; reclaim просроченных; backoff с джиттером; max attempts → `dead` (A: repository.py:728/1019)
+- [x] P0 runs: pid/host/heartbeat; при старте `running` с мёртвым владельцем → `interrupted` (A: main.py:586/589)
+- [x] P0 SIGINT/SIGTERM: мягкая остановка, lease текущей страницы освобождается, браузер закрывается
+- [x] P0 Авто-бэкап БД перед новыми миграциями (sqlite backup API), миграции 008+ только добавляют
+- [x] P0 `python -m scraper run|resume|status|retry-failed|verify|sweep|migrate|analyze|export`; `run` на существующей БД = resume; без интерактивных вопросов
+- [x] P0 Orphan sweeper: `*.tmp`, файлы без строк (в карантин, не удалять), строки без файлов (`deleted` только по `--apply`)
+- [x] P0 Миграция старого хранилища: dry-run на копии, сверка (счётчики, sha256 файлов), бэкап
 - [ ] P1 Таблица `downloads` (очередь DOM/hi-res кандидатов) с lease/backoff; отрицательный кэш спекулятивных URL (A: browser.py:1978)
-- [ ] P1 Таблица `sites` (robots, crawl-delay, AIMD-состояние, backoff домена)
-- [ ] P1 `image_occurrences` — на каких страницах встречалась картинка (для анализа)
-- [ ] P1 Ошибки хранения фатальны: ENOSPC/DatabaseError останавливают прогон, страница не `parsed` (A: network_capture.py:70)
+- [x] P1 Таблица `sites` (robots, crawl-delay, AIMD-состояние, backoff домена)
+- [x] P1 `image_occurrences` — на каких страницах встречалась картинка (для анализа)
+- [x] P1 Ошибки хранения фатальны: ENOSPC/DatabaseError останавливают прогон, страница не `parsed` (A: network_capture.py:70)
 - [ ] P1 batch_size>1: flush перед mark_parsed (A: crawl.py:364)
 - [ ] P1 Атомарная запись settings.json / блок-листов / .env (A: settings.py:660)
 - [ ] P1 Логи best-effort: OSError в tee/activity не роняет сбор; ротация errors.log (A: console.py:43/46, errors.py:24)
@@ -48,22 +48,22 @@
 
 ## Фаза 4 — сбор и краевые случаи
 
-- [ ] P0 visit возвращает исход: HTTP-статус документа (404/410 → `gone`; 429/503 → retry с Retry-After + backoff домена; 5xx → retry; не-HTML → skip) (A: browser.py:1840)
-- [ ] P0 Капча не пройдена → статус `captcha`, backoff домена, в автономном режиме без ожидания (A: browser.py:1885)
-- [ ] P0 Падение/зависание браузера: распознавать TargetClosed, перезапуск сессии, ссылка не `failed`; watchdog с дедлайном страницы убивает Chromium; рестарт контекста каждые N страниц (A: browser.py:438, tabs.py:116)
-- [ ] P0 Лимит времени не помечает неоткрытую страницу `parsed` (A: main.py:522)
-- [ ] P0 Проверка картинки: magic bytes + декодирование; HTML/обрезанные/пустые → не файл, строка `skipped`/`failed`; лимит размера; мин. сторона (конфиг) (A: storage.py:207/244)
-- [ ] P1 `context.request` → `dispose()`; лимит размера тела (A: browser.py:1779, network_capture.py:43)
+- [x] P0 visit возвращает исход: HTTP-статус документа (404/410 → `gone`; 429/503 → retry с Retry-After + backoff домена; 5xx → retry; не-HTML → skip) (A: browser.py:1840)
+- [x] P0 Капча не пройдена → статус `captcha`, backoff домена, в автономном режиме без ожидания (A: browser.py:1885)
+- [x] P0 Падение/зависание браузера: распознавать TargetClosed, перезапуск сессии, ссылка не `failed`; watchdog с дедлайном страницы убивает Chromium; рестарт контекста каждые N страниц (A: browser.py:438, tabs.py:116)
+- [x] P0 Лимит времени не помечает неоткрытую страницу `parsed` (A: main.py:522)
+- [x] P0 Проверка картинки: magic bytes + декодирование; HTML/обрезанные/пустые → не файл, строка `skipped`/`failed`; лимит размера; мин. сторона (конфиг) (A: storage.py:207/244)
+- [x] P1 `context.request` → `dispose()`; лимит размера тела (A: browser.py:1779, network_capture.py:43)
 - [ ] P1 DOM: `og:image`, `twitter:image`, `link[rel=image_src]`, `<noscript>`, все `url()` и `image-set()`, srcset по спецификации (запятые, data:-плейсхолдеры), `<a href>` на оригинал (A: browser.py:1657/1686)
 - [ ] P1 Cookie-кнопки: точное совпадение внутри баннера; newsletter — закрыть; age-gate — не подтверждать, логировать (A: browser.py:1566/1583)
-- [ ] P1 Ложная капча (reCAPTCHA v3 бейдж) — только видимый блокирующий виджет (A: detect.py:12)
-- [ ] P1 Ссылки резолвить от финального URL (`a.href`), редиректы — алиас parsed (A: browser.py:1999)
+- [x] P1 Ложная капча (reCAPTCHA v3 бейдж) — только видимый блокирующий виджет (A: detect.py:12)
+- [x] P1 Ссылки резолвить от финального URL (`a.href`), редиректы — алиас parsed (A: browser.py:1999)
 - [ ] P1 Кривой href не роняет страницу (A: urls.py:173); ловушки обхода: длина URL, не-HTML расширения (A: crawl.py:102)
 - [ ] P1 robots.txt (Disallow для найденных ссылок, Crawl-delay для всех запросов домена)
-- [ ] P1 Автономный режим: ни одного `input()`; вопросы получают безопасный дефолт (A: browser.py:248, crawl.py:346)
+- [x] P1 Автономный режим: ни одного `input()`; вопросы получают безопасный дефолт (A: browser.py:248, crawl.py:346)
 - [ ] P1 Карусели: `aria-roledescription=carousel`, контейнеры `overflow-x`
-- [ ] P1 Диск: проверка свободного места перед страницей, мягкая остановка
-- [ ] P1 phash сразу при сохранении
+- [x] P1 Диск: проверка свободного места перед страницей, мягкая остановка
+- [x] P1 phash сразу при сохранении
 - [ ] P2 `data:` (крупные) и `blob:` картинки; JSON-LD image; shadow DOM; iframes
 - [ ] P2 IDN/percent-encoding в url_key (меняет ключи старых строк — нужна миграция и решение)
 
@@ -85,4 +85,11 @@
 - [ ] P1 Тесты: синтетика для метрик; интеграция на лицензионно чистом фото
 
 ## Найдено по ходу (новые пункты добавляются сюда)
+
+- [x] P1 `ask_reparse` падал при `sys.stdin is None` (демон/cron) — исправлено
+- [x] P1 автономный режим протекал в процесс после прогона (меню переставало спрашивать) — исправлено
+- [x] P1 одна капча-заглушка ставила весь домен на 30 мин даже для виджета в форме — пауза теперь пропорциональна (сильная/слабая)
+- [ ] P1 flaky: один раз упал неизвестный тест полного прогона (повторы зелёные) — следить
+- [ ] P2 `batch_size>1`: flush перед mark_parsed (сейчас flush в конце прогона и при apply_dom_meta)
+- [ ] P2 E2E медленные (~6 с/тест): общий браузер на сеанс pytest
 
