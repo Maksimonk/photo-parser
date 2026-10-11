@@ -332,6 +332,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    from .envfile import load_dotenv
+
+    # .env — до разбора и для всех команд: пути из него (PHOTO_PARSER_DB,
+    # PHOTO_PARSER_MODELS_DIR, …) нужны и analyze/export/models, а не только run
+    load_dotenv()
     ap = build_parser()
     ns = ap.parse_args(list(argv) if argv is not None else None)
     return int(ns.func(ns) or 0)

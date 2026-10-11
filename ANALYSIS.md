@@ -71,6 +71,12 @@ PYTHONPATH=code/collector python -m parser.analysis export
 | `PHOTO_PARSER_EXPORT_DIR` | `<корень проекта>/export` |
 | `PHOTO_PARSER_ANALYSIS_SETTINGS` | `<data>/database/analysis_settings.json` |
 
+`.env` (путь — `PHOTO_PARSER_ENV`, по умолчанию `./.env`) читается до разбора
+аргументов для всех команд `python -m scraper`, в том числе `analyze` / `export` /
+`models`. Глобальный `python -m scraper --db X analyze|export` берёт базу
+коллектора из `X`, а `analysis.sqlite` (и замок `analysis.lock`) — рядом с ней,
+`<каталог X>/analysis.sqlite`, если путь не задан явно `PHOTO_PARSER_ANALYSIS_DB`.
+
 Каталоги `models/`, `export/` и файлы `*.onnx` в игнор-списке: веса и выгрузка не коммитятся.
 
 ## Вход и единица работы
