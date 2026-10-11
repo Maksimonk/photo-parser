@@ -85,6 +85,13 @@ def _last_run_config(db) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _has_tty() -> bool:
+    try:
+        return bool(sys.stdin) and sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
     """Флаги сбора: умолчания main.py → settings.json → прошлый прогон (для resume) → CLI."""
     import main as collector_main  # code/collector/main.py
@@ -112,8 +119,9 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
         args.time_limit_seconds = ns.time_limit
     if ns.max_attempts is not None:
         args.max_attempts = ns.max_attempts
-    # ночной режим: без окна, если явно не попросили
-    args.headed = bool(ns.headed)
+    # окно всегда, если не попросили иначе: человек может пройти капчу / cookie / вход,
+    # пока сбор ждёт в терминале.
+    args.headed = not getattr(ns, "headless", False)
     if ns.no_profile:
         args.no_user_data_dir = True
         args.channel = "chromium"
@@ -124,7 +132,15 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
         args.quiet_ms = min(args.quiet_ms, 800)
         args.scroll_passes = 1
         args.humanize = False
-    args.unattended = True
+    # Режим один. Вопросы не задаются и капча не ждёт, только когда ответить некому:
+    # нет терминала (cron, nohup, тесты) — тогда страница с капчей откладывается.
+    # Воркер живёт без stdin, но человек рядом: капчу можно пройти в его окне, воркер
+    # ждёт её исчезновения (Enter туда не дойдёт).
+    is_worker = getattr(ns, "slot", None) is not None
+    args.unattended = not is_worker and not _has_tty()
+    args.pause_after_load = bool(getattr(ns, "pause_after_load", False)) and not is_worker
+    if getattr(ns, "captcha_timeout", None) is not None:
+        args.captcha_timeout = ns.captcha_timeout
     args.resume = True
     args.queue_only = False
     args.url = ns.urls[0] if len(ns.urls) == 1 else ("очередь" if not ns.urls else "несколько URL")
@@ -195,13 +211,16 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     common: list[str] = ["--depth", str(args.crawl_depth), "--max-pages", str(args.max_pages)]
     if ns.db:
         common = ["--db", ns.db, *common]
-    for flag, enabled in (("--fast", ns.fast), ("--headed", ns.headed), ("--whole-site", ns.whole_site)):
+    for flag, enabled in (("--fast", ns.fast), ("--headless", ns.headless),
+                          ("--whole-site", ns.whole_site)):
         if enabled:
             common.append(flag)
     if ns.time_limit is not None:
         common += ["--time-limit", str(ns.time_limit)]
     if ns.max_attempts is not None:
         common += ["--max-attempts", str(ns.max_attempts)]
+    if ns.captcha_timeout is not None:
+        common += ["--captcha-timeout", str(ns.captcha_timeout)]
     # один профиль Chrome нельзя открыть двумя процессами — воркерам одноразовые
     common.append("--no-profile")
     procs: list[subprocess.Popen] = []
@@ -399,14 +418,25 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--db", default="", help="файл SQLite (по умолчанию из PHOTO_PARSER_DB / data/)")
     sub = ap.add_subparsers(dest="command", required=True)
 
-    run = sub.add_parser("run", help="собрать / продолжить очередь (автономно)")
+    def browser_mode(p, *, pause: bool = True) -> None:
+        p.add_argument("--headless", action="store_true",
+                       help="без окна браузера (капчу тогда пройти негде — страница отложится)")
+        p.add_argument("--headed", action="store_true", help=argparse.SUPPRESS)  # прежний флаг
+        p.add_argument("--captcha-timeout", type=int, default=None,
+                       help="секунд ждать, пока вы пройдёте капчу в окне (0 — без лимита; "
+                            "по умолчанию 300)")
+        if pause:
+            p.add_argument("--pause-after-load", action="store_true",
+                           help="после первой страницы ждать Enter: войти, cookie, капча")
+
+    run = sub.add_parser("run", help="собрать / продолжить очередь")
     run.add_argument("urls", nargs="*", help="стартовые URL (без них — продолжить очередь)")
     run.add_argument("--depth", type=int, default=None, help="глубина обхода от стартовых URL")
     run.add_argument("--max-pages", type=int, default=None)
     run.add_argument("--whole-site", action="store_true", help="не уходить на чужие домены")
     run.add_argument("--time-limit", type=int, default=None, help="секунд на прогон")
     run.add_argument("--max-attempts", type=int, default=None)
-    run.add_argument("--headed", action="store_true", help="показать окно браузера")
+    browser_mode(run)
     run.add_argument("--no-profile", action="store_true",
                      help="одноразовый Chromium вместо профиля ~/.photo-parser/chrome-profile")
     run.add_argument("--fast", action="store_true", help="без фиксированных пауз (ждём по факту сети)")
@@ -417,7 +447,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     worker = sub.add_parser("worker", help=argparse.SUPPRESS)
     worker.add_argument("--slot", type=int, required=True)
-    for flag in ("--headed", "--no-profile", "--fast", "--whole-site"):
+    browser_mode(worker, pause=False)
+    for flag in ("--no-profile", "--fast", "--whole-site"):
         worker.add_argument(flag, action="store_true")
     worker.add_argument("--depth", type=int, default=None)
     worker.add_argument("--max-pages", type=int, default=None)
@@ -426,7 +457,8 @@ def build_parser() -> argparse.ArgumentParser:
     worker.set_defaults(func=cmd_run, urls=[], force=False, workers=1)
 
     resume = sub.add_parser("resume", help="продолжить очередь (= run без URL)")
-    for flag in ("--headed", "--no-profile", "--fast", "--whole-site"):
+    browser_mode(resume)
+    for flag in ("--no-profile", "--fast", "--whole-site"):
         resume.add_argument(flag, action="store_true")
     resume.add_argument("--depth", type=int, default=None)
     resume.add_argument("--max-pages", type=int, default=None)

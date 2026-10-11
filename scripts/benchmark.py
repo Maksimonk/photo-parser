@@ -63,7 +63,7 @@ def run_case(site: FixtureSite, workdir: str, workers: int, pages: int, domains:
     urls = [f"http://d{d}.localhost:{site.port}/bench/{p}.html"
             for p in range(pages) for d in range(domains)]
     cmd = [sys.executable, "-m", "scraper", "run", *urls, "--depth", "0",
-           "--workers", str(workers), "--no-profile"]
+           "--workers", str(workers), "--no-profile", "--headless"]
     if fast:
         cmd.append("--fast")
     samples: list[tuple[float, int]] = []

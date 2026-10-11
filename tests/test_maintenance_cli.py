@@ -127,7 +127,7 @@ def test_scraper_run_and_resume(dataset, monkeypatch, capsys):
     monkeypatch.setattr(collector_main, "browser_session", fake_browser)
     monkeypatch.setattr(collector_main, "_run_capture_on_page", on_page)
     monkeypatch.setattr(collector_main, "collect_site_links", hrefs)
-    rc = scraper_main(["run", "https://example.com/", "--depth", "1", "--no-profile"])
+    rc = scraper_main(["run", "https://example.com/", "--depth", "1", "--no-profile", "--headless"])
     assert rc == collector_main.EXIT_INTERRUPTED
     db = Database(config.db_path())
     try:
@@ -137,7 +137,7 @@ def test_scraper_run_and_resume(dataset, monkeypatch, capsys):
     finally:
         db.close()
     # продолжение одной командой: глубина берётся из прерванного прогона
-    rc = scraper_main(["resume", "--no-profile"])
+    rc = scraper_main(["resume", "--no-profile", "--headless"])
     assert rc == 0
     db = Database(config.db_path())
     try:
@@ -249,3 +249,30 @@ def test_status_and_verify_are_read_only_on_current_schema(dataset):
     assert os.stat(path).st_mtime_ns == mtime
     if before is not None:
         assert _fingerprint(path) == before
+
+
+def test_run_defaults_to_a_window_and_a_human(monkeypatch):
+    """Режим один: окно и ожидание человека (капча, cookie, вход). Не ждём, только
+    когда ответить некому — нет терминала."""
+    from parser import cli
+
+    class FakeDb:
+        def query_one(self, *a, **k):
+            return None
+
+    def args_for(argv, *, tty):
+        monkeypatch.setattr(cli, "_has_tty", lambda: tty)
+        return cli.build_run_args(cli.build_parser().parse_args(argv), FakeDb())
+
+    a = args_for(["run", "https://example.com/"], tty=True)
+    assert a.headed is True and a.unattended is False and a.pause_after_load is False
+    a = args_for(["run", "https://example.com/", "--pause-after-load", "--captcha-timeout", "0"], tty=True)
+    assert a.pause_after_load is True and a.captcha_timeout == 0
+    a = args_for(["run", "--headless"], tty=True)
+    assert a.headed is False and a.unattended is False
+    # cron / nohup: спросить некого — автономно, но окно по-прежнему по умолчанию
+    a = args_for(["run"], tty=False)
+    assert a.unattended is True and a.headed is True
+    # воркер без stdin: капчу ждёт в своём окне, паузы с Enter нет
+    a = args_for(["worker", "--slot", "1"], tty=False)
+    assert a.unattended is False and a.headed is True and a.pause_after_load is False

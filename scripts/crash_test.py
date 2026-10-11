@@ -175,17 +175,17 @@ def main() -> int:
     started = time.monotonic()
     with FixtureSite() as site, open(log_path, "w", encoding="utf-8") as log:
         start = [ "run", site.url("/index.html"), "--depth", str(args.depth), "--no-profile",
-                  "--fast", "--max-pages", "200"]
+                  "--fast", "--headless", "--max-pages", "200"]
         t0 = time.monotonic()
         result["baseline_codes"] = run_to_completion(base_dir, start, log)
         result["baseline_seconds"] = round(time.monotonic() - t0, 1)
         for i in range(args.kills):
             delay = rng.uniform(args.min_delay, args.max_delay)
             # первый запуск — со стартовым URL, дальше — «продолжить» одной командой
-            what = run_and_kill(test_dir, start if i == 0 else ["run", "--no-profile", "--fast"], delay, log)
+            what = run_and_kill(test_dir, start if i == 0 else ["run", "--no-profile", "--fast", "--headless"], delay, log)
             result["kills"].append(what)
             print(f"[*] обрыв {i + 1}/{args.kills}: {what}", flush=True)
-        result["resume_codes"] = run_to_completion(test_dir, ["run", "--no-profile", "--fast"], log)
+        result["resume_codes"] = run_to_completion(test_dir, ["run", "--no-profile", "--fast", "--headless"], log)
         a = snapshot(base_dir, site.url("/"))
         b = snapshot(test_dir, site.url("/"))
     result["problems"] = compare(a, b)
