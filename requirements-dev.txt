@@ -1,2 +1,3 @@
 -r requirements.txt
+-r requirements-analysis.txt
 pytest>=8.0

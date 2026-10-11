@@ -1,0 +1,4 @@
+# Этап анализа лиц (python -m parser.analysis / analyze). Сбору фото не нужен.
+# OpenCV >= 4.8 даёт cv2.FaceDetectorYN и cv2.FaceRecognizerSF.
+opencv-python-headless>=4.8
+numpy>=1.24
