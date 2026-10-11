@@ -179,6 +179,44 @@ def run_settings_menu() -> None:
             print("\n[!] отменено")
 
 
+def run_analysis_menu() -> None:
+    """Анализ лиц из меню: те же команды, что ``python -m scraper analyze|export|models``."""
+    try:
+        from .analysis.cli import build_parser
+    except Exception as exc:  # noqa: BLE001 — нет OpenCV/numpy
+        print(f"[!] Анализ недоступен ({type(exc).__name__}: {exc}).")
+        print("    Установите: pip install -r requirements-analysis.txt")
+        return
+    parser = build_parser()
+
+    def run(*argv: str) -> int:
+        ns = parser.parse_args(list(argv))
+        return int(ns.func(ns) or 0)
+
+    print(
+        "Анализ лиц (по уже собранным фото; база сбора только читается)\n"
+        "  1) Всё сразу: модели (если нет) → анализ → выгрузка лучших кадров\n"
+        "  2) Только анализ (можно прервать Ctrl+C и продолжить)\n"
+        "  3) Выгрузить лучшие кадры в export/best/\n"
+        "  4) Пересобрать группы людей с нуля и выгрузить\n"
+        "  5) Модели: что скачано\n"
+        "  0) Назад"
+    )
+    choice = _ask("Пункт", "1")
+    if choice == "1":
+        if run("analyze", "--download-models") == 0:
+            run("export")
+    elif choice == "2":
+        run("analyze")
+    elif choice == "3":
+        run("export")
+    elif choice == "4":
+        if run("analyze", "--recluster") == 0:
+            run("export")
+    elif choice == "5":
+        run("models", "list")
+
+
 def run_menu(
     *,
     db_path: Optional[str] = None,
@@ -203,6 +241,7 @@ def run_menu(
         "8": "set_password",
         "9": "clean_all",
         "10": "errors",
+        "11": "analysis",
         "0": "quit",
         "q": "quit",
         "quit": "quit",
@@ -223,6 +262,7 @@ def run_menu(
                 "  8) Задать / сменить пароль clean-all\n"
                 "  9) Clean-all (сброс БД + raw_all)\n"
                 "  10) Показать ошибки\n"
+                "  11) Анализ лиц и лучшие кадры…\n"
                 "  0) Выход"
             )
             try:
@@ -244,6 +284,8 @@ def run_menu(
                     print_db_stats(session.images, session.links)
                 elif action == "errors":
                     dump_to_terminal()
+                elif action == "analysis":
+                    run_analysis_menu()
                 elif action == "set_password":
                     run_set_clean_password()
                 elif action == "clean_all":
