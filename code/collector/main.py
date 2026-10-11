@@ -1004,6 +1004,17 @@ def _run_capture_locked(args, images, runs, links) -> int:
             )
         except Exception as finish_error:  # noqa: BLE001
             report_exc("db_finish_run", f"run_id={run_no}", finish_error)
+    if links is not None:
+        # разобранные ссылки из queue.txt — в комментарий (строки не удаляются);
+        # и после обрыва: что успело стать parsed, то разобрано
+        try:
+            from parser.queuefile import comment_parsed
+
+            commented = comment_parsed(links)
+            if commented:
+                print(f"[*] queue.txt: закомментировано разобранных ссылок: {commented}")
+        except Exception as queue_error:  # noqa: BLE001 — файл очереди не роняет прогон
+            report_exc("queue_comment", "queue.txt", queue_error)
     if status == "failed":
         report("run_failed", f"run_id={run_no}", f"прогон прерван, status=failed: {stop_reason}")
         assert pending_exc is not None

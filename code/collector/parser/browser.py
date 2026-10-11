@@ -17,6 +17,8 @@ from .errors import report
 from .filters import is_image
 from .outcomes import BrowserCrashed, CaptchaBlocked, HttpErrorPage, parse_retry_after
 from .humanize import Humanize, click_locator, from_flag, human_scroll_down
+from .humanize.input_guard import INPUT_SHIELD_JS, mark_shielded, own_input, user_control
+from .humanize.input_guard import click as guarded_click
 from .humanize.pointer import CURSOR_OVERLAY_JS
 from .humanize.timing import scale_ms
 from .network_capture import NetworkImageCapture
@@ -63,16 +65,20 @@ def _prepare_stealth_context(context) -> None:
 
 
 def _show_parser_cursor(page) -> None:
-    """Красная точка поверх страницы: системный курсор Playwright не двигает."""
-    try:
-        page.evaluate(CURSOR_OVERLAY_JS)
-    except Exception:  # noqa: BLE001
-        pass
+    """Красная точка поверх страницы и щит от мыши человека (окно с окном)."""
+    mark_shielded(page)
+    for script in (INPUT_SHIELD_JS, CURSOR_OVERLAY_JS):
+        try:
+            page.evaluate(script)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _prepare_headed_context(context, page=None) -> None:
     try:
-        # add_init_script выполняет исходник как скрипт, не как функцию
+        # add_init_script выполняет исходник как скрипт, не как функцию.
+        # Щит — до курсора: его слушатели на window срабатывают раньше точки.
+        context.add_init_script(f"({INPUT_SHIELD_JS.strip()})()")
         context.add_init_script(f"({CURSOR_OVERLAY_JS.strip()})()")
     except Exception:  # noqa: BLE001
         pass
@@ -1154,7 +1160,7 @@ def _click_story_open_role(page) -> str:
                         continue
                 except Exception:  # noqa: BLE001
                     pass
-                target.click(timeout=1500)
+                guarded_click(target, timeout=1500)
                 return name
             except Exception:  # noqa: BLE001
                 continue
@@ -1212,7 +1218,8 @@ def _story_media_key(page) -> str:
 
 def _advance_story_step(page) -> bool:
     try:
-        page.keyboard.press("ArrowRight")
+        with own_input(page):
+            page.keyboard.press("ArrowRight")
         return True
     except Exception:  # noqa: BLE001
         pass
@@ -1284,9 +1291,9 @@ def advance_social_slides(
                         break
                     else:
                         try:
-                            btn.click(timeout=1500)
+                            guarded_click(btn, timeout=1500)
                         except Exception:  # noqa: BLE001
-                            btn.click(timeout=800, force=True)
+                            guarded_click(btn, timeout=800, force=True)
                         clicks += 1
                         idle = 0
                         page.wait_for_timeout(pause_ms)
@@ -1372,7 +1379,7 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
                     if not click_locator(page, btn, humanize.rng):
                         break
                 else:
-                    btn.click(timeout=1200)
+                    guarded_click(btn, timeout=1200)
                 generic += 1
                 page.wait_for_timeout(pause_ms)
                 if saved() <= before:
@@ -1485,7 +1492,7 @@ def click_load_more(
                 if not click_locator(page, target, humanize.rng):
                     break
             else:
-                target.click(timeout=2000)
+                guarded_click(target, timeout=2000)
         except Exception:  # noqa: BLE001
             try:
                 target.evaluate("el => el.setAttribute('data-parser-more-done', '1')")
@@ -1546,7 +1553,7 @@ def reveal_hidden_panels(page, store=None, *, pause_ms: int = REVEAL_PAUSE_MS,
                 if not click_locator(page, btn, humanize.rng):
                     continue
             else:
-                btn.click(timeout=2000)
+                guarded_click(btn, timeout=2000)
             clicked += 1
             print(f"[*] Вкладка «{label or i}»")
             page.wait_for_timeout(pause_ms)
@@ -1675,8 +1682,9 @@ def try_accept_cookies(page) -> Optional[str]:
         try:
             loc = page.locator(selector)
             if loc.count() > 0 and loc.first.is_visible():
-                loc.first.click(timeout=1500)
+                guarded_click(loc.first, timeout=1500)
                 page.wait_for_timeout(500)
+                print(f"[*] Cookie: согласился (баннер {selector})")
                 activity_log("cookies", page.url, f"selector={selector}")
                 return selector
         except Exception:  # noqa: BLE001
@@ -1697,11 +1705,11 @@ def try_accept_cookies(page) -> Optional[str]:
         if not label:
             continue
         try:
-            frame.locator('[data-parser-consent="1"]').first.click(timeout=1500)
+            guarded_click(frame.locator('[data-parser-consent="1"]').first, timeout=1500)
         except Exception:  # noqa: BLE001
             continue
         page.wait_for_timeout(500)
-        print(f"[*] Нажал кнопку cookies: «{label}»")
+        print(f"[*] Cookie: согласился — «{label}»")
         activity_log("cookies", page.url, f"label={label}")
         return str(label)
     return None
@@ -1734,9 +1742,10 @@ def dismiss_modals(page) -> dict:
     if closed:
         try:
             if closed == "Escape":
-                page.keyboard.press("Escape")
+                with own_input(page):
+                    page.keyboard.press("Escape")
             else:
-                page.locator('[data-parser-close="1"]').first.click(timeout=1500)
+                guarded_click(page.locator('[data-parser-close="1"]').first, timeout=1500)
             page.wait_for_timeout(300)
             print(f"[*] Закрыл всплывающее окно: «{closed}»")
             activity_log("modal_close", url, f"label={closed}")
@@ -1769,7 +1778,7 @@ def try_dismiss_auth(page) -> int:
                         continue
                 except Exception:  # noqa: BLE001
                     pass
-                target.click(timeout=1500)
+                guarded_click(target, timeout=1500)
                 page.wait_for_timeout(400)
                 print(f"[*] Закрыл окно входа: «{label}»")
                 activity_log("auth_dismiss", page.url, f"label={label}")
@@ -2281,12 +2290,13 @@ def _capture_page(
     if pause_after_load:
         print("[!] Пауза: залогиньтесь / примите cookies / пройдите капчу в окне браузера.")
         print("[!] Затем нажмите Enter в этом терминале, чтобы продолжить сбор…")
-        try:
-            with pause_keys():
-                input()
-        except EOFError:
-            print("[!] Enter недоступен (нет TTY) — жду 60 с")
-            page.wait_for_timeout(60000)
+        with user_control(page, "пауза после загрузки"):
+            try:
+                with pause_keys():
+                    input()
+            except EOFError:
+                print("[!] Enter недоступен (нет TTY) — жду 60 с")
+                page.wait_for_timeout(60000)
         handle_if_captcha(
             page,
             enabled=captcha_assist,

@@ -25,6 +25,7 @@ _HEADER = (
     "# http/https и слэш в конце не важны: это одна страница.\n"
     "# Метки ?ysclid= / ?gclid= / ?utm_* (в любом месте query) снимаются.\n"
     "# Пустые строки и комментарии (# …) пропускаются.\n"
+    "# Разобранные ссылки парсер сам комментирует: «# спарсено ГГГГ-ММ-ДД: URL».\n"
     "#\n"
     "# Загрузить в очередь:\n"
     "#   python main.py --import-queue\n"
@@ -41,6 +42,7 @@ class ImportResult:
     skipped: int = 0
     known_status: list[tuple[str, Optional[str]]] = field(default_factory=list)
     skipped_lines: list[str] = field(default_factory=list)
+    commented: int = 0
 
 
 def queue_file_path() -> str:
@@ -117,6 +119,7 @@ def import_queue(
         fresh.append(url)
     if fresh:
         result.added = links.add_discovered(fresh, source_url=source, depth=1)
+    result.commented = comment_parsed(links, path=target)
     activity_log(
         "queue_import",
         target,
@@ -132,6 +135,8 @@ def print_import_result(result: ImportResult) -> None:
         f"уже в базе {result.known}, пропущено {result.skipped}"
     )
     print(f"[*] файл: {result.path}")
+    if result.commented:
+        print(f"[*] закомментировано уже разобранных: {result.commented}")
     for url, status in result.known_status[:8]:
         label = "очередь" if status is None else status
         print(f"    уже была: {url} ({label})")
@@ -143,3 +148,47 @@ def print_import_result(result: ImportResult) -> None:
     extra_skip = len(result.skipped_lines) - 5
     if extra_skip > 0:
         print(f"    … ещё {extra_skip} пропусков")
+
+
+PARSED_MARK = "# спарсено"
+
+
+def comment_parsed(links: "LinkRepository", *, path: Optional[str] = None) -> int:
+    """Закомментировать в файле очереди строки, чьи страницы успешно разобраны.
+
+    Строки не удаляются: ``URL`` → ``# спарсено ГГГГ-ММ-ДД: URL``. Только статус
+    ``parsed``; отложенные (капча, ошибки, robots) остаются активными. Остальное
+    в файле (порядок, комментарии, пустые строки) не меняется; запись атомарная.
+    Возвращает число закомментированных строк.
+    """
+    import time
+
+    target = path or queue_file_path()
+    if not os.path.isfile(target):
+        return 0
+    with open(target, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    today = time.strftime("%Y-%m-%d")
+    changed = 0
+    out: list[str] = []
+    for raw in lines:
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            url = normalize_listed_url(line)
+            row = links.get(url) if url else None
+            if row is not None and row["status"] == "parsed":
+                newline = "\n" if raw.endswith("\n") else ""
+                out.append(f"{PARSED_MARK} {today}: {line}{newline}")
+                changed += 1
+                continue
+        out.append(raw)
+    if not changed:
+        return 0
+    tmp = f"{target}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.writelines(out)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, target)
+    activity_log("queue_commented", target, f"count={changed}", level="ok")
+    return changed

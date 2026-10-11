@@ -9,6 +9,11 @@ _COLLECTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "code", "c
 if _COLLECTOR not in sys.path:
     sys.path.insert(0, _COLLECTOR)
 
+from depcheck import ensure_dependencies  # noqa: E402
+
+# не тот python (venv не активирован) — подсказка вместо ModuleNotFoundError посреди прогона
+ensure_dependencies(os.path.dirname(os.path.abspath(__file__)))
+
 from importlib.util import module_from_spec, spec_from_file_location
 
 _spec = spec_from_file_location(

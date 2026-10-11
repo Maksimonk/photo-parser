@@ -26,8 +26,11 @@ def inner_size(page) -> tuple[int, int]:
 def _wheel(page, dy: int) -> None:
     if not dy:
         return
+    from .input_guard import own_input
+
     try:
-        page.mouse.wheel(0, dy)
+        with own_input(page):
+            page.mouse.wheel(0, dy)
         return
     except Exception:  # noqa: BLE001
         pass

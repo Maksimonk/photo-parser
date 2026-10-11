@@ -8,7 +8,8 @@ from typing import Optional
 
 from .timing import scaled_randint, wait_ms
 
-# Playwright не показывает системный курсор: красная точка ездит за mouse.move.
+# Playwright не показывает системный курсор: красная точка ездит за mouse.move
+# парсера. Мышь человека до неё не доходит — её гасит щит (input_guard).
 CURSOR_OVERLAY_JS = """
 () => {
   if (window.__photoParserCursor) return;
@@ -97,12 +98,15 @@ def move_to(
     y: float,
     rng: Optional[random.Random] = None,
 ) -> None:
+    from .input_guard import own_input
+
     rng = rng or random.Random()
     start = last_xy(page)
     points = path_points(start, (float(x), float(y)), rng)
     for px, py in points:
         try:
-            page.mouse.move(px, py)
+            with own_input(page):
+                page.mouse.move(px, py)
         except Exception:  # noqa: BLE001
             break
         wait_ms(page, scaled_randint(rng, 6, 22))
@@ -112,6 +116,13 @@ def move_to(
 
 def click_locator(page, locator, rng: Optional[random.Random] = None) -> bool:
     """Довести курсор к центру элемента и кликнуть. False — запасной locator.click."""
+    from .input_guard import own_input
+
+    with own_input(page):
+        return _click_locator(page, locator, rng)
+
+
+def _click_locator(page, locator, rng: Optional[random.Random] = None) -> bool:
     rng = rng or random.Random()
     try:
         box = locator.bounding_box(timeout=800)

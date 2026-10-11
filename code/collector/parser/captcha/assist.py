@@ -188,7 +188,9 @@ def handle_if_captcha(
         wait_s = None
     else:
         wait_s = timeout_seconds
-    with pause_keys():
+    from ..humanize.input_guard import user_control
+
+    with pause_keys(), user_control(page, "капча"):
         if is_headed:
             wait_for_captcha_clear(page, timeout_seconds=wait_s)
         else:
