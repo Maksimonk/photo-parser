@@ -15,7 +15,7 @@ from typing import Optional
 
 from . import config
 from .db.connection import Database
-from .db.migrations import Migration, apply_migrations, current_version
+from .db.migrations import Migration, apply_migrations
 
 _ANALYSIS_TABLE = """
     CREATE TABLE IF NOT EXISTS image_analysis (
@@ -231,10 +231,6 @@ def initialize_analysis_database(
 def ensure_analysis_database() -> None:
     db = initialize_analysis_database()
     db.close()
-
-
-def analysis_schema_version(db: Database) -> int:
-    return current_version(db)
 
 
 _MAX_TERMINAL_ORPHANS = 10

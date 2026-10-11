@@ -31,8 +31,6 @@ DOWNLOAD_STATUSES = (
     DOWNLOAD_DELETED,
 )
 
-SOURCE_TYPES = ("website", "social", "news", "stock", "forum", "dataset", "other")
-
 # очередь обхода сайта:
 # NULL = ещё не брали; parsing = сейчас; failed = вылет;
 # parsed = полный успех; blocked = пропуск по списку запретов;

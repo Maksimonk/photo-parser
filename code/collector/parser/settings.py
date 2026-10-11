@@ -586,14 +586,6 @@ def current_setting_lines(
     return [format_value(getattr(settings, spec.field))]
 
 
-def current_setting_value(
-    spec: SettingSpec,
-    settings: RunSettings,
-    blocklist: Optional[Blocklist] = None,
-) -> str:
-    return "\n".join(current_setting_lines(spec, settings, blocklist))
-
-
 def kind_label(kind: str) -> str:
     return KIND_LABELS.get(kind, kind)
 

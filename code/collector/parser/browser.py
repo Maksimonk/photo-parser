@@ -621,14 +621,10 @@ MAX_SLIDE_STEPS = 10
 MAX_ALBUM_SLIDES = 20
 # сторис/хайлайт: до 100 кадров; на вебе листается стрелкой / ArrowRight
 MAX_STORY_STEPS = 100
-MAX_INSTAGRAM_SLIDES = MAX_ALBUM_SLIDES
-MAX_INSTAGRAM_STORY_STEPS = MAX_STORY_STEPS
 CAROUSEL_IDLE_STOP = 2
 CAROUSEL_PAUSE_MS = scale_ms(280)
 ALBUM_SLIDE_PAUSE_MS = scale_ms(650)
 STORY_PAUSE_MS = scale_ms(800)
-INSTAGRAM_SLIDE_PAUSE_MS = ALBUM_SLIDE_PAUSE_MS
-INSTAGRAM_STORY_PAUSE_MS = STORY_PAUSE_MS
 # хеши Instagram (сейчас next=_9zm2, prev=_9zm0); если сменятся — останется aria-label
 _IG_NEXT_CLASSES = frozenset({"_9zm2"})
 _IG_PREV_CLASSES = frozenset({"_9zm0"})
@@ -856,10 +852,6 @@ def is_story_open_label(text: str) -> bool:
     if _STORY_OPEN_SKIP_RE.search(blob):
         return False
     return bool(_STORY_OPEN_RE.search(blob))
-
-
-def is_instagram_story_open_label(text: str) -> bool:
-    return is_story_open_label(text)
 
 
 def is_instagram_next_class(class_name: str) -> bool:
@@ -1090,9 +1082,6 @@ _MARK_ALBUM_NEXT_JS = """() => {
   return 0;
 }"""
 
-_MARK_INSTAGRAM_NEXT_JS = _MARK_ALBUM_NEXT_JS
-
-
 def _control_disabled(btn) -> bool:
     try:
         if btn.get_attribute("disabled") is not None:
@@ -1214,10 +1203,6 @@ def open_story_viewer(page) -> str:
     return last
 
 
-def open_instagram_story_viewer(page) -> str:
-    return open_story_viewer(page)
-
-
 def _story_media_key(page) -> str:
     try:
         return str(page.evaluate(_STORY_MEDIA_JS) or "")
@@ -1337,18 +1322,6 @@ def advance_social_slides(
     return clicks
 
 
-def advance_instagram_slides(
-    page,
-    store=None,
-    *,
-    pause_ms: int = ALBUM_SLIDE_PAUSE_MS,
-    in_viewport_only: bool = False,
-) -> int:
-    return advance_social_slides(
-        page, store, pause_ms=pause_ms, in_viewport_only=in_viewport_only
-    )
-
-
 def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
                       in_viewport_only: bool = False,
                       humanize: Optional[Humanize] = None) -> int:
@@ -1358,7 +1331,7 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
     без scrollIntoView (иначе сбивается позиция прокрутки). Уже пройденные
     помечаются и на следующих шагах пропускаются.
     """
-    ig = advance_instagram_slides(
+    ig = advance_social_slides(
         page, store, in_viewport_only=in_viewport_only
     )
     try:
@@ -2314,7 +2287,7 @@ def _capture_page(
         _safe_emit_hrefs(page, on_hrefs)
 
     if reveal_tabs:
-        advance_instagram_slides(page, store)
+        advance_social_slides(page, store)
         reveal_hidden_panels(page, store=store, humanize=motion)
         _safe_emit_hrefs(page, on_hrefs)
 
@@ -2572,64 +2545,3 @@ def browser_session(
                     browser.close()
                 except Exception:  # noqa: BLE001
                     pass
-
-
-def capture_page_images(
-    url: str,
-    store: ImageStore,
-    *,
-    headed: bool = True,
-    scroll: bool = True,
-    scroll_passes: int = 2,
-    settle_ms: int = 5000,
-    wait_ms: int = 3000,
-    quiet_ms: int = 2500,
-    timeout_ms: int = 45000,
-    slow_mo: int = 0,
-    device_scale_factor: float = 2.0,
-    channel: str = "chromium",
-    user_data_dir: str = "",
-    profile_directory: str = "Default",
-    cdp_url: str = "",
-    pause_after_load: bool = False,
-    idle_rounds: int = 3,
-    max_scrolls: int = 300,
-    max_seconds: int = 600,
-    max_images: int = 0,
-    reveal_tabs: bool = True,
-    captcha_assist: bool = True,
-    captcha_timeout: Optional[int] = 300,
-    humanize: bool = True,
-    on_hrefs: Optional[Callable[[Sequence[str]], None]] = None,
-) -> NetworkImageCapture:
-    capture = NetworkImageCapture(store, page_url=url)
-    run_kwargs = dict(
-        scroll=scroll,
-        scroll_passes=scroll_passes,
-        settle_ms=settle_ms,
-        wait_ms=wait_ms,
-        quiet_ms=quiet_ms,
-        timeout_ms=timeout_ms,
-        pause_after_load=pause_after_load,
-        idle_rounds=idle_rounds,
-        max_scrolls=max_scrolls,
-        max_seconds=max_seconds,
-        max_images=max_images,
-        reveal_tabs=reveal_tabs,
-        captcha_assist=captcha_assist,
-        captcha_timeout=captcha_timeout,
-        headed=headed,
-        humanize=humanize,
-        on_hrefs=on_hrefs,
-    )
-    with browser_session(
-        headed=headed,
-        slow_mo=slow_mo,
-        device_scale_factor=device_scale_factor,
-        channel=channel,
-        user_data_dir=user_data_dir,
-        profile_directory=profile_directory,
-        cdp_url=cdp_url,
-    ) as page:
-        _run_capture_on_page(page, url, store, capture, **run_kwargs)
-    return capture

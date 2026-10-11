@@ -56,10 +56,6 @@ def remember_xy(page, x: float, y: float) -> None:
     _last_xy[_key(page)] = (float(x), float(y))
 
 
-def _clamp(value: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, value))
-
-
 def bezier2(
     start: tuple[float, float],
     control: tuple[float, float],

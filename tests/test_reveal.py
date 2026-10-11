@@ -88,8 +88,8 @@ def test_instagram_hashed_chevron_is_next():
     assert not is_social_host("https://notinstagram.com/")
 
 
-def test_advance_instagram_slides_clicks_until_chevron_gone():
-    from parser.browser import advance_instagram_slides
+def test_advance_social_slides_clicks_until_chevron_gone():
+    from parser.browser import advance_social_slides
 
     class FakeBtn:
         def __init__(self, clicks):
@@ -133,12 +133,12 @@ def test_advance_instagram_slides_clicks_until_chevron_gone():
             return None
 
     page = FakePage()
-    assert advance_instagram_slides(page, pause_ms=0) == 3
+    assert advance_social_slides(page, pause_ms=0) == 3
     assert page.clicks == ["click", "click", "click"]
 
 
 def test_advance_instagram_highlight_clicks_view_profile_then_next():
-    from parser.browser import advance_instagram_slides
+    from parser.browser import advance_social_slides
 
     class FakeBtn:
         def __init__(self, clicks):
@@ -192,13 +192,13 @@ def test_advance_instagram_highlight_clicks_view_profile_then_next():
             return None
 
     page = FakePage()
-    assert advance_instagram_slides(page, pause_ms=0) == 4
+    assert advance_social_slides(page, pause_ms=0) == 4
     assert page.opened == ["Просмотреть профиль"]
     assert page.clicks == ["click", "click", "click", "click"]
 
 
 def test_advance_instagram_stories_uses_arrow_when_no_chevron():
-    from parser.browser import advance_instagram_slides
+    from parser.browser import advance_social_slides
 
     class Keyboard:
         def __init__(self, page):
@@ -232,7 +232,7 @@ def test_advance_instagram_stories_uses_arrow_when_no_chevron():
             return None
 
     page = FakePage()
-    assert advance_instagram_slides(page, pause_ms=0) == 4
+    assert advance_social_slides(page, pause_ms=0) == 4
     assert page.keys == ["ArrowRight"] * 4
 
 
@@ -296,8 +296,8 @@ def test_advance_social_slides_on_facebook_stories():
     assert page.clicks == ["click", "click"]
 
 
-def test_advance_instagram_slides_skips_other_sites():
-    from parser.browser import advance_instagram_slides
+def test_advance_social_slides_skips_other_sites():
+    from parser.browser import advance_social_slides
 
     class Page:
         url = "https://clinica-ideal.ru/"
@@ -305,7 +305,7 @@ def test_advance_instagram_slides_skips_other_sites():
         def evaluate(self, script):
             raise AssertionError("should not search Instagram chevrons")
 
-    assert advance_instagram_slides(Page()) == 0
+    assert advance_social_slides(Page()) == 0
 
 
 def test_load_more_matches_iphones_button():

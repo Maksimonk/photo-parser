@@ -264,11 +264,6 @@ class ImageRepository:
         )
         return rows, total
 
-    def recent(self, limit: int = 40) -> list[sqlite3.Row]:
-        """Свежие строки для дашборда: каждый вызов — новый SELECT, без кэша."""
-        rows, _ = self.page(limit=limit, offset=0)
-        return rows
-
     def find_by_url(self, source_url: str) -> Optional[sqlite3.Row]:
         return self.db.query_one(
             "SELECT * FROM images WHERE source_url_key = ?", (urls.url_key(source_url),)
@@ -299,13 +294,6 @@ class ImageRepository:
              LIMIT ?
             """,
             (sha256, limit),
-        )
-
-    def find_by_phash(self, phash: str) -> list[sqlite3.Row]:
-        if not phash:
-            return []
-        return self.db.query_all(
-            "SELECT * FROM images WHERE phash = ? ORDER BY image_id", (phash,)
         )
 
     def iter_where(
@@ -1550,10 +1538,6 @@ class LinkRepository:
         )
         return rows, total
 
-    def recent(self, limit: int = 50) -> list[sqlite3.Row]:
-        rows, _ = self.page(limit=limit, offset=0)
-        return rows
-
 
 class BlockedAttemptRepository:
     """URL из списков запретов, которые пытались открыть в прогоне."""
@@ -1623,13 +1607,6 @@ class BlockedAttemptRepository:
     def dashboard_rows(self) -> list[sqlite3.Row]:
         return self.db.query_all(
             "SELECT * FROM blocked_attempts ORDER BY attempt_id DESC"
-        )
-
-    def recent(self, limit: int = 40) -> list[sqlite3.Row]:
-        limit = max(1, min(int(limit), 200))
-        return self.db.query_all(
-            "SELECT * FROM blocked_attempts ORDER BY attempt_id DESC LIMIT ?",
-            (limit,),
         )
 
 
