@@ -546,7 +546,9 @@ def _site_backoff_seconds(outcome, consecutive: int, captcha_hits: int) -> float
     if outcome.retry_after:
         return float(outcome.retry_after)
     if isinstance(outcome, CaptchaBlocked):
-        return min(24 * 3600.0, 1800.0 * (2 ** max(0, captcha_hits)))
+        # заглушка антибота — про весь домен; виджет на одной странице — коротко
+        base = 1800.0 if getattr(outcome, "strong", True) else 60.0
+        return min(24 * 3600.0, base * (2 ** max(0, captcha_hits)))
     return min(6 * 3600.0, 300.0 * (2 ** max(0, consecutive)))
 
 

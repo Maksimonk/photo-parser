@@ -1872,7 +1872,7 @@ def _check_document(page, response) -> None:
         final_url = None
     if reason and (blocking or status in (403, 429, 503)):
         raise CaptchaBlocked(f"капча/антибот: {reason} (HTTP {status})",
-                             http_status=status, final_url=final_url)
+                             http_status=status, final_url=final_url, strong=True)
     headers = {}
     try:
         headers = response.headers or {}
@@ -1985,7 +1985,10 @@ def _capture_page(
     # картинки заглушки и не помечаем страницу parsed: ссылка получит captcha
     reason, blocking = page_captcha_verdict(page)
     if blocking:
-        raise CaptchaBlocked(f"капча/антибот: {reason}", final_url=page.url)
+        from .captcha.detect import is_strong_signal_on_page
+
+        raise CaptchaBlocked(f"капча/антибот: {reason}", final_url=page.url,
+                             strong=is_strong_signal_on_page(page))
 
     _safe_emit_hrefs(page, on_hrefs)
 

@@ -236,6 +236,24 @@ def page_captcha_verdict(page) -> tuple[Optional[str], bool]:
     )
 
 
+def is_strong_signal_on_page(page) -> bool:
+    """Страница-заглушка антибота (а не виджет в форме) — для длины паузы домена."""
+    selectors = list(DEFAULT_SELECTORS) + extra_selectors()
+    try:
+        snapshot = page.evaluate(_PROBE_JS, selectors)
+    except Exception:  # noqa: BLE001
+        return True  # не смогли проверить — считаем серьёзным, пауза длиннее (вежливее)
+    if not isinstance(snapshot, dict):
+        return True
+    return is_strong_signal(
+        url=snapshot.get("url") or "",
+        title=snapshot.get("title") or "",
+        text=snapshot.get("text") or "",
+        iframe_srcs=snapshot.get("iframe_srcs") or (),
+        selector_hits=snapshot.get("selector_hits") or (),
+    )
+
+
 def page_captcha_reason(page) -> Optional[str]:
     """Причина, только если капча действительно закрывает страницу; иначе None.
 

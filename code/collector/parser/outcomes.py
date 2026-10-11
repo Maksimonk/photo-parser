@@ -64,9 +64,18 @@ class HttpErrorPage(PageOutcome):
 
 
 class CaptchaBlocked(PageOutcome):
-    """Капча/антибот закрывает страницу. Не обходим: откладываем домен."""
+    """Капча/антибот закрывает страницу. Не обходим: откладываем домен.
+
+    ``strong`` — страница-заглушка антибота (Cloudflare и т.п.): это про весь
+    домен, пауза длинная. Слабый случай — виджет на почти пустой странице
+    (форма входа): пауза домена короткая и растёт, только если это повторяется.
+    """
 
     link_status = "captcha"
+
+    def __init__(self, detail: str, *, strong: bool = True, **kwargs):
+        super().__init__(detail, **kwargs)
+        self.strong = strong
 
 
 class RobotsDisallowed(PageOutcome):
