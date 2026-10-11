@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import io
 import os
-import sqlite3
 
 import pytest
 from conftest import make_png
@@ -192,21 +191,22 @@ def test_two_stores_same_content_one_file(dataset, images):
         db2.close()
 
 
-# --- миграция со старой схемы -------------------------------------------------
+# --- миграция на новую схему ---------------------------------------------------
 
 
-def _make_v7_database(path: str, data_dir: str) -> None:
+def _make_v1_database(path: str, data_dir: str) -> str:
+    """База на базовой схеме v1 с картинкой, файлом и ссылкой в работе."""
+    import hashlib
+
     db = Database(path)
     try:
-        apply_migrations(db, upto=7)
-        os.makedirs(os.path.join(data_dir, "collector", "raw_all"), exist_ok=True)
+        apply_migrations(db, upto=1)
         body = make_png(30, 30, color=(70, 80, 90))
-        rel = os.path.join("collector", "raw_all", "00000000000000000001.png")
+        digest = hashlib.sha256(body).hexdigest()
+        rel = os.path.join("collector", "raw_all", digest[:2], digest[2:4], f"{digest}.png")
+        os.makedirs(os.path.dirname(os.path.join(data_dir, rel)), exist_ok=True)
         with open(os.path.join(data_dir, rel), "wb") as fh:
             fh.write(body)
-        import hashlib
-
-        digest = hashlib.sha256(body).hexdigest()
         db.execute("INSERT INTO runs (run_id, status, started_at) VALUES (1, 'running', 'x')")
         db.execute(
             "INSERT INTO images (image_id, run_id, source_url, source_url_key, page_url, path, "
@@ -216,51 +216,29 @@ def _make_v7_database(path: str, data_dir: str) -> None:
             (rel, digest),
         )
         db.execute(
+            "INSERT INTO image_files (sha256, path, first_seen_at) VALUES (?, ?, 'x')", (digest, rel)
+        )
+        db.execute(
             "INSERT INTO links (link_id, url, source_url, status, url_key, domain, depth, discovered_at) "
             "VALUES (1, 'https://example.com/p', 'https://example.com/p', 'parsing', 'example.com/p', "
             "'example.com', 0, 'x')"
         )
     finally:
         db.close()
+    return rel
 
 
-def test_v7_database_upgrades_with_backup_and_keeps_data(dataset):
+def test_new_migration_backs_up_and_keeps_data(dataset, future_schema):
     path = config.db_path()
-    _make_v7_database(path, config.data_dir())
+    rel = _make_v1_database(path, config.data_dir())
     db = initialize_database()
     try:
         backups = os.listdir(os.path.join(os.path.dirname(path), "backups"))
-        assert len(backups) == 1 and ".v7." in backups[0]
-        assert db.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == LATEST_VERSION
-        link = db.query_one("SELECT * FROM links WHERE link_id = 1")
-        assert link["status"] == "parsing" and link["attempts"] == 0
-        files = db.query_all("SELECT * FROM image_files")
-        assert len(files) == 1 and files[0]["path"].endswith("00000000000000000001.png")
-        occ = db.query_all("SELECT * FROM image_occurrences")
-        assert len(occ) == 1 and occ[0]["page_key"] == "example.com/p"
-        # копия — рабочая база старой версии
-        bak = sqlite3.connect(os.path.join(os.path.dirname(path), "backups", backups[0]))
-        try:
-            assert bak.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 7
-            assert bak.execute("SELECT COUNT(*) FROM images").fetchone()[0] == 1
-        finally:
-            bak.close()
-    finally:
-        db.close()
-
-
-def test_old_numbered_file_is_reused_for_same_bytes(dataset):
-    path = config.db_path()
-    _make_v7_database(path, config.data_dir())
-    db = initialize_database()
-    try:
-        images = ImageRepository(db)
-        store = ImageStore(run_no=2, images=images)
-        body = make_png(30, 30, color=(70, 80, 90))
-        add(store, body, "https://mirror.example.com/a.png")
-        dup = images.find_by_url("https://mirror.example.com/a.png")
-        assert dup["download_status"] == "duplicate" and dup["duplicate_of"] == 1
-        assert len(all_files(config.raw_all_dir())) == 1
+        assert len(backups) == 1 and ".v1." in backups[0]
+        assert db.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 2
+        assert db.query_one("SELECT status FROM links WHERE link_id = 1")["status"] == "parsing"
+        assert db.query_one("SELECT path FROM images WHERE image_id = 1")["path"] == rel
+        assert db.query_one("SELECT COUNT(*) AS n FROM image_files")["n"] == 1
     finally:
         db.close()
 

@@ -6,7 +6,13 @@ from typing import Optional
 
 from .. import config
 from .connection import Database, DatabaseError
-from .migrations import LATEST_VERSION, apply_migrations, current_version
+from .migrations import (
+    LATEST_VERSION,
+    SchemaHistoryMismatch,
+    apply_migrations,
+    check_history,
+    current_version,
+)
 from .models import (
     DOWNLOAD_DELETED,
     DOWNLOAD_DOWNLOADED,
@@ -53,6 +59,8 @@ __all__ = [
     "current_version",
     "initialize_database",
     "LATEST_VERSION",
+    "SchemaHistoryMismatch",
+    "check_history",
     "DOWNLOAD_PENDING",
     "DOWNLOAD_DOWNLOADING",
     "DOWNLOAD_DOWNLOADED",
@@ -91,7 +99,16 @@ def initialize_database(
 
     from .backup import backup_database, has_user_data
 
-    db = Database(path or config.db_path())
+    path = path or config.db_path()
+    if os.path.isfile(path):
+        # чужая цепочка миграций — ошибка до любых изменений: обычное открытие уже
+        # переключает журнал в WAL (меняет заголовок файла), поэтому сначала mode=ro
+        probe = Database(path, read_only=True)
+        try:
+            check_history(probe)
+        finally:
+            probe.close()
+    db = Database(path)
     try:
         version = current_version(db)
         if version > LATEST_VERSION:

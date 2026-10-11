@@ -15,7 +15,7 @@ images: downloaded, sha256, path ──sync──► analysis_images ─► anal
     дубликаты)              экспозиция…)                                    manifest.csv/.json
 ```
 
-Код: `code/collector/parser/analysis/`, схема — миграция `002_face_pipeline`
+Код: `code/collector/parser/analysis/`, схема — миграция `001_baseline_2026_10`
 в `code/collector/parser/analysis_db.py`.
 
 ## Быстрый старт
@@ -102,7 +102,7 @@ SELECT sha256, MIN(image_id), path, …
 минимума). Нет базы коллектора — sync пропускается с сообщением, остальные
 этапы работают по уже поставленным заданиям.
 
-## Схема `analysis.sqlite` (миграция 002)
+## Схема `analysis.sqlite` (`001_baseline_2026_10`)
 
 Время в новых таблицах — epoch REAL (UTC). Миграция 001 (`image_analysis`) не тронута.
 

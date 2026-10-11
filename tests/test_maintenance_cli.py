@@ -81,11 +81,11 @@ def test_sweep_marks_rows_without_files_deleted(dataset):
         db.close()
 
 
-def test_migrate_dry_run_leaves_original_untouched(dataset):
+def test_migrate_dry_run_leaves_original_untouched(dataset, future_schema):
     path = config.db_path()
     db = Database(path)
     try:
-        apply_migrations(db, upto=7)
+        apply_migrations(db, upto=1)
         db.execute("INSERT INTO runs (run_id, status, started_at) VALUES (1, 'finished', 'x')")
     finally:
         db.close()
@@ -93,7 +93,7 @@ def test_migrate_dry_run_leaves_original_untouched(dataset):
     assert report.ok, report.render()
     check = Database(path)
     try:
-        assert check.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 7
+        assert check.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 1
     finally:
         check.close()
     real = migrate(path)
@@ -173,13 +173,13 @@ def test_retry_failed_command(dataset, capsys):
 
 
 def _old_db_with_live_wal(path):
-    """База v7 в режиме WAL с незачекпойнченной записью и открытым писателем —
+    """База v1 (код с future_schema знает v2) в режиме WAL с незачекпойнченной записью и открытым писателем —
     как настоящая база, которую дашборд/сбор держит открытой."""
     import sqlite3
 
     db = Database(path)
     try:
-        apply_migrations(db, upto=7)
+        apply_migrations(db, upto=1)
     finally:
         db.close()
     writer = sqlite3.connect(path, isolation_level=None)
@@ -200,7 +200,7 @@ def _fingerprint(path):
     return out
 
 
-def test_migrate_dry_run_does_not_change_a_single_byte(dataset):
+def test_migrate_dry_run_does_not_change_a_single_byte(dataset, future_schema):
     path = config.db_path()
     writer = _old_db_with_live_wal(path)
     try:
@@ -212,14 +212,14 @@ def test_migrate_dry_run_does_not_change_a_single_byte(dataset):
         listing = listing_now()
         report = migrate(path, dry_run=True)
         assert report.ok, report.render()
-        assert report.checks["версия после"] != 7
+        assert report.checks["версия после"] == 2
         assert _fingerprint(path) == before  # WAL не слит в файл
         assert listing_now() == listing  # ни копий, ни временных каталогов рядом с БД
     finally:
         writer.close()
 
 
-def test_status_and_verify_never_migrate_an_old_database(dataset, capsys):
+def test_status_and_verify_never_migrate_an_old_database(dataset, capsys, future_schema):
     path = config.db_path()
     writer = _old_db_with_live_wal(path)
     try:
@@ -233,7 +233,7 @@ def test_status_and_verify_never_migrate_an_old_database(dataset, capsys):
         writer.close()
     check = Database(path, read_only=True)
     try:
-        assert check.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 7
+        assert check.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 1
     finally:
         check.close()
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from parser import config
 from parser.db import Database, apply_migrations, current_version, initialize_database
 from parser.db.migrations import LATEST_VERSION
@@ -80,31 +82,6 @@ def test_migrations_bring_schema_to_latest_version(db):
     } <= blocked_cols
 
 
-def test_migration_006_drops_runs_out_dir(dataset):
-    from parser.db import Database, apply_migrations, initialize_database
-
-    path = os.path.join(str(dataset), "old-runs.sqlite")
-    db = Database(path)
-    try:
-        apply_migrations(db, upto=5)
-        assert "out_dir" in column_names(db, "runs")
-        db.execute(
-            "INSERT INTO runs (run_id, status, url, out_dir, all_dir, started_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (1, "finished", "https://example.com/", "/old/raw_run", "raw_all",
-             "2020-01-01T00:00:00Z"),
-        )
-        applied = apply_migrations(db)
-        assert "006_drop_runs_out_dir" in applied
-        assert "out_dir" not in column_names(db, "runs")
-        assert "all_dir" in column_names(db, "runs")
-        row = db.query_one("SELECT run_id, url, all_dir FROM runs")
-        assert row["run_id"] == 1 and row["url"] == "https://example.com/"
-        assert row["all_dir"] == "raw_all"
-    finally:
-        db.close()
-    initialize_database(path).close()
-
 
 def test_links_parsing_status_is_allowed(db):
     from parser.db import LinkRepository
@@ -166,35 +143,6 @@ def test_popup_closed_promoted_when_found_as_href(db):
     assert links.next_unparsed("example.com", max_depth=1)["url"] == "https://example.com/also"
 
 
-def test_migration_007_allows_popup_closed(dataset):
-    from parser.db import Database, LinkRepository, apply_migrations, initialize_database
-
-    path = os.path.join(str(dataset), "old-links.sqlite")
-    db = Database(path)
-    try:
-        apply_migrations(db, upto=6)
-        db.execute(
-            "INSERT INTO links (url, source_url, status, url_key, domain, "
-            "depth, discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                "https://example.com/",
-                "https://example.com/",
-                "parsed",
-                "example.com",
-                "example.com",
-                0,
-                "2020-01-01T00:00:00Z",
-            ),
-        )
-        applied = apply_migrations(db)
-        assert "007_links_popup_closed" in applied
-        LinkRepository(db).mark_popup_closed("https://ads.example/x")
-        assert LinkRepository(db).get("https://ads.example/x")["status"] == "popup_closed"
-        assert LinkRepository(db).get("https://example.com/")["status"] == "parsed"
-    finally:
-        db.close()
-    initialize_database(path).close()
-
 
 def test_analysis_database_is_created_empty(dataset):
     from parser.analysis_db import initialize_analysis_database
@@ -213,35 +161,6 @@ def test_analysis_database_is_created_empty(dataset):
     finally:
         db.close()
 
-
-def test_migration_004_drops_analysis_columns(dataset):
-    from parser.db import Database, apply_migrations, initialize_database
-
-    path = os.path.join(str(dataset), "old.sqlite")
-    db = Database(path)
-    try:
-        apply_migrations(db, upto=3)
-        assert "keep_status" in column_names(db, "images")
-        db.execute(
-            "INSERT INTO images (source_url, source_url_key, discovered_at, "
-            "created_at, updated_at, keep_status) VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                "https://cdn.example.com/a.jpg",
-                "cdn.example.com/a.jpg",
-                "2020-01-01T00:00:00Z",
-                "2020-01-01T00:00:00Z",
-                "2020-01-01T00:00:00Z",
-                "keep",
-            ),
-        )
-        applied = apply_migrations(db)
-        assert "004_split_analysis" in applied
-        assert "keep_status" not in column_names(db, "images")
-        row = db.query_one("SELECT source_url FROM images")
-        assert row["source_url"].endswith("a.jpg")
-    finally:
-        db.close()
-    initialize_database(path).close()
 
 
 def test_duplicate_status_is_allowed(db, images):
@@ -284,3 +203,43 @@ def _record(url: str):
     from parser.db import ImageRecord
 
     return ImageRecord(source_url=url, page_url="https://example.com/page")
+
+
+def test_database_from_the_old_migration_chain_is_refused(dataset):
+    """База старой цепочки (001_initial_schema … 012) не мигрируется «поверх»:
+    понятная ошибка, файл не трогается."""
+    import sqlite3
+
+    from parser import config
+    from parser.db import SchemaHistoryMismatch, initialize_database
+
+    path = config.db_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)")
+    conn.executemany("INSERT INTO schema_migrations VALUES (?, ?, 'x')",
+                     [(1, "001_initial_schema"), (12, "012_image_occurrences")])
+    conn.commit()
+    conn.close()
+    before = open(path, "rb").read()
+    with pytest.raises(SchemaHistoryMismatch, match="старой цепочкой"):
+        initialize_database(path)
+    assert open(path, "rb").read() == before
+
+
+def test_new_migration_is_applied_on_top_of_baseline(dataset, future_schema):
+    from parser import config
+    from parser.db import initialize_database
+
+    path = config.db_path()
+    db = Database(path)
+    try:
+        apply_migrations(db, upto=1)
+    finally:
+        db.close()
+    db = initialize_database(path)
+    try:
+        assert current_version(db) == 2
+        assert "test_col" in column_names(db, "runs")
+    finally:
+        db.close()

@@ -25,7 +25,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 
 PARSER_VERSION = "0.3.0"
 
@@ -181,8 +180,7 @@ def dashboard_enabled() -> bool:
 
 
 def ensure_data_layout() -> None:
-    """Создать пустые каталоги новой раскладки и перенести старые пути, если они ещё на месте."""
-    migrate_legacy_layout()
+    """Создать пустые каталоги раскладки ``data/``."""
     for directory in (
         raw_all_dir(),
         database_dir(),
@@ -203,37 +201,6 @@ def ensure_data_layout() -> None:
                 "# Не путать с data/database/block/urls.txt (это запреты).\n"
                 "# python main.py --import-queue\n\n"
             )
-
-
-def migrate_legacy_layout() -> None:
-    """data/raw_all → data/collector/raw_all и т.п. Существующее не затираем."""
-    root = data_root()
-    moves = (
-        (os.path.join(root, RAW_ALL_DIRNAME), raw_all_dir()),
-        (os.path.join(root, DB_FILENAME), db_path()),
-        (os.path.join(root, SETTINGS_FILENAME), settings_file()),
-        (os.path.join(root, BLOCK_DIRNAME), blocklist_path()),
-    )
-    for src, dst in moves:
-        if not src or not dst:
-            continue
-        if os.path.abspath(src) == os.path.abspath(dst):
-            continue
-        if not os.path.exists(src) or os.path.exists(dst):
-            continue
-        parent = os.path.dirname(os.path.abspath(dst))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        shutil.move(src, dst)
-
-    # раньше ошибочно клали пустой captcha внутрь database/
-    misplaced = os.path.join(database_dir(), CAPTCHA_DIRNAME)
-    if os.path.isdir(misplaced):
-        names = os.listdir(misplaced)
-        if not names:
-            os.rmdir(misplaced)
-        elif not os.path.exists(captcha_dir()):
-            shutil.move(misplaced, captcha_dir())
 
 
 def relative_to_dataset(path: str) -> str:

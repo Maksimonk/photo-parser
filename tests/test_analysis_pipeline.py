@@ -497,11 +497,11 @@ def test_recluster_keeps_result(env, scene):
     assert persons_after == persons_before
 
 
-def test_collector_is_read_only_and_never_migrated(env, tmp_path):
+def test_collector_is_read_only_and_never_migrated(env, tmp_path, future_schema):
     path = str(tmp_path / "old-collector.sqlite")
     old = Database(path)
     try:
-        apply_migrations(old, upto=6)
+        apply_migrations(old, upto=1)  # код знает v2 (future_schema)
         image = photo_like(320, 240, 70)
         env.world.add((320, 240), [FakeFace(GOOD_BOX, 0)])
         stored = store_image(ImageRepository(old), "old", png_bytes(image))
@@ -515,7 +515,7 @@ def test_collector_is_read_only_and_never_migrated(env, tmp_path):
         version = check.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
     finally:
         check.close()
-    assert version == 6
+    assert version == 1
     conn = open_collector_readonly(path)
     try:
         with pytest.raises(sqlite3.OperationalError):

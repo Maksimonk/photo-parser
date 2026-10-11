@@ -142,7 +142,7 @@ def verify(db: Database, *, hash_files: bool = False, lock_held_by_other: bool =
         "SELECT COUNT(*) AS n FROM (SELECT sha256 FROM images WHERE download_status='downloaded' "
         "AND sha256 IS NOT NULL GROUP BY sha256 HAVING COUNT(DISTINCT path) > 1)"
     )["n"]
-    report.checks["одно содержимое в нескольких файлах (наследие до v8)"] = dup_files
+    report.checks["одно содержимое в нескольких файлах"] = dup_files
 
     if not lock_held_by_other:
         stuck = db.query_one("SELECT COUNT(*) AS n FROM links WHERE status = 'parsing'")["n"]

@@ -190,12 +190,16 @@ _FACE_PIPELINE_INDEXES = (
     "WHERE status = 'in_progress'",
 )
 
+# Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
+# миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
-    Migration(1, "001_image_analysis", (_ANALYSIS_TABLE, *_ANALYSIS_INDEXES, _TOUCH)),
     Migration(
-        2,
-        "002_face_pipeline",
+        1,
+        "001_baseline_2026_10",
         (
+            _ANALYSIS_TABLE,
+            *_ANALYSIS_INDEXES,
+            _TOUCH,
             _ANALYSIS_IMAGES,
             _FACES,
             _FACE_QUALITY,

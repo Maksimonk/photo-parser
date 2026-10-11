@@ -54,9 +54,14 @@ class SchemaNeedsMigrate(Exception):
 def _open_db_read_only(path: Optional[str] = None):
     """Для status/verify: mode=ro, без миграций и без analysis.sqlite."""
     from .db import Database
-    from .db.migrations import LATEST_VERSION, current_version
+    from .db.migrations import LATEST_VERSION, SchemaHistoryMismatch, check_history, current_version
 
     db = Database(path or config.db_path(), read_only=True)
+    try:
+        check_history(db)
+    except SchemaHistoryMismatch as exc:
+        db.close()
+        raise SchemaNeedsMigrate(str(exc)) from exc
     version = current_version(db)
     if version != LATEST_VERSION:
         db.close()
