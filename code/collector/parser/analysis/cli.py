@@ -158,10 +158,16 @@ def cmd_export(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
     except ImportError as exc:
         out(f"{_MISSING_DEPS} ({exc})")
         return 1
+    from .lock import AnalysisLockedError
+
     collector_db, analysis_db = db_paths(args)
-    result = export_best(
-        out_dir=args.out, analysis_db=analysis_db, collector_db=collector_db, log=out
-    )
+    try:
+        result = export_best(
+            out_dir=args.out, analysis_db=analysis_db, collector_db=collector_db, log=out
+        )
+    except AnalysisLockedError:
+        out("[!] export: другая выгрузка в этот каталог ещё идёт — повторите позже")
+        return 2
     if result.get("error"):
         out(f"[!] export: {result['error']}")
         return 1

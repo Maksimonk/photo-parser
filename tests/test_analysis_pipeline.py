@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -618,3 +619,48 @@ def test_phash_linked_copy_with_own_file_is_a_work_unit(env):
     env.db.execute("UPDATE images SET download_status = 'duplicate' WHERE image_id = ?", (a.image_id,))
     run(env)
     assert faces_of(a.sha256)
+
+
+# --- ревью: выгрузка ---------------------------------------------------------------
+
+
+def _two_shots_one_person(env):
+    a = add_photo(env, "best", (400, 300), 21, [FakeFace((0.3, 0.2, 0.4, 0.55), 0)])
+    b = add_photo(env, "second", (320, 240), 22, [FakeFace(GOOD_BOX, 0)], blur=4)
+    run(env)
+    return a, b
+
+
+def test_export_falls_back_when_best_source_missing(env):
+    a, b = _two_shots_one_person(env)
+    out = env.tmp / "exp"
+    first = export_best(out_dir=str(out), log=lambda m: None)
+    assert first["exported"] == 1
+    os.remove(os.path.join(config.data_dir(), a.path))
+    second = export_best(out_dir=str(out), log=lambda m: None)
+    assert second["exported"] == 1 and not second["skipped"]
+    [row] = json.loads((out / "best" / "manifest.json").read_text(encoding="utf-8"))
+    assert row["sha256"] == b.sha256 and row["export_fallback"] == 1
+
+
+def test_export_keeps_previous_files_when_no_source_loads(env):
+    a, b = _two_shots_one_person(env)
+    out = env.tmp / "exp2"
+    export_best(out_dir=str(out), log=lambda m: None)
+    [person_file] = [p for p in os.listdir(out / "best") if p.endswith(".jpg") and "_face" not in p]
+    for s in (a, b):
+        os.remove(os.path.join(config.data_dir(), s.path))
+    result = export_best(out_dir=str(out), log=lambda m: None)
+    assert result["skipped"]
+    assert (out / "best" / person_file).is_file()  # прошлая выгрузка не потеряна
+
+
+def test_export_cleans_leftovers_of_killed_export(env):
+    _two_shots_one_person(env)
+    out = env.tmp / "exp3"
+    os.makedirs(out / ".best.tmp-1-dead")
+    os.makedirs(out / "best.old-1-dead")
+    old = time.time() - 7200
+    os.utime(out / ".best.tmp-1-dead", (old, old))
+    export_best(out_dir=str(out), log=lambda m: None)
+    assert sorted(os.listdir(out)) == [".export.lock", "best"]

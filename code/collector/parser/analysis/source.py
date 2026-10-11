@@ -102,3 +102,27 @@ def source_rows(conn: sqlite3.Connection, image_ids: Iterable[int]) -> dict[int,
         ):
             result[int(row["image_id"])] = dict(row)
     return result
+
+
+def current_paths(conn: sqlite3.Connection, sha256s: Iterable[str]) -> dict[str, str]:
+    """Где сейчас лежат байты: реестр image_files (схема коллектора v10+), иначе images."""
+    shas = sorted({str(s) for s in sha256s if s})
+    result: dict[str, str] = {}
+    has_registry = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'image_files'"
+    ).fetchone() is not None
+    for start in range(0, len(shas), 500):
+        chunk = shas[start : start + 500]
+        marks = ", ".join("?" for _ in chunk)
+        if has_registry:
+            for row in conn.execute(
+                f"SELECT sha256, path FROM image_files WHERE sha256 IN ({marks})", chunk
+            ):
+                result[str(row["sha256"])] = str(row["path"])
+        for row in conn.execute(
+            f"SELECT sha256, path FROM images WHERE sha256 IN ({marks}) AND path IS NOT NULL "
+            f"AND download_status IN ('downloaded', 'duplicate') ORDER BY image_id",
+            chunk,
+        ):
+            result.setdefault(str(row["sha256"]), str(row["path"]))
+    return result
