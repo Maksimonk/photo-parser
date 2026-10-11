@@ -1313,8 +1313,13 @@ class LinkRepository:
         same_domain_only: bool = False,
         start_domain: Optional[str] = None,
         run_id: Optional[int] = None,
+        min_depth: int = 1,
+        allowed_domains: Optional[Sequence[str]] = None,
     ) -> Optional[sqlite3.Row]:
         """Следующая страница: сначала тот же domain, потом внешние.
+
+        ``min_depth=0`` — режим возобновления: берутся и стартовые страницы
+        (depth 0), которые не дошли до конца из-за обрыва.
 
         В очередь: ``NULL``, ``parsing`` без живой аренды, ``failed``/``captcha``
         с наступившим сроком повтора; домены на паузе пропускаются.
@@ -1327,6 +1332,8 @@ class LinkRepository:
             "domain = ?",
             (domain,),
             run_id,
+            min_depth,
+            allowed_domains,
         )
         if same is not None:
             return same
@@ -1338,6 +1345,8 @@ class LinkRepository:
             "domain != ?",
             (domain,),
             run_id,
+            min_depth,
+            allowed_domains,
         )
 
     def _next_unparsed_row(
@@ -1347,10 +1356,16 @@ class LinkRepository:
         domain_sql: str,
         domain_params: Sequence[Any],
         run_id: Optional[int] = None,
+        min_depth: int = 1,
+        allowed_domains: Optional[Sequence[str]] = None,
     ) -> Optional[sqlite3.Row]:
         now = _now()
-        params: list[Any] = [*domain_params, now, now, now, max_depth]
+        params: list[Any] = [*domain_params, now, now, now, max_depth, min_depth]
         exclude_sql = ""
+        if allowed_domains is not None:
+            allowed = list(allowed_domains) or [""]
+            exclude_sql += f" AND domain IN ({','.join('?' * len(allowed))})"
+            params.extend(allowed)
         exclude = list(exclude_keys or ())
         if run_id is not None:
             # «уже пробовали в этом прогоне» — колонкой, а не списком NOT IN на тысячи ключей
@@ -1366,13 +1381,22 @@ class LinkRepository:
              WHERE {domain_sql}
                AND {QUEUE_PREDICATE_SQL}
                AND {_DOMAIN_READY_SQL}
-               AND depth <= ? AND depth >= 1
+               AND depth <= ? AND depth >= ?
              {exclude_sql}
              ORDER BY depth, link_id
              LIMIT 1
             """,
             params,
         )
+
+    def seed_domains(self) -> list[str]:
+        """Домены стартовых страниц (depth 0) — «свои» сайты для режима «весь сайт»."""
+        return [
+            row["domain"]
+            for row in self.db.query_all(
+                "SELECT DISTINCT domain FROM links WHERE depth = 0 AND domain IS NOT NULL"
+            )
+        ]
 
     def get(self, url: str) -> Optional[sqlite3.Row]:
         from .. import urls as urlmod

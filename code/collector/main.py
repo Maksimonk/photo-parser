@@ -87,7 +87,8 @@ def _capture_args_from(base, **overrides):
     return args
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Парсер флагов сбора; новый CLI (python -m scraper) берёт из него умолчания."""
     ap = argparse.ArgumentParser(
         description="Собрать image-ресурсы страницы; с --crawl-depth — рекурсивно по ссылкам сайта"
     )
@@ -328,6 +329,11 @@ def main() -> int:
              "(по умолчанию — с запасом над лимитами скролла)",
     )
     ap.set_defaults(captcha_assist=True, humanize=True, log_known_links=False)
+    return ap
+
+
+def main() -> int:
+    ap = build_parser()
     args = ap.parse_args()
     load_dotenv()
     install_console()
@@ -563,12 +569,20 @@ def run_capture(args, images, runs, links) -> int:
     """
     from parser.interactive import set_unattended, unattended
 
+    was_unattended = unattended()
     if getattr(args, "unattended", False):
         set_unattended(True)
-    if unattended():
-        # ночной режим: никаких input() — капча откладывается, а не ждёт человека
-        args.pause_after_load = False
+    try:
+        if unattended():
+            # ночной режим: никаких input() — капча откладывается, а не ждёт человека
+            args.pause_after_load = False
+        return _run_capture_with_lock(args, images, runs, links)
+    finally:
+        # меню вызывает сбор в том же процессе: после прогона вопросы снова можно задавать
+        set_unattended(was_unattended)
 
+
+def _run_capture_with_lock(args, images, runs, links) -> int:
     lock = ProcessLock(config.collector_lock_path(), purpose="collector")
     try:
         lock.acquire()
@@ -828,6 +842,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     max_attempts=max_attempts,
                     on_browser_crash=holder.restart,
                     on_outcome=on_outcome,
+                    resume=bool(getattr(args, "resume", False)),
                 )
         store.flush()
     except (CrawlInterrupted, KeyboardInterrupt) as exc:

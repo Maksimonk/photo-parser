@@ -20,6 +20,7 @@ def _isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_DATA_DIR", str(tmp_path / "isolated-data"))
     monkeypatch.setenv("PHOTO_PARSER_ENV", str(tmp_path / "absent.env"))
     monkeypatch.delenv("PHOTO_PARSER_CLEAN_PASSWORD_HASH", raising=False)
+    monkeypatch.delenv("PHOTO_PARSER_UNATTENDED", raising=False)
     monkeypatch.setenv("PHOTO_PARSER_DASHBOARD", "0")
 
 

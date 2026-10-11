@@ -188,6 +188,7 @@ def crawl_site(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     on_browser_crash: Optional[Callable[[BaseException], bool]] = None,
     on_outcome: Optional[Callable[[str, PageOutcome], None]] = None,
+    resume: bool = False,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -218,6 +219,9 @@ def crawl_site(
     разбора; ``max_attempts`` — после стольких падений подряд ссылка ``dead``.
     Внешний вердикт (``PageOutcome``: 404/429/капча/robots) даёт ссылке свой
     статус, обход идёт дальше; ``on_outcome`` — для паузы домена.
+    ``resume`` — продолжить очередь без стартовой страницы: все не разобранные
+    ссылки глубиной 0…``crawl_depth`` (включая прерванные стартовые), новые
+    ссылки в пределах глубины тоже берутся — до пустой очереди.
     ``CrawlInterrupted`` (диск, лимит времени) возвращает ссылку в очередь и
     останавливает обход. ``BrowserCrashed`` передаётся в ``on_browser_crash``:
     True — браузер перезапущен, продолжаем; иначе обход останавливается.
@@ -230,6 +234,7 @@ def crawl_site(
         activity_log("link_strip_tracking", "links", f"count={cleaned}", level="ok")
 
     planned: Optional[set[str]] = None
+    resume_domains: Optional[list[str]] = None
     if queue_only:
         planned = {row["url_key"] for row in links.iter_queue()}
         if not planned:
@@ -245,6 +250,15 @@ def crawl_site(
         start_domain = site_domain or (
             (seed["domain"] if seed is not None else "") or page_domain(start_url)
         )
+    elif resume:
+        resume_domains = links.seed_domains() if same_domain_only else None
+        seed = links.next_unparsed("", max_depth=max(crawl_depth, 0), min_depth=0,
+                                   allowed_domains=resume_domains)
+        start_domain = site_domain or ((seed["domain"] if seed is not None else "") or "")
+        if seed is None:
+            print("[*] очередь пуста: продолжать нечего")
+            activity_log("resume", "links", "empty")
+            return CrawlStats()
     else:
         start_domain = site_domain or page_domain(start_url)
     current_domain = start_domain
@@ -469,13 +483,13 @@ def crawl_site(
                     return
 
     first_in_run = True
-    if not queue_only:
+    if not queue_only and not resume:
         process_with_restarts(start_url, 0, True)
         first_in_run = False
         if maybe_abort_after_page():
             return stats
 
-    while stats.pages < max_pages and (crawl_depth >= 1 or queue_only):
+    while stats.pages < max_pages and (crawl_depth >= 1 or queue_only or resume):
         if timed_out():
             print("[*] Лимит времени прогона исчерпан")
             activity_log(
@@ -493,9 +507,11 @@ def crawl_site(
                 max_depth=crawl_depth,
                 # с run_id «уже пробовали» отсекает колонка last_run_id в SQL
                 exclude_keys=() if run_id is not None else attempted,
-                same_domain_only=same_domain_only,
+                same_domain_only=same_domain_only and not resume,
                 start_domain=start_domain,
                 run_id=run_id,
+                min_depth=0 if resume else 1,
+                allowed_domains=resume_domains,
             )
         if nxt is None:
             break
@@ -503,7 +519,7 @@ def crawl_site(
         depth = int(nxt["depth"])
         nxt_domain = nxt["domain"] or page_domain(url)
         if nxt_domain and nxt_domain != current_domain:
-            if same_domain_only and not queue_only:
+            if same_domain_only and not queue_only and not resume:
                 break
             print(
                 f"[*] Домен {current_domain} исчерпан, переход на {nxt_domain}"
