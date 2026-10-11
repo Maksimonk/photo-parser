@@ -36,7 +36,7 @@ def test_sharp_checkerboard_beats_blurred():
     blurred = cv2.GaussianBlur(sharp, (0, 0), 3.0)
     s_sharp = Q.sharpness_value(sharp)
     s_blur = Q.sharpness_value(blurred)
-    assert s_sharp > 10 * s_blur
+    assert s_sharp > 3 * s_blur  # LoG сжимает диапазон на контрастной синтетике
     assert Q.sharpness_score(s_sharp, CFG) > 0.95
     assert Q.sharpness_score(s_blur, CFG) < Q.sharpness_score(s_sharp, CFG)
     very_blurred = cv2.GaussianBlur(sharp, (0, 0), 8.0)
@@ -309,3 +309,48 @@ def test_assess_face_on_photo_like_image():
     small_quality = Q.assess_face(image, small, CFG)
     assert small_quality.inter_eye_px < CFG.min_inter_eye_px
     assert Q.quality_reject_reason(small_quality, small, AnalysisConfig(blur_min_sharpness=-1)) == "too_small"
+
+
+
+@pytest.mark.parametrize("angles", [(30, 20), (40, 15), (35, -20), (45, 25), (15, -10)])
+def test_yaw_accounts_for_pitch(angles):
+    """Ревью: yaw без учёта pitch ошибался вдвое (истинные 30/20 → 13.9).
+
+    Портретная дистанция 1.5 м: слабая перспектива, на которой построена модель.
+    """
+    yaw, pitch = angles
+    landmarks = Q.project_model(yaw, pitch, 0, image_size=(640, 480), center=(320, 240),
+                                distance_mm=1500)
+    got_yaw, got_pitch, _ = Q.geometric_pose(landmarks)
+    assert got_yaw == pytest.approx(yaw, abs=6.5)
+    assert got_pitch == pytest.approx(pitch, abs=4)
+
+
+
+def test_noisy_blurred_real_face_is_still_blurry():
+    """Ревью: шум размытого лица раньше выдавался за резкость (σ=4 + шум 6 → 96 > 30).
+
+    Кроп лица портрета NASA (public domain) — без моделей, рамка замерена YuNet.
+    """
+    import os
+
+    from PIL import Image, ImageFilter
+
+    path = os.path.join(os.path.dirname(__file__), "fixtures", "faces", "astronaut.jpg")
+    base = Image.open(path).convert("RGB")
+    box = (177, 62, 177 + 90, 62 + 113)
+    rng = np.random.default_rng(0)
+
+    def gray(im, noise=0.0):
+        arr = np.asarray(im.crop(box)).astype(np.float64)
+        if noise:
+            arr = arr + rng.normal(0, noise, arr.shape)
+        rgb = np.clip(arr, 0, 255).astype(np.uint8)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+    sharp = Q.sharpness_value(gray(base))
+    blurred_noisy = Q.sharpness_value(gray(base.filter(ImageFilter.GaussianBlur(4)), noise=6))
+    assert sharp >= CFG.blur_min_sharpness
+    assert blurred_noisy < CFG.blur_min_sharpness
+    # шум почти не влияет на оценку резкого лица
+    assert abs(Q.sharpness_value(gray(base, noise=6)) - sharp) < 0.2 * sharp

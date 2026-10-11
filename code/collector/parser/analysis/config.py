@@ -69,8 +69,10 @@ class AnalysisConfig:
     resolution_target_px: float = 90.0  # px между глазами, дающие resolution_score = 1
     # резкость = дисперсия лапласиана нормированного кропа 112×112;
     # score = 1 - exp(-sharpness / sharpness_scale)
-    sharpness_scale: float = 150.0
-    blur_min_sharpness: float = 30.0  # ниже — blurry
+    # шкала LoG-резкости (замер на портрете NASA, лицо 90 px: резкий ≈63,
+    # размытие σ=1 ≈24, σ=2 ≈8, σ=3 ≈3.5; лицо 36 px резкий ≈31)
+    sharpness_scale: float = 20.0
+    blur_min_sharpness: float = 12.0  # ниже — blurry (отсекает размытие от σ≈2)
     # geometric — отношения по осям (по умолчанию); pnp — cv2.solvePnP (SQPnP)
     pose_method: str = "geometric"
     pose_sigma_yaw: float = 20.0  # градусы: ширина гауссова спада pose_score

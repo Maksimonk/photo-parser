@@ -176,8 +176,9 @@ def geometric_pose(landmarks: np.ndarray) -> Optional[tuple[float, float, float]
     """Слабая перспектива по той же модели, что и PnP.
 
     roll — наклон линии глаз; yaw — смещение носа от середины глаз в долях
-    полу-IPD: tan(yaw) = −d·31.5/24; pitch — где нос между линией глаз и
-    линией рта: tan(pitch) = (72.8·r − 36)/(24 − 5·r). Без носа yaw/pitch = 0.
+    полу-IPD с поправкой на наклон: tan(yaw) = −d·31.5/(24·cos p − 36·sin p);
+    pitch — где нос между линией глаз и линией рта:
+    tan(pitch) = (72.8·r − 36)/(24 − 5·r). Без носа yaw/pitch = 0.
     """
     points = np.asarray(landmarks, dtype=np.float64).reshape(-1, 2)
     if points.shape != (5, 2) or not np.all(np.isfinite(points[:2])):
@@ -197,15 +198,22 @@ def geometric_pose(landmarks: np.ndarray) -> Optional[tuple[float, float, float]
     nose = aligned[2]
     if np.all(np.isfinite(nose)):
         d = nose[0] / (iod / 2.0)
-        yaw = math.degrees(math.atan(-d * _EYE_HALF / _EYE_DEPTH))
         mouth = aligned[3:5]
         if np.all(np.isfinite(mouth)):
             mouth_y = float(mouth[:, 1].mean())
             if mouth_y > 1e-6:
+                # pitch не зависит от yaw (поворот вокруг вертикали не меняет y) —
+                # считаем его первым и подставляем в yaw
                 r = float(nose[1]) / mouth_y
                 span = _EYE_DROP + _MOUTH_DROP
                 depth = _EYE_DEPTH - _MOUTH_DEPTH
                 pitch = math.degrees(math.atan2(span * r - _EYE_DROP, _EYE_DEPTH - depth * r))
+        # глубина середины глаз после наклона a: 24·cos a − 36·sin a (ревью: без
+        # этого yaw при поднятой/опущенной голове ошибался в 2 раза)
+        p = math.radians(pitch)
+        yaw = math.degrees(
+            math.atan2(-d * _EYE_HALF, _EYE_DEPTH * math.cos(p) - _EYE_DROP * math.sin(p))
+        )
     return yaw, pitch, roll
 
 
@@ -277,17 +285,21 @@ _SHARPNESS_STD = 50.0
 
 
 def sharpness_value(gray_face: Optional[np.ndarray]) -> float:
-    """Дисперсия лапласиана кропа 112×112, нормированного к СКО 50.
+    """Дисперсия лапласиана гауссианы (LoG, σ=1) кропа 112×112, нормированного к СКО 50.
 
     Нормировка по контрасту делает метрику нечувствительной к яркости:
-    осветлённая копия не «резче» исходника. Почти однотонный кроп — 0.
+    осветлённая копия не «резче» исходника. Сглаживание σ=1 перед лапласианом
+    гасит пиксельный шум: без него нормировка усиливала шум размытого лица и
+    шумное размытое лицо считалось резким (ревью; замер на портрете NASA:
+    размытие σ=4 + шум σ=6 давало 96 при пороге 30, теперь 5). Почти
+    однотонный кроп — 0.
     """
     if gray_face is None or gray_face.size == 0:
         return 0.0
     h, w = gray_face.shape[:2]
     interpolation = cv2.INTER_AREA if min(h, w) >= SHARPNESS_SIDE else cv2.INTER_CUBIC
     small = cv2.resize(gray_face, (SHARPNESS_SIDE, SHARPNESS_SIDE), interpolation=interpolation)
-    values = small.astype(np.float64)
+    values = cv2.GaussianBlur(small.astype(np.float64), (0, 0), 1.0)
     std = float(values.std())
     if std < 2.0:
         return 0.0
