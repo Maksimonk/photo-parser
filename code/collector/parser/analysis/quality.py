@@ -1,0 +1,629 @@
+"""Качество лица как «похожесть на фото на документ»: компоненты 0..1 и взвешенный total.
+
+Каждый компонент хранится в ``face_quality`` отдельно — веса можно поменять и
+пересчитать total без повторного анализа. Все метрики — классическое CV на
+numpy/OpenCV, без нейросетей.
+
+Компоненты:
+
+* ``pose`` — yaw/pitch/roll по 5 точкам: геометрическое приближение слабой
+  перспективы по обобщённой 3D-модели лица (``geometric_pose``); вариант
+  ``cv2.solvePnP`` (SQPnP) с той же моделью — ``pose_method = "pnp"``.
+  Фронтально ≈ 0°, оценка спадает по Гауссу.
+* ``sharpness`` — дисперсия лапласиана кропа лица, приведённого к 112×112 и
+  нормированного по контрасту (среднее 0, СКО 50): сравнимо между лицами
+  разного размера и яркости.
+* ``resolution`` — межзрачковое расстояние в пикселях, насыщается к
+  ``resolution_target_px``.
+* ``exposure`` — средняя яркость лица, доля пересвета/провала, разница
+  освещённости левой и правой половины.
+* ``eyes_open`` — эвристика по патчам вокруг глаз (подробно — ``eyes_open_score``;
+  надёжность низкая, вес маленький).
+* ``occlusion`` — косвенно: низкая уверенность детектора и неправдоподобная
+  геометрия точек (точки вне рамки, рот выше носа и т.п.).
+* ``centering`` — лицо целиком в кадре и с полями; обрезанное краем — штраф.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from .config import AnalysisConfig
+from .detectors import Detection
+
+# --- причины отбраковки лица ---------------------------------------------------
+
+REASON_DUPLICATE = "duplicate"
+REASON_NOT_PHOTO = "not_photo"
+REASON_LOW_CONFIDENCE = "low_confidence"
+REASON_TOO_SMALL = "too_small"
+REASON_EXTREME_POSE = "extreme_pose"
+REASON_BLURRY = "blurry"
+
+# от самой тяжёлой к самой лёгкой: в faces.reject_reason попадает первая
+REJECT_SEVERITY = (
+    REASON_DUPLICATE,
+    REASON_NOT_PHOTO,
+    REASON_LOW_CONFIDENCE,
+    REASON_TOO_SMALL,
+    REASON_EXTREME_POSE,
+    REASON_BLURRY,
+)
+
+# эти лица не участвуют в кластеризации: по ним личность не определить надёжно
+# (или это вообще не лицо/не фото). blurry и extreme_pose участвуют — человек
+# узнаваем, — но лучшим кадром становятся только в крайнем случае.
+CLUSTER_EXCLUDED = frozenset(
+    {REASON_DUPLICATE, REASON_NOT_PHOTO, REASON_LOW_CONFIDENCE, REASON_TOO_SMALL}
+)
+
+
+def most_severe(*reasons: Optional[str]) -> Optional[str]:
+    """Самая тяжёлая из причин; незнакомая строка считается тяжелее всех."""
+    present = [r for r in reasons if r]
+    if not present:
+        return None
+
+    def rank(reason: str) -> int:
+        return REJECT_SEVERITY.index(reason) if reason in REJECT_SEVERITY else -1
+
+    return min(present, key=rank)
+
+
+# --- поза --------------------------------------------------------------------
+
+# Обобщённая 3D-модель (мм). Камера OpenCV: x вправо, y вниз, z от камеры.
+# Фронтальная проекция повторяет пропорции шаблона выравнивания ArcFace
+# (глаза–нос 0.57·IPD, нос–рот 0.58·IPD, ширина рта 0.83·IPD) при IPD = 63 мм;
+# глубина: глаза на 24 мм, углы рта на 19 мм дальше кончика носа.
+MODEL_POINTS = np.array(
+    [
+        [-31.5, -36.0, 24.0],  # правый глаз (на снимке слева)
+        [31.5, -36.0, 24.0],  # левый глаз
+        [0.0, 0.0, 0.0],  # кончик носа
+        [-26.0, 36.8, 19.0],  # правый угол рта
+        [26.0, 36.8, 19.0],  # левый угол рта
+    ],
+    dtype=np.float64,
+)
+
+
+def rotation_matrix(yaw: float, pitch: float, roll: float) -> np.ndarray:
+    """R = Rz(roll)·Ry(yaw)·Rx(pitch), углы в градусах."""
+    a, b, g = (math.radians(v) for v in (pitch, yaw, roll))
+    rx = np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]])
+    ry = np.array([[math.cos(b), 0, math.sin(b)], [0, 1, 0], [-math.sin(b), 0, math.cos(b)]])
+    rz = np.array([[math.cos(g), -math.sin(g), 0], [math.sin(g), math.cos(g), 0], [0, 0, 1]])
+    return rz @ ry @ rx
+
+
+def euler_from_matrix(r: np.ndarray) -> tuple[float, float, float]:
+    """(yaw, pitch, roll) в градусах для R = Rz·Ry·Rx."""
+    yaw = math.degrees(math.asin(float(np.clip(-r[2, 0], -1.0, 1.0))))
+    pitch = math.degrees(math.atan2(float(r[2, 1]), float(r[2, 2])))
+    roll = math.degrees(math.atan2(float(r[1, 0]), float(r[0, 0])))
+    return yaw, pitch, roll
+
+
+def camera_matrix(image_w: int, image_h: int, center: tuple[float, float]) -> np.ndarray:
+    """Фокус ≈ большая сторона кадра (угол обзора ~53°), оптический центр — в лице.
+
+    Центр в лице: поза считается относительно луча «камера → лицо», а не оси
+    объектива; иначе лицо у края широкого кадра, смотрящее в камеру, получило бы
+    ложный поворот.
+    """
+    focal = float(max(image_w, image_h, 1))
+    return np.array([[focal, 0, center[0]], [0, focal, center[1]], [0, 0, 1]], dtype=np.float64)
+
+
+def project_model(
+    yaw: float,
+    pitch: float,
+    roll: float,
+    *,
+    image_size: tuple[int, int],
+    center: tuple[float, float],
+    distance_mm: float = 600.0,
+) -> np.ndarray:
+    """5 точек 3D-модели, повёрнутой на заданные углы, — синтетические landmarks."""
+    r = rotation_matrix(yaw, pitch, roll)
+    rvec, _ = cv2.Rodrigues(r)
+    tvec = np.array([0.0, 0.0, float(distance_mm)])
+    k = camera_matrix(image_size[0], image_size[1], center)
+    points, _ = cv2.projectPoints(MODEL_POINTS, rvec, tvec, k, None)
+    return points.reshape(-1, 2).astype(np.float32)
+
+
+def solve_pose(
+    landmarks: np.ndarray, image_w: int, image_h: int, center: tuple[float, float]
+) -> Optional[tuple[float, float, float]]:
+    """solvePnP (SQPnP, глобальный минимум для ≥3 точек). None — не сошлось."""
+    points = np.asarray(landmarks, dtype=np.float64).reshape(-1, 2)
+    if points.shape != (5, 2) or not np.all(np.isfinite(points)):
+        return None
+    k = camera_matrix(image_w, image_h, center)
+    try:
+        ok, rvec, tvec = cv2.solvePnP(MODEL_POINTS, points, k, None, flags=cv2.SOLVEPNP_SQPNP)
+    except cv2.error:
+        return None
+    if not ok or tvec is None or float(np.asarray(tvec).reshape(-1)[2]) <= 0:
+        return None
+    r, _ = cv2.Rodrigues(rvec)
+    angles = euler_from_matrix(r)
+    if not all(math.isfinite(v) for v in angles):
+        return None
+    return angles
+
+
+# Для геометрического приближения: глубина глаз и рта относительно носа (мм)
+_EYE_HALF = 31.5
+_EYE_DEPTH = 24.0
+_EYE_DROP = 36.0
+_MOUTH_DROP = 36.8
+_MOUTH_DEPTH = 19.0
+
+
+def geometric_pose(landmarks: np.ndarray) -> Optional[tuple[float, float, float]]:
+    """Слабая перспектива по той же модели, что и PnP.
+
+    roll — наклон линии глаз; yaw — смещение носа от середины глаз в долях
+    полу-IPD: tan(yaw) = −d·31.5/24; pitch — где нос между линией глаз и
+    линией рта: tan(pitch) = (72.8·r − 36)/(24 − 5·r). Без носа yaw/pitch = 0.
+    """
+    points = np.asarray(landmarks, dtype=np.float64).reshape(-1, 2)
+    if points.shape != (5, 2) or not np.all(np.isfinite(points[:2])):
+        return None
+    right_eye, left_eye = points[0], points[1]
+    delta = left_eye - right_eye
+    iod = float(np.hypot(*delta))
+    if iod < 1e-6:
+        return None
+    roll = math.degrees(math.atan2(delta[1], delta[0]))
+    # повернуть всё так, чтобы линия глаз стала горизонтальной
+    angle = -math.radians(roll)
+    rot = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+    mid = (right_eye + left_eye) / 2.0
+    aligned = (points - mid) @ rot.T
+    yaw = pitch = 0.0
+    nose = aligned[2]
+    if np.all(np.isfinite(nose)):
+        d = nose[0] / (iod / 2.0)
+        yaw = math.degrees(math.atan(-d * _EYE_HALF / _EYE_DEPTH))
+        mouth = aligned[3:5]
+        if np.all(np.isfinite(mouth)):
+            mouth_y = float(mouth[:, 1].mean())
+            if mouth_y > 1e-6:
+                r = float(nose[1]) / mouth_y
+                span = _EYE_DROP + _MOUTH_DROP
+                depth = _EYE_DEPTH - _MOUTH_DEPTH
+                pitch = math.degrees(math.atan2(span * r - _EYE_DROP, _EYE_DEPTH - depth * r))
+    return yaw, pitch, roll
+
+
+def estimate_pose(
+    detection: Detection, image_w: int, image_h: int, method: str = "geometric"
+) -> tuple[Optional[float], Optional[float], Optional[float], str]:
+    """(yaw, pitch, roll, метод). Метод: pnp / geometric / none.
+
+    По умолчанию — геометрия: она опирается на отношения внутри одной оси
+    (где нос между глазами, где между глазами и ртом) и терпит индивидуальные
+    пропорции лица. PnP подгоняет абсолютные пропорции под обобщённую модель и
+    на реальных снимках объясняет, например, улыбку (углы рта выше) как
+    наклон головы на 30–40°. ``method="pnp"`` оставлен для экспериментов.
+    """
+    if detection.landmarks is None:
+        return None, None, None, "none"
+    center = (detection.x + detection.w / 2.0, detection.y + detection.h / 2.0)
+    if method == "pnp" and detection.has_full_landmarks():
+        solved = solve_pose(detection.landmarks, image_w, image_h, center)
+        if solved is not None and all(abs(v) <= 90.0 for v in solved):
+            return solved[0], solved[1], solved[2], "pnp"
+    approx = geometric_pose(detection.landmarks)
+    if approx is None:
+        return None, None, None, "none"
+    return approx[0], approx[1], approx[2], "geometric"
+
+
+def pose_score(
+    yaw: Optional[float], pitch: Optional[float], roll: Optional[float], cfg: AnalysisConfig
+) -> float:
+    """exp(−½Σ(угол/σ)²); позы нет вовсе — нейтральные 0.5."""
+    if yaw is None or pitch is None or roll is None:
+        return 0.5
+    value = (
+        (yaw / cfg.pose_sigma_yaw) ** 2
+        + (pitch / cfg.pose_sigma_pitch) ** 2
+        + (roll / cfg.pose_sigma_roll) ** 2
+    )
+    return float(math.exp(-0.5 * value))
+
+
+# --- кропы -------------------------------------------------------------------
+
+
+def clip_box(det: Detection, image_w: int, image_h: int, shrink: float = 0.0) -> Optional[tuple[int, int, int, int]]:
+    """Целочисленная рамка (x0, y0, x1, y1) внутри кадра; ``shrink`` — доля с каждой стороны."""
+    x0 = det.x + det.w * shrink
+    y0 = det.y + det.h * shrink
+    x1 = det.x + det.w * (1.0 - shrink)
+    y1 = det.y + det.h * (1.0 - shrink)
+    ix0, iy0 = max(0, int(math.floor(x0))), max(0, int(math.floor(y0)))
+    ix1, iy1 = min(image_w, int(math.ceil(x1))), min(image_h, int(math.ceil(y1)))
+    if ix1 - ix0 < 2 or iy1 - iy0 < 2:
+        return None
+    return ix0, iy0, ix1, iy1
+
+
+def _crop(image: np.ndarray, box: Optional[tuple[int, int, int, int]]) -> Optional[np.ndarray]:
+    if box is None:
+        return None
+    x0, y0, x1, y1 = box
+    return image[y0:y1, x0:x1]
+
+
+# --- резкость ----------------------------------------------------------------
+
+SHARPNESS_SIDE = 112
+_SHARPNESS_STD = 50.0
+
+
+def sharpness_value(gray_face: Optional[np.ndarray]) -> float:
+    """Дисперсия лапласиана кропа 112×112, нормированного к СКО 50.
+
+    Нормировка по контрасту делает метрику нечувствительной к яркости:
+    осветлённая копия не «резче» исходника. Почти однотонный кроп — 0.
+    """
+    if gray_face is None or gray_face.size == 0:
+        return 0.0
+    h, w = gray_face.shape[:2]
+    interpolation = cv2.INTER_AREA if min(h, w) >= SHARPNESS_SIDE else cv2.INTER_CUBIC
+    small = cv2.resize(gray_face, (SHARPNESS_SIDE, SHARPNESS_SIDE), interpolation=interpolation)
+    values = small.astype(np.float64)
+    std = float(values.std())
+    if std < 2.0:
+        return 0.0
+    normalized = (values - values.mean()) * (_SHARPNESS_STD / std)
+    return float(cv2.Laplacian(normalized, cv2.CV_64F).var())
+
+
+def sharpness_score(value: float, cfg: AnalysisConfig) -> float:
+    return float(1.0 - math.exp(-max(0.0, value) / max(cfg.sharpness_scale, 1e-6)))
+
+
+# --- разрешение --------------------------------------------------------------
+
+
+def inter_eye_px(det: Detection) -> float:
+    """Расстояние между глазами; без точек глаз — 0.5·ширины рамки (типично для YuNet)."""
+    if det.has_eyes():
+        points = np.asarray(det.landmarks, dtype=np.float64)
+        return float(np.hypot(*(points[1] - points[0])))
+    return 0.5 * float(det.w)
+
+
+def resolution_score(iod: float, cfg: AnalysisConfig) -> float:
+    return float(np.clip(iod / max(cfg.resolution_target_px, 1e-6), 0.0, 1.0))
+
+
+# --- экспозиция --------------------------------------------------------------
+
+
+def exposure_score(gray_face: Optional[np.ndarray]) -> float:
+    """Яркость × (1 − пересвет/провал) × равномерность лево/право.
+
+    * среднее в [90, 180] — 1; к 20 и к 240 линейно падает до 0;
+    * доля пикселей ≤ 8 или ≥ 247, умноженная на 3, вычитается из 1;
+    * разница средних левой и правой половин u = |L−R|/max(L,R):
+      множитель 0.6 + 0.4·(1 − 1.5u).
+    """
+    if gray_face is None or gray_face.size == 0:
+        return 0.0
+    values = gray_face.astype(np.float64)
+    mean = float(values.mean())
+    if mean < 90.0:
+        mean_term = (mean - 20.0) / 70.0
+    elif mean > 180.0:
+        mean_term = (240.0 - mean) / 60.0
+    else:
+        mean_term = 1.0
+    mean_term = float(np.clip(mean_term, 0.0, 1.0))
+    clipped = float(np.mean((values <= 8.0) | (values >= 247.0)))
+    clip_term = float(np.clip(1.0 - 3.0 * clipped, 0.0, 1.0))
+    half = values.shape[1] // 2
+    if half >= 1:
+        left = float(values[:, :half].mean())
+        right = float(values[:, values.shape[1] - half :].mean())
+        uneven = abs(left - right) / max(left, right, 1.0)
+    else:
+        uneven = 0.0
+    even_term = float(np.clip(1.0 - 1.5 * uneven, 0.0, 1.0))
+    return float(mean_term * clip_term * (0.6 + 0.4 * even_term))
+
+
+# --- открытые глаза (эвристика) ------------------------------------------------
+
+
+def _eye_patch(
+    gray: np.ndarray, center: np.ndarray, iod: float, roll: float
+) -> Optional[np.ndarray]:
+    """Патч вокруг глаза, повёрнутый так, что линия глаз горизонтальна.
+
+    Размер — от межзрачкового расстояния: 0.44·IPD в ширину, 0.26·IPD в высоту
+    (сам глаз без брови).
+    """
+    half_w = max(3, int(round(0.22 * iod)))
+    half_h = max(2, int(round(0.13 * iod)))
+    cx, cy = float(center[0]), float(center[1])
+    h, w = gray.shape[:2]
+    if not (0 <= cx < w and 0 <= cy < h):
+        return None
+    matrix = cv2.getRotationMatrix2D((cx, cy), roll, 1.0)
+    # сдвиг: центр глаза → центр выходного патча
+    matrix[0, 2] += half_w - cx
+    matrix[1, 2] += half_h - cy
+    patch = cv2.warpAffine(
+        gray,
+        matrix,
+        (2 * half_w + 1, 2 * half_h + 1),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    return patch.astype(np.float64)
+
+
+def _eye_patch_score(
+    gray: np.ndarray, center: np.ndarray, iod: float, roll: float = 0.0
+) -> Optional[float]:
+    """Открытый глаз: тёмная радужка + светлый белок → вертикальные края и контраст.
+
+    Закрытый глаз — одна тёмная горизонтальная линия ресниц: энергия градиента
+    почти вся по вертикали (|∂/∂y|), контраст ниже. Оценка — произведение
+    доли горизонтального градиента (|∂/∂x| к сумме) и контраста патча.
+    """
+    patch = _eye_patch(gray, center, iod, roll)
+    if patch is None or patch.shape[1] < 5 or patch.shape[0] < 3:
+        return None
+    gx = np.abs(cv2.Sobel(patch, cv2.CV_64F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(patch, cv2.CV_64F, 0, 1, ksize=3))
+    total = float(gx.mean() + gy.mean())
+    if total < 1e-6:
+        return 0.0
+    ratio = float(gx.mean()) / total
+    low, high = np.percentile(patch, [5, 95])
+    contrast = float(high - low) / 255.0
+    ratio_term = float(np.clip((ratio - 0.25) / 0.2, 0.0, 1.0))
+    contrast_term = float(np.clip(contrast / 0.3, 0.0, 1.0))
+    return ratio_term * contrast_term
+
+
+def eyes_open_score(gray: np.ndarray, det: Detection) -> float:
+    """Средняя оценка по двум глазам; глаз не найти или патч мал — нейтральные 0.5.
+
+    Только 5 точек — век нет, поэтому это эвристика: очки, блики, тень,
+    макияж и прищур её путают. Вес в total маленький (по умолчанию 0.05).
+    """
+    if not det.has_eyes():
+        return 0.5
+    points = np.asarray(det.landmarks, dtype=np.float64)
+    delta = points[1] - points[0]
+    iod = float(np.hypot(*delta))
+    if iod < 12.0:
+        return 0.5
+    roll = math.degrees(math.atan2(delta[1], delta[0]))
+    scores = [
+        s
+        for s in (_eye_patch_score(gray, points[i], iod, roll) for i in (0, 1))
+        if s is not None
+    ]
+    if not scores:
+        return 0.5
+    return float(np.mean(scores))
+
+
+# --- перекрытия (косвенно) -------------------------------------------------------
+
+
+def occlusion_score(det: Detection) -> float:
+    """1 — признаков перекрытия нет. Только косвенные признаки:
+
+    * уверенность детектора: (score − 0.6)/0.35, обрезано к [0, 1];
+    * каждая неправдоподобность геометрии точек умножает на 0.6–0.7:
+      точка вне рамки (+10 %), нос не между линиями глаз и рта, ширина рта
+      вне [0.5, 1.3]·IPD, IPD вне [0.25, 0.75]·ширины рамки;
+    * точек нет вовсе — множитель 0.7 (проверить нечем).
+    """
+    confidence = float(np.clip((det.score - 0.6) / 0.35, 0.0, 1.0))
+    if not det.has_full_landmarks():
+        return confidence * 0.7
+    points = np.asarray(det.landmarks, dtype=np.float64)
+    factor = 1.0
+    pad_x, pad_y = det.w * 0.1, det.h * 0.1
+    inside = (
+        (points[:, 0] >= det.x - pad_x)
+        & (points[:, 0] <= det.x + det.w + pad_x)
+        & (points[:, 1] >= det.y - pad_y)
+        & (points[:, 1] <= det.y + det.h + pad_y)
+    )
+    if not bool(np.all(inside)):
+        factor *= 0.6
+    iod = float(np.hypot(*(points[1] - points[0])))
+    eye_y = float(points[:2, 1].mean())
+    mouth_y = float(points[3:, 1].mean())
+    if not (eye_y < points[2, 1] < mouth_y):
+        factor *= 0.6
+    if iod > 1e-6:
+        mouth_ratio = float(np.hypot(*(points[4] - points[3]))) / iod
+        if not 0.5 <= mouth_ratio <= 1.3:
+            factor *= 0.7
+    if det.w > 1e-6:
+        box_ratio = iod / det.w
+        if not 0.25 <= box_ratio <= 0.75:
+            factor *= 0.7
+    return float(confidence * factor)
+
+
+# --- положение в кадре -------------------------------------------------------------
+
+
+def centering_score(det: Detection, image_w: int, image_h: int, cfg: AnalysisConfig) -> float:
+    """0.75·поля + 0.25·центровка по горизонтали.
+
+    Поле с каждой стороны сравнивается с ``margin_fraction``·размер лица; итог
+    по полям — минимум по сторонам, так что лицо, обрезанное краем кадра
+    (поле < 0), получает 0 за поля.
+    """
+    size = max(det.w, det.h, 1.0)
+    wanted = max(cfg.margin_fraction * size, 1.0)
+    margins = (
+        det.x,
+        det.y,
+        image_w - (det.x + det.w),
+        image_h - (det.y + det.h),
+    )
+    margin_term = min(float(np.clip(m / wanted, 0.0, 1.0)) for m in margins)
+    center_x = det.x + det.w / 2.0
+    offset = abs(center_x - image_w / 2.0) / max(image_w / 2.0, 1.0)
+    center_term = float(np.clip(1.0 - offset, 0.0, 1.0))
+    return float(0.75 * margin_term + 0.25 * center_term)
+
+
+# --- «не фото» (эвристика) -----------------------------------------------------------
+
+
+def flat_fraction(bgr: np.ndarray, det: Detection) -> float:
+    """Доля «идеально плоских» пикселей внутри лица (без краёв рамки).
+
+    Плоский пиксель — все три канала совпадают с соседом справа и снизу.
+    У камеры есть шум и плавные градиенты кожи, поэтому на фото таких пикселей
+    почти нет; у заливки мультфильма/векторной графики — большинство.
+    Пересвет (≥ 250) и провал (≤ 5) не считаются: белый фон студийного
+    портрета тоже плоский, но это фото. Если «живых» пикселей меньше
+    четверти — судить не по чему, 0.
+    """
+    h, w = bgr.shape[:2]
+    box = clip_box(det, w, h, shrink=0.15)
+    patch = _crop(bgr, box)
+    if patch is None or patch.shape[0] < 16 or patch.shape[1] < 16:
+        return 0.0
+    values = patch.astype(np.int16)
+    same_right = np.all(values[:-1, :-1] == values[:-1, 1:], axis=2)
+    same_down = np.all(values[:-1, :-1] == values[1:, :-1], axis=2)
+    gray = values[:-1, :-1].mean(axis=2)
+    alive = (gray > 5) & (gray < 250)
+    alive_count = int(alive.sum())
+    if alive_count < 0.25 * alive.size:
+        return 0.0
+    flat = same_right & same_down & alive
+    return float(flat.sum()) / float(alive_count)
+
+
+def looks_not_photo(bgr: np.ndarray, det: Detection, cfg: AnalysisConfig) -> bool:
+    """Консервативно: срабатывает только на заливку без шума (мультфильм, вектор)."""
+    if not cfg.cartoon_filter:
+        return False
+    return flat_fraction(bgr, det) >= cfg.cartoon_flat_fraction
+
+
+# --- сборка --------------------------------------------------------------------------
+
+
+@dataclass
+class FaceQuality:
+    yaw: Optional[float]
+    pitch: Optional[float]
+    roll: Optional[float]
+    pose_score: float
+    sharpness: float
+    sharpness_score: float
+    inter_eye_px: float
+    resolution_score: float
+    exposure_score: float
+    eyes_open_score: float
+    occlusion_score: float
+    centering_score: float
+    total: float
+    pose_method: str = "none"
+
+    def components(self) -> dict[str, float]:
+        return {
+            "pose": self.pose_score,
+            "sharpness": self.sharpness_score,
+            "resolution": self.resolution_score,
+            "exposure": self.exposure_score,
+            "eyes_open": self.eyes_open_score,
+            "occlusion": self.occlusion_score,
+            "centering": self.centering_score,
+        }
+
+    def as_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+def weighted_total(components: dict[str, float], weights: dict[str, float]) -> float:
+    numerator = sum(weights.get(name, 0.0) * value for name, value in components.items())
+    denominator = sum(weights.get(name, 0.0) for name in components)
+    if denominator <= 0:
+        return 0.0
+    return float(numerator / denominator)
+
+
+def weights_json(cfg: AnalysisConfig) -> str:
+    return json.dumps(cfg.normalized_weights(), sort_keys=True)
+
+
+def assess_face(
+    bgr: np.ndarray,
+    det: Detection,
+    cfg: AnalysisConfig,
+    *,
+    gray: Optional[np.ndarray] = None,
+) -> FaceQuality:
+    """Все компоненты качества одного лица на полноразмерном кадре."""
+    if gray is None:
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+    yaw, pitch, roll, method = estimate_pose(det, w, h, cfg.pose_method)
+    face = _crop(gray, clip_box(det, w, h))
+    inner = _crop(gray, clip_box(det, w, h, shrink=0.1))
+    sharp = sharpness_value(face)
+    iod = inter_eye_px(det)
+    quality = FaceQuality(
+        yaw=yaw,
+        pitch=pitch,
+        roll=roll,
+        pose_score=pose_score(yaw, pitch, roll, cfg),
+        sharpness=sharp,
+        sharpness_score=sharpness_score(sharp, cfg),
+        inter_eye_px=iod,
+        resolution_score=resolution_score(iod, cfg),
+        exposure_score=exposure_score(inner),
+        eyes_open_score=eyes_open_score(gray, det),
+        occlusion_score=occlusion_score(det),
+        centering_score=centering_score(det, w, h, cfg),
+        total=0.0,
+        pose_method=method,
+    )
+    quality.total = weighted_total(quality.components(), cfg.normalized_weights())
+    return quality
+
+
+def quality_reject_reason(quality: FaceQuality, det: Detection, cfg: AnalysisConfig) -> Optional[str]:
+    """Самая тяжёлая причина по порогам качества (или None)."""
+    reasons: list[str] = []
+    if det.score < cfg.min_det_score:
+        reasons.append(REASON_LOW_CONFIDENCE)
+    if quality.inter_eye_px < cfg.min_inter_eye_px:
+        reasons.append(REASON_TOO_SMALL)
+    if (quality.yaw is not None and abs(quality.yaw) > cfg.max_yaw) or (
+        quality.pitch is not None and abs(quality.pitch) > cfg.max_pitch
+    ):
+        reasons.append(REASON_EXTREME_POSE)
+    if quality.sharpness < cfg.blur_min_sharpness:
+        reasons.append(REASON_BLURRY)
+    return most_severe(*reasons)
