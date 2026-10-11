@@ -25,6 +25,7 @@ from parser.crawl import HrefList, crawl_site, page_domain
 from parser.db import (
     DEFAULT_MAX_ATTEMPTS,
     BlockedAttemptRepository,
+    DownloadRepository,
     ImageRepository,
     LinkRepository,
     RunRepository,
@@ -44,6 +45,7 @@ from parser.watchdog import PageWatchdog, kill_browser_processes
 from parser.outcomes import PageOutcome
 from parser.robots import RobotsPolicy
 from parser.throttle import DomainThrottle
+from parser.downloader import HttpDownloader
 from parser.envfile import load_dotenv
 from parser.enrich import enrich_phash, fill_page_titles, link_phash_duplicates
 from parser.menu import run_clean_all, run_menu, run_set_clean_password
@@ -342,6 +344,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=config.min_domain_delay_default(),
         help="Минимум секунд между запросами к одному домену (1.0; больше — если Crawl-delay)",
+    )
+    ap.add_argument(
+        "--download-workers",
+        type=int,
+        default=4,
+        help="Потоков прямой загрузки картинок из DOM (4; 0 — по-старому, через браузер)",
+    )
+    ap.add_argument(
+        "--download-drain-seconds",
+        type=int,
+        default=600,
+        help="Сколько ждать докачки очереди в конце прогона (600; остаток — в следующий run)",
     )
     ap.set_defaults(captcha_assist=True, humanize=True, log_known_links=False, respect_robots=True)
     return ap
@@ -713,6 +727,24 @@ def _run_capture_locked(args, images, runs, links) -> int:
         sites=sites,
         crawl_delay=robots.crawl_delay if respect_robots else None,
     )
+    downloader = None
+    if images is not None and int(getattr(args, "download_workers", 4) or 0) > 0:
+        download_repo = DownloadRepository(images.db)
+        released = download_repo.release_stale(owner)
+        if released:
+            print(f"[*] Вернул в очередь недокачанные загрузки: {released}")
+        downloader = HttpDownloader(
+            store,
+            download_repo,
+            DomainThrottle(
+                min_delay=float(getattr(args, "download_min_delay", None) or 0.25),
+                sites=None,
+                crawl_delay=robots.crawl_delay if respect_robots else None,
+            ),
+            owner=owner,
+            workers=int(getattr(args, "download_workers", 4) or 4),
+            max_attempts=max_attempts,
+        )
     page_kwargs = dict(
         scroll=not args.no_scroll,
         scroll_passes=args.scroll_passes,
@@ -729,6 +761,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
         captcha_timeout=getattr(args, "captcha_timeout", 300),
         headed=args.headed,
         humanize=getattr(args, "humanize", True) is not False,
+        downloader=downloader,
     )
 
     def install_popups(page) -> None:
@@ -763,6 +796,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
     try:
         holder.open()
         watchdog.start()
+        if downloader is not None:
+            downloader.start()
 
         def check_disk() -> None:
             if not min_free_mb:
@@ -893,6 +928,13 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     resume=bool(getattr(args, "resume", False)),
                     robots=robots.disallow_reason if respect_robots else None,
                 )
+        if downloader is not None:
+            drain_s = float(getattr(args, "download_drain_seconds", None) or 600)
+            left = downloader.repo.pending_count()
+            if left:
+                print(f"[*] Докачиваю очередь загрузок: {left} (не дольше {int(drain_s)} с)")
+            if not downloader.drain(timeout=drain_s):
+                print("[*] Очередь загрузок не опустела — остаток докачает следующий run")
         store.flush()
     except (CrawlInterrupted, KeyboardInterrupt) as exc:
         # мягкая остановка: всё собранное уже в БД, ссылка вернулась в очередь
@@ -908,6 +950,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
         stop_reason = f"{type(exc).__name__}: {exc}"[:300]
         pending_exc = exc
     finally:
+        if downloader is not None:
+            downloader.stop()
         watchdog.stop()
         holder.close()
 
@@ -927,7 +971,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 capture_errors=capture.errors,
                 status=status,
                 stop_reason=stop_reason,
-                stats_json=_run_stats_json(store, crawl_stats, holder, time.monotonic() - started),
+                stats_json=_run_stats_json(store, crawl_stats, holder, time.monotonic() - started,
+                                           downloader=downloader, throttle=throttle),
             )
         except Exception as finish_error:  # noqa: BLE001
             report_exc("db_finish_run", f"run_id={run_no}", finish_error)
@@ -992,7 +1037,8 @@ def _config_snapshot(args) -> str:
     return json.dumps({k: getattr(args, k, None) for k in keys}, ensure_ascii=False, default=str)
 
 
-def _run_stats_json(store, crawl_stats, holder, elapsed: float) -> str:
+def _run_stats_json(store, crawl_stats, holder, elapsed: float, *, downloader=None,
+                    throttle=None) -> str:
     pages = crawl_stats.pages if crawl_stats is not None else 0
     minutes = max(elapsed / 60.0, 1e-9)
     data = {
@@ -1006,6 +1052,8 @@ def _run_stats_json(store, crawl_stats, holder, elapsed: float) -> str:
         "browser_restarts": holder.restarts,
         "outcomes": dict(crawl_stats.outcomes) if crawl_stats is not None else {},
         "visit_errors": crawl_stats.visit_errors if crawl_stats is not None else 0,
+        "downloads": dict(downloader.stats) if downloader is not None else {},
+        "domains": throttle.snapshot() if throttle is not None else {},
         "skipped": {
             "duplicates": store.skipped_duplicates,
             "empty": store.skipped_empty,

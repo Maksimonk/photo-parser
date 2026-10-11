@@ -220,6 +220,8 @@ class ImageStore:
         # первая фатальная ошибка записи: обработчик ответов не может бросить
         # исключение в обход Playwright, поэтому обход проверяет этот флаг
         self.fatal_error: Optional[StorageFatal] = None
+        # причина последнего отказа add() (для очереди загрузок): too_small, not_an_image…
+        self.last_reject: Optional[str] = None
         self.started_at = clock.stamp()
         self._pending: list[_Pending] = []
         # обработчик ответов Playwright и загрузчик могут звать add из разных потоков
@@ -244,12 +246,16 @@ class ImageStore:
         frame_url: Optional[str] = None,
         etag: Optional[str] = None,
         last_modified: Optional[str] = None,
+        record_rejects: bool = True,
     ) -> Optional[CapturedImage]:
+        """Сохранить байты ответа. ``record_rejects=False`` — для спекулятивных URL
+        (догадки «оригинала»): не-картинка не оставляет строку в images."""
         with self._lock:
             try:
                 return self._add(
                     body=body, url=url, page_url=page_url, content_type=content_type,
                     status=status, frame_url=frame_url, etag=etag, last_modified=last_modified,
+                    record_rejects=record_rejects,
                 )
             except StorageFatal:
                 raise
@@ -271,7 +277,9 @@ class ImageStore:
         frame_url: Optional[str],
         etag: Optional[str],
         last_modified: Optional[str],
+        record_rejects: bool = True,
     ) -> Optional[CapturedImage]:
+        self.last_reject = None
         if not body:
             self.skipped_empty += 1
             activity_log("image_skip_empty", url, f"page={page_url}")
@@ -282,7 +290,9 @@ class ImageStore:
         verdict = imageinfo.validate(body, min_side=self.min_side, max_bytes=self.max_bytes)
         info = verdict.info
         if not verdict.ok:
-            self._reject(verdict, url=url, page_url=page_url, status=status, content_type=content_type)
+            self.last_reject = verdict.reason
+            self._reject(verdict, url=url, page_url=page_url, status=status,
+                         content_type=content_type, record=record_rejects)
             return None
         digest = hashlib.sha256(body).hexdigest()
         original = self._known(digest) or self._known_copy(digest, url)
@@ -388,6 +398,7 @@ class ImageStore:
         page_url: str,
         status: int,
         content_type: str,
+        record: bool = True,
     ) -> None:
         """Ответ не стал файлом. Строку в images заводим только для «не картинки»
         и битых файлов — трекеры, иконки и пустые тела в историю не пишем."""
@@ -409,7 +420,7 @@ class ImageStore:
             f"page={page_url} ct={content_type} {verdict.detail}".strip(),
             level=level,
         )
-        if verdict.row_status is None:
+        if verdict.row_status is None or not record:
             return
         self.record_failure(
             url=url,

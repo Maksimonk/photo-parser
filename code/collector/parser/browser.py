@@ -27,6 +27,8 @@ from .tabs import BLOCK_WINDOW_OPEN_JS, install_popup_guard, open_url_in_new_tab
 DEFAULT_VIEWPORT = {"width": 1920, "height": 1080}
 # спекулятивные URL из srcset/ресайза: без потолка 20 с × N легко съедают весь прогон
 MAX_HIRES_CANDIDATES = 150
+# в очередь загрузок со страницы — не больше (каждый URL качается один раз навсегда)
+MAX_QUEUED_CANDIDATES = 1000
 # getComputedStyle по каждому узлу DOM — O(N) layout; больше 4000 почти не даёт новых URL
 MAX_BG_STYLE_NODES = 4000
 
@@ -2188,6 +2190,7 @@ def _capture_page(
     new_tab: bool = False,
     on_page: Optional[Callable] = None,
     confirm_extend: Optional[ConfirmExtend] = None,
+    downloader=None,
 ):
     print(f"[*] Открываю: {url}")
     activity_log("page_open", url)
@@ -2352,19 +2355,35 @@ def _capture_page(
 
     print("[*] Ищу максимальные варианты (srcset / без resize-параметров) …")
     try:
-        raw_candidates = collect_largest_srcset_urls(page)
+        dom_candidates = collect_dom_candidates(page)
     except Exception as e:  # noqa: BLE001 — DOM уже разобран, картинки собраны
+        if is_browser_dead(e):
+            raise
         report("srcset", url, f"{type(e).__name__}: {e}")
-        raw_candidates = []
+        dom_candidates = []
+    raw_candidates = [u for u, _kind in dom_candidates]
     candidates = [u for u in upgrade_candidates(raw_candidates) if u not in capture.seen_urls]
-    if len(candidates) > MAX_HIRES_CANDIDATES:
-        print(f"[*] Кандидатов {len(candidates)}, беру первые {MAX_HIRES_CANDIDATES}")
-        candidates = candidates[:MAX_HIRES_CANDIDATES]
-    print(f"[*] Кандидатов на догрузку: {len(candidates)}")
-    extra = fetch_hires_candidates(page, candidates, store, url)
-    print(f"[*] Догружено крупных версий: {extra}")
-    if extra:
-        activity_log("hires", url, f"extra={extra} candidates={len(candidates)}")
+    if downloader is not None:
+        # быстрая часть: очередь downloads + пул HTTP-загрузок параллельно с обходом
+        kinds = dict(dom_candidates)
+        pairs = [(u, kinds.get(u, "speculative")) for u in candidates[:MAX_QUEUED_CANDIDATES]]
+        try:
+            cookies = page.context.cookies()
+        except Exception:  # noqa: BLE001
+            cookies = []
+        added = downloader.enqueue(pairs, page_url=url, run_id=store.run_no, cookies=cookies)
+        print(f"[*] В очередь загрузок: {added} новых из {len(pairs)} кандидатов")
+        if added:
+            activity_log("hires_queued", url, f"added={added} candidates={len(pairs)}")
+    else:
+        if len(candidates) > MAX_HIRES_CANDIDATES:
+            print(f"[*] Кандидатов {len(candidates)}, беру первые {MAX_HIRES_CANDIDATES}")
+            candidates = candidates[:MAX_HIRES_CANDIDATES]
+        print(f"[*] Кандидатов на догрузку: {len(candidates)}")
+        extra = fetch_hires_candidates(page, candidates, store, url)
+        print(f"[*] Догружено крупных версий: {extra}")
+        if extra:
+            activity_log("hires", url, f"extra={extra} candidates={len(candidates)}")
     wait_until_quiet(page, capture, quiet_ms=quiet_ms)
     _safe_emit_hrefs(page, on_hrefs)
     return page

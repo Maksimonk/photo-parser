@@ -1628,3 +1628,135 @@ class SiteRepository:
             "ORDER BY backoff_until",
             (_now(),),
         )
+
+
+class DownloadRepository:
+    """Очередь прямых HTTP-загрузок (кандидаты из DOM и hi-res догадки).
+
+    Один URL (по ``url_key``) — одна строка навсегда: успешный, «нет такого» (gone)
+    и мёртвый (dead) повторно не качаются — отрицательный кэш между прогонами.
+    Захват — атомарный ``UPDATE … RETURNING`` с арендой, как у очереди страниц.
+    """
+
+    _CLAIMABLE_SQL = (
+        "(status = 'pending'"
+        " OR (status = 'failed' AND (next_retry_at IS NULL OR next_retry_at <= ?))"
+        " OR (status = 'in_progress' AND (lease_expires_at IS NULL OR lease_expires_at < ?)))"
+    )
+
+    def __init__(self, db: Database):
+        self.db = db
+
+    def enqueue(
+        self,
+        candidates: Sequence[tuple[str, str]],
+        *,
+        page_url: Optional[str],
+        run_id: Optional[int],
+    ) -> int:
+        """Добавить ``[(url, вид)]``. Уже известные (в очереди или скачанные) — пропуск."""
+        now = _now()
+        added = 0
+        with self.db.transaction():
+            for url, kind in candidates:
+                stored = urls.stored_http_url(url)
+                key = urls.url_key(stored)
+                if not key:
+                    continue
+                known = self.db.query_one(
+                    "SELECT 1 AS x FROM images WHERE source_url_key = ? "
+                    "AND download_status IN ('downloaded', 'duplicate')",
+                    (key,),
+                )
+                if known is not None:
+                    continue
+                cursor = self.db.execute(
+                    """
+                    INSERT INTO downloads
+                        (source_url, source_url_key, page_url, domain, kind, status,
+                         run_id, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                    ON CONFLICT(source_url_key) DO NOTHING
+                    """,
+                    (stored, key, page_url, urls.normalize_domain(stored) or None, kind,
+                     run_id, now, now),
+                )
+                added += cursor.rowcount or 0
+        return added
+
+    def claim(self, owner: str, *, lease_seconds: float = 300.0) -> Optional[sqlite3.Row]:
+        now = _now()
+        cursor = self.db.execute(
+            f"""
+            UPDATE downloads
+               SET status = 'in_progress', lease_owner = ?, lease_expires_at = ?,
+                   attempts = attempts + 1, updated_at = ?
+             WHERE download_id = (
+                   SELECT download_id FROM downloads
+                    WHERE {self._CLAIMABLE_SQL}
+                    ORDER BY (status = 'pending') DESC, download_id
+                    LIMIT 1)
+            RETURNING *
+            """,
+            (owner, now + lease_seconds, now, now, now),
+        )
+        return cursor.fetchone()
+
+    def _finish(self, download_id: int, status: str, **fields: Any) -> None:
+        sets = ["status = ?", "lease_owner = NULL", "lease_expires_at = NULL", "updated_at = ?"]
+        params: list[Any] = [status, _now()]
+        for key, value in fields.items():
+            sets.append(f"{key} = ?")
+            params.append(value)
+        params.append(download_id)
+        self.db.execute(f"UPDATE downloads SET {', '.join(sets)} WHERE download_id = ?", params)
+
+    def mark_done(self, download_id: int, *, http_status: int, image_id: Optional[int],
+                  sha256: Optional[str]) -> None:
+        self._finish(download_id, "done", http_status=http_status, image_id=image_id,
+                     sha256=sha256, last_error=None, next_retry_at=None)
+
+    def mark_gone(self, download_id: int, *, http_status: Optional[int], error: str) -> None:
+        self._finish(download_id, "gone", http_status=http_status, last_error=error[:500])
+
+    def mark_skipped(self, download_id: int, *, http_status: Optional[int], error: str) -> None:
+        self._finish(download_id, "skipped", http_status=http_status, last_error=error[:500])
+
+    def mark_failed(
+        self,
+        download_id: int,
+        *,
+        attempts: int,
+        http_status: Optional[int],
+        error: str,
+        retry_in: float,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    ) -> str:
+        status = LINK_DEAD if attempts >= max_attempts else "failed"
+        self._finish(
+            download_id, status, http_status=http_status, last_error=error[:500],
+            next_retry_at=None if status == LINK_DEAD else _now() + retry_in,
+        )
+        return status
+
+    def release_stale(self, owner: Optional[str] = None) -> int:
+        """После kill -9: брошенные in_progress снова в очередь (попытка засчитана)."""
+        cursor = self.db.execute(
+            "UPDATE downloads SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL "
+            "WHERE status = 'in_progress' AND (lease_owner IS NULL OR lease_owner IS NOT ?)",
+            (owner,),
+        )
+        return cursor.rowcount or 0
+
+    def pending_count(self) -> int:
+        now = _now()
+        row = self.db.query_one(
+            f"SELECT COUNT(*) AS n FROM downloads WHERE {self._CLAIMABLE_SQL}", (now, now)
+        )
+        return int(row["n"]) if row else 0
+
+    def stats(self) -> dict[str, int]:
+        return {
+            row["status"]: int(row["n"])
+            for row in self.db.query_all("SELECT status, COUNT(*) AS n FROM downloads GROUP BY status")
+        }

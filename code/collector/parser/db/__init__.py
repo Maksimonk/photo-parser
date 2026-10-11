@@ -31,6 +31,7 @@ from .models import (
 )
 from .repository import (
     BlockedAttemptRepository,
+    DownloadRepository,
     ImageRepository,
     LinkRepository,
     RunRepository,
@@ -42,6 +43,7 @@ __all__ = [
     "DatabaseError",
     "SchemaTooNew",
     "BlockedAttemptRepository",
+    "DownloadRepository",
     "ImageRecord",
     "ImageRepository",
     "LinkRepository",
