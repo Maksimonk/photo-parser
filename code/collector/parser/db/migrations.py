@@ -378,3 +378,42 @@ def check_history(db: Database, migrations: Optional[tuple[Migration, ...]] = No
                 "парсера (база создана старой цепочкой миграций). Данные не трогаю: "
                 "переименуйте или удалите этот файл — он создастся заново."
             )
+
+
+def set_aside_empty_foreign(path: str, migrations: Optional[tuple[Migration, ...]] = None) -> Optional[str]:
+    """База другой цепочки миграций, но без единой строки данных — терять нечего:
+    файл (с -wal/-shm) переносится в ``<каталог>/backups/`` и создастся заново.
+
+    Возвращает путь отложенного файла или None (база своя, её нет или в ней есть
+    данные — тогда решает человек, ``SchemaHistoryMismatch`` поднимет открытие).
+    """
+    import os
+    import time
+
+    if not os.path.isfile(path):
+        return None
+    probe = Database(path, read_only=True)
+    try:
+        try:
+            check_history(probe, migrations)
+            return None
+        except SchemaHistoryMismatch:
+            pass
+        tables = [r["name"] for r in probe.query_all(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT IN ('schema_migrations', 'sqlite_sequence') AND name NOT LIKE 'sqlite_%'"
+        )]
+        for table in tables:
+            if probe.query_one(f'SELECT 1 AS x FROM "{table}" LIMIT 1') is not None:
+                return None
+    finally:
+        probe.close()
+    backups = os.path.join(os.path.dirname(os.path.abspath(path)), "backups")
+    os.makedirs(backups, exist_ok=True)
+    stamp_ = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dest = os.path.join(backups, f"{os.path.basename(path)}.old-chain-empty.{stamp_}.bak")
+    os.replace(path, dest)
+    for suffix in ("-wal", "-shm"):
+        if os.path.exists(path + suffix):
+            os.replace(path + suffix, dest + suffix)
+    return dest

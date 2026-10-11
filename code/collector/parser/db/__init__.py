@@ -10,6 +10,7 @@ from .migrations import (
     LATEST_VERSION,
     SchemaHistoryMismatch,
     apply_migrations,
+    set_aside_empty_foreign,
     check_history,
     current_version,
 )
@@ -100,6 +101,9 @@ def initialize_database(
     from .backup import backup_database, has_user_data
 
     path = path or config.db_path()
+    moved = set_aside_empty_foreign(path)
+    if moved:
+        print(f"[db] пустая база старой схемы отложена: {moved} — создаю новую")
     if os.path.isfile(path):
         # чужая цепочка миграций — ошибка до любых изменений: обычное открытие уже
         # переключает журнал в WAL (меняет заголовок файла), поэтому сначала mode=ro

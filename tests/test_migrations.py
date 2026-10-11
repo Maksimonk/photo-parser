@@ -219,6 +219,8 @@ def test_database_from_the_old_migration_chain_is_refused(dataset):
     conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)")
     conn.executemany("INSERT INTO schema_migrations VALUES (?, ?, 'x')",
                      [(1, "001_initial_schema"), (12, "012_image_occurrences")])
+    conn.execute("CREATE TABLE images (image_id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO images VALUES (1)")  # есть данные — решает человек
     conn.commit()
     conn.close()
     before = open(path, "rb").read()
@@ -243,3 +245,53 @@ def test_new_migration_is_applied_on_top_of_baseline(dataset, future_schema):
         assert "test_col" in column_names(db, "runs")
     finally:
         db.close()
+
+
+def test_empty_database_of_the_old_chain_is_set_aside_and_recreated(dataset, capsys):
+    """Пустую базу старой цепочки терять нечего: файл уходит в backups/, база
+    создаётся заново (так обновляются тестовые/свежие установки)."""
+    import sqlite3
+
+    from parser import config
+    from parser.analysis_db import initialize_analysis_database
+
+    pairs = ((config.db_path(), initialize_database),
+             (config.analysis_db_path(), initialize_analysis_database))
+    for path, _ in pairs:  # обе старые — как у реального пользователя
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)")
+        conn.execute("INSERT INTO schema_migrations VALUES (1, '001_old_chain', 'x')")
+        conn.execute("CREATE TABLE images (image_id INTEGER PRIMARY KEY)")
+        conn.commit()
+        conn.close()
+    for path, init in pairs:
+        db = init(path)
+        try:
+            assert current_version(db) == 1
+            names = [r["name"] for r in db.query_all("SELECT name FROM schema_migrations")]
+            assert names == ["001_baseline_2026_10"]
+        finally:
+            db.close()
+        backups = os.listdir(os.path.join(os.path.dirname(path), "backups"))
+        assert any(n.startswith(os.path.basename(path) + ".old-chain-empty.") for n in backups)
+    assert "отложена" in capsys.readouterr().out
+
+
+def test_cli_prints_a_message_not_a_traceback_for_a_foreign_database(dataset, capsys):
+    import sqlite3
+
+    from parser import config
+    from parser.cli import main as scraper_main
+
+    path = config.db_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)")
+    conn.execute("INSERT INTO schema_migrations VALUES (1, '001_old_chain', 'x')")
+    conn.execute("CREATE TABLE links (link_id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO links VALUES (1)")
+    conn.commit()
+    conn.close()
+    assert scraper_main(["run", "--headless", "--no-profile"]) != 0
+    assert "старой цепочкой" in capsys.readouterr().out

@@ -15,7 +15,7 @@ from typing import Optional
 
 from . import config
 from .db.connection import Database
-from .db.migrations import Migration, apply_migrations
+from .db.migrations import Migration, apply_migrations, set_aside_empty_foreign
 
 _ANALYSIS_TABLE = """
     CREATE TABLE IF NOT EXISTS image_analysis (
@@ -220,7 +220,11 @@ def initialize_analysis_database(
     path: Optional[str] = None, *, verbose: bool = False
 ) -> Database:
     """Открыть (создав) analysis.sqlite и догнать схему."""
-    db = Database(path or analysis_db_path())
+    path = path or analysis_db_path()
+    moved = set_aside_empty_foreign(path, ANALYSIS_MIGRATIONS)
+    if moved:
+        print(f"[db] пустая база анализа старой схемы отложена: {moved} — создаю новую")
+    db = Database(path)
     try:
         applied = apply_migrations(db, migrations=ANALYSIS_MIGRATIONS)
     except Exception:

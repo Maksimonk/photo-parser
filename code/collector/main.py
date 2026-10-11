@@ -362,6 +362,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    from parser.db import SchemaHistoryMismatch, SchemaTooNew
+
+    try:
+        return _main()
+    except (SchemaHistoryMismatch, SchemaTooNew) as exc:
+        print(f"[!] {exc}")
+        return 1
+
+
+def _main() -> int:
     ap = build_parser()
     args = ap.parse_args()
     load_dotenv()

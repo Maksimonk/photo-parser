@@ -506,7 +506,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     load_dotenv()
     ap = build_parser()
     ns = ap.parse_args(list(argv) if argv is not None else None)
-    return int(ns.func(ns) or 0)
+    from .db import SchemaHistoryMismatch, SchemaTooNew
+
+    try:
+        return int(ns.func(ns) or 0)
+    except (SchemaHistoryMismatch, SchemaTooNew) as exc:
+        print(f"[!] {exc}")
+        return EXIT_PROBLEMS
 
 
 if __name__ == "__main__":
