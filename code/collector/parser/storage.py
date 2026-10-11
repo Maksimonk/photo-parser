@@ -39,6 +39,7 @@ from .db import (
     RunRepository,
 )
 from .filters import ext_for, is_svg
+from .outcomes import CrawlInterrupted
 
 DEFAULT_BATCH_SIZE = 1
 # минимальная сторона по умолчанию для класса: только пиксели-трекеры 1×N.
@@ -48,11 +49,13 @@ DEFAULT_MIN_SIDE = 2
 KNOWN_SHA_CACHE = 50_000
 
 
-class StorageFatal(RuntimeError):
+class StorageFatal(CrawlInterrupted):
     """Запись невозможна (диск полон, ошибка ввода-вывода, БД недоступна).
 
     Это не ошибка страницы: прогон нужно остановить, страницу не помечать ``parsed``.
     """
+
+    stop_reason = "storage_fatal"
 
 
 _FATAL_ERRNOS = {errno.ENOSPC, errno.EIO, errno.EROFS, errno.EDQUOT}

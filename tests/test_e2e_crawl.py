@@ -70,10 +70,17 @@ def test_rerun_does_not_reopen_parsed_pages(site, chromium, dataset, monkeypatch
     assert not any(path.startswith("/page/") for path in hits), hits
 
 
-@pytest.mark.xfail(strict=True, reason="BACKLOG Ф4: HTTP 404/500 документа помечается parsed")
 def test_http_error_pages_are_not_parsed(site, chromium, dataset, monkeypatch):
+    """404 — страницы нет (gone, без повторов); 500 — failed с повтором позже."""
     run_cli(monkeypatch, "--url", site.url("/status/404"))
     run_cli(monkeypatch, "--url", site.url("/status/500"))
     statuses = link_statuses(site)
-    assert statuses["/status/404"] != "parsed"
-    assert statuses["/status/500"] != "parsed"
+    assert statuses["/status/404"] == "gone"
+    assert statuses["/status/500"] == "failed"
+
+
+def test_redirect_chain_is_followed_and_final_page_not_reopened(site, chromium, dataset, monkeypatch):
+    run_cli(monkeypatch, "--url", site.url("/redirect/3?to=/static_gallery.html"))
+    statuses = link_statuses(site)
+    assert statuses["/static_gallery.html"] == "parsed"  # алиас конечного адреса
+    assert image_count() == 8

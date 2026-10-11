@@ -19,13 +19,17 @@ _active: Optional["PageStop"] = None
 
 @contextmanager
 def pause_keys() -> Iterator[None]:
-    """На время input() / капчи вернуть обычный терминал."""
+    """На время input() / капчи вернуть обычный терминал и приостановить сторож страницы."""
+    from .watchdog import pause_active, resume_active
+
     stop = _active
     if stop is not None:
         stop.suspend()
+    pause_active()
     try:
         yield
     finally:
+        resume_active()
         if stop is not None:
             stop.resume()
 
@@ -48,7 +52,9 @@ class PageStop:
         _active = self
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return self
-        if not sys.stdin or not sys.stdin.isatty():
+        from .interactive import can_ask
+
+        if not can_ask():
             print(f"[*] Стоп после страницы: {HINT} (нет TTY — выключено)")
             return self
         try:
@@ -108,7 +114,9 @@ class PageStop:
         """Спросить, остановить ли прогон. ``n`` — сбросить флаг и продолжить."""
         self.suspend()
         try:
-            if not sys.stdin or not sys.stdin.isatty():
+            from .interactive import can_ask
+
+            if not can_ask():
                 print("[*] Нет TTY — прогон не останавливаю")
                 self.clear()
                 return False

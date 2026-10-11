@@ -231,8 +231,17 @@ def _probe_health(port: int, timeout: float = 0.4) -> Optional[dict[str, Any]]:
 
 
 def _reclaim_previous(preferred: int) -> None:
-    """Остановить наш дашборд с прошлого запуска; чужой порт не занимаем силой."""
+    """Остановить наш дашборд с прошлого запуска; чужой порт не занимаем силой.
+
+    Убиваем только процесс, который сам подтвердил по /api/health, что он наш
+    дашборд с этим pid. Устаревший lock (порт молчит) — просто игнорируем: PID
+    мог достаться чужому процессу. И никогда не трогаем процесс, который держит
+    блокировку сборщика: это идущий сбор, новый дашборд встанет на соседний порт.
+    """
+    from ..locks import locked_holder_pid
+
     pids: set[int] = set()
+    collector_pid = locked_holder_pid(config.collector_lock_path())
     lock = _read_lock()
     if lock:
         try:
@@ -242,7 +251,7 @@ def _reclaim_previous(preferred: int) -> None:
         if lock_pid and lock_pid != os.getpid() and _pid_alive(lock_pid):
             lock_port = int(lock.get("port") or 0)
             health = _probe_health(lock_port) if lock_port else None
-            if health is None or health.get("pid") == lock_pid:
+            if health is not None and health.get("pid") == lock_pid:
                 pids.add(lock_pid)
     for port in {preferred, int(lock.get("port") or 0) if lock else 0}:
         if not port:
@@ -256,6 +265,9 @@ def _reclaim_previous(preferred: int) -> None:
             other = 0
         if other and other != os.getpid():
             pids.add(other)
+    if collector_pid is not None and collector_pid in pids:
+        pids.discard(collector_pid)
+        print(f"[*] Дашборд: процесс {collector_pid} сейчас собирает — не трогаю, беру другой порт")
     for pid in pids:
         _stop_pid(pid)
     if pids:

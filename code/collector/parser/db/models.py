@@ -42,6 +42,17 @@ LINK_FAILED = "failed"
 LINK_PARSED = "parsed"
 LINK_BLOCKED = "blocked"
 LINK_POPUP_CLOSED = "popup_closed"
+# капча/антибот: повтор не раньше next_retry_at (бэкофф домена)
+LINK_CAPTCHA = "captcha"
+# 404/410: страницы нет, повторять бессмысленно
+LINK_GONE = "gone"
+# исчерпаны попытки подряд (страница роняет браузер / стабильно падает)
+LINK_DEAD = "dead"
+# запрещено robots.txt
+LINK_ROBOTS = "robots"
+# в очередь попадают: NULL, просроченная аренда parsing, failed/captcha с наступившим сроком
+LINK_RETRYABLE = ("failed", LINK_CAPTCHA)
+DEFAULT_MAX_ATTEMPTS = 3
 
 
 @dataclass

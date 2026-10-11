@@ -117,7 +117,9 @@ def open_url_in_new_tab(
     if on_created is not None:
         on_created(nxt)
     try:
-        nxt.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        response = nxt.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        # ответ документа нужен вызывающему для проверки HTTP-статуса
+        nxt._parser_nav_response = response
     except Exception:
         try:
             nxt.close()

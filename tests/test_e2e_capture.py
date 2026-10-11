@@ -193,6 +193,7 @@ def test_tiny_icon_is_not_saved_as_photo(site, chromium, db):
 
 
 def test_links_are_collected_from_page(site, chromium, db):
+    """Ссылки приходят уже абсолютными (a.href разрешает браузер)."""
     _, _, _, hrefs = _capture(site, db, "/index.html")
     for href in ("/static_gallery.html", "/lazy.html", "/page/1.html", "/carousel.html"):
-        assert href in hrefs
+        assert site.url(href) in hrefs

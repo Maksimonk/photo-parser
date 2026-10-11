@@ -46,7 +46,7 @@ def test_errors_flag_prints_journal(dataset, monkeypatch, capsys):
 def test_crashed_browser_marks_run_failed_and_keeps_collected_rows(dataset, monkeypatch):
     def boom(page, url, store, capture, **kwargs):
         store.add(
-            body=make_png(),
+            body=make_png(64, 48),
             url="https://cdn.example.com/a.png",
             page_url="https://example.com/page",
             content_type="image/png",

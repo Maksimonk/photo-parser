@@ -9,12 +9,17 @@ from .. import urls
 from ..activity import log as activity_log
 from .connection import SUPPORTS_RETURNING, Database
 from .models import (
+    DEFAULT_MAX_ATTEMPTS,
     DOWNLOAD_DELETED,
     DOWNLOAD_DOWNLOADED,
     DOWNLOAD_FAILED,
     DOWNLOAD_PENDING,
     LINK_BLOCKED,
+    LINK_CAPTCHA,
+    LINK_DEAD,
+    LINK_GONE,
     LINK_POPUP_CLOSED,
+    LINK_ROBOTS,
     ImageRecord,
     utcnow,
 )
@@ -537,6 +542,20 @@ class ImageRepository:
         }
 
 
+def _pid_alive(pid: int) -> bool:
+    import os
+
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class RunRepository:
     def __init__(self, db: Database):
         self.db = db
@@ -571,20 +590,85 @@ class RunRepository:
         all_dir: str,
         parser_version: str,
         started_at: Optional[str] = None,
+        config_json: Optional[str] = None,
     ) -> int:
+        """Прогон начался: владелец (pid/host) и heartbeat — для сверки после kill -9."""
+        import os
+        import socket
+
         self.db.execute(
             """
-            INSERT INTO runs (run_id, status, url, all_dir, parser_version, started_at)
-            VALUES (?, 'running', ?, ?, ?, ?)
+            INSERT INTO runs (run_id, status, url, all_dir, parser_version, started_at,
+                              pid, host, heartbeat_at, config_json)
+            VALUES (?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(run_id) DO UPDATE SET
                 status = 'running', url = excluded.url,
                 all_dir = excluded.all_dir, parser_version = excluded.parser_version,
-                started_at = excluded.started_at
+                started_at = excluded.started_at, pid = excluded.pid, host = excluded.host,
+                heartbeat_at = excluded.heartbeat_at, config_json = excluded.config_json
             """,
-            (run_id, url, all_dir, parser_version, started_at or utcnow()),
+            (run_id, url, all_dir, parser_version, started_at or utcnow(),
+             os.getpid(), socket.gethostname(), _now(), config_json),
         )
         activity_log("run_start", url, f"run_id={run_id}", level="ok")
         return run_id
+
+    def heartbeat(self, run_id: int, stats_json: Optional[str] = None) -> None:
+        self.db.execute(
+            "UPDATE runs SET heartbeat_at = ?, stats_json = COALESCE(?, stats_json) "
+            "WHERE run_id = ? AND status = 'running'",
+            (_now(), stats_json, run_id),
+        )
+
+    def reconcile_stale(self, *, current_run: Optional[int] = None) -> list[int]:
+        """``running`` без живого владельца → ``interrupted``, счётчики — по images.
+
+        Вызывается под блокировкой сборщика: живой владелец может быть только сам
+        текущий процесс. Строки с другого хоста трогаем, только если heartbeat
+        старше часа (общий диск между машинами).
+        """
+        import os
+        import socket
+
+        host = socket.gethostname()
+        stale: list[int] = []
+        for row in self.db.query_all("SELECT * FROM runs WHERE status = 'running'"):
+            run_id = int(row["run_id"])
+            if current_run is not None and run_id == current_run:
+                continue
+            keys = row.keys()
+            pid = row["pid"] if "pid" in keys else None
+            row_host = row["host"] if "host" in keys else None
+            beat = row["heartbeat_at"] if "heartbeat_at" in keys else None
+            if row_host and row_host != host:
+                if beat is not None and _now() - float(beat) < 3600:
+                    continue
+            elif pid and int(pid) != os.getpid() and _pid_alive(int(pid)):
+                continue
+            stale.append(run_id)
+        for run_id in stale:
+            counts = self.db.query_one(
+                """
+                SELECT SUM(download_status = 'downloaded') AS saved,
+                       SUM(download_status = 'duplicate') AS dups,
+                       SUM(download_status = 'failed') AS failed
+                  FROM images WHERE run_id = ?
+                """,
+                (run_id,),
+            )
+            self.db.execute(
+                """
+                UPDATE runs
+                   SET status = 'interrupted', finished_at = COALESCE(finished_at, ?),
+                       stop_reason = COALESCE(stop_reason, 'владелец процесса не найден (kill/сбой)'),
+                       saved = ?, skipped_duplicates = ?, capture_errors = ?
+                 WHERE run_id = ?
+                """,
+                (utcnow(), int(counts["saved"] or 0), int(counts["dups"] or 0),
+                 int(counts["failed"] or 0), run_id),
+            )
+            activity_log("run_interrupted", f"run_id={run_id}", "сверка после рестарта", level="warn")
+        return stale
 
     def update_progress(
         self,
@@ -600,10 +684,10 @@ class RunRepository:
             """
             UPDATE runs
                SET saved = ?, skipped_duplicates = ?, skipped_empty = ?,
-                   capture_errors = ?
+                   capture_errors = ?, heartbeat_at = ?
              WHERE run_id = ? AND status = 'running'
             """,
-            (saved, skipped_duplicates, skipped_empty, capture_errors, run_id),
+            (saved, skipped_duplicates, skipped_empty, capture_errors, _now(), run_id),
         )
 
     def finish(
@@ -615,12 +699,16 @@ class RunRepository:
         skipped_empty: int,
         capture_errors: int,
         status: str = "finished",
+        stop_reason: Optional[str] = None,
+        stats_json: Optional[str] = None,
     ) -> None:
         self.db.execute(
             """
             UPDATE runs
                SET status = ?, finished_at = ?, saved = ?, skipped_duplicates = ?,
-                   skipped_empty = ?, capture_errors = ?
+                   skipped_empty = ?, capture_errors = ?, heartbeat_at = ?,
+                   stop_reason = COALESCE(?, stop_reason),
+                   stats_json = COALESCE(?, stats_json)
              WHERE run_id = ?
             """,
             (
@@ -630,6 +718,9 @@ class RunRepository:
                 skipped_duplicates,
                 skipped_empty,
                 capture_errors,
+                _now(),
+                stop_reason,
+                stats_json,
                 run_id,
             ),
         )
@@ -662,8 +753,46 @@ class RunRepository:
         )
 
 
+# Что считается «ещё нужно разобрать». Параметр — текущее время (epoch).
+# parsing с живой арендой — в работе у другого исполнителя, его не трогаем;
+# parsing без аренды (старые строки, kill -9) или с просроченной — снова в очередь.
+QUEUE_PREDICATE_SQL = (
+    "(status IS NULL"
+    " OR (status = 'parsing' AND (lease_expires_at IS NULL OR lease_expires_at < ?))"
+    " OR (status IN ('failed', 'captcha') AND (next_retry_at IS NULL OR next_retry_at <= ?)))"
+)
+# домены на паузе (429/503/капча): их ссылки ждут, пока не истечёт backoff_until
+_DOMAIN_READY_SQL = (
+    "(domain IS NULL OR domain NOT IN "
+    "(SELECT domain FROM sites WHERE backoff_until IS NOT NULL AND backoff_until > ?))"
+)
+MAX_BACKOFF_SECONDS = 6 * 3600
+
+
+def backoff_delay(attempts: int, base: float, *, rng: Any = None) -> float:
+    """Экспоненциальная задержка с джиттером ±20 %: base · 2^(attempts-1), потолок 6 ч."""
+    import random
+
+    rng = rng or random
+    delay = base * (2 ** max(0, attempts - 1))
+    delay = min(delay, MAX_BACKOFF_SECONDS)
+    return delay * rng.uniform(0.8, 1.2)
+
+
+def _now() -> float:
+    import time
+
+    return time.time()
+
+
 class LinkRepository:
-    """Очередь страниц: NULL / parsing / failed / parsed / blocked / popup_closed."""
+    """Очередь страниц.
+
+    Статусы: NULL (в очереди) / parsing (в работе, с арендой) / parsed /
+    failed (повтор в следующем запуске или после next_retry_at) / dead (исчерпаны
+    попытки подряд) / gone (404/410) / captcha (антибот, повтор после бэкоффа) /
+    robots (запрещено robots.txt) / blocked / popup_closed.
+    """
 
     def __init__(self, db: Database):
         self.db = db
@@ -757,46 +886,185 @@ class LinkRepository:
 
     def mark_parsing(self, url: str, *, source_url: Optional[str] = None,
                      depth: int = 0, domain: Optional[str] = None,
-                     allow_reparse: bool = False) -> None:
-        """Страница сейчас в работе. Не трогает уже parsed, если не ``allow_reparse``."""
+                     allow_reparse: bool = False,
+                     owner: Optional[str] = None,
+                     lease_seconds: Optional[float] = None,
+                     run_id: Optional[int] = None) -> int:
+        """Страница сейчас в работе: аренда ``owner`` на ``lease_seconds``, попытка +1.
+
+        Не трогает уже parsed, если не ``allow_reparse``. Возвращает номер попытки
+        подряд (0 — строку не тронули). Без аренды (старый вызов) строка считается
+        «брошенной» сразу — так ведут себя тесты и однопроцессный режим.
+        """
         stored, key, source = self._stored_page(url, source_url)
         now = utcnow()
+        ts = _now()
+        lease_until = ts + lease_seconds if lease_seconds else None
         domain = domain or urls.normalize_domain(stored)
-        found = self.db.query_one(
-            "SELECT link_id, status FROM links WHERE url_key = ?", (key,)
-        )
-        if found:
-            if found["status"] == "parsed" and not allow_reparse:
-                return
+        with self.db.transaction():
+            found = self.db.query_one(
+                "SELECT link_id, status, attempts FROM links WHERE url_key = ?", (key,)
+            )
+            if found:
+                if found["status"] == "parsed" and not allow_reparse:
+                    return 0
+                attempts = int(found["attempts"] or 0) + 1
+                self.db.execute(
+                    """
+                    UPDATE links
+                       SET status = 'parsing', parsed_at = NULL, url = ?,
+                           attempts = ?, last_attempt_at = ?, lease_owner = ?,
+                           lease_expires_at = ?, last_run_id = COALESCE(?, last_run_id)
+                     WHERE url_key = ?
+                    """,
+                    (stored, attempts, ts, owner, lease_until, run_id, key),
+                )
+                return attempts
             self.db.execute(
                 """
-                UPDATE links
-                   SET status = 'parsing', parsed_at = NULL, url = ?
-                 WHERE url_key = ?
+                INSERT INTO links
+                    (link_id, url, source_url, status, url_key, domain, depth, discovered_at,
+                     attempts, last_attempt_at, lease_owner, lease_expires_at, last_run_id)
+                VALUES (?, ?, ?, 'parsing', ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 """,
-                (stored, key),
+                (self.next_link_id(), stored, source, key, domain, depth, now,
+                 ts, owner, lease_until, run_id),
             )
-            return
+            return 1
+
+    def extend_lease(self, url: str, owner: Optional[str], lease_seconds: float) -> None:
+        """Продлить аренду длинной страницы (лента на 20 минут)."""
+        key = urls.page_url_key(urls.stored_http_url(url))
         self.db.execute(
-            """
-            INSERT INTO links
-                (link_id, url, source_url, status, url_key, domain, depth, discovered_at)
-            VALUES (?, ?, ?, 'parsing', ?, ?, ?, ?)
-            """,
-            (self.next_link_id(), stored, source, key, domain, depth, now),
+            "UPDATE links SET lease_expires_at = ? WHERE url_key = ? AND status = 'parsing' "
+            "AND (lease_owner IS ? OR lease_owner = ?)",
+            (_now() + lease_seconds, key, owner, owner),
         )
 
-    def mark_failed(self, url: str) -> None:
-        """Вылет при разборе. Не трогает уже parsed."""
-        stored, key, _ = self._stored_page(url)
+    def release(self, url: str, *, keep_attempt: bool = False) -> None:
+        """Вернуть страницу в очередь без вердикта (Ctrl+C, лимит времени, падение браузера).
+
+        ``keep_attempt=False`` — попытка не по вине страницы, счётчик откатывается.
+        Падение браузера (``keep_attempt=True``) засчитывается: страница-убийца
+        браузера после N попыток станет ``dead``.
+        """
+        key = urls.page_url_key(urls.stored_http_url(url))
+        decrement = 0 if keep_attempt else 1
         self.db.execute(
             """
             UPDATE links
-               SET status = 'failed', parsed_at = NULL, url = ?
-             WHERE url_key = ? AND (status IS NULL OR status IN ('parsing', 'failed'))
+               SET status = NULL, lease_owner = NULL, lease_expires_at = NULL,
+                   attempts = MAX(attempts - ?, 0)
+             WHERE url_key = ? AND status = 'parsing'
             """,
-            (stored, key),
+            (decrement, key),
         )
+
+    def reclaim_stale(self, owner: Optional[str] = None) -> int:
+        """После kill -9: все ``parsing`` чужих/мёртвых владельцев — снова в очередь.
+
+        Вызывается под блокировкой единственного экземпляра, поэтому любой
+        ``parsing``, кроме своего, — брошенный. Попытка остаётся засчитанной.
+        """
+        cursor = self.db.execute(
+            """
+            UPDATE links
+               SET status = NULL, lease_owner = NULL, lease_expires_at = NULL
+             WHERE status = 'parsing'
+               AND (lease_owner IS NULL OR lease_owner IS NOT ? OR lease_expires_at < ?)
+            """,
+            (owner, _now()),
+        )
+        return cursor.rowcount or 0
+
+    def mark_failed(
+        self,
+        url: str,
+        *,
+        error: Optional[str] = None,
+        http_status: Optional[int] = None,
+        retry_in: Optional[float] = None,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    ) -> str:
+        """Вылет при разборе. Не трогает уже parsed. Возвращает итоговый статус.
+
+        ``retry_in`` — не повторять раньше чем через столько секунд (429/503/5xx,
+        Retry-After); без него ссылка вернётся в следующем запуске, как раньше.
+        После ``max_attempts`` попыток подряд — ``dead`` (вернуть: retry-failed).
+        """
+        stored, key, _ = self._stored_page(url)
+        row = self.db.query_one("SELECT attempts FROM links WHERE url_key = ?", (key,))
+        attempts = int(row["attempts"] or 0) if row else 0
+        status = LINK_DEAD if max_attempts and attempts >= max_attempts else "failed"
+        retry_at = _now() + retry_in if retry_in and status == "failed" else None
+        self.db.execute(
+            """
+            UPDATE links
+               SET status = ?, parsed_at = NULL, url = ?, last_error = COALESCE(?, last_error),
+                   http_status = COALESCE(?, http_status), next_retry_at = ?,
+                   lease_owner = NULL, lease_expires_at = NULL
+             WHERE url_key = ? AND (status IS NULL OR status IN ('parsing', 'failed', 'captcha'))
+            """,
+            (status, stored, (error or None) and error[:500], http_status, retry_at, key),
+        )
+        return status
+
+    def mark_outcome(
+        self,
+        url: str,
+        status: str,
+        *,
+        error: Optional[str] = None,
+        http_status: Optional[int] = None,
+        retry_in: Optional[float] = None,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    ) -> str:
+        """Внешний вердикт страницы: gone (404/410), captcha, robots.
+
+        captcha повторяется после ``retry_in`` (бэкофф домена), пока не кончатся
+        попытки; gone и robots — терминальные. Уже parsed не трогаем.
+        """
+        if status not in (LINK_GONE, LINK_CAPTCHA, LINK_ROBOTS):
+            raise ValueError(f"неизвестный исход страницы: {status}")
+        stored, key, _ = self._stored_page(url)
+        row = self.db.query_one("SELECT attempts FROM links WHERE url_key = ?", (key,))
+        attempts = int(row["attempts"] or 0) if row else 0
+        if status == LINK_CAPTCHA and max_attempts and attempts >= max_attempts:
+            status = LINK_DEAD
+        retry_at = _now() + retry_in if retry_in and status == LINK_CAPTCHA else None
+        self.db.execute(
+            """
+            UPDATE links
+               SET status = ?, parsed_at = NULL, url = ?, last_error = ?,
+                   http_status = COALESCE(?, http_status), next_retry_at = ?,
+                   lease_owner = NULL, lease_expires_at = NULL
+             WHERE url_key = ? AND (status IS NULL OR status != 'parsed')
+            """,
+            (status, stored, (error or status)[:500], http_status, retry_at, key),
+        )
+        return status
+
+    def retry_failed(
+        self,
+        *,
+        statuses: Sequence[str] = ("failed", LINK_DEAD, LINK_CAPTCHA),
+        domain: Optional[str] = None,
+    ) -> int:
+        """Вернуть упавшие страницы в очередь с чистым счётчиком попыток."""
+        placeholders = ",".join("?" * len(statuses))
+        params: list[Any] = list(statuses)
+        where = f"status IN ({placeholders})"
+        if domain:
+            where += " AND domain = ?"
+            params.append(urls.normalize_domain(domain) or domain)
+        cursor = self.db.execute(
+            f"UPDATE links SET status = NULL, attempts = 0, next_retry_at = NULL, "
+            f"lease_owner = NULL, lease_expires_at = NULL WHERE {where}",
+            params,
+        )
+        n = cursor.rowcount or 0
+        activity_log("link_retry_failed", domain or "links", f"count={n}", level="ok")
+        return n
 
     def mark_blocked(
         self,
@@ -878,7 +1146,9 @@ class LinkRepository:
         return True
 
     def mark_parsed(self, url: str, *, source_url: Optional[str] = None,
-                    depth: int = 0, domain: Optional[str] = None) -> None:
+                    depth: int = 0, domain: Optional[str] = None,
+                    final_url: Optional[str] = None) -> None:
+        """Полный успех: аренда снята, счётчик попыток подряд обнулён."""
         stored, key, source = self._stored_page(url, source_url)
         now = utcnow()
         domain = domain or urls.normalize_domain(stored)
@@ -889,10 +1159,12 @@ class LinkRepository:
             self.db.execute(
                 """
                 UPDATE links
-                   SET status = 'parsed', parsed_at = ?, url = ?
+                   SET status = 'parsed', parsed_at = ?, url = ?, attempts = 0,
+                       last_error = NULL, next_retry_at = NULL, lease_owner = NULL,
+                       lease_expires_at = NULL, final_url = COALESCE(?, final_url)
                  WHERE url_key = ?
                 """,
-                (now, stored, key),
+                (now, stored, final_url, key),
             )
             return
         self.db.execute(
@@ -924,7 +1196,8 @@ class LinkRepository:
 
         if url:
             cursor = self.db.execute(
-                "UPDATE links SET status = NULL, parsed_at = NULL WHERE url_key = ?",
+                "UPDATE links SET status = NULL, parsed_at = NULL, attempts = 0, "
+                "next_retry_at = NULL WHERE url_key = ?",
                 (urlmod.page_url_key(url),),
             )
             n = cursor.rowcount or 0
@@ -946,8 +1219,8 @@ class LinkRepository:
                 return 0
             placeholders = ",".join("?" * len(ids))
             cursor = self.db.execute(
-                f"UPDATE links SET status = NULL, parsed_at = NULL "
-                f"WHERE link_id IN ({placeholders})",
+                f"UPDATE links SET status = NULL, parsed_at = NULL, attempts = 0, "
+                f"next_retry_at = NULL WHERE link_id IN ({placeholders})",
                 ids,
             )
             n = cursor.rowcount or 0
@@ -999,12 +1272,10 @@ class LinkRepository:
 
         Не parsed, не blocked и не popup_closed.
         """
+        now = _now()
         return self.db.query_all(
-            """
-            SELECT * FROM links
-             WHERE status IS NULL OR status IN ('parsing', 'failed')
-             ORDER BY depth, link_id
-            """
+            f"SELECT * FROM links WHERE {QUEUE_PREDICATE_SQL} ORDER BY depth, link_id",
+            (now, now),
         )
 
     def next_queued(
@@ -1018,13 +1289,14 @@ class LinkRepository:
         skipped = set(exclude_keys)
         if not allowed:
             return None
+        now = _now()
         rows = self.db.query_all(
-            """
+            f"""
             SELECT * FROM links
-             WHERE (status IS NULL OR status IN ('parsing', 'failed'))
+             WHERE {QUEUE_PREDICATE_SQL} AND {_DOMAIN_READY_SQL}
              ORDER BY CASE WHEN domain = ? THEN 0 ELSE 1 END, depth, link_id
             """,
-            (domain or "",),
+            (now, now, now, domain or ""),
         )
         for row in rows:
             key = row["url_key"]
@@ -1040,11 +1312,13 @@ class LinkRepository:
         *,
         same_domain_only: bool = False,
         start_domain: Optional[str] = None,
+        run_id: Optional[int] = None,
     ) -> Optional[sqlite3.Row]:
         """Следующая страница: сначала тот же domain, потом внешние.
 
-        В очередь: ``NULL``, ``parsing`` (прерванный), ``failed``.
-        ``parsed``, ``blocked`` и ``popup_closed`` не берутся.
+        В очередь: ``NULL``, ``parsing`` без живой аренды, ``failed``/``captcha``
+        с наступившим сроком повтора; домены на паузе пропускаются.
+        ``parsed``, ``gone``, ``dead``, ``robots``, ``blocked``, ``popup_closed`` не берутся.
         ``blocked`` возвращает ``reopen_unblocked``.
         """
         same = self._next_unparsed_row(
@@ -1052,6 +1326,7 @@ class LinkRepository:
             exclude_keys,
             "domain = ?",
             (domain,),
+            run_id,
         )
         if same is not None:
             return same
@@ -1062,6 +1337,7 @@ class LinkRepository:
             exclude_keys,
             "domain != ?",
             (domain,),
+            run_id,
         )
 
     def _next_unparsed_row(
@@ -1070,19 +1346,26 @@ class LinkRepository:
         exclude_keys: Iterable[str],
         domain_sql: str,
         domain_params: Sequence[Any],
+        run_id: Optional[int] = None,
     ) -> Optional[sqlite3.Row]:
-        params: list[Any] = [*domain_params, max_depth]
+        now = _now()
+        params: list[Any] = [*domain_params, now, now, now, max_depth]
         exclude_sql = ""
-        if exclude_keys:
-            placeholders = ",".join("?" * len(exclude_keys))
-            exclude_sql = f" AND url_key NOT IN ({placeholders})"
-            params.extend(exclude_keys)
-        status_sql = "(status IS NULL OR status IN ('parsing', 'failed'))"
+        exclude = list(exclude_keys or ())
+        if run_id is not None:
+            # «уже пробовали в этом прогоне» — колонкой, а не списком NOT IN на тысячи ключей
+            exclude_sql += " AND (last_run_id IS NULL OR last_run_id != ?)"
+            params.append(run_id)
+        if exclude:
+            placeholders = ",".join("?" * len(exclude))
+            exclude_sql += f" AND url_key NOT IN ({placeholders})"
+            params.extend(exclude)
         return self.db.query_one(
             f"""
             SELECT * FROM links
              WHERE {domain_sql}
-               AND {status_sql}
+               AND {QUEUE_PREDICATE_SQL}
+               AND {_DOMAIN_READY_SQL}
                AND depth <= ? AND depth >= 1
              {exclude_sql}
              ORDER BY depth, link_id
@@ -1115,15 +1398,24 @@ class LinkRepository:
                     "domain = ? AND status = 'popup_closed'", (domain,)
                 ),
             }
-        return {
-            "total": self.count(),
-            "parsed": self.count("status = 'parsed'"),
-            "parsing": self.count("status = 'parsing'"),
-            "failed": self.count("status = 'failed'"),
-            "pending": self.count("status IS NULL"),
-            "blocked": self.count("status = 'blocked'"),
-            "popup_closed": self.count("status = 'popup_closed'"),
+        by_status = {
+            (row["status"] or "pending"): int(row["n"])
+            for row in self.db.query_all(
+                "SELECT status, COUNT(*) AS n FROM links GROUP BY status"
+            )
         }
+        out = {
+            "total": sum(by_status.values()),
+            "parsed": by_status.get("parsed", 0),
+            "parsing": by_status.get("parsing", 0),
+            "failed": by_status.get("failed", 0),
+            "pending": by_status.get("pending", 0),
+            "blocked": by_status.get("blocked", 0),
+            "popup_closed": by_status.get("popup_closed", 0),
+        }
+        for extra in (LINK_CAPTCHA, LINK_GONE, LINK_DEAD, LINK_ROBOTS):
+            out[extra] = by_status.get(extra, 0)
+        return out
 
     def dashboard_rows(self) -> list[sqlite3.Row]:
         return self.db.query_all(
@@ -1231,4 +1523,72 @@ class BlockedAttemptRepository:
         return self.db.query_all(
             "SELECT * FROM blocked_attempts ORDER BY attempt_id DESC LIMIT ?",
             (limit,),
+        )
+
+
+class SiteRepository:
+    """Домен: пауза после 429/503/капчи, счётчики, robots.txt и темп (AIMD).
+
+    Пауза домена — ``backoff_until`` (epoch): пока она не истекла, очередь берёт
+    ссылки других доменов (см. ``_DOMAIN_READY_SQL``).
+    """
+
+    def __init__(self, db: Database):
+        self.db = db
+
+    def ensure(self, domain: str) -> None:
+        if not domain:
+            return
+        self.db.execute(
+            "INSERT OR IGNORE INTO sites (domain, updated_at) VALUES (?, ?)",
+            (domain, _now()),
+        )
+
+    def get(self, domain: str) -> Optional[sqlite3.Row]:
+        return self.db.query_one("SELECT * FROM sites WHERE domain = ?", (domain,))
+
+    def backoff(self, domain: str, seconds: float, *, reason: str, captcha: bool = False) -> float:
+        """Пауза домена не меньше ``seconds``; продлевает, но не укорачивает. Возвращает срок."""
+        if not domain:
+            return 0.0
+        self.ensure(domain)
+        until = _now() + max(0.0, float(seconds))
+        self.db.execute(
+            """
+            UPDATE sites
+               SET backoff_until = MAX(COALESCE(backoff_until, 0), ?),
+                   consecutive_errors = consecutive_errors + 1,
+                   captcha_hits = captcha_hits + ?,
+                   pages_failed = pages_failed + 1,
+                   updated_at = ?
+             WHERE domain = ?
+            """,
+            (until, 1 if captcha else 0, _now(), domain),
+        )
+        activity_log("site_backoff", domain, f"{reason} seconds={int(seconds)}", level="warn")
+        row = self.get(domain)
+        return float(row["backoff_until"] or 0) if row else until
+
+    def record_ok(self, domain: str) -> None:
+        if not domain:
+            return
+        self.ensure(domain)
+        self.db.execute(
+            "UPDATE sites SET consecutive_errors = 0, pages_ok = pages_ok + 1, updated_at = ? "
+            "WHERE domain = ?",
+            (_now(), domain),
+        )
+
+    def counters(self, domain: str) -> tuple[int, int]:
+        """(ошибок подряд, капч всего) — для расчёта следующей паузы."""
+        row = self.get(domain)
+        if row is None:
+            return 0, 0
+        return int(row["consecutive_errors"] or 0), int(row["captcha_hits"] or 0)
+
+    def paused(self) -> list[sqlite3.Row]:
+        return self.db.query_all(
+            "SELECT * FROM sites WHERE backoff_until IS NOT NULL AND backoff_until > ? "
+            "ORDER BY backoff_until",
+            (_now(),),
         )

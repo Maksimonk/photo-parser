@@ -12,9 +12,10 @@ from typing import Callable, Iterator, Optional, Sequence
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlunparse
 
 from .activity import log as activity_log
-from .captcha import bind_session, handle_if_captcha, unbind_session
+from .captcha import bind_session, handle_if_captcha, page_captcha_verdict, unbind_session
 from .errors import report
 from .filters import is_image
+from .outcomes import BrowserCrashed, CaptchaBlocked, HttpErrorPage, parse_retry_after
 from .humanize import Humanize, click_locator, from_flag, human_scroll_down
 from .humanize.pointer import CURSOR_OVERLAY_JS
 from .humanize.timing import scale_ms
@@ -150,6 +151,28 @@ def system_chrome_is_running() -> bool:
         return False
 
 
+# Признаки «браузер/вкладка мертвы»: дальше работать с этой сессией нельзя.
+_DEAD_BROWSER_MARKERS = (
+    "target page, context or browser has been closed",
+    "browser has been closed",
+    "target closed",
+    "target crashed",
+    "page crashed",
+    "browser closed",
+    "connection closed",
+    "has been disconnected",
+    "websocket error",
+)
+
+
+def is_browser_dead(exc: BaseException) -> bool:
+    """Исключение Playwright означает смерть браузера/вкладки, а не ошибку страницы."""
+    if type(exc).__name__ == "TargetClosedError":
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in _DEAD_BROWSER_MARKERS)
+
+
 def page_scroll_height(page) -> int:
     try:
         return int(page.evaluate(
@@ -239,7 +262,9 @@ def ask_extend_feed(kind: str, amount: int) -> Optional[int]:
     forms = _FEED_LIMIT_FORMS.get(kind, (kind, kind, kind))
     label = ru_count(amount, *forms)
     prompt = f"спарсить ещё {label}? y/n (или своё число)"
-    if not sys.stdin or not sys.stdin.isatty():
+    from .interactive import can_ask
+
+    if not can_ask():
         print("[*] лимит ленты: не спрашиваю (не интерактивный запуск) — останавливаюсь")
         return None
     while True:
@@ -1769,17 +1794,27 @@ def fetch_hires_candidates(page, urls: list[str], store: ImageStore, page_url: s
     """Догрузить кандидатов из srcset тем же контекстом (те же cookies).
 
     Неудачи не пишем в БД: это спекулятивные URL, которых на сайте могло не быть.
-    Реальные 4xx со страницы фиксирует NetworkImageCapture.
+    Реальные 4xx со страницы фиксирует NetworkImageCapture. Каждый ответ
+    освобождается (``dispose``): иначе тела копятся в памяти драйвера весь прогон.
+    Тело больше лимита хранилища не читается вовсе (смотрим Content-Length).
     """
     saved = 0
     request = page.context.request
     referer = quote(page_url, safe=":/?&=#%+,;@!$'()*~")
+    limit = getattr(store, "max_bytes", 0) or 0
     for url in urls[:MAX_HIRES_CANDIDATES]:
+        response = None
         try:
             response = request.get(url, timeout=timeout_ms, headers={"referer": referer})
             headers = response.headers or {}
             content_type = headers.get("content-type", "")
             if not response.ok or not is_image(url, content_type):
+                continue
+            try:
+                declared = int(headers.get("content-length") or 0)
+            except ValueError:
+                declared = 0
+            if limit and declared > limit:
                 continue
             if store.add(
                 body=response.body(), url=url, page_url=page_url,
@@ -1787,12 +1822,67 @@ def fetch_hires_candidates(page, urls: list[str], store: ImageStore, page_url: s
                 etag=headers.get("etag"), last_modified=headers.get("last-modified"),
             ):
                 saved += 1
-        except Exception:  # noqa: BLE001 — таймаут, закрытая вкладка, не картинка
+        except Exception as exc:  # noqa: BLE001 — таймаут, не картинка
+            if is_browser_dead(exc) or getattr(store, "fatal_error", None) is not None:
+                raise
             continue
+        finally:
+            if response is not None:
+                try:
+                    response.dispose()
+                except Exception:  # noqa: BLE001
+                    pass
     return saved
 
 
-def _run_capture_on_page(
+def _run_capture_on_page(page, url: str, store: ImageStore, capture: NetworkImageCapture,
+                         **kwargs):
+    """Разобрать одну страницу. Смерть браузера/вкладки → ``BrowserCrashed``.
+
+    Внешние вердикты страницы (HTTP 4xx/5xx документа, капча) выходят как
+    ``PageOutcome``; фатальная ошибка записи — как ``StorageFatal``.
+    """
+    try:
+        page = _capture_page(page, url, store, capture, **kwargs)
+    except (HttpErrorPage, CaptchaBlocked):
+        raise
+    except Exception as exc:
+        if store.fatal_error is not None:
+            raise store.fatal_error from exc
+        if is_browser_dead(exc):
+            raise BrowserCrashed(f"{type(exc).__name__}: {exc}"[:300]) from exc
+        raise
+    if store.fatal_error is not None:
+        raise store.fatal_error
+    return page
+
+
+def _check_document(page, response) -> None:
+    """HTTP-статус документа и капча сразу после перехода.
+
+    403/429/503 со страницей-заглушкой антибота — это капча, а не «нет страницы».
+    """
+    status = getattr(response, "status", None) if response is not None else None
+    if status is None or status < 400:
+        return
+    reason, blocking = page_captcha_verdict(page)
+    try:
+        final_url = page.url
+    except Exception:  # noqa: BLE001
+        final_url = None
+    if reason and (blocking or status in (403, 429, 503)):
+        raise CaptchaBlocked(f"капча/антибот: {reason} (HTTP {status})",
+                             http_status=status, final_url=final_url)
+    headers = {}
+    try:
+        headers = response.headers or {}
+    except Exception:  # noqa: BLE001
+        pass
+    raise HttpErrorPage(status, retry_after=parse_retry_after(headers.get("retry-after")),
+                        final_url=final_url)
+
+
+def _capture_page(
     page,
     url: str,
     store: ImageStore,
@@ -1822,6 +1912,7 @@ def _run_capture_on_page(
 ):
     print(f"[*] Открываю: {url}")
     activity_log("page_open", url)
+    response = None
     try:
         if new_tab:
             page = open_url_in_new_tab(
@@ -1830,6 +1921,7 @@ def _run_capture_on_page(
                 timeout_ms=timeout_ms,
                 on_created=capture.attach if attach else None,
             )
+            response = getattr(page, "_parser_nav_response", None)
         else:
             if attach:
                 capture.attach(page)
@@ -1837,7 +1929,7 @@ def _run_capture_on_page(
                 page.bring_to_front()
             except Exception:  # noqa: BLE001
                 pass
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as e:  # noqa: BLE001
         report(
             "page_open",
@@ -1847,6 +1939,7 @@ def _run_capture_on_page(
         raise
     if on_page is not None:
         on_page(page)
+    _check_document(page, response)
     print(f"[*] Загружено: {page.url}")
     activity_log("page_loaded", page.url, f"requested={url}", level="ok")
     if headed:
@@ -1888,6 +1981,11 @@ def _run_capture_on_page(
         timeout_seconds=captcha_timeout,
         headed=headed,
     )
+    # капча так и осталась (человек не прошёл / автономный режим) — не собираем
+    # картинки заглушки и не помечаем страницу parsed: ссылка получит captcha
+    reason, blocking = page_captcha_verdict(page)
+    if blocking:
+        raise CaptchaBlocked(f"капча/антибот: {reason}", final_url=page.url)
 
     _safe_emit_hrefs(page, on_hrefs)
 
@@ -1990,13 +2088,14 @@ def _run_capture_on_page(
 
 
 def collect_site_links(page) -> list[str]:
-    """Сырые href со страницы (относительные тоже). Фильтр — в crawl.is_followable."""
+    """href со страницы. ``a.href`` уже разрешён браузером относительно
+    конечного URL (после редиректов) и ``<base href>``; фильтр — в crawl.is_followable."""
     try:
         raw = page.evaluate(
             """() => {
               const out = [];
               for (const a of document.querySelectorAll('a[href]')) {
-                const href = a.getAttribute('href');
+                const href = a.href || a.getAttribute('href');
                 if (href) out.push(href);
               }
               return out;

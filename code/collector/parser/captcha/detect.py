@@ -51,6 +51,20 @@ BODY_MARKERS: tuple[str, ...] = (
 )
 
 
+# Селекторы страницы-заглушки антибота: сама страница и есть «капча».
+STRONG_SELECTORS: tuple[str, ...] = (
+    "iframe[src*='challenges.cloudflare.com']",
+    "#cf-challenge-running",
+    "#challenge-form",
+    "#challenge-stage",
+)
+# порог «на странице почти ничего нет, кроме капчи»
+THIN_TEXT_CHARS = 500
+THIN_MAX_LARGE_IMAGES = 1
+# challenge-окно reCAPTCHA/hCaptcha поверх страницы — крупный видимый iframe
+BIG_WIDGET_PX = 250
+
+
 def extra_selectors(path: Optional[str] = None) -> list[str]:
     """Дополнительные CSS из data/captcha/selectors.txt, если файл есть."""
     path = path or os.path.join(config.captcha_dir(), "selectors.txt")
@@ -98,23 +112,102 @@ def captcha_reason(
     return None
 
 
+def is_strong_signal(*, url: str = "", title: str = "", text: str = "",
+                     iframe_srcs: Sequence[str] = (), selector_hits: Sequence[str] = ()) -> bool:
+    """Признак страницы-заглушки антибота, а не виджета внутри обычной страницы."""
+    if any(hit in STRONG_SELECTORS for hit in selector_hits):
+        return True
+    if any("challenges.cloudflare" in (src or "").lower() for src in iframe_srcs):
+        return True
+    low_title = (title or "").lower()
+    if any(marker in low_title for marker in TITLE_MARKERS):
+        return True
+    low_url = (url or "").lower()
+    path = low_url.split("?", 1)[0]
+    if "/cdn-cgi/challenge" in low_url or path.rstrip("/").endswith("/captcha") \
+            or "/captcha/" in path or path.endswith("captcha.php"):
+        return True
+    low_text = (text or "").lower()
+    return any(marker in low_text for marker in BODY_MARKERS)
+
+
+def captcha_verdict(
+    *,
+    url: str = "",
+    title: str = "",
+    text: str = "",
+    iframe_srcs: Sequence[str] = (),
+    selector_hits: Sequence[str] = (),
+    visible_text_len: Optional[int] = None,
+    large_images: Optional[int] = None,
+    widget_boxes: Sequence[Sequence[float]] = (),
+) -> tuple[Optional[str], bool]:
+    """``(причина, блокирует ли)``.
+
+    Блокирует: страница-заглушка (Cloudflare «Just a moment», challenge-форма,
+    URL /captcha, «подтвердите, что вы не робот») или виджет капчи на почти
+    пустой странице / крупное challenge-окно поверх контента. Не блокирует:
+    невидимый reCAPTCHA v3 (бейдж), чекбокс в форме обратной связи, data-sitekey
+    у логина — контент страницы доступен, ждать человека или откладывать не нужно.
+    """
+    reason = captcha_reason(
+        url=url, title=title, text=text, iframe_srcs=iframe_srcs, selector_hits=selector_hits
+    )
+    if reason is None:
+        return None, False
+    if is_strong_signal(url=url, title=title, text=text,
+                        iframe_srcs=iframe_srcs, selector_hits=selector_hits):
+        return reason, True
+    thin = (
+        visible_text_len is not None
+        and visible_text_len < THIN_TEXT_CHARS
+        and (large_images or 0) <= THIN_MAX_LARGE_IMAGES
+    )
+    big = any(len(box) >= 2 and box[0] >= BIG_WIDGET_PX and box[1] >= BIG_WIDGET_PX
+              for box in widget_boxes)
+    return reason, bool(thin or big)
+
+
 _PROBE_JS = """
 (selectors) => {
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none'
+      && Number(s.opacity) > 0.05 && r.bottom > 0 && r.right > 0
+      && r.top < window.innerHeight * 3 && r.left < window.innerWidth;
+  };
   const hits = [];
   for (const sel of selectors) {
     try {
-      if (document.querySelector(sel)) hits.push(sel);
+      const el = document.querySelector(sel);
+      if (el && !el.closest('.grecaptcha-badge')) hits.push(sel);
     } catch (e) {}
   }
   const iframes = [];
+  const boxes = [];
   for (const el of document.querySelectorAll("iframe[src]")) {
-    iframes.push(el.getAttribute("src") || "");
+    const src = el.getAttribute("src") || "";
+    iframes.push(src);
+    if (/recaptcha|hcaptcha|turnstile|captcha/i.test(src) && visible(el)) {
+      const r = el.getBoundingClientRect();
+      boxes.push([r.width, r.height]);
+    }
+  }
+  let large = 0;
+  for (const img of document.images) {
+    const r = img.getBoundingClientRect();
+    if (r.width >= 200 && r.height >= 150 && visible(img)) large += 1;
+    if (large > 5) break;
   }
   const body = (document.body && document.body.innerText) ? document.body.innerText : "";
   return {
     url: location.href,
     title: document.title || "",
     text: body.slice(0, 4000),
+    visible_text_len: body.replace(/\\s+/g, ' ').trim().length,
+    large_images: large,
+    widget_boxes: boxes.slice(0, 10),
     iframe_srcs: iframes.slice(0, 30),
     selector_hits: hits.slice(0, 10),
   };
@@ -122,19 +215,32 @@ _PROBE_JS = """
 """
 
 
-def page_captcha_reason(page) -> Optional[str]:
-    """Живая страница Playwright: None, если капчи не видно."""
+def page_captcha_verdict(page) -> tuple[Optional[str], bool]:
+    """Живая страница: ``(причина, блокирует)``; ``(None, False)`` — капчи не видно."""
     selectors = list(DEFAULT_SELECTORS) + extra_selectors()
     try:
         snapshot = page.evaluate(_PROBE_JS, selectors)
     except Exception:  # noqa: BLE001 — вкладка закрыта / ещё нет DOM
-        return None
+        return None, False
     if not isinstance(snapshot, dict):
-        return None
-    return captcha_reason(
+        return None, False
+    return captcha_verdict(
         url=snapshot.get("url") or "",
         title=snapshot.get("title") or "",
         text=snapshot.get("text") or "",
         iframe_srcs=snapshot.get("iframe_srcs") or (),
         selector_hits=snapshot.get("selector_hits") or (),
+        visible_text_len=snapshot.get("visible_text_len"),
+        large_images=snapshot.get("large_images"),
+        widget_boxes=snapshot.get("widget_boxes") or (),
     )
+
+
+def page_captcha_reason(page) -> Optional[str]:
+    """Причина, только если капча действительно закрывает страницу; иначе None.
+
+    Виджет внутри обычной страницы (reCAPTCHA v3, форма) не повод ждать человека
+    или откладывать страницу — раньше это давало +300 с на каждой странице.
+    """
+    reason, blocking = page_captcha_verdict(page)
+    return reason if blocking else None
