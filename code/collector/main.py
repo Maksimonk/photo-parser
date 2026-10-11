@@ -41,6 +41,9 @@ from parser.outcomes import (
     graceful_signals,
 )
 from parser.watchdog import PageWatchdog, kill_browser_processes
+from parser.outcomes import PageOutcome
+from parser.robots import RobotsPolicy
+from parser.throttle import DomainThrottle
 from parser.envfile import load_dotenv
 from parser.enrich import enrich_phash, fill_page_titles, link_phash_duplicates
 from parser.menu import run_clean_all, run_menu, run_set_clean_password
@@ -328,7 +331,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Сторож: столько секунд на одну страницу, потом перезапуск браузера "
              "(по умолчанию — с запасом над лимитами скролла)",
     )
-    ap.set_defaults(captcha_assist=True, humanize=True, log_known_links=False)
+    ap.add_argument(
+        "--ignore-robots",
+        dest="respect_robots",
+        action="store_false",
+        help="Не учитывать robots.txt (по умолчанию найденные ссылки ему подчиняются)",
+    )
+    ap.add_argument(
+        "--min-domain-delay",
+        type=float,
+        default=config.min_domain_delay_default(),
+        help="Минимум секунд между запросами к одному домену (1.0; больше — если Crawl-delay)",
+    )
+    ap.set_defaults(captcha_assist=True, humanize=True, log_known_links=False, respect_robots=True)
     return ap
 
 
@@ -482,6 +497,8 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_BUSY = 3          # другой процесс уже собирает этот датасет
 EXIT_INTERRUPTED = 4   # остановлено (Ctrl+C, SIGTERM, лимит времени, диск) — можно продолжить
+# столько 5xx подряд на домене — уже признак перегрузки сайта, а не одной страницы
+SERVER_ERROR_STREAK = 3
 
 
 class _BrowserHolder:
@@ -685,6 +702,17 @@ def _run_capture_locked(args, images, runs, links) -> int:
         BlockedAttemptRepository(images.db) if images is not None else None
     )
     sites = SiteRepository(images.db) if images is not None else None
+    respect_robots = getattr(args, "respect_robots", True) is not False
+    robots = RobotsPolicy(sites, enabled=respect_robots)
+    throttle = DomainThrottle(
+        min_delay=float(
+            getattr(args, "min_domain_delay", None)
+            if getattr(args, "min_domain_delay", None) is not None
+            else config.min_domain_delay_default()
+        ),
+        sites=sites,
+        crawl_delay=robots.crawl_delay if respect_robots else None,
+    )
     page_kwargs = dict(
         scroll=not args.no_scroll,
         scroll_passes=args.scroll_passes,
@@ -756,6 +784,9 @@ def _run_capture_locked(args, images, runs, links) -> int:
             def remember(next_page) -> None:
                 holder.page = next_page
 
+            domain = throttle.acquire(url)
+            succeeded = False
+            throttled = False
             watchdog.arm(url)
             try:
                 page = _run_capture_on_page(
@@ -770,8 +801,15 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     on_hrefs=record_hrefs,
                     **page_kwargs,
                 )
+                succeeded = True
+            except PageOutcome as outcome:
+                throttled = isinstance(outcome, CaptchaBlocked) or bool(
+                    getattr(outcome, "throttled", False)
+                )
+                raise
             finally:
                 watchdog.disarm()
+                throttle.release(domain, ok=succeeded, throttled=throttled)
             holder.page = page
             hrefs = HrefList(collect_site_links(page))
             try:
@@ -788,12 +826,20 @@ def _run_capture_locked(args, images, runs, links) -> int:
             return hrefs
 
         def on_outcome(url: str, outcome) -> None:
+            """Пауза домена: 429/503 и капча — сразу; прочие 5xx — только серией.
+
+            Одиночный 500 на одной странице — проблема страницы (она сама повторится
+            позже), а не перегрузка сайта: из-за него весь домен не ждёт.
+            """
             if sites is None:
                 return
-            throttled = isinstance(outcome, CaptchaBlocked) or getattr(outcome, "throttled", False)
-            if not throttled and not (outcome.http_status or 0) >= 500:
-                return
             domain = page_domain(url)
+            throttled = isinstance(outcome, CaptchaBlocked) or getattr(outcome, "throttled", False)
+            if not throttled:
+                if (outcome.http_status or 0) < 500:
+                    return
+                if sites.record_error(domain) < SERVER_ERROR_STREAK:
+                    return
             consecutive, captchas = sites.counters(domain)
             seconds = _site_backoff_seconds(outcome, consecutive, captchas)
             sites.backoff(domain, seconds, reason=outcome.detail,
@@ -845,6 +891,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     on_browser_crash=holder.restart,
                     on_outcome=on_outcome,
                     resume=bool(getattr(args, "resume", False)),
+                    robots=robots.disallow_reason if respect_robots else None,
                 )
         store.flush()
     except (CrawlInterrupted, KeyboardInterrupt) as exc:

@@ -1593,6 +1593,18 @@ class SiteRepository:
         row = self.get(domain)
         return float(row["backoff_until"] or 0) if row else until
 
+    def record_error(self, domain: str) -> int:
+        """Ошибка страницы без паузы домена. Возвращает число ошибок подряд."""
+        if not domain:
+            return 0
+        self.ensure(domain)
+        self.db.execute(
+            "UPDATE sites SET consecutive_errors = consecutive_errors + 1, "
+            "pages_failed = pages_failed + 1, updated_at = ? WHERE domain = ?",
+            (_now(), domain),
+        )
+        return self.counters(domain)[0]
+
     def record_ok(self, domain: str) -> None:
         if not domain:
             return

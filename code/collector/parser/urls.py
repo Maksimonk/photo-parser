@@ -170,7 +170,11 @@ def url_key(url: str) -> str:
     except ValueError:
         return url
     host = normalize_domain(url)
-    port = parsed.port
+    try:
+        port = parsed.port
+    except ValueError:
+        # http://host:abc/ — битый порт: у такого URL нет ключа, вызывающий его пропустит
+        return ""
     if port and str(port) != DEFAULT_PORTS.get(parsed.scheme or "", ""):
         host = f"{host}:{port}"
     query = _clean_query(parsed.query)

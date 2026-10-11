@@ -9,5 +9,11 @@
   <h2>Подпишитесь на рассылку</h2><input type="email" placeholder="email">
   <button>Подписаться</button>
   <button aria-label="Закрыть" id="close">×</button></div></div>
-<script>document.getElementById('close').onclick = () => document.getElementById('nl').remove();</script>
+<script>document.getElementById('close').onclick = () => {
+  document.getElementById('nl').remove();
+  document.body.insertAdjacentHTML('beforeend', '<img src="/img/news-after-close.jpg">');
+};
+document.querySelector('#nl button').onclick = () => {
+  document.body.insertAdjacentHTML('beforeend', '<img src="/img/news-subscribed-wrongly.jpg">');
+};</script>
 </body></html>

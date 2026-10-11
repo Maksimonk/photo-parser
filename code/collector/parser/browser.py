@@ -500,6 +500,7 @@ def adaptive_scroll(
 
         if scrolls == 1 or scrolls % 5 == 0:
             try_dismiss_auth(page)
+            dismiss_modals(page)
 
     _safe_emit_hrefs(page, on_hrefs)
     page.evaluate("window.scrollTo(0, 0)")
@@ -1574,35 +1575,191 @@ def reveal_hidden_panels(page, store=None, *, pause_ms: int = REVEAL_PAUSE_MS,
     return clicked
 
 
-def try_accept_cookies(page) -> None:
-    """Best-effort click on cookie banners, including ones inside iframes."""
+# Кнопка согласия: вся надпись целиком, а не подстрока («OK» в форме — не cookie).
+COOKIE_ACCEPT_PATTERN = (
+    r"^\s*(принять(\s+(все|всё))?(\s+(cookies?|куки|файлы\s+cookie))?|разрешить(\s+(все|всё))?"
+    r"(\s+(cookies?|куки))?|согласен|согласна|соглашаюсь|хорошо|понятно|ок|ok|okay|"
+    r"accept(\s+all)?(\s+cookies)?|allow(\s+all)?(\s+cookies)?|i\s+agree|agree|got\s+it|"
+    r"understood|alle\s+akzeptieren|accepter(\s+tout)?)\s*[.!]?\s*$"
+)
+# Контекст баннера: где-то среди предков кнопки должны говорить про cookie/согласие.
+COOKIE_CONTEXT_PATTERN = r"cookie|куки|consent|gdpr|cmp\b|согласие на обработку"
+# Возрастной барьер: подтверждать возраст за человека не будем никогда.
+AGE_GATE_PATTERN = (
+    r"(18|21)\s*\+|(18|21)\s*(лет|года|years|or\s+older)|исполнилось|старше\s+18|"
+    r"age\s+verification|verify\s+your\s+age|are\s+you\s+(over|of\s+legal)|legal\s+age|adults?\s+only"
+)
+# Рассылка/промо-окно: можно закрыть крестиком, ничего не подтверждая.
+NEWSLETTER_PATTERN = r"подпиш|подпис|рассылк|newsletter|subscribe|скидк|discount|promo|акци"
+MODAL_CLOSE_PATTERN = (
+    r"^\s*(×|✕|✖|x|close|закрыть|закрыть окно|нет,?\s*спасибо|no,?\s*thanks|не сейчас|"
+    r"not now|позже|later|skip|пропустить|dismiss)\s*$"
+)
+
+_MARK_CONSENT_JS = r"""(args) => {
+  const accept = new RegExp(args.accept, 'i');
+  const context = new RegExp(args.context, 'i');
+  const vis = (el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 4 && r.height > 4 && s.visibility !== 'hidden' && s.display !== 'none'
+      && Number(s.opacity) > 0.05;
+  };
+  document.querySelectorAll('[data-parser-consent]').forEach((el) => el.removeAttribute('data-parser-consent'));
+  const inConsent = (el) => {
+    let node = el.parentElement;
+    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+      // body/html содержат весь текст страницы, включая сам баннер, — не контекст
+      if (node === document.body || node === document.documentElement) break;
+      const marks = (node.id || '') + ' ' + (typeof node.className === 'string' ? node.className : '')
+        + ' ' + (node.getAttribute('aria-label') || '');
+      if (context.test(marks)) return true;
+      const text = node.innerText || '';
+      if (text.length <= 3000 && context.test(text)) return true;
+    }
+    return false;
+  };
+  for (const b of document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
+    if (!vis(b)) continue;
+    const label = ((b.innerText || b.value || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
+    if (!label || label.length > 40 || !accept.test(label)) continue;
+    // форма входа/регистрации/подписки: её кнопки не трогаем ни при каких надписях
+    const form = b.closest('form');
+    if (form && form.querySelector('input[type="password"], input[type="email"], input[type="tel"]')) continue;
+    if (!inConsent(b)) continue;
+    b.setAttribute('data-parser-consent', '1');
+    return label;
+  }
+  return null;
+}"""
+
+_MODALS_JS = r"""(args) => {
+  const age = new RegExp(args.age, 'i');
+  const news = new RegExp(args.news, 'i');
+  const close = new RegExp(args.close, 'i');
+  const vis = (el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 4 && r.height > 4 && s.visibility !== 'hidden' && s.display !== 'none'
+      && Number(s.opacity) > 0.05;
+  };
+  document.querySelectorAll('[data-parser-close]').forEach((el) => el.removeAttribute('data-parser-close'));
+  const result = { age: null, closed: null };
+  const sel = '[role="dialog"], [aria-modal="true"], [role="alertdialog"], .modal, .popup, '
+    + '[class*="newsletter" i], [id*="newsletter" i], [class*="subscribe" i], [class*="popup" i], '
+    + '[class*="age-gate" i], [id*="age-gate" i], [class*="agegate" i]';
+  for (const el of document.querySelectorAll(sel)) {
+    if (!vis(el)) continue;
+    const text = (el.innerText || '').slice(0, 2000);
+    if (age.test(text)) { result.age = text.replace(/\s+/g, ' ').slice(0, 120); continue; }
+    if (!news.test(text)) continue;
+    // крупные фото внутри — это просмотрщик галереи, его не закрываем
+    const viewer = [...el.querySelectorAll('img, video')].some((m) => {
+      const r = m.getBoundingClientRect();
+      return r.width > 300 && r.height > 300;
+    });
+    if (viewer) continue;
+    for (const b of el.querySelectorAll('button, [role="button"], a, [aria-label]')) {
+      const label = ((b.getAttribute('aria-label') || b.innerText || b.getAttribute('title') || '') + '')
+        .replace(/\s+/g, ' ').trim();
+      if (label && close.test(label) && vis(b)) {
+        (b.closest('button, [role="button"], a') || b).setAttribute('data-parser-close', '1');
+        result.closed = label;
+        return result;
+      }
+    }
+    result.closed = 'Escape';
+    return result;
+  }
+  return result;
+}"""
+
+
+def is_cookie_accept_label(label: str) -> bool:
+    """Надпись кнопки согласия целиком (а не «OK» внутри «Book now» и т.п.)."""
+    return bool(re.match(COOKIE_ACCEPT_PATTERN, label or "", re.I))
+
+
+def try_accept_cookies(page) -> Optional[str]:
+    """Закрыть cookie-баннер согласием. Только кнопки внутри баннера согласия.
+
+    Сначала — известные CMP (OneTrust и т.п.) по точному селектору; затем во всех
+    фреймах — кнопка с надписью согласия целиком, у которой среди предков есть
+    текст/класс про cookie/consent. Кнопки форм с паролем/e-mail/телефоном не
+    нажимаются никогда. Возвращает надпись нажатой кнопки или None.
+    """
     for selector in COOKIE_SELECTORS:
         try:
             loc = page.locator(selector)
-            if loc.count() > 0:
+            if loc.count() > 0 and loc.first.is_visible():
                 loc.first.click(timeout=1500)
                 page.wait_for_timeout(500)
-                return
+                activity_log("cookies", page.url, f"selector={selector}")
+                return selector
         except Exception:  # noqa: BLE001
             continue
-    for frame in [page, *page.frames]:
-        for label in COOKIE_LABELS:
+    frames = [page]
+    try:
+        frames.extend(f for f in page.frames if f is not page.main_frame)
+    except Exception:  # noqa: BLE001
+        pass
+    for frame in frames:
+        try:
+            label = frame.evaluate(
+                _MARK_CONSENT_JS,
+                {"accept": COOKIE_ACCEPT_PATTERN, "context": COOKIE_CONTEXT_PATTERN},
+            )
+        except Exception:  # noqa: BLE001 — фрейм уже уничтожен
+            continue
+        if not label:
+            continue
+        try:
+            frame.locator('[data-parser-consent="1"]').first.click(timeout=1500)
+        except Exception:  # noqa: BLE001
+            continue
+        page.wait_for_timeout(500)
+        print(f"[*] Нажал кнопку cookies: «{label}»")
+        activity_log("cookies", page.url, f"label={label}")
+        return str(label)
+    return None
+
+
+def dismiss_modals(page) -> dict:
+    """Закрыть окно рассылки/промо; возрастной барьер только записать.
+
+    Подтверждать возраст или другие юридические заявления за человека нельзя:
+    такой барьер логируется (``age_gate``), страница собирается как есть.
+    """
+    try:
+        found = page.evaluate(
+            _MODALS_JS,
+            {"age": AGE_GATE_PATTERN, "news": NEWSLETTER_PATTERN, "close": MODAL_CLOSE_PATTERN},
+        ) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+    url = getattr(page, "url", "")
+    if found.get("age"):
+        seen = getattr(page, "_parser_age_logged", False)
+        if not seen:
+            print("[*] Возрастной барьер — не подтверждаю (решает человек), собираю, что видно")
+            activity_log("age_gate", url, str(found["age"]), level="warn")
             try:
-                loc = frame.get_by_role("button", name=label, exact=False)
-                if loc.count() == 0:
-                    continue
-                target = loc.first
-                try:
-                    target.scroll_into_view_if_needed(timeout=1000)
-                except Exception:  # noqa: BLE001
-                    pass
-                target.click(timeout=1500)
-                page.wait_for_timeout(500)
-                print(f"[*] Нажал кнопку cookies: «{label}»")
-                activity_log("cookies", page.url, f"label={label}")
-                return
+                page._parser_age_logged = True
             except Exception:  # noqa: BLE001
-                continue
+                pass
+    closed = found.get("closed")
+    if closed:
+        try:
+            if closed == "Escape":
+                page.keyboard.press("Escape")
+            else:
+                page.locator('[data-parser-close="1"]').first.click(timeout=1500)
+            page.wait_for_timeout(300)
+            print(f"[*] Закрыл всплывающее окно: «{closed}»")
+            activity_log("modal_close", url, f"label={closed}")
+        except Exception:  # noqa: BLE001
+            found["closed"] = None
+    return found
 
 
 def try_dismiss_auth(page) -> int:
@@ -2096,6 +2253,7 @@ def _capture_page(
     try_accept_cookies(page)
     if not pause_after_load:
         try_dismiss_auth(page)
+        dismiss_modals(page)
     motion = from_flag(humanize)
     handle_if_captcha(
         page,

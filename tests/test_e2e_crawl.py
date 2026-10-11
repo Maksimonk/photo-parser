@@ -84,3 +84,12 @@ def test_redirect_chain_is_followed_and_final_page_not_reopened(site, chromium, 
     statuses = link_statuses(site)
     assert statuses["/static_gallery.html"] == "parsed"  # алиас конечного адреса
     assert image_count() == 8
+
+
+def test_robots_disallowed_page_is_not_opened(site, chromium, dataset, monkeypatch):
+    run_cli(monkeypatch, "--url", site.url("/index.html"), "--crawl-depth", "1",
+            "--max-pages", "40")
+    statuses = link_statuses(site)
+    assert statuses["/private/secret.html"] == "robots"
+    assert "/private/secret.html" not in site.stats.snapshot()
+    assert statuses["/status/404"] == "gone"

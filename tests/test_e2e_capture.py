@@ -153,6 +153,18 @@ def test_cookie_banner_dismissed(site, chromium, db):
     got = saved_paths(store)
     assert "/img/cookie-01.jpg" in got
     assert got & {"/img/cookie-after-accept.jpg", "/img/cookie-after-reject.jpg"}
+    # «OK» вне баннера и в форме подписки не нажаты
+    hits = site.stats.snapshot()
+    assert "/img/decoy-ok-clicked.jpg" not in hits
+    assert "/img/decoy-form-clicked.jpg" not in hits
+
+
+def test_newsletter_popup_closed_not_subscribed(site, chromium, db):
+    store, _, _, _ = _capture(site, db, "/newsletter.html")
+    got = saved_paths(store)
+    assert "/img/news-01.jpg" in got
+    assert "/img/news-after-close.jpg" in got  # окно закрыто крестиком
+    assert "/img/news-subscribed-wrongly.jpg" not in site.stats.snapshot()
 
 
 def test_age_gate_is_never_confirmed(site, chromium, db):

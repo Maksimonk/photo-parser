@@ -21,6 +21,8 @@ def _isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_ENV", str(tmp_path / "absent.env"))
     monkeypatch.delenv("PHOTO_PARSER_CLEAN_PASSWORD_HASH", raising=False)
     monkeypatch.delenv("PHOTO_PARSER_UNATTENDED", raising=False)
+    # вежливая пауза между страницами одного домена в тестах не нужна
+    monkeypatch.setenv("PHOTO_PARSER_MIN_DOMAIN_DELAY", "0")
     monkeypatch.setenv("PHOTO_PARSER_DASHBOARD", "0")
 
 
@@ -29,6 +31,26 @@ def _skip_or_fail(reason: str) -> None:
     if os.environ.get("PHOTO_PARSER_REQUIRE_E2E") == "1":
         pytest.fail(f"E2E обязателен, но: {reason}")
     pytest.skip(reason)
+
+
+@pytest.fixture(autouse=True)
+def _offline_robots(monkeypatch):
+    """Тесты не ходят в интернет за robots.txt: внешним хостам — «файла нет» (404).
+
+    Локальный сайт-фикстура отдаёт свой robots.txt по-настоящему.
+    """
+    import parser.robots as robots
+    from urllib.parse import urlparse
+
+    real = robots.http_fetch
+
+    def fetch(url: str):
+        host = (urlparse(url).hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return real(url)
+        return 404, ""
+
+    monkeypatch.setattr(robots, "http_fetch", fetch)
 
 
 @pytest.fixture(scope="session")

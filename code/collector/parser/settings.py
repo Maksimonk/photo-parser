@@ -282,6 +282,19 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         minimum=30, group="robust", default="auto",
     ),
     SettingSpec(
+        "respect_robots", "respect_robots", "bool",
+        "Учитывать robots.txt: найденные обходом ссылки под запретом получают статус "
+        "robots, Crawl-delay задаёт паузу домена. URL, заданный явно в --url / run URL, "
+        "открывается всегда (с предупреждением). None = true.",
+        group="robust", default="true",
+    ),
+    SettingSpec(
+        "min_domain_delay", "min_domain_delay", "float",
+        "Минимум секунд между запросами к одному домену (дальше темп подстраивается сам: "
+        "AIMD по 429/503/капче).",
+        minimum=0.0, group="robust", default="1.0",
+    ),
+    SettingSpec(
         "log_known_links", "log_known_links", "bool",
         "Писать в терминал «ссылка уже в базе» на каждую известную ссылку. "
         "None и false — молчать (по умолчанию: таких сообщений слишком много). "
@@ -347,6 +360,8 @@ class RunSettings:
     max_image_mb: Optional[int] = None
     min_free_disk_mb: Optional[int] = None
     page_deadline_seconds: Optional[int] = None
+    respect_robots: Optional[bool] = None
+    min_domain_delay: Optional[float] = None
 
     def resolve_crawl(self) -> dict[str, Any]:
         """Конкретные лимиты для crawl.
@@ -426,7 +441,8 @@ class RunSettings:
         if self.log_known_links is not None:
             args.log_known_links = self.log_known_links
         for name in ("unattended", "max_attempts", "min_image_side", "max_image_mb",
-                     "min_free_disk_mb", "page_deadline_seconds"):
+                     "min_free_disk_mb", "page_deadline_seconds", "respect_robots",
+                     "min_domain_delay"):
             value = getattr(self, name)
             if value is not None:
                 setattr(args, name, value)

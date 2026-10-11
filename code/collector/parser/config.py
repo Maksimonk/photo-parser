@@ -154,6 +154,15 @@ def orphans_dir() -> str:
     return os.path.join(collector_dir(), ORPHANS_DIRNAME)
 
 
+def min_domain_delay_default() -> float:
+    """Пауза между запросами к домену по умолчанию (PHOTO_PARSER_MIN_DOMAIN_DELAY, 1 с)."""
+    raw = (os.environ.get("PHOTO_PARSER_MIN_DOMAIN_DELAY") or "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else 1.0
+    except ValueError:
+        return 1.0
+
+
 def dashboard_port() -> int:
     raw = (os.environ.get("PHOTO_PARSER_DASHBOARD_PORT") or "").strip()
     if raw:

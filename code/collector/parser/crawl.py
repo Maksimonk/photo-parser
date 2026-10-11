@@ -28,6 +28,18 @@ _SKIP_PATH_MARKERS = (
     "/logout", "/log-out", "/signout", "/sign-out", "/sign_out",
 )
 _SKIP_SCHEMES = ("mailto", "tel", "javascript", "data", "blob", "file")
+# ловушки обхода: календари/фильтры генерируют бесконечные URL
+MAX_URL_LENGTH = 2048
+# сегмент пути, повторённый столько раз (/a/b/a/b/a/b), — петля относительных ссылок
+MAX_SEGMENT_REPEATS = 3
+# не страницы: скачивание файлов, медиа, служебные ресурсы
+NON_PAGE_EXT = (
+    ".pdf", ".zip", ".rar", ".7z", ".gz", ".tgz", ".tar", ".bz2", ".xz", ".exe", ".dmg",
+    ".pkg", ".apk", ".msi", ".iso", ".bin", ".doc", ".docx", ".xls", ".xlsx", ".ppt",
+    ".pptx", ".odt", ".ods", ".rtf", ".csv", ".mp3", ".wav", ".ogg", ".flac", ".m4a",
+    ".mp4", ".webm", ".avi", ".mov", ".mkv", ".m3u8", ".css", ".js", ".mjs", ".json",
+    ".xml", ".ics", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".ico", ".svg",
+)
 
 
 VisitFn = Callable[..., Sequence[str]]
@@ -139,7 +151,16 @@ def is_followable(url: str) -> bool:
     path = (parsed.path or "").lower()
     if any(marker in path for marker in _SKIP_PATH_MARKERS):
         return False
-    if path.endswith(IMAGE_EXT):
+    if path.endswith(IMAGE_EXT) or path.endswith(NON_PAGE_EXT):
+        return False
+    if len(url) > MAX_URL_LENGTH:
+        return False
+    segments = [seg for seg in path.split("/") if seg]
+    if segments and max(segments.count(seg) for seg in set(segments)) >= MAX_SEGMENT_REPEATS:
+        return False
+    try:
+        parsed.port  # noqa: B018 — битый порт: ValueError
+    except ValueError:
         return False
     return True
 
@@ -153,10 +174,11 @@ def resolve_hrefs(raw: Sequence[str], page_url: str) -> list[str]:
             continue
         try:
             absolute = urljoin(page_url, href.strip())
+            absolute = urls.stored_http_url(absolute)
+            key = urls.page_url_key(absolute)
         except ValueError:
+            # один кривой href не должен валить разбор всей страницы
             continue
-        absolute = urls.stored_http_url(absolute)
-        key = urls.page_url_key(absolute)
         if not key or key in seen:
             continue
         seen.add(key)
@@ -189,6 +211,7 @@ def crawl_site(
     on_browser_crash: Optional[Callable[[BaseException], bool]] = None,
     on_outcome: Optional[Callable[[str, PageOutcome], None]] = None,
     resume: bool = False,
+    robots: Optional[Callable[[str], Optional[str]]] = None,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -219,6 +242,9 @@ def crawl_site(
     разбора; ``max_attempts`` — после стольких падений подряд ссылка ``dead``.
     Внешний вердикт (``PageOutcome``: 404/429/капча/robots) даёт ссылке свой
     статус, обход идёт дальше; ``on_outcome`` — для паузы домена.
+    ``robots(url)`` — причина запрета robots.txt или None. Найденные обходом
+    ссылки с запретом получают статус ``robots``; явно заданные человеком
+    (стартовая, depth 0) открываются с предупреждением.
     ``resume`` — продолжить очередь без стартовой страницы: все не разобранные
     ссылки глубиной 0…``crawl_depth`` (включая прерванные стартовые), новые
     ссылки в пределах глубины тоже берутся — до пустой очереди.
@@ -360,6 +386,18 @@ def crawl_site(
                     return
                 print("[*] собираю повторно, те же фото не перезапишу")
                 activity_log("reparse_yes", url, "status=parsed", level="ok")
+        if robots is not None:
+            reason = robots(url)
+            if reason:
+                if depth == 0:
+                    print(f"[!] {url}: {reason} — открываю, потому что URL задан явно")
+                    activity_log("robots_override", url, reason, level="warn")
+                else:
+                    links.mark_outcome(url, "robots", error=reason)
+                    stats.outcomes["robots"] += 1
+                    print(f"[*] {url}: {reason} — пропускаю")
+                    activity_log("robots_skip", url, reason)
+                    return
         if block_policy is not None:
             hit = block_policy.evaluate(url)
             notify_blocked(
