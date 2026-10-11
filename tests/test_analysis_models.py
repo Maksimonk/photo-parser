@@ -156,3 +156,46 @@ def test_corrupted_weights_give_model_error(tmp_path, monkeypatch):
     (tmp_path / spec.filename).write_bytes(b"\0" * spec.size)  # размер совпал, содержимое — нет
     with pytest.raises(models.ModelError):
         create_detector("yunet", AnalysisConfig(), log=lambda m: None)
+
+
+@pytest.fixture
+def zoo_models():
+    from parser.analysis.zoo import registry as zoo
+
+    wanted = zoo.select("balanced")
+    lacking = sorted({w for name in wanted for w in zoo.ZOO[name].weights if not models.is_available(w)})
+    if lacking:
+        pytest.skip(f"нет весов {', '.join(lacking)}: python -m scraper models download")
+
+
+def test_balanced_zoo_ensemble_on_real_models(variants, zoo_models):
+    """Профиль balanced на реальных моделях: консенсус детекторов, ответы каждой
+    модели отдельно, ансамбль, эмбеддинги трёх моделей, флаги — где спорно."""
+    by_sha = {stored.sha256: name for name, stored in variants.items()}
+    run_analysis(AnalysisConfig(phash_threshold=-1, profile="balanced"), log=lambda _m: None)
+    dets = rows("SELECT DISTINCT model_name FROM face_detections")
+    assert {"yunet", "scrfd"} <= {d["model_name"] for d in dets}
+    faces = rows("SELECT face_id, sha256, detector FROM faces")
+    assert all(f["detector"] == "consensus" for f in faces)
+    orig = next(f["face_id"] for f in faces if by_sha[f["sha256"]] == "orig")
+
+    preds = rows("SELECT DISTINCT model_name FROM face_attribute_predictions WHERE face_id = ?", (orig,))
+    got = {p["model_name"] for p in preds}
+    assert {"genderage", "mp_landmarker", "parsing_r18", "clip_b32", "clip_b16", "cv"} <= got, got
+
+    ens = {r["attribute"]: r for r in rows(
+        "SELECT * FROM face_attribute_ensemble WHERE face_id = ?", (orig,))}
+    assert ens["gender"]["value"] == "female" and ens["gender"]["n_models"] >= 3
+    assert ens["multiple_faces"]["value"] == "no"
+    assert ens["face_mask"]["value"] in ("none", "unable_to_identify")
+    assert ens["head_pose"]["value"] in ("frontal", "slight_turn", "unable_to_identify")
+    assert abs(ens["roll"]["value_num"]) < 10
+
+    effective = rows("SELECT * FROM effective_attributes WHERE face_id = ?", (orig,))
+    assert effective and all(e["source"] == "model" for e in effective)
+
+    emb = rows("SELECT DISTINCT model_name FROM face_embeddings")
+    assert {"sface", "arcface"} <= {e["model_name"] for e in emb}
+    # все варианты — один человек; ни одна модель-эмбеддер не возражает
+    identity = rows("SELECT * FROM review_flags WHERE attribute_or_check = 'identity' AND status = 'open'")
+    assert identity == [], identity

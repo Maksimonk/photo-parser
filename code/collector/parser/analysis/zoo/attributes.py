@@ -152,11 +152,6 @@ class InsightLandmark3D:
         return _pose_predictions(-yaw, -pitch, roll, confidence=0.8)
 
 
-def _region_points(points: np.ndarray, center: np.ndarray, radius: float) -> np.ndarray:
-    d = np.hypot(points[:, 0] - center[0], points[:, 1] - center[1])
-    return points[d <= radius]
-
-
 def openness(points: np.ndarray, axis_angle: float) -> Optional[float]:
     """Высота/ширина облака точек в системе координат линии глаз."""
     if len(points) < 4:
@@ -168,16 +163,22 @@ def openness(points: np.ndarray, axis_angle: float) -> Optional[float]:
     return height / width if width > 1e-6 else None
 
 
+# разметка 2d106 (замер на портрете NASA): контуры глаз и рта; брови 43–51 / 97–105
+EYE_106 = (tuple(range(33, 43)), tuple(range(87, 97)))
+MOUTH_106 = tuple(range(52, 72))
+
+
 class InsightLandmark2D:
     """2d106: контуры глаз и рта → открытость глаз (EAR) и рта (MAR).
 
-    Точки глаза/рта берутся как ближайшие к соответствующим точкам из 5
-    (без привязки к номерам разметки 106): устойчиво к версии модели.
-    Пороги — по разметке EAR/MAR из литературы; калибруются ``calibrate``.
+    EAR — высота/ширина контура глаза в системе линии глаз: открытый ≈ 0.35,
+    закрытый ≈ 0.1. MAR по контуру губ различает «рот открыт» хуже (улыбка с
+    приоткрытыми губами близка к открытому рту), поэтому категория рта — с
+    мягким порогом; калибруется ``calibrate`` по ручным меткам.
     """
 
     name = "landmark2d106"
-    version = "2d106det/insightface-buffalo_l"
+    version = "2d106det/insightface-buffalo_l/idx-v2"
     attributes = ("eyes", "eye_openness", "mouth", "mouth_openness")
 
     def __init__(self, model_path: str):
@@ -192,28 +193,25 @@ class InsightLandmark2D:
         face = _insight_face(ctx)
         self._net.get(ctx.bgr, face)
         pts = face.get("landmark_2d_106")
-        if pts is None:
+        if pts is None or len(pts) < 106:
             return [Prediction(a, null_reason="no_landmarks") for a in self.attributes]
         pts = np.asarray(pts, dtype=np.float64)
         five = np.asarray(ctx.detection.landmarks, dtype=np.float64)
-        iod = float(np.hypot(*(five[1] - five[0])))
         angle = math.atan2(five[1][1] - five[0][1], five[1][0] - five[0][0])
-        ears = [openness(_region_points(pts, five[i], 0.28 * iod), angle) for i in (0, 1)]
+        ears = [openness(pts[list(idx)], angle) for idx in EYE_106]
         ears = [e for e in ears if e is not None]
-        mouth_center = (five[3] + five[4]) / 2.0
-        mouth_w = float(np.hypot(*(five[4] - five[3])))
-        mar = openness(_region_points(pts, mouth_center, 0.75 * mouth_w), angle)
+        mar = openness(pts[list(MOUTH_106)], angle)
         out: list[Prediction] = []
         if ears:
             ear = float(np.mean(ears))
-            out.append(Prediction.numeric("eye_openness", ear, 0.6))
-            out.append(Prediction.binary("eyes", sigmoid((ear - 0.17) / 0.03), yes="open", no="closed"))
+            out.append(Prediction.numeric("eye_openness", ear, 0.7))
+            out.append(Prediction.binary("eyes", sigmoid((ear - 0.2) / 0.04), yes="open", no="closed"))
         else:
             out += [Prediction("eye_openness", null_reason="eyes_not_found"),
                     Prediction("eyes", null_reason="eyes_not_found")]
         if mar is not None:
-            out.append(Prediction.numeric("mouth_openness", mar, 0.6))
-            out.append(Prediction.binary("mouth", sigmoid((mar - 0.55) / 0.08), yes="open", no="closed"))
+            out.append(Prediction.numeric("mouth_openness", mar, 0.5))
+            out.append(Prediction.binary("mouth", sigmoid((mar - 0.7) / 0.12), yes="open", no="closed"))
         else:
             out += [Prediction("mouth_openness", null_reason="mouth_not_found"),
                     Prediction("mouth", null_reason="mouth_not_found")]

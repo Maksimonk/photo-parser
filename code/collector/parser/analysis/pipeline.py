@@ -32,12 +32,16 @@ from ..analysis_db import initialize_analysis_database
 from ..db.connection import Database
 from ..errors import report
 from . import cluster as clustering
+from . import models
 from .config import AnalysisConfig, load_config, lock_path
 from .decode import DecodeError, MissingFileError, decode_rgb, dhash_image, read_bytes, to_bgr
 from .dedup import NearDupIndex, decide
 from .detectors import Detection, FaceDetector, create_detector, detect_scaled, landmarks_from_list
 from .embedders import FaceEmbedder, create_embedder, from_blob, to_blob
+from . import multimodel
+from .zoo.base import FaceContext
 from .jobs import (
+    STAGE_ATTRIBUTES,
     SKIP_DUPLICATE,
     SKIP_NO_MODEL,
     STAGE_CLUSTER,
@@ -65,7 +69,13 @@ from .quality import (
 from .source import CollectorUnavailableError, iter_work_units, open_collector_readonly
 
 STAGE_BEST = "best"
-ALL_STAGES = (STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY, STAGE_EMBED, STAGE_CLUSTER, STAGE_BEST)
+ALL_STAGES = (STAGE_PREFILTER, STAGE_DETECT, STAGE_ATTRIBUTES, STAGE_QUALITY, STAGE_EMBED,
+              STAGE_CLUSTER, STAGE_BEST)
+
+# «тот же человек» по модели: средний косинус к лицам персоны (ниже — «другой»).
+# SFace — порог OpenCV; ArcFace/FaceNet — типичные пороги верификации (ANALYSIS.md).
+IDENTITY_THRESHOLDS = {"sface": 0.363, "arcface": 0.30, "facenet": 0.50}
+IDENTITY_MARGIN = 0.05
 
 IMAGE_PENDING = "pending"
 IMAGE_DONE = "done"
@@ -152,13 +162,25 @@ class Pipeline:
         embedder_message: str = "",
         now: Callable[[], float] = time.time,
         log: Callable[[str], None] = print,
+        detectors: Optional[Sequence[FaceDetector]] = None,
+        embedders: Optional[Sequence[FaceEmbedder]] = None,
+        attribute_models: Optional[dict[str, Any]] = None,
+        rules: Optional[Any] = None,
+        force_models: Optional[Iterable[str]] = None,
     ):
         self.db = db
         self.cfg = cfg
         self.queue = queue
         self.data_dir = data_dir
-        self.detector = detector
-        self.embedder = embedder
+        # несколько моделей на задачу; первая — основная (ею пишутся старые колонки)
+        self.detectors = list(detectors) if detectors else ([detector] if detector else [])
+        self.embedders = list(embedders) if embedders else ([embedder] if embedder else [])
+        self.detector = self.detectors[0] if self.detectors else None
+        self.embedder = self.embedders[0] if self.embedders else None
+        self.attribute_models = dict(attribute_models or {})
+        self.rules = rules
+        # reanalyze --model: эти модели пересчитать, даже если ответы уже есть
+        self.force_models = set(force_models or ())
         self.detector_message = detector_message
         self.embedder_message = embedder_message
         self.now = now
@@ -343,6 +365,7 @@ class Pipeline:
         handlers: dict[str, Callable[[Job, StageStats], None]] = {
             STAGE_PREFILTER: self._prefilter,
             STAGE_DETECT: self._detect,
+            STAGE_ATTRIBUTES: self._attributes,
             STAGE_QUALITY: self._quality,
             STAGE_EMBED: self._embed,
             STAGE_CLUSTER: self._cluster,
@@ -589,14 +612,33 @@ class Pipeline:
         if image is None:
             return
         bgr = to_bgr(image)
-        detections = detect_scaled(self.detector, bgr, self.cfg.detect_max_side)
-        detections.sort(key=lambda d: (-d.score, d.x, d.y))
+        per_model: dict[str, tuple[str, list[Detection]]] = {}
+        for det_model in self.detectors:
+            try:
+                found = detect_scaled(det_model, bgr, self.cfg.detect_max_side)
+            except Exception as exc:  # noqa: BLE001 — один детектор не роняет картинку
+                if det_model is self.detector:
+                    raise
+                self.log(f"[!] детектор {det_model.name}: {type(exc).__name__}: {exc}")
+                continue
+            per_model[det_model.name] = (det_model.version, found)
+        if len(per_model) > 1:
+            consensus = multimodel.consensus({m: d for m, (_, d) in per_model.items()})
+            detections = [c.detection for c in consensus]
+            det_name = "consensus"
+            det_version = "+".join(per_model)
+        else:
+            consensus = None
+            detections = per_model[self.detector.name][1] if self.detector.name in per_model else []
+            detections.sort(key=lambda d: (-d.score, d.x, d.y))
+            det_name, det_version = self.detector.name, self.detector.version
         faces = [(det, self._relevance_reason(det, bgr)) for det in detections]
         now = self.now()
         relevant = sum(1 for _, reason in faces if reason is None)
+        face_ids: list[int] = []
         with self.db.transaction():
             for det, reason in faces:
-                self.db.execute(
+                cursor = self.db.execute(
                     """
                     INSERT INTO faces (sha256, image_id, x, y, w, h, landmarks_json, det_score,
                                        detector, detector_version, reject_reason, created_at)
@@ -611,12 +653,23 @@ class Pipeline:
                         det.h,
                         json.dumps(det.landmarks_list()) if det.landmarks is not None else None,
                         det.score,
-                        self.detector.name,
-                        self.detector.version,
+                        det_name,
+                        det_version,
                         reason,
                         now,
                     ),
                 )
+                face_ids.append(int(cursor.lastrowid))
+            if consensus is not None:
+                matched = list(zip(face_ids, consensus, strict=True))
+                multimodel.store_detections(self.db, job.sha256, per_model, matched, now)
+                for face_id, face in matched:
+                    multimodel.sync_flags(
+                        self.db, face_id=face_id, check="face_detection", flags=face.flags,
+                        details={m: {"score": round(d.score, 3),
+                                     "box": [round(d.x), round(d.y), round(d.w), round(d.h)]}
+                                 for m, d in face.members.items()},
+                        now=now)
             self.db.execute(
                 """
                 UPDATE analysis_images
@@ -626,8 +679,8 @@ class Pipeline:
                 """,
                 (
                     len(faces),
-                    self.detector.name,
-                    self.detector.version,
+                    det_name,
+                    det_version,
                     IMAGE_DONE if faces else IMAGE_REJECTED,
                     None if faces else REASON_NO_FACE,
                     now,
@@ -641,7 +694,7 @@ class Pipeline:
                 metadata_json=json.dumps(
                     {
                         "sha256": job.sha256,
-                        "detector": f"{self.detector.name} {self.detector.version}",
+                        "detector": f"{det_name} {det_version}",
                         "faces_total": len(faces),
                         "faces_relevant": relevant,
                     },
@@ -649,13 +702,69 @@ class Pipeline:
                 ),
             )
             if faces:
-                self.queue.enqueue(job.sha256, STAGE_QUALITY)
+                self.queue.enqueue(job.sha256, STAGE_ATTRIBUTES)
             self.queue.complete(job)
         stats.done += 1
         if not faces:
             stats.rejected[REASON_NO_FACE] += 1
         for _, reason in faces:
             stats.faces[reason or "ok"] += 1
+
+    # --- attributes: несколько моделей → ансамбль → флаги ---------------------------------
+
+    def _attributes(self, job: Job, stats: StageStats) -> None:
+        row = self._image_row(job.sha256)
+        faces = self._faces(job.sha256)
+        if row is None or row["status"] == IMAGE_REJECTED or not faces:
+            self._complete(job)
+            stats.done += 1
+            return
+        computed = 0
+        if self.attribute_models:
+            image = self._load_image(job, row, stats)
+            if image is None:
+                return
+            bgr = to_bgr(image)
+            now = self.now()
+            rules = self.rules or multimodel.load_rules(self.db)
+            contexts = [(int(f["face_id"]), FaceContext(bgr, _detection_from_row(f), face_count=len(faces)))
+                        for f in faces]
+            # модели считают вне транзакции (долго), пишется всё одной транзакцией на картинку
+            results: list[tuple[int, str, str, list]] = []
+            for face_id, ctx in contexts:
+                for name, model in self.attribute_models.items():
+                    force = name in self.force_models
+                    if not force and multimodel.has_predictions(self.db, face_id, name, model.version):
+                        continue
+                    try:
+                        preds = model.predict(ctx)
+                    except Exception as exc:  # noqa: BLE001 — одна модель не роняет лицо
+                        self.log(f"[!] {name}: лицо {face_id}: {type(exc).__name__}: {exc}")
+                        continue
+                    results.append((face_id, name, model.version, preds))
+            image_vectors = []
+            for name, model in self.attribute_models.items():
+                if hasattr(model, "image_embedding") and contexts:
+                    try:
+                        image_vectors.append((name, model.version, model.image_embedding(contexts[0][1])))
+                    except Exception as exc:  # noqa: BLE001
+                        self.log(f"[!] {name}: эмбеддинг картинки: {type(exc).__name__}: {exc}")
+            with self.db.transaction():
+                for face_id, name, version, preds in results:
+                    computed += multimodel.store_predictions(self.db, face_id, name, version, preds, now)
+                for name, version, vector in image_vectors:
+                    multimodel.store_image_embedding(self.db, job.sha256, row["image_id"], name,
+                                                     version, vector, now)
+                for face_id, _ in contexts:
+                    multimodel.recompute_ensemble(self.db, face_id, rules, now)
+                self.queue.enqueue(job.sha256, STAGE_QUALITY)
+                self.queue.complete(job)
+        else:
+            with self.db.transaction():
+                self.queue.enqueue(job.sha256, STAGE_QUALITY)
+                self.queue.complete(job)
+        stats.done += 1
+        stats.faces["predictions"] += computed
 
     # --- quality ---------------------------------------------------------------------
 
@@ -771,16 +880,33 @@ class Pipeline:
             if face["embedding"] is None and clustering.is_cluster_eligible(face["reject_reason"])
         ]
         vectors: list[tuple[int, np.ndarray]] = []
+        extra: list[tuple[int, str, str, np.ndarray]] = []
         if todo:
             image = self._load_image(job, row, stats)
             if image is None:
                 return
             bgr = to_bgr(image)
             for face in todo:
-                vector = self.embedder.embed(bgr, _detection_from_row(face))
+                det = _detection_from_row(face)
+                vector = self.embedder.embed(bgr, det)
                 if vector is not None:
                     vectors.append((int(face["face_id"]), vector))
+                for other in self.embedders[1:]:
+                    try:
+                        more = other.embed(bgr, det)
+                    except Exception as exc:  # noqa: BLE001 — второе мнение не роняет основное
+                        self.log(f"[!] эмбеддер {other.name}: {type(exc).__name__}: {exc}")
+                        continue
+                    if more is not None:
+                        extra.append((int(face["face_id"]), other.name, other.version, more))
+        now = self.now()
         with self.db.transaction():
+            for face_id, vector in vectors:
+                if len(self.embedders) > 1:
+                    multimodel.store_embedding(self.db, face_id, self.embedder.name,
+                                               self.embedder.version, vector, now)
+            for face_id, name, version, vector in extra:
+                multimodel.store_embedding(self.db, face_id, name, version, vector, now)
             for face_id, vector in vectors:
                 self.db.execute(
                     "UPDATE faces SET embedding = ?, embedder = ?, embedder_version = ?, "
@@ -867,9 +993,53 @@ class Pipeline:
                 index.add_person(person_id, vector)
             else:
                 index.add_member(person_id, vector)
+        if len(self.embedders) > 1:
+            joined = [(a.face_id, a.person_id) for a in plan if a.person_id is not None]
+            if joined:
+                with self.db.transaction():
+                    for face_id, person_id in joined:
+                        self._identity_check(face_id, person_id, now)
         stats.done += 1
         stats.faces["new_person"] += sum(1 for a in plan if a.person_id is None)
         stats.faces["joined"] += sum(1 for a in plan if a.person_id is not None)
+
+    def _identity_check(self, face_id: int, person_id: int, now: float) -> None:
+        """Модели-эмбеддеры по-разному отвечают «тот же ли это человек» — флаг."""
+        others = [int(r["face_id"]) for r in self.db.query_all(
+            "SELECT face_id FROM face_person WHERE person_id = ? AND face_id != ? LIMIT 50",
+            (person_id, face_id))]
+        if not others:
+            return
+        verdicts: dict[str, tuple[float, str]] = {}
+        for model in self.embedders:
+            mine = self.db.query_one(
+                "SELECT vector, dim FROM face_embeddings WHERE face_id = ? AND model_name = ?",
+                (face_id, model.name))
+            if mine is None:
+                continue
+            me = from_blob(mine["vector"], mine["dim"])
+            rows = self.db.query_all(
+                f"SELECT vector, dim FROM face_embeddings WHERE model_name = ? AND face_id IN "
+                f"({','.join('?' * len(others))})", (model.name, *others))
+            sims = [float(me @ from_blob(r["vector"], r["dim"])) for r in rows]
+            if not sims:
+                continue
+            sim = sum(sims) / len(sims)
+            thr = IDENTITY_THRESHOLDS.get(model.name, 0.4)
+            verdict = ("same" if sim >= thr + IDENTITY_MARGIN
+                       else "different" if sim <= thr - IDENTITY_MARGIN else "unsure")
+            verdicts[model.name] = (sim, verdict)
+        sure = {v for _, v in verdicts.values() if v != "unsure"}
+        flags = []
+        if len(sure) > 1:
+            text = "; ".join(f"{m}: {v} {s:.2f}" for m, (s, v) in verdicts.items())
+            flags.append(multimodel.FlagSpec("identity_disagree", 0.7, text))
+        best = self.db.query_one("SELECT best_face_id FROM persons WHERE person_id = ?", (person_id,))
+        pair = (face_id, int(best["best_face_id"]) if best and best["best_face_id"] else others[0])
+        multimodel.sync_flags(self.db, face_id=None, check="identity", flags=flags,
+                              details={m: {"similarity": round(s, 4), "verdict": v}
+                                       for m, (s, v) in verdicts.items()},
+                              now=now, person_id=person_id, pair=pair)
 
     # --- глобальные шаги ---------------------------------------------------------------
 
@@ -907,6 +1077,9 @@ def run_analysis(
     embedder: Optional[FaceEmbedder] = None,
     detector_choice: str = "auto",
     recluster: bool = False,
+    attribute_models: Optional[dict[str, Any]] = None,
+    force_models: Optional[Iterable[str]] = None,
+    profile: Optional[str] = None,
     download_models: bool = False,
     batch: Optional[int] = None,
     max_attempts: Optional[int] = None,
@@ -949,6 +1122,38 @@ def run_analysis(
         # модели — уже под замком: второй экземпляр не должен качать веса зря
         active_detector, active_embedder = detector, embedder
         detector_message = embedder_message = ""
+        extra_detectors: list[Any] = []
+        extra_embedders: list[Any] = []
+        attr_models = dict(attribute_models) if attribute_models is not None else {}
+        # зоопарк — только когда модели не подставлены явно (тесты подставляют свои)
+        use_zoo = detector is None and embedder is None and attribute_models is None
+        prof = profile or cfg.profile
+        if use_zoo:
+            from .zoo import registry as zoo
+
+            if download_models:
+                for name in zoo.select(prof, enable=cfg.enable_models, disable=cfg.disable_models):
+                    for weight in zoo.ZOO[name].weights:
+                        if not models.is_available(weight):
+                            models.download_model(weight, log=log)
+            wanted = lambda task: zoo.select(prof, task=task, enable=cfg.enable_models,  # noqa: E731
+                                             disable=cfg.disable_models)
+            if STAGE_DETECT in stage_list:
+                loaded = zoo.load(wanted("detect"), log=log)
+                extra_detectors = list(loaded.instances.values())
+            if STAGE_EMBED in stage_list or STAGE_CLUSTER in stage_list:
+                loaded = zoo.load(wanted("embed"), log=log)
+                extra_embedders = sorted(loaded.instances.values(),
+                                         key=lambda e: e.name != cfg.cluster_embedder)
+            if STAGE_ATTRIBUTES in stage_list:
+                attr_models = zoo.load(wanted("attributes"), log=log).instances
+            note(f"профиль {prof}: детекторы {[d.name for d in extra_detectors] or '—'}, "
+                 f"эмбеддеры {[e.name for e in extra_embedders] or '—'}, "
+                 f"атрибуты {sorted(attr_models) or '—'}")
+            if extra_detectors:
+                active_detector = extra_detectors[0]
+            if extra_embedders:
+                active_embedder = extra_embedders[0]
         if active_detector is None and STAGE_DETECT in stage_list:
             choice = create_detector(detector_choice, cfg, download=download_models, log=log)
             active_detector, detector_message = choice.detector, choice.message
@@ -985,6 +1190,10 @@ def run_analysis(
                 embedder_message=embedder_message,
                 now=now,
                 log=log,
+                detectors=extra_detectors or None,
+                embedders=extra_embedders or None,
+                attribute_models=attr_models,
+                force_models=force_models,
             )
             if any(st in stage_list for st in (STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
                                                  STAGE_EMBED)) and not os.path.isdir(dataset_root):

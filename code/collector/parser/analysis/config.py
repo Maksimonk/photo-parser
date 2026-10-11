@@ -90,6 +90,16 @@ class AnalysisConfig:
     # больше — жадная перекластеризация вместо O(n²) памяти (5000 лиц ≈ 100 МБ)
     recluster_max_faces: int = 5000
 
+    # --- зоопарк моделей ----------------------------------------------------
+    # fast — по одной лёгкой модели на задачу; balanced — по две на ключевые;
+    # max — все доступные (zoo/registry.py). enable/disable — поправки поверх.
+    profile: str = "balanced"
+    enable_models: list[str] = field(default_factory=list)
+    disable_models: list[str] = field(default_factory=list)
+    # кластеризация — этой моделью (порог cluster_threshold откалиброван под SFace);
+    # остальные эмбеддеры — второе мнение «тот же ли человек» (флаги identity)
+    cluster_embedder: str = "sface"
+
     # --- очередь ---------------------------------------------------------
     batch_size: int = 32
     max_attempts: int = 5
@@ -187,6 +197,18 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
         return int(value)
     if isinstance(default, float):
         return float(value)
+    if isinstance(default, list):
+        # список имён моделей: ["clip_b16"] или "clip_b16, facenet"
+        items = value.split(",") if isinstance(value, str) else value
+        if not isinstance(items, list):
+            raise ValueError(f"{name}: ожидался список")
+        return [str(item).strip() for item in items if str(item).strip()]
+    if name == "profile":
+        from .zoo.registry import PROFILES
+
+        if str(value) not in PROFILES:
+            raise ValueError(f"профиль: {', '.join(PROFILES)}")
+        return str(value)
     if isinstance(default, dict):
         if not isinstance(value, dict):
             raise ValueError(f"{name}: ожидался объект")
