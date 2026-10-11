@@ -304,6 +304,82 @@ def test_resume_after_crash_inside_detection(env):
     assert {r["status"] for r in query("SELECT status FROM analysis_jobs")} == {"done"}
 
 
+WORKER = """
+import sys, time
+sys.path.insert(0, {collector!r})
+sys.path.insert(0, {tests!r})
+from analysis_fakes import FakeDetector, FakeEmbedder, FakeFace, FakeWorld
+from parser.analysis.config import AnalysisConfig
+from parser.analysis.pipeline import run_analysis
+
+world = FakeWorld()
+for size in {sizes!r}:
+    world.add(tuple(size), [FakeFace({box!r}, 0)])
+run_analysis(
+    AnalysisConfig(batch_size=2),
+    detector=FakeDetector(world, hook=lambda call: time.sleep(0.25)),
+    embedder=FakeEmbedder(world),
+)
+"""
+
+
+def test_sigkill_mid_run_then_same_command_finishes(env, tmp_path):
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    sizes = [(300 + 10 * i, 240) for i in range(6)]
+    shas = [
+        add_photo(env, f"k{i}", size, 80 + i, [FakeFace(GOOD_BOX, 0)]).sha256
+        for i, size in enumerate(sizes)
+    ]
+    here = os.path.dirname(os.path.abspath(__file__))
+    script = tmp_path / "worker.py"
+    script.write_text(
+        WORKER.format(
+            collector=os.path.join(os.path.dirname(here), "code", "collector"),
+            tests=here,
+            sizes=sizes,
+            box=GOOD_BOX,
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(script)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    analysis_path = config.analysis_db_path()
+    deadline = time.time() + 60
+    done = 0
+    try:
+        while time.time() < deadline and proc.poll() is None:
+            if os.path.exists(analysis_path):
+                conn = sqlite3.connect(f"file:{analysis_path}?mode=ro", uri=True, timeout=5)
+                try:
+                    done = conn.execute(
+                        "SELECT COUNT(*) FROM analysis_jobs WHERE stage = 'detect' AND status = 'done'"
+                    ).fetchone()[0]
+                except sqlite3.Error:
+                    done = 0
+                finally:
+                    conn.close()
+                if done >= 1:
+                    break
+            time.sleep(0.05)
+    finally:
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+    assert 1 <= done < len(shas), "воркер не успел начать или уже всё сделал"
+
+    # та же команда ещё раз (в этом процессе — с тем же «миром»)
+    summary = run(env)
+    for sha in shas:
+        assert len(faces_of(sha)) == 1
+    assert summary["persons"] == 1
+    assert {r["status"] for r in query("SELECT status FROM analysis_jobs")} == {"done"}
+    assert query("SELECT COUNT(*) AS n FROM face_person")[0]["n"] == len(shas)
+
+
 def test_expired_lease_of_dead_process_is_reclaimed_without_lock(env):
     sha = add_photo(env, "lease", (320, 240), 30, [FakeFace(GOOD_BOX, 0)]).sha256
     run(env, stages=("prefilter",))
