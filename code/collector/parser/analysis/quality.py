@@ -45,6 +45,8 @@ REASON_LOW_CONFIDENCE = "low_confidence"
 REASON_TOO_SMALL = "too_small"
 REASON_EXTREME_POSE = "extreme_pose"
 REASON_BLURRY = "blurry"
+# файл исчез из коллектора (строки стали deleted): лицо выходит из персон
+REASON_SOURCE_DELETED = "source_deleted"
 
 # от самой тяжёлой к самой лёгкой: в faces.reject_reason попадает первая
 REJECT_SEVERITY = (
@@ -60,7 +62,8 @@ REJECT_SEVERITY = (
 # (или это вообще не лицо/не фото). blurry и extreme_pose участвуют — человек
 # узнаваем, — но лучшим кадром становятся только в крайнем случае.
 CLUSTER_EXCLUDED = frozenset(
-    {REASON_DUPLICATE, REASON_NOT_PHOTO, REASON_LOW_CONFIDENCE, REASON_TOO_SMALL}
+    {REASON_DUPLICATE, REASON_NOT_PHOTO, REASON_LOW_CONFIDENCE, REASON_TOO_SMALL,
+     REASON_SOURCE_DELETED}
 )
 
 

@@ -51,6 +51,7 @@ from .jobs import (
 )
 from .lock import analysis_lock
 from .quality import (
+    REASON_SOURCE_DELETED,
     REASON_DUPLICATE,
     REASON_LOW_CONFIDENCE,
     REASON_NOT_PHOTO,
@@ -75,8 +76,16 @@ REASON_MISSING_FILE = "missing_file"
 REASON_DECODE_ERROR = "decode_error"
 REASON_IMAGE_TOO_SMALL = "too_small"
 REASON_NO_FACE = "no_face"
+# отказы, от которых картинка оживает сама, когда файл снова на месте
+_REVIVABLE = ("missing_file", "source_deleted")
+
+
+class DataDirMissing(RuntimeError):
+    """Каталог датасета не найден: иначе весь датасет отбраковался бы как missing_file."""
 # не прошли prefilter: в индекс почти-дубликатов не попадают
-PREFILTER_REJECTS = (REASON_MISSING_FILE, REASON_DECODE_ERROR, REASON_IMAGE_TOO_SMALL, REASON_DUPLICATE)
+# такие картинки не могут быть каноном почти-дубликатов (файла нет / не читается / мелкая)
+PREFILTER_REJECTS = (REASON_MISSING_FILE, REASON_DECODE_ERROR, REASON_IMAGE_TOO_SMALL,
+                     REASON_DUPLICATE, REASON_SOURCE_DELETED)
 
 _SYNC_CHUNK = 1000
 
@@ -160,52 +169,173 @@ class Pipeline:
     # --- синхронизация с коллектором ------------------------------------------------
 
     def sync(self, collector_path: str) -> dict[str, Any]:
-        """Новые sha256 из коллектора → analysis_images + задания prefilter."""
+        """Новые sha256 из коллектора → analysis_images + задания prefilter.
+
+        Заодно: обновляет путь, если коллектор переложил те же байты (новая раскладка
+        по содержимому), оживляет картинки, отбракованные как missing_file, когда файл
+        вернулся, и выводит из персон лица картинок, исчезнувших из коллектора.
+        """
         try:
             conn = open_collector_readonly(collector_path)
         except CollectorUnavailableError as exc:
             return {"error": str(exc)}
-        units = added_images = added_jobs = 0
+        units = added_images = added_jobs = revived = 0
+        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS sync_seen (sha256 TEXT PRIMARY KEY)")
+        self.db.execute("DELETE FROM temp.sync_seen")
+        complete = False
         try:
             chunk: list[Any] = []
             for unit in iter_work_units(conn):
                 units += 1
                 chunk.append(unit)
                 if len(chunk) >= _SYNC_CHUNK:
-                    a, j = self._sync_chunk(chunk)
-                    added_images += a
-                    added_jobs += j
+                    a, j, r = self._sync_chunk(chunk)
+                    added_images, added_jobs, revived = added_images + a, added_jobs + j, revived + r
                     chunk = []
             if chunk:
-                a, j = self._sync_chunk(chunk)
-                added_images += a
-                added_jobs += j
+                a, j, r = self._sync_chunk(chunk)
+                added_images, added_jobs, revived = added_images + a, added_jobs + j, revived + r
+            complete = True
         finally:
             conn.close()
-        return {"units": units, "new_images": added_images, "new_jobs": added_jobs}
+        deleted = self._sweep_deleted() if complete else 0
+        return {"units": units, "new_images": added_images, "new_jobs": added_jobs,
+                "revived": revived, "source_deleted": deleted}
 
-    def _sync_chunk(self, units: Sequence[Any]) -> tuple[int, int]:
-        added_images = added_jobs = 0
+    def _sync_chunk(self, units: Sequence[Any]) -> tuple[int, int, int]:
+        added_images = added_jobs = revived = 0
         with self.db.transaction():
             for unit in units:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO temp.sync_seen (sha256) VALUES (?)", (unit.sha256,)
+                )
+                before = self._image_row(unit.sha256)
+                # путь обновляем всегда: sha256 — личность картинки, место может смениться;
+                # представитель image_id — только пока картинка не разобрана
                 cursor = self.db.execute(
                     """
                     INSERT INTO analysis_images (sha256, image_id, path, width, height, status)
                     VALUES (?, ?, ?, ?, ?, 'pending')
                     ON CONFLICT(sha256) DO UPDATE SET
-                        image_id = excluded.image_id,
-                        path = excluded.path
-                    WHERE analysis_images.decoded IS NULL
-                      AND analysis_images.status = 'pending'
-                      AND (analysis_images.path IS NOT excluded.path
-                           OR analysis_images.image_id IS NOT excluded.image_id)
+                        path = excluded.path,
+                        image_id = CASE
+                            WHEN analysis_images.decoded IS NULL
+                                 AND analysis_images.status = 'pending'
+                            THEN excluded.image_id ELSE analysis_images.image_id END
+                    WHERE analysis_images.path IS NOT excluded.path
+                       OR (analysis_images.decoded IS NULL
+                           AND analysis_images.status = 'pending'
+                           AND analysis_images.image_id IS NOT excluded.image_id)
                     """,
                     (unit.sha256, unit.image_id, unit.path, unit.width, unit.height),
                 )
-                added_images += cursor.rowcount or 0
+                if before is None:
+                    added_images += cursor.rowcount or 0
                 if self.queue.enqueue(unit.sha256, STAGE_PREFILTER):
                     added_jobs += 1
-        return added_images, added_jobs
+                if (
+                    before is not None
+                    and before["reject_reason"] in _REVIVABLE
+                    and os.path.isfile(os.path.join(self.data_dir, unit.path))
+                ):
+                    self._revive(unit.sha256)
+                    revived += 1
+        return added_images, added_jobs, revived
+
+    def _revive(self, sha256: str) -> None:
+        """Файл снова на месте: картинка и её задания — заново в очередь (внутри транзакции)."""
+        self.db.execute(
+            "UPDATE analysis_images SET status = 'pending', reject_reason = NULL, decoded = NULL "
+            "WHERE sha256 = ?",
+            (sha256,),
+        )
+        self.db.execute(
+            "UPDATE faces SET reject_reason = NULL WHERE sha256 = ? AND reject_reason = ?",
+            (sha256, REASON_SOURCE_DELETED),
+        )
+        self.queue.reset_image(sha256)
+
+    def _sweep_deleted(self) -> int:
+        """Картинки, которых больше нет в коллекторе: лица выходят из персон.
+
+        Ничего не удаляется: строки остаются с reject_reason='source_deleted';
+        вернётся файл — ``_revive`` при следующей синхронизации.
+        """
+        rows = self.db.query_all(
+            """
+            SELECT sha256 FROM analysis_images
+             WHERE (reject_reason IS NULL OR reject_reason != ?)
+               AND sha256 NOT IN (SELECT sha256 FROM temp.sync_seen)
+            """,
+            (REASON_SOURCE_DELETED,),
+        )
+        if not rows:
+            return 0
+        now = self.now()
+        for row in rows:
+            sha = row["sha256"]
+            with self.db.transaction():
+                face_ids = [
+                    int(r["face_id"])
+                    for r in self.db.query_all("SELECT face_id FROM faces WHERE sha256 = ?", (sha,))
+                ]
+                if face_ids:
+                    self.db.execute(
+                        "UPDATE faces SET reject_reason = ? WHERE sha256 = ?",
+                        (REASON_SOURCE_DELETED, sha),
+                    )
+                    clustering.detach_faces(self.db, face_ids, now)
+                self.db.execute(
+                    "UPDATE analysis_images SET status = 'rejected', reject_reason = ?, "
+                    "analyzed_at = ? WHERE sha256 = ?",
+                    (REASON_SOURCE_DELETED, now, sha),
+                )
+                self.db.execute(
+                    """
+                    UPDATE analysis_jobs
+                       SET status = 'skipped', last_error = ?, next_retry_at = NULL,
+                           lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                     WHERE sha256 = ? AND status IN ('pending', 'failed', 'in_progress')
+                    """,
+                    (REASON_SOURCE_DELETED, now, sha),
+                )
+                self._promote_dependents(sha)
+        with self.db.transaction():
+            clustering.update_best_shots(self.db, now)
+        return len(rows)
+
+    def _promote_dependents(self, lost: str) -> Optional[str]:
+        """Канон пропал/битый: крупнейший из его дубликатов становится каноном.
+
+        Остальные дубликаты переезжают на него. Вызывается внутри транзакции.
+        """
+        heir = self.db.query_one(
+            """
+            SELECT sha256 FROM analysis_images
+             WHERE near_dup_of = ?
+             ORDER BY COALESCE(width, 0) * COALESCE(height, 0) DESC, sha256
+             LIMIT 1
+            """,
+            (lost,),
+        )
+        if heir is None:
+            return None
+        new = heir["sha256"]
+        self.db.execute(
+            "UPDATE analysis_images SET near_dup_of = ? WHERE near_dup_of = ? AND sha256 != ?",
+            (new, lost, new),
+        )
+        self.db.execute(
+            "UPDATE analysis_images SET near_dup_of = NULL, status = 'pending', "
+            "reject_reason = NULL WHERE sha256 = ?",
+            (new,),
+        )
+        self.db.execute(
+            "UPDATE faces SET reject_reason = NULL WHERE sha256 = ? AND reject_reason = ?",
+            (new, REASON_DUPLICATE),
+        )
+        self.queue.reset_image(new)
+        return new
 
     # --- общий цикл этапа ------------------------------------------------------------
 
@@ -284,6 +414,8 @@ class Pipeline:
                 f"UPDATE analysis_images SET {assignments} WHERE sha256 = ?",
                 [*values.values(), job.sha256],
             )
+            if reason in (REASON_MISSING_FILE, REASON_DECODE_ERROR):
+                self._promote_dependents(job.sha256)
             self.queue.complete(job)
         stats.done += 1
         stats.rejected[reason] += 1
@@ -854,6 +986,12 @@ def run_analysis(
                 now=now,
                 log=log,
             )
+            if any(st in stage_list for st in (STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
+                                                 STAGE_EMBED)) and not os.path.isdir(dataset_root):
+                raise DataDirMissing(
+                    f"нет каталога датасета {os.path.abspath(dataset_root)}: проверьте "
+                    "PHOTO_PARSER_DATA_DIR — иначе все картинки отбраковались бы как missing_file"
+                )
             if STAGE_PREFILTER in stage_list:
                 summary["sync"] = pipeline.sync(collector_path)
                 if "error" in summary["sync"]:

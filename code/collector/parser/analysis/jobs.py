@@ -277,6 +277,22 @@ class JobQueue:
         )
         return next_retry
 
+    def reset_image(self, sha256: str) -> int:
+        """Все задания картинки — снова pending с чистым счётчиком (файл вернулся)."""
+        cursor = self.db.execute(
+            """
+            UPDATE analysis_jobs
+               SET status = 'pending', attempts = 0, next_retry_at = NULL, last_error = NULL,
+                   lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+             WHERE sha256 = ?
+            """,
+            (self.now(), sha256),
+        )
+        if not (cursor.rowcount or 0):
+            self.enqueue(sha256, "prefilter")
+            return 1
+        return cursor.rowcount or 0
+
     def requeue_skipped(self, stage: str, prefix: str = SKIP_NO_MODEL) -> int:
         """Пропущенные из-за отсутствия модели — снова в pending (модель появилась).
 

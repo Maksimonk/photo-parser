@@ -40,7 +40,7 @@ WORK_UNITS_SQL = """
     SELECT sha256, MIN(image_id) AS image_id, path, width, height, format,
            source_url, page_url, phash
       FROM images
-     WHERE download_status = 'downloaded'
+     WHERE download_status IN ('downloaded', 'duplicate')
        AND path IS NOT NULL
        AND sha256 IS NOT NULL
      GROUP BY sha256

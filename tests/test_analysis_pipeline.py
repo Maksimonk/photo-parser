@@ -533,3 +533,88 @@ def test_lock_prevents_second_instance(env):
     with analysis_lock(lock_path(config.analysis_db_path())):
         with pytest.raises(AnalysisLockedError):
             run(env)
+
+
+# --- ревью: синхронизация с коллектором ------------------------------------------
+
+
+def _move_file(env, stored, new_name):
+    """Коллектор переложил те же байты по новому пути (раскладка по содержимому)."""
+    old_abs = os.path.join(config.data_dir(), stored.path)
+    new_abs = os.path.join(config.raw_all_dir(), "ab", "cd", new_name)
+    os.makedirs(os.path.dirname(new_abs), exist_ok=True)
+    os.replace(old_abs, new_abs)
+    rel = config.relative_to_dataset(new_abs)
+    env.db.execute("UPDATE images SET path = ? WHERE image_id = ?", (rel, stored.image_id))
+    return rel
+
+
+def test_moved_file_path_is_refreshed_after_prefilter(env):
+    a = add_photo(env, "mv", (320, 240), 11, [FakeFace(GOOD_BOX, 0)])
+    run(env, stages=("prefilter",))
+    rel = _move_file(env, a, f"{a.sha256}.png")
+    run(env)  # detect/quality/... читают уже новый путь
+    state = image_state(a.sha256)
+    assert state["path"] == rel and state["status"] != "rejected"
+    assert faces_of(a.sha256)
+
+
+def test_missing_file_revives_when_file_returns(env):
+    body = png_bytes(photo_like(320, 240, 12))
+    env.world.add((320, 240), [FakeFace(GOOD_BOX, 0)])
+    lost = store_image(env.repo, "lost", body, write_file=False)
+    run(env)
+    assert image_state(lost.sha256)["reject_reason"] == "missing_file"
+    with open(os.path.join(config.data_dir(), lost.path), "wb") as fh:
+        fh.write(body)
+    summary = run(env)
+    assert summary["sync"]["revived"] == 1
+    state = image_state(lost.sha256)
+    assert state["reject_reason"] is None and faces_of(lost.sha256)
+
+
+def test_deleted_source_leaves_persons(env):
+    a = add_photo(env, "keep", (320, 240), 13, [FakeFace(GOOD_BOX, 0)])
+    b = add_photo(env, "drop", (400, 300), 14, [FakeFace((0.3, 0.2, 0.4, 0.55), 0)])
+    run(env)
+    person = faces_of(b.sha256)[0]["person_id"]
+    assert person is not None
+    env.db.execute("UPDATE images SET download_status = 'deleted' WHERE image_id = ?", (b.image_id,))
+    summary = run(env)
+    assert summary["sync"]["source_deleted"] == 1
+    [face] = faces_of(b.sha256)
+    assert face["reject_reason"] == "source_deleted" and face["person_id"] is None
+    [row] = query("SELECT best_face_id FROM persons WHERE n_faces > 0")
+    assert row["best_face_id"] == faces_of(a.sha256)[0]["face_id"]
+
+
+def test_missing_data_dir_fails_fast(env, tmp_path):
+    from parser.analysis.pipeline import DataDirMissing
+
+    add_photo(env, "x", (320, 240), 15, [FakeFace(GOOD_BOX, 0)])
+    with pytest.raises(DataDirMissing):
+        run(env, data_dir=str(tmp_path / "nowhere"))
+    assert not query("SELECT * FROM analysis_images WHERE reject_reason = 'missing_file'")
+
+
+def test_canonical_lost_promotes_its_near_duplicate(env):
+    big = photo_like(400, 300, 16)
+    env.world.add((400, 300), [FakeFace(GOOD_BOX, 0)])
+    env.world.add((200, 150), [FakeFace(GOOD_BOX, 0)])
+    canon = store_image(env.repo, "canon", png_bytes(big))
+    copy = store_image(env.repo, "copy", png_bytes(big.resize((200, 150), Image.Resampling.LANCZOS)))
+    run(env, stages=("prefilter",))
+    assert image_state(copy.sha256)["near_dup_of"] == canon.sha256
+    os.remove(os.path.join(config.data_dir(), canon.path))
+    env.db.execute("UPDATE images SET download_status = 'deleted' WHERE image_id = ?", (canon.image_id,))
+    run(env)
+    state = image_state(copy.sha256)
+    assert state["near_dup_of"] is None and state["reject_reason"] is None
+    assert faces_of(copy.sha256)
+
+
+def test_phash_linked_copy_with_own_file_is_a_work_unit(env):
+    a = add_photo(env, "own", (320, 240), 17, [FakeFace(GOOD_BOX, 0)])
+    env.db.execute("UPDATE images SET download_status = 'duplicate' WHERE image_id = ?", (a.image_id,))
+    run(env)
+    assert faces_of(a.sha256)

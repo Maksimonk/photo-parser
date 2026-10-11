@@ -121,7 +121,7 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
     try:
         from .lock import AnalysisLockedError
         from .models import ModelError
-        from .pipeline import run_analysis
+        from .pipeline import DataDirMissing, run_analysis
     except ImportError as exc:
         human(f"{_MISSING_DEPS} ({exc})")
         return 1
@@ -142,7 +142,7 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
     except AnalysisLockedError as exc:
         human(f"[!] {exc}")
         return 2
-    except ModelError as exc:
+    except (ModelError, DataDirMissing) as exc:
         human(f"[!] {exc}")
         return 1
     if as_json:
