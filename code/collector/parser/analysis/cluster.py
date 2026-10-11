@@ -564,8 +564,24 @@ def select_best(members: Sequence[Member]) -> tuple[Optional[int], bool]:
     return best.face_id, not clean
 
 
+def _manual_choices(db: Database) -> tuple[set[int], dict[int, int]]:
+    """Лица, убранные решениями по дублям, и ручной выбор лучшего кадра персон."""
+    try:
+        excluded = {int(r["face_id"]) for r in db.query_all("SELECT face_id FROM excluded_faces")}
+        manual = {int(r["person_id"]): int(r["face_id"]) for r in db.query_all(
+            "SELECT person_id, face_id FROM manual_best_face WHERE superseded_by IS NULL")}
+    except Exception:  # noqa: BLE001 — база до миграции 003
+        return set(), {}
+    return excluded, manual
+
+
 def update_best_shots(db: Database, now: float) -> dict[str, int]:
-    """Пересчитать лучший кадр всех персон (идемпотентно, одной транзакцией)."""
+    """Пересчитать лучший кадр всех персон (идемпотентно, одной транзакцией).
+
+    Ручной выбор (``manual_best_face``) побеждает; лица, убранные решениями по
+    дублям (``excluded_faces``), лучшими не становятся; убраны все — лучшего нет.
+    """
+    excluded, manual = _manual_choices(db)
     rows = db.query_all(
         """
         SELECT fp.person_id AS person_id, fp.face_id AS face_id,
@@ -594,7 +610,15 @@ def update_best_shots(db: Database, now: float) -> dict[str, int]:
     changed = fallback = 0
     with db.transaction():
         for person_id, items in grouped.items():
-            best_id, is_fallback = select_best([m for m, _, _ in items])
+            members = [m for m, _, _ in items]
+            kept = [m for m in members if m.face_id not in excluded]
+            chosen = manual.get(person_id)
+            if chosen is not None and any(m.face_id == chosen for m in members):
+                best_id, is_fallback = chosen, False
+            elif kept:
+                best_id, is_fallback = select_best(kept)
+            else:
+                best_id, is_fallback = None, False
             fallback += int(is_fallback)
             for member, is_best, dup in items:
                 want_best = int(member.face_id == best_id)

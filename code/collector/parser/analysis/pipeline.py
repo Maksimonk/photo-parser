@@ -1217,6 +1217,16 @@ def run_analysis(
             if recluster and STAGE_CLUSTER not in stage_list:
                 summary["recluster"] = pipeline.recluster()
                 log(f"[+] recluster: {summary['recluster']}")
+            if STAGE_CLUSTER in stage_list or recluster:
+                from .face_dups import PairSettings, update_pairs
+
+                summary["face_pairs"] = update_pairs(
+                    db,
+                    PairSettings(k=cfg.face_dup_k, min_similarity=cfg.face_dup_min_similarity,
+                                 near_identical_phash=cfg.face_dup_phash,
+                                 near_identical_clip=cfg.face_dup_clip,
+                                 auto_remove=cfg.face_dup_auto_remove),
+                    now=now(), primary=cfg.cluster_embedder, log=log)
             if STAGE_BEST in stage_list or recluster:
                 summary["best"] = pipeline.best()
                 log(f"[+] best: {summary['best']}")

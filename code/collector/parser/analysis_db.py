@@ -367,6 +367,74 @@ _ENSEMBLE_SCHEMA = (
     """,
 )
 
+# --- 003: дубли лиц (один человек на нескольких фото) ------------------------------
+# Пары-кандидаты считаются не «все со всеми», а ближайшие соседи (в своей персоне и
+# по всем лицам — ловит ошибочно разбитых людей). Решения — только дописываются;
+# «убрать» = исключить из выгрузки и выбора лучшего, файлы не удаляются никогда.
+_FACE_DUPS_SCHEMA = (
+    """
+    CREATE TABLE face_pairs (
+        pair_id         INTEGER PRIMARY KEY,
+        face_a          INTEGER NOT NULL,      -- face_a < face_b
+        face_b          INTEGER NOT NULL,
+        person_a        INTEGER,
+        person_b        INTEGER,
+        kind            TEXT    NOT NULL,      -- near_identical | same_person | maybe_same
+        similarity      REAL,                  -- средний косинус по эмбеддерам
+        sims_json       TEXT,                  -- модель → косинус
+        models_agree    INTEGER,               -- все эмбеддеры за «тот же человек»
+        phash_dist      INTEGER,               -- Хэмминг dHash картинок (NULL — нет)
+        clip_image_sim  REAL,                  -- косинус CLIP-эмбеддингов картинок
+        quality_a       REAL,
+        quality_b       REAL,
+        suggestion      TEXT,                  -- keep_a | keep_b | keep_both
+        confidence      REAL,
+        confident       INTEGER NOT NULL DEFAULT 0,  -- уверенный дубль (один снимок)
+        computed_at     REAL    NOT NULL,
+        UNIQUE (face_a, face_b)
+    )
+    """,
+    "CREATE INDEX idx_pairs_queue ON face_pairs(confident, similarity)",
+    "CREATE INDEX idx_pairs_face_a ON face_pairs(face_a)",
+    "CREATE INDEX idx_pairs_face_b ON face_pairs(face_b)",
+    "CREATE INDEX idx_pairs_person ON face_pairs(person_a, person_b)",
+    """
+    CREATE TABLE face_pair_progress (
+        face_id     INTEGER PRIMARY KEY,
+        model_name  TEXT,
+        computed_at REAL NOT NULL
+    )
+    """,
+    # keep_a | keep_b | keep_both | drop_both | not_same_person
+    # source = manual | auto (уверенный дубль, face_dup_auto_remove) — откатывается
+    """
+    CREATE TABLE face_dup_decisions (
+        id            INTEGER PRIMARY KEY,
+        pair_id       INTEGER NOT NULL,
+        face_a        INTEGER NOT NULL,
+        face_b        INTEGER NOT NULL,
+        decision      TEXT    NOT NULL CHECK (decision IN
+                          ('keep_a', 'keep_b', 'keep_both', 'drop_both', 'not_same_person', 'undone')),
+        source        TEXT    NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'auto')),
+        reviewer      TEXT,
+        created_at    REAL    NOT NULL,
+        superseded_by INTEGER
+    )
+    """,
+    "CREATE INDEX idx_fdd_pair ON face_dup_decisions(pair_id) WHERE superseded_by IS NULL",
+    "CREATE INDEX idx_fdd_a ON face_dup_decisions(face_a) WHERE superseded_by IS NULL",
+    "CREATE INDEX idx_fdd_b ON face_dup_decisions(face_b) WHERE superseded_by IS NULL",
+    # лицо убрано, если по нему есть текущее решение «убрать»
+    """
+    CREATE VIEW excluded_faces AS
+    SELECT face_b AS face_id, decision, source, id AS decision_id FROM face_dup_decisions
+     WHERE superseded_by IS NULL AND decision IN ('keep_a', 'drop_both')
+    UNION
+    SELECT face_a, decision, source, id FROM face_dup_decisions
+     WHERE superseded_by IS NULL AND decision IN ('keep_b', 'drop_both')
+    """,
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -387,6 +455,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
         ),
     ),
     Migration(2, "002_ensemble_review", _ENSEMBLE_SCHEMA),
+    Migration(3, "003_face_duplicates", _FACE_DUPS_SCHEMA),
 )
 
 

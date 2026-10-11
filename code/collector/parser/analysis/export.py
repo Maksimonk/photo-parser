@@ -75,7 +75,7 @@ MANIFEST_FIELDS = (
     *QUALITY_FIELDS,
 )
 
-# Кандидаты на выгрузку: все лица персоны, лучший — первым, затем годные по качеству.
+# Кандидаты на выгрузку: все не убранные лица персоны, лучший — первым, затем годные.
 # Если исходник лучшего недоступен, берётся следующий (а не пропуск всей персоны);
 # best_face_id = NULL на миг перекластеризации тоже не мешает.
 _CANDIDATES_SQL = """
@@ -97,6 +97,8 @@ _CANDIDATES_SQL = """
       JOIN analysis_images AS a ON a.sha256 = f.sha256
       LEFT JOIN face_quality AS q ON q.face_id = f.face_id
      WHERE p.n_faces > 0
+       -- лица, убранные решениями по дублям, не выгружаются (и запасным выбором тоже)
+       AND f.face_id NOT IN (SELECT face_id FROM excluded_faces)
      ORDER BY p.person_id,
               (f.face_id = p.best_face_id) DESC,
               (f.reject_reason IS NULL) DESC,
