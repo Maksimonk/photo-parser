@@ -576,7 +576,15 @@ def _ensure_migrations_table(db: Database) -> None:
 
 
 def current_version(db: Database) -> int:
-    _ensure_migrations_table(db)
+    if getattr(db, "read_only", False):
+        # только чтение: таблицу учёта не создаём; нет таблицы — схема 0
+        exists = db.query_one(
+            "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        )
+        if exists is None:
+            return 0
+    else:
+        _ensure_migrations_table(db)
     row = db.query_one("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations")
     return int(row["v"]) if row else 0
 

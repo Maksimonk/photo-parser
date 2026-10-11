@@ -39,17 +39,22 @@ def log(
     detail = (detail or "").replace("\t", " ").replace("\n", " ")
     line = f"{clock.stamp()}\t{level}\t{action}\t{where}\t{detail}\n"
     path = config.activity_log_path()
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
     encoded = line.encode("utf-8", errors="replace")
-    with _LOCK:
-        _rotate_if_needed(path)
-        write_header = not os.path.isfile(path) or os.path.getsize(path) == 0
-        with open(path, "ab") as fh:
-            if write_header:
-                fh.write(_HEADER.encode("utf-8"))
-            fh.write(encoded)
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with _LOCK:
+            _rotate_if_needed(path)
+            write_header = not os.path.isfile(path) or os.path.getsize(path) == 0
+            with open(path, "ab") as fh:
+                if write_header:
+                    fh.write(_HEADER.encode("utf-8"))
+                fh.write(encoded)
+    except OSError:
+        # журнал — вспомогательный: нет прав/места/только чтение — команда не должна
+        # падать после уже сделанной работы (раньше migrate терял свой отчёт)
+        pass
 
 
 def read_entries(*, limit: Optional[int] = 200) -> list[dict[str, str]]:

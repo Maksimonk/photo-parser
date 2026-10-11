@@ -170,3 +170,82 @@ def test_retry_failed_command(dataset, capsys):
         assert LinkRepository(db).get("https://example.com/x")["status"] is None
     finally:
         db.close()
+
+
+def _old_db_with_live_wal(path):
+    """База v7 в режиме WAL с незачекпойнченной записью и открытым писателем —
+    как настоящая база, которую дашборд/сбор держит открытой."""
+    import sqlite3
+
+    db = Database(path)
+    try:
+        apply_migrations(db, upto=7)
+    finally:
+        db.close()
+    writer = sqlite3.connect(path, isolation_level=None)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.execute("INSERT INTO runs (run_id, status, started_at) VALUES (1, 'finished', 'x')")
+    assert os.path.getsize(path + "-wal") > 0
+    return writer
+
+
+def _fingerprint(path):
+    import hashlib
+
+    out = {}
+    for suffix in ("", "-wal"):
+        with open(path + suffix, "rb") as fh:
+            out[suffix] = hashlib.sha256(fh.read()).hexdigest()
+    return out
+
+
+def test_migrate_dry_run_does_not_change_a_single_byte(dataset):
+    path = config.db_path()
+    writer = _old_db_with_live_wal(path)
+    try:
+        before = _fingerprint(path)
+        def listing_now():
+            # activity.log — журнал действий: строка о пробном прогоне туда пишется намеренно
+            return sorted(n for n in os.listdir(os.path.dirname(path)) if n != "activity.log")
+
+        listing = listing_now()
+        report = migrate(path, dry_run=True)
+        assert report.ok, report.render()
+        assert report.checks["версия после"] != 7
+        assert _fingerprint(path) == before  # WAL не слит в файл
+        assert listing_now() == listing  # ни копий, ни временных каталогов рядом с БД
+    finally:
+        writer.close()
+
+
+def test_status_and_verify_never_migrate_an_old_database(dataset, capsys):
+    path = config.db_path()
+    writer = _old_db_with_live_wal(path)
+    try:
+        before = _fingerprint(path)
+        for command in ("status", "verify", "sweep"):
+            assert scraper_main([command]) != 0
+            assert "migrate --dry-run" in capsys.readouterr().out
+        assert _fingerprint(path) == before
+        assert not os.path.exists(os.path.join(os.path.dirname(path), "backups"))
+    finally:
+        writer.close()
+    check = Database(path, read_only=True)
+    try:
+        assert check.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 7
+    finally:
+        check.close()
+
+
+def test_status_and_verify_are_read_only_on_current_schema(dataset):
+    path = config.db_path()
+    initialize_database(path).close()
+    before = _fingerprint(path) if os.path.exists(path + "-wal") else None
+    mtime = os.stat(path).st_mtime_ns
+    assert scraper_main(["status", "--json"]) == 0
+    assert scraper_main(["verify"]) == 0
+    assert scraper_main(["sweep"]) == 0
+    assert os.stat(path).st_mtime_ns == mtime
+    if before is not None:
+        assert _fingerprint(path) == before

@@ -277,14 +277,17 @@ def migrate(path: Optional[str] = None, *, dry_run: bool = False, hash_files: bo
     if not os.path.isfile(path):
         report.problems.append(f"нет файла БД: {path}")
         return report
-    source = Database(path)
+    # dry-run читает оригинал только через mode=ro: даже закрытие соединения не
+    # должно сливать WAL в файл (раньше байты database.sqlite менялись)
+    source = Database(path, read_only=dry_run)
     try:
         before_version = current_version(source)
         before = _counts(source.conn)
         report.checks["версия до"] = before_version
         report.checks["строк до"] = before
         if dry_run:
-            workdir = tempfile.mkdtemp(prefix="migrate-dry-run-", dir=os.path.dirname(path))
+            # копия — во временный каталог системы: в каталог данных ничего не пишем
+            workdir = tempfile.mkdtemp(prefix="migrate-dry-run-")
             target_path = backup_database(source, workdir, label=f"dryrun-v{before_version}")
         else:
             backup = backup_database(

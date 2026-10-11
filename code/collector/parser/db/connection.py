@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import pathlib
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -32,14 +33,22 @@ class Database:
         *,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         wal: bool = True,
+        read_only: bool = False,
     ):
+        """``read_only``: SQLite ``mode=ro`` — ни записи, ни миграций, ни checkpoint
+        WAL при закрытии (байты файла БД не меняются). Для status/verify/dry-run."""
         self.path = path
+        self.read_only = read_only
         parent = os.path.dirname(os.path.abspath(path))
-        if parent:
+        if read_only:
+            if not os.path.isfile(path):
+                raise DatabaseError(f"Нет файла БД: {path}")
+        elif parent:
             os.makedirs(parent, exist_ok=True)
         try:
             self.conn = sqlite3.connect(
-                path,
+                f"{pathlib.Path(os.path.abspath(path)).as_uri()}?mode=ro" if read_only else path,
+                uri=read_only,
                 timeout=busy_timeout_ms / 1000,
                 # автокоммит: границы транзакций задаём сами через transaction()
                 isolation_level=None,
@@ -50,7 +59,10 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self._depth = 0
-        self._apply_pragmas(busy_timeout_ms, wal)
+        if read_only:
+            self.conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        else:
+            self._apply_pragmas(busy_timeout_ms, wal)
 
     def _apply_pragmas(self, busy_timeout_ms: int, wal: bool) -> None:
         pragmas = [

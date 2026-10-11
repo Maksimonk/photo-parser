@@ -56,3 +56,17 @@ def test_missing_file_is_empty(dataset):
     assert not os.path.isfile(config.activity_log_path())
     assert read_entries() == []
     assert count_entries() == 0
+
+
+def test_unwritable_log_never_breaks_the_caller(monkeypatch, tmp_path):
+    """Журнал вспомогательный: нет прав на запись — действие всё равно завершается."""
+    from parser import activity, config
+
+    blocked = tmp_path / "ro"
+    blocked.mkdir()
+    blocked.chmod(0o500)
+    try:
+        monkeypatch.setattr(config, "activity_log_path", lambda: str(blocked / "activity.log"))
+        activity.log("migrate", "db", "{}")  # не бросает
+    finally:
+        blocked.chmod(0o700)

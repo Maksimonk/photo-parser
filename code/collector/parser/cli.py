@@ -47,6 +47,26 @@ def _open_db(path: Optional[str] = None, *, verbose: bool = True):
     return initialize_database(path or None, verbose=verbose)
 
 
+class SchemaNeedsMigrate(Exception):
+    """Схема старее кода: команда только для чтения её не мигрирует."""
+
+
+def _open_db_read_only(path: Optional[str] = None):
+    """Для status/verify: mode=ro, без миграций и без analysis.sqlite."""
+    from .db import Database
+    from .db.migrations import LATEST_VERSION, current_version
+
+    db = Database(path or config.db_path(), read_only=True)
+    version = current_version(db)
+    if version != LATEST_VERSION:
+        db.close()
+        raise SchemaNeedsMigrate(
+            f"схема БД v{version}, код знает v{LATEST_VERSION}. Эта команда только читает "
+            "и схему не меняет. Сначала: python -m scraper migrate --dry-run, затем migrate"
+        )
+    return db
+
+
 def _last_run_config(db) -> dict[str, Any]:
     row = db.query_one(
         "SELECT config_json FROM runs WHERE config_json IS NOT NULL ORDER BY run_id DESC LIMIT 1"
@@ -221,7 +241,11 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
 def cmd_status(ns: argparse.Namespace) -> int:
     from .maintenance import status
 
-    db = _open_db(ns.db, verbose=False)
+    try:
+        db = _open_db_read_only(ns.db)
+    except SchemaNeedsMigrate as exc:
+        print(f"[!] {exc}")
+        return EXIT_PROBLEMS
     try:
         data = status(db)
     finally:
@@ -279,7 +303,11 @@ def cmd_verify(ns: argparse.Namespace) -> int:
     from .locks import is_locked
     from .maintenance import verify
 
-    db = _open_db(ns.db, verbose=False)
+    try:
+        db = _open_db_read_only(ns.db)
+    except SchemaNeedsMigrate as exc:
+        print(f"[!] {exc}")
+        return EXIT_PROBLEMS
     try:
         report = verify(db, hash_files=ns.hash,
                         lock_held_by_other=is_locked(config.collector_lock_path()))
@@ -293,7 +321,15 @@ def cmd_sweep(ns: argparse.Namespace) -> int:
     from .locks import LockBusy, ProcessLock
     from .maintenance import sweep
 
-    db = _open_db(ns.db, verbose=False)
+    if ns.apply:
+        db = _open_db(ns.db, verbose=False)
+    else:
+        # отчёт без --apply — только чтение: не мигрирует и не трогает байты БД
+        try:
+            db = _open_db_read_only(ns.db)
+        except SchemaNeedsMigrate as exc:
+            print(f"[!] {exc}")
+            return EXIT_PROBLEMS
     try:
         if ns.apply:
             # уборка только когда сборщик не пишет файлы
