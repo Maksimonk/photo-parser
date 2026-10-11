@@ -63,8 +63,7 @@ def decode_rgb(body: bytes) -> Image.Image:
                 except EOFError:
                     pass
                 im.load()
-                oriented = ImageOps.exif_transpose(im)
-                return to_rgb(oriented if oriented is not None else im)
+                return to_rgb(_oriented(im))
     except DecodeError:
         raise
     except Image.DecompressionBombError as exc:
@@ -73,6 +72,15 @@ def decode_rgb(body: bytes) -> Image.Image:
         raise DecodeError("не хватило памяти на декодирование") from exc
     except Exception as exc:  # noqa: BLE001 — любой сбой Pillow = файл не читается
         raise DecodeError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def _oriented(im: Image.Image) -> Image.Image:
+    """EXIF-поворот; битый EXIF — не повод выбрасывать читаемую картинку."""
+    try:
+        oriented = ImageOps.exif_transpose(im)
+    except Exception:  # noqa: BLE001
+        return im
+    return oriented if oriented is not None else im
 
 
 def load_rgb(path: str) -> Image.Image:

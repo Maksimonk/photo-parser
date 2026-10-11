@@ -99,6 +99,17 @@ def test_heic_without_plugin_and_garbage_are_decode_errors():
         decode_rgb(truncated)
 
 
+def test_broken_exif_does_not_reject_readable_image(monkeypatch):
+    from parser.analysis import decode
+
+    def explode(image):
+        raise SyntaxError("broken EXIF")
+
+    monkeypatch.setattr(decode.ImageOps, "exif_transpose", explode)
+    decoded = decode_rgb(encode(gradient(), "JPEG"))
+    assert decoded.size == (120, 80)
+
+
 def test_missing_file(tmp_path):
     with pytest.raises(MissingFileError):
         load_rgb(str(tmp_path / "nope.jpg"))
