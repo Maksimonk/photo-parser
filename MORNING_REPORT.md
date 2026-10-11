@@ -11,17 +11,18 @@
   Доказано crash-тестом: 5 случайных `SIGKILL` всей группы процессов → итог
   совпал с прогоном без обрывов, `verify` чистый (см. «Доказательство»).
 * **Одна команда:** `python -m scraper run|resume|status|retry-failed|verify|sweep|migrate|analyze|export`.
-* **Быстрее:** страница в `--fast` — 5,1 с (p50 на фикстуре; было 33,6 с по умолчанию и 10,7 с в начале ночи с `--fast`), на живой Wikipedia — 7–8 с (было 33,6 с по умолчанию);
-  до 16 браузеров параллельно над одной очередью — 16 браузеров дают 140 страниц/мин против 11 у одного, картинок ровно столько же при любой конкуренции.
+* **Быстрее:** страница с `--fast` — 5,1 с (p50 на сайте-фикстуре; исходно было 33,6 с),
+  на живой Wikipedia — 7–8 с. До 16 браузеров параллельно над одной очередью:
+  140 страниц/мин против 11 у одного, картинок ровно столько же при любой конкуренции.
 * **Анализ лиц** (OpenCV YuNet + SFace, без LLM): детекция, метрики качества,
   группировка по людям, лучший кадр на человека → `export/best/`. Тоже прерываемый.
-* **Тесты:** 541 зелёный (из них ~100 — настоящий Chromium на локальном сайте-фикстуре)
+* **Тесты:** 541 зелёный (27 из них гоняют настоящий Chromium по локальному сайту-фикстуре)
   + медленный crash-тест. CI ставит Chromium и не даёт E2E тихо пропуститься.
 
 ## Что сделано
 
 ### Фаза 1 — аудит
-`AUDIT.md`: 150+ находок с файлами и строками, приоритетами P0–P2; замер исходной
+`AUDIT.md`: 170 находок с файлами и строками, приоритетами P0–P2; замер исходной
 скорости. `BACKLOG.md` — план по фазам.
 
 ### Фаза 2 — страховочная сетка
@@ -175,6 +176,10 @@ python -m scraper export
    «всегда отклонять» вежливее, но часть сайтов тогда не показывает галереи. (D-010)
 5. **Отправлять ли фото во внешние LLM** — предложения и риски в
    `LLM_INTEGRATION_PROPOSALS.md`; без вашего решения ничего не подключено.
+6. **Оригиналы Wikimedia.** Миниатюры теперь на `thumb.wikimedia.org`; правило
+   «`thumb.…/thumb/…/NNNpx-x.jpg` → `upload.…/x.jpg`» дало бы полноразмерные файлы
+   (часто десятки МБ). Сейчас не добавлено — общий выключатель догадок (D-014) просто
+   перестаёт гадать на этом хосте. Нужны ли оригиналы такого размера?
 
 ## Доказательство устойчивости (crash-тест)
 
@@ -195,11 +200,72 @@ crash-тест гонялся 4 раза и один раз нашёл наст�
 
 ## Коммиты
 
-__COMMITS__
+50 коммитов от `night-start-2026-10-11-0119` (в хронологическом порядке; последний коммит с этим отчётом — сверху ветки):
+
+```
+f308423 chore: overnight state files and gitignore for local artifacts
+48adbae docs(audit): phase 1 audit report, measured baseline speed, prioritized backlog
+0eecd41 test(fixtures): offline fixture site with representative page types and HTTP/image edge cases
+ad5f81b test: real-browser E2E safety net, isolated test env, CI installs Chromium
+1e4bacf refactor(storage): content-addressed files, validated images, single-transaction writes, schema v12
+3223fe6 chore(analysis): ignore model weights and exports, add analysis requirements
+51eace9 feat(analysis): migration 002 with face pipeline tables and job queue
+3c4146c feat(analysis): config, model registry, single-instance lock and job queue
+2f098f8 feat(analysis): read-only collector source, decoding, near-dup index, detectors, quality metrics
+bb83d03 feat(analysis): SFace embeddings, identity clustering and best-shot selection
+cb1b185 feat(analysis): resumable pipeline runner, best-shot export and CLI hooks
+e4f6814 fix(analysis): recluster only embeddings of one model dimension
+30c2d25 test(analysis): job queue, quality metric and clustering unit tests
+351a417 test(analysis): end-to-end pipeline, prefilter and CLI tests with fake models
+cbba7fe test(analysis): real YuNet/SFace integration on public-domain NASA portrait
+7f3504c test(analysis): SIGKILL a worker mid-detection and finish with the same command
+7da9798 docs(analysis): describe face analysis pipeline, metrics, thresholds and limits
+f8fde7d fix(analysis): keep readable images with broken EXIF instead of decode_error
+78bcc61 feat(queue): job-queue semantics for links, run ownership, graceful stop, browser crash recovery
+111cd8e perf(analysis): 16-bit multi-index for near-dups and amortized centroid growth
+4fdada5 chore(analysis): silence OpenCV 5 graph-engine warnings while loading models
+383dfff fix(analysis): create models under the instance lock and copy caller config
+b0496d9 feat(cli): python -m scraper run|resume|status|retry-failed|verify|sweep|migrate|import
+ed3dbc3 test(crash): SIGKILL-at-random-points crash test; proportional captcha domain pause
+1ecad04 docs: backlog and interim morning report
+fdaf1c4 feat(capture): spec-compliant DOM image discovery
+69f98ed Merge branch 'worktree-wf_55e02e23-886-1' into night/2026-10-11: face-analysis pipeline (phase 5)
+6eb69ad feat(capture): consent/modal handling, robots.txt, per-domain AIMD throttle, crawl traps
+757fb84 feat(download): persistent downloads queue with a threaded HTTP downloader
+767a1fb fix(cli): load .env and honour --db for analyze/export/models
+b1d8059 fix(analysis/jobs): spend an attempt only on the job that actually starts
+878569a fix(capture): ignore blob:/data: responses (random per-visit URLs broke idempotency)
+2982bb9 fix(analysis): keep analyze --json stdout pure JSON
+e8fea3e feat(metrics): page time p50/p95 and browser memory in run stats; atomic content ownership
+247a218 Merge branch 'fix/analysis-review' into night/2026-10-11: first analysis review fixes
+010403b fix(analysis/cluster): incremental assignment uses mean pairwise cosine like recluster
+fe29667 fix(analysis/sync): follow moved files, revive missing ones, retire deleted sources
+ee7db1d fix(analysis/export): fall back to the next readable face, current paths, crash-safe
+4ebf7c8 fix(analysis/quality): pitch-aware yaw, noise-robust LoG sharpness
+1ed7fb6 fix(analysis): near-dup canonical is the largest match; bit-depth aware 16/32-bit decode
+5306768 fix(analysis/models): clear errors for corrupt weights and unavailable Haar, no silent Haar fallback
+d5f97e2 feat(workers): python -m scraper run --workers N over one SQLite queue
+c903007 docs: README section for python -m scraper; LLM integration proposals (phase 6)
+c6c9d29 fix(download): no orphaned leases at the end of a run
+a219b89 perf(browser): page quiet/scroll detection ignores background downloads
+965dd75 docs(speed): worker scaling benchmark script and SPEED.md
+83933d2 refactor: remove dead code found by the audit (0 references)
+44f7237 feat(download): stop guessing originals on hosts where guesses never hit
+aa0c8ec docs: final morning report, live check and post-fix benchmark in SPEED.md
+0b3c5dd docs(report): attribute the downloader lease bug to the benchmark
+```
 
 ## Статус push
 
-__PUSH__
+* `night/2026-10-11` запушена в `origin` обычным fast-forward (последний push:
+  `d5f97e2..0b3c5dd`, затем коммит с этим отчётом). Ни одного force-push, история не
+  переписывалась.
+* Тег `night-start-2026-10-11-0119` → `6830e6e` есть на `origin`.
+* `main` не тронут; PR не открывались; ветки и теги не удалялись.
+* Локально остались служебные worktree агентов (`wf_55e02e23-886-1`,
+  `wf_66ea8af7-267-1` / ветка `fix/analysis-review`) — их работа уже влита в ночную
+  ветку; удалять не стал (правило «не удалять ветки»). Убрать можно так:
+  `git worktree remove .claude/worktrees/wf_55e02e23-886-1` (и второй), ветки — по желанию.
 
 ## Как посмотреть и влить (сам я не вливал)
 
