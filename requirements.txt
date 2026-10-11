@@ -1,2 +1,4 @@
 playwright>=1.44
 Pillow>=10.0
+# быстрый HTTP-загрузчик картинок (parser/downloader.py)
+httpx>=0.27

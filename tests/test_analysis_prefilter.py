@@ -94,7 +94,10 @@ def test_heic_without_plugin_and_garbage_are_decode_errors():
         decode_rgb(b"<html>not an image</html>")
     with pytest.raises(DecodeError):
         decode_rgb(b"")
-    truncated = encode(gradient(), "PNG")[:200]
+    # режем пополам, а не по фиксированному байту: zlib-ng в Linux-колёсах Pillow
+    # жмёт сильнее, и PNG целиком помещался в «первые 200 байт» (CI не падал там, где должен)
+    whole = encode(gradient(), "PNG")
+    truncated = whole[: len(whole) // 2]
     with pytest.raises(DecodeError):
         decode_rgb(truncated)
 
