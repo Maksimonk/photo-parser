@@ -1671,55 +1671,177 @@ def wait_until_quiet(page, capture: NetworkImageCapture, quiet_ms: int = 2500,
             last_count = count
 
 
-def collect_largest_srcset_urls(page) -> list[str]:
-    """Parse DOM srcset/src/background-image and return the widest candidates."""
-    return page.evaluate(
-        """() => {
-          const out = new Set();
-          const pickLargest = (srcset) => {
-            if (!srcset) return null;
-            let bestUrl = null, bestW = -1;
-            for (const part of srcset.split(',')) {
-              const bits = part.trim().split(/\\s+/);
-              if (!bits[0]) continue;
-              let w = 0;
-              for (const b of bits.slice(1)) {
-                if (b.endsWith('w')) w = parseInt(b, 10) || 0;
-                if (b.endsWith('x')) w = Math.round((parseFloat(b) || 1) * 2000);
-              }
-              if (w >= bestW) { bestW = w; bestUrl = bits[0]; }
-            }
-            return bestUrl;
-          };
-          const abs = (v) => { try { return new URL(v, location.href).href; } catch (e) { return null; } };
-          const push = (v) => { if (v && !v.startsWith('data:')) { const a = abs(v); if (a) out.add(a); } };
+# Атрибуты «ленивой» загрузки у img: значение — URL картинки (без srcset).
+LAZY_URL_ATTRS = (
+    "src", "data-src", "data-original", "data-lazy-src", "data-lazy", "data-full",
+    "data-large", "data-original-src", "data-hi-res-src", "data-zoom-image",
+    "data-large_image", "data-image", "data-full-src", "data-orig-file", "data-medium-file",
+)
+LAZY_SRCSET_ATTRS = ("srcset", "data-srcset", "data-lazy-srcset")
+# у любого элемента: фон, который проставит скрипт ленивой загрузки
+LAZY_BG_ATTRS = ("data-bg", "data-background", "data-background-image", "data-bg-src")
 
-          for (const el of document.querySelectorAll('img')) {
-            push(pickLargest(el.getAttribute('srcset') || el.getAttribute('data-srcset')));
-            for (const attr of ['src', 'data-src', 'data-original', 'data-lazy-src', 'data-full', 'data-large']) {
-              push(el.getAttribute(attr));
-            }
-          }
-          for (const el of document.querySelectorAll('source[srcset], source[data-srcset]')) {
-            push(pickLargest(el.getAttribute('srcset') || el.getAttribute('data-srcset')));
-          }
-          for (const a of document.querySelectorAll('a[href]')) {
-            const href = a.getAttribute('href') || '';
-            if (/\\.(jpe?g|png|webp|gif|avif|bmp)(\\?|$)/i.test(href)) push(href);
-          }
-          const skip = new Set(['SCRIPT','STYLE','LINK','META','HEAD','NOSCRIPT','BR','HR','SOURCE','TRACK']);
-          const all = document.getElementsByTagName('*');
-          const n = Math.min(all.length, """ + str(MAX_BG_STYLE_NODES) + """);
-          for (let i = 0; i < n; i++) {
-            const el = all[i];
-            if (skip.has(el.tagName)) continue;
-            const bg = getComputedStyle(el).backgroundImage || '';
-            const m = /url\\(["']?(.*?)["']?\\)/.exec(bg);
-            if (m && m[1]) push(m[1]);
-          }
-          return [...out];
-        }"""
+# Сбор кандидатов из DOM. Возвращает пары [url, вид]; вид нужен для статистики
+# и для очереди загрузок. Разбор srcset — по алгоритму HTML: URL идёт до пробела,
+# поэтому запятая внутри URL (?crop=0,0,600,400) не режет кандидата.
+_DOM_CANDIDATES_JS = r"""(opts) => {
+  const out = new Map();
+  const base = document.baseURI || location.href;
+  const abs = (v) => { try { return new URL(v, base).href; } catch (e) { return null; } };
+  const push = (v, kind) => {
+    if (v === null || v === undefined) return;
+    v = String(v).trim();
+    if (!v || /^(data|blob|javascript|about):/i.test(v)) return;
+    const a = abs(v);
+    if (a && /^https?:/i.test(a) && !out.has(a)) out.set(a, kind);
+  };
+  const isWs = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f';
+  const parseSrcset = (s) => {
+    const res = [];
+    s = String(s || '');
+    let i = 0;
+    const n = s.length;
+    while (i < n) {
+      while (i < n && (isWs(s[i]) || s[i] === ',')) i++;
+      if (i >= n) break;
+      let j = i;
+      while (j < n && !isWs(s[j])) j++;
+      let url = s.slice(i, j);
+      let k = url.length;
+      while (k > 0 && url[k - 1] === ',') k--;
+      const endsCandidate = k < url.length;
+      url = url.slice(0, k);
+      i = j;
+      let desc = '';
+      if (!endsCandidate) {
+        let depth = 0, d = i;
+        while (d < n) {
+          const c = s[d];
+          if (c === '(') depth++;
+          else if (c === ')') depth = Math.max(0, depth - 1);
+          else if (c === ',' && depth === 0) break;
+          d++;
+        }
+        desc = s.slice(i, d).trim();
+        i = d + 1;
+      }
+      if (url) res.push({ url, desc });
+    }
+    return res;
+  };
+  const largest = (srcset) => {
+    let best = null, bestScore = -1;
+    for (const { url, desc } of parseSrcset(srcset)) {
+      if (/^data:/i.test(url)) continue;
+      let score = 1;
+      const w = /(\d+(?:\.\d+)?)w(?![a-z])/i.exec(desc);
+      const x = /(\d+(?:\.\d+)?)x(?![a-z])/i.exec(desc);
+      if (w) score = parseFloat(w[1]);
+      else if (x) score = parseFloat(x[1]) * 2000;
+      if (score >= bestScore) { bestScore = score; best = url; }
+    }
+    return best;
+  };
+  const urlsInCss = (value) => {
+    const found = [];
+    const re = /url\(\s*(['"]?)(.*?)\1\s*\)/g;
+    let m;
+    while ((m = re.exec(value || '')) !== null) if (m[2]) found.push(m[2]);
+    return found;
+  };
+  const fromImg = (el, kind) => {
+    for (const attr of opts.srcsetAttrs) push(largest(el.getAttribute(attr)), kind + ':srcset');
+    for (const attr of opts.urlAttrs) push(el.getAttribute(attr), kind);
+  };
+  const roots = [document];
+  // открытые shadow root (веб-компоненты галерей)
+  const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+  let guard = 0;
+  while (walker.nextNode() && guard < opts.maxShadowScan) {
+    guard++;
+    if (walker.currentNode.shadowRoot) roots.push(walker.currentNode.shadowRoot);
+  }
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('img')) fromImg(el, 'img');
+    for (const el of root.querySelectorAll('source')) {
+      for (const attr of opts.srcsetAttrs) push(largest(el.getAttribute(attr)), 'source');
+    }
+    for (const el of root.querySelectorAll('video[poster]')) push(el.getAttribute('poster'), 'poster');
+    for (const el of root.querySelectorAll('[style*="url("]')) {
+      for (const u of urlsInCss(el.getAttribute('style'))) push(u, 'inline-bg');
+    }
+    for (const attr of opts.bgAttrs) {
+      for (const el of root.querySelectorAll('[' + attr + ']')) push(el.getAttribute(attr), 'data-bg');
+    }
+  }
+  for (const a of document.querySelectorAll('a[href]')) {
+    const href = a.getAttribute('href') || '';
+    if (/\.(jpe?g|png|webp|gif|avif|bmp|tiff?)(\?|#|$)/i.test(href)) push(href, 'href-original');
+  }
+  const metaSel = [
+    'meta[property="og:image"]', 'meta[property="og:image:url"]', 'meta[property="og:image:secure_url"]',
+    'meta[name="twitter:image"]', 'meta[name="twitter:image:src"]', 'meta[property="twitter:image"]',
+    'meta[itemprop="image"]', 'link[rel="image_src"]', 'link[rel="preload"][as="image"]',
+  ].join(',');
+  for (const el of document.querySelectorAll(metaSel)) {
+    push(el.getAttribute('content') || el.getAttribute('href'), 'meta');
+  }
+  // <noscript><img src>: браузер с JS этот HTML не разбирает — разбираем сами
+  const parser = new DOMParser();
+  for (const ns of document.querySelectorAll('noscript')) {
+    const html = ns.textContent || ns.innerHTML || '';
+    if (!/<img|<source/i.test(html)) continue;
+    const doc = parser.parseFromString(html, 'text/html');
+    for (const el of doc.querySelectorAll('img')) fromImg(el, 'noscript');
+    for (const el of doc.querySelectorAll('source')) push(largest(el.getAttribute('srcset')), 'noscript');
+  }
+  // JSON-LD: "image" / "contentUrl" / "thumbnailUrl" — строки, массивы, {url}
+  const walk = (node, depth) => {
+    if (!node || depth > 6) return;
+    if (Array.isArray(node)) { for (const v of node) walk(v, depth + 1); return; }
+    if (typeof node !== 'object') return;
+    for (const key of ['image', 'contentUrl', 'thumbnailUrl']) {
+      const v = node[key];
+      if (typeof v === 'string') push(v, 'jsonld');
+      else if (v && typeof v === 'object' && typeof v.url === 'string') push(v.url, 'jsonld');
+    }
+    for (const v of Object.values(node)) if (v && typeof v === 'object') walk(v, depth + 1);
+  };
+  for (const sc of document.querySelectorAll('script[type="application/ld+json"]')) {
+    try { walk(JSON.parse(sc.textContent || 'null'), 0); } catch (e) {}
+  }
+  // computed background-image: все url(), включая image-set() и несколько слоёв
+  const skip = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'HEAD', 'NOSCRIPT', 'BR', 'HR', 'SOURCE', 'TRACK']);
+  const all = document.getElementsByTagName('*');
+  const limit = Math.min(all.length, opts.maxBgNodes);
+  for (let i = 0; i < limit; i++) {
+    const el = all[i];
+    if (skip.has(el.tagName)) continue;
+    const bg = getComputedStyle(el).backgroundImage || '';
+    if (bg && bg !== 'none') for (const u of urlsInCss(bg)) push(u, 'css-bg');
+  }
+  return [...out.entries()];
+}"""
+
+
+def collect_dom_candidates(page) -> list[tuple[str, str]]:
+    """Все URL картинок из DOM: ``[(url, вид)]``, без дублей, абсолютные http(s)."""
+    raw = page.evaluate(
+        _DOM_CANDIDATES_JS,
+        {
+            "urlAttrs": list(LAZY_URL_ATTRS),
+            "srcsetAttrs": list(LAZY_SRCSET_ATTRS),
+            "bgAttrs": list(LAZY_BG_ATTRS),
+            "maxBgNodes": MAX_BG_STYLE_NODES,
+            "maxShadowScan": 20000,
+        },
     )
+    return [(str(url), str(kind)) for url, kind in (raw or [])]
+
+
+def collect_largest_srcset_urls(page) -> list[str]:
+    """URL кандидатов из DOM (см. ``collect_dom_candidates``)."""
+    return [url for url, _kind in collect_dom_candidates(page)]
 
 
 def collect_dom_image_meta(page) -> dict[str, dict[str, str]]:

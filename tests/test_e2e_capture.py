@@ -76,16 +76,33 @@ def test_lazy_loaded_by_scroll_and_srcset_largest(site, chromium, db):
     assert "/img/lazy-orig-01.jpg" in got  # data-original
 
 
-@pytest.mark.xfail(strict=True, reason="BACKLOG Ф4: атрибут data-lazy не разбирается")
 def test_data_lazy_attribute(site, chromium, db):
     store, _, _, _ = _capture(site, db, "/lazy.html")
     assert "/img/lazy-attr-01.jpg" in saved_paths(store)
 
 
-@pytest.mark.xfail(strict=True, reason="BACKLOG Ф4: srcset режется по запятой внутри URL")
 def test_srcset_comma_in_url_makes_no_bogus_request(site, chromium, db):
-    _capture(site, db, "/lazy.html")
+    """URL до пробела по алгоритму HTML: запятые внутри ?crop=0,0,600,400 не режут кандидата."""
+    store, _, _, _ = _capture(site, db, "/lazy.html")
     assert "/400&w=600&h=400" not in site.stats.snapshot()
+    assert any(p.startswith("/img/comma.jpg?crop=0,0,600,400") for p in saved_paths(store))
+
+
+def test_dom_candidates_unit(site, chromium):
+    """Разбор DOM напрямую: виды источников и отсутствие data:/blob:."""
+    from e2e_support import use_local_browsers
+    from parser.browser import browser_session, collect_dom_candidates
+
+    use_local_browsers()
+    with browser_session(headed=False, channel="chromium", user_data_dir="") as page:
+        page.goto(site.url("/meta_noscript.html"), wait_until="load")
+        kinds = {url.split(str(site.port), 1)[1]: kind for url, kind in collect_dom_candidates(page)}
+        assert kinds["/img/og-image.jpg"] == "meta"
+        assert kinds["/img/noscript-01.jpg"] == "noscript"
+        assert kinds["/img/orig-02.png"] == "href-original"
+        page.goto(site.url("/broken_images.html"), wait_until="load")
+        urls = [u for u, _k in collect_dom_candidates(page)]
+        assert not any(u.startswith(("data:", "blob:")) for u in urls)
 
 
 def test_css_backgrounds(site, chromium, db):
@@ -104,7 +121,6 @@ def test_thumbnail_links_to_original(site, chromium, db):
     assert "/img/orig-02.png" in got
 
 
-@pytest.mark.xfail(strict=True, reason="BACKLOG Ф4: og:image / twitter:image / image_src / noscript")
 def test_meta_and_noscript_images(site, chromium, db):
     store, _, _, _ = _capture(site, db, "/meta_noscript.html")
     got = saved_paths(store)
