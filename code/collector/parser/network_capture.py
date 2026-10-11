@@ -23,6 +23,12 @@ class NetworkImageCapture:
             url = response.url
             if url in self.seen_urls:
                 return
+            if url.startswith(("blob:", "data:")):
+                # blob:/data: — копия в памяти страницы со случайным именем; настоящий
+                # сетевой ответ с этими байтами ловится отдельно. Иначе каждое
+                # открытие страницы плодило бы новую строку (не идемпотентно).
+                self.seen_urls.add(url)
+                return
             headers = response.headers or {}
             content_type = headers.get("content-type", "")
             if not is_image(url, content_type):

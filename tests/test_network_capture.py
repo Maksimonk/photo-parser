@@ -98,3 +98,22 @@ def test_svg_never_creates_a_database_row(dataset, images):
     store.flush()
     assert images.count() == 0
     assert store.recorded_failures == 0
+
+
+def test_blob_and_data_responses_are_ignored(dataset, images):
+    from parser.network_capture import NetworkImageCapture
+    from parser.storage import ImageStore
+
+    store = ImageStore(run_no=1, images=images)
+    capture = NetworkImageCapture(store, page_url="https://example.com/")
+
+    class Resp:
+        url = "blob:https://example.com/0f1e2d3c-uuid"
+        status = 200
+        headers = {"content-type": "image/png"}
+
+        def body(self):
+            raise AssertionError("тело blob читать не нужно")
+
+    capture._on_response(Resp())
+    assert images.count() == 0 and capture.errors == 0
