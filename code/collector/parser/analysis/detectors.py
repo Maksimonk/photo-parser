@@ -272,31 +272,50 @@ def create_detector(
     download: bool = False,
     log: Callable[[str], None] = print,
 ) -> DetectorChoice:
-    """auto: YuNet, если веса на месте, иначе Haar, иначе — ничего и подсказка."""
+    """auto/yunet: YuNet, если веса на месте, иначе — ничего и подсказка (задания ждут).
+
+    haar — только явно: запасной детектор без носа/рта (лица не встраиваются).
+    """
     choice = (choice or "auto").lower()
     if choice not in ("auto", "yunet", "haar"):
         raise ValueError(f"неизвестный детектор: {choice}")
     if choice in ("auto", "yunet"):
-        if download and not models.is_available("yunet"):
-            models.download_model("yunet", log=log)
+        if download and not models.verify_model("yunet"):
+            models.download_model("yunet", log=log, force=True)
         if models.is_available("yunet"):
-            detector = YuNetDetector(
-                models.model_path("yunet"),
-                score_threshold=cfg.detect_score_floor,
-                nms_threshold=cfg.detect_nms_threshold,
-                top_k=cfg.detect_top_k,
-            )
+            try:
+                detector = YuNetDetector(
+                    models.model_path("yunet"),
+                    score_threshold=cfg.detect_score_floor,
+                    nms_threshold=cfg.detect_nms_threshold,
+                    top_k=cfg.detect_top_k,
+                )
+            except (cv2.error, OSError) as exc:
+                # размер совпал, а файл битый: понятная ошибка вместо трейса OpenCV
+                raise models.ModelError(
+                    f"не удалось загрузить YuNet ({models.model_path('yunet')}): {exc}; "
+                    f"перекачайте: {models.download_hint('yunet')} "
+                    "(analyze --download-models перекачает при несовпадении sha256)"
+                ) from exc
             return DetectorChoice(detector, f"детектор: yunet ({models.model_path('yunet')})")
-        if choice == "yunet":
-            return DetectorChoice(
-                None,
-                f"нет весов YuNet в {models.models_dir()}: {models.download_hint('yunet')}",
-            )
+        # auto без весов YuNet НЕ уходит на Хаара: у его лиц нет носа/рта, SFace их
+        # не встроит, а после появления YuNet картинки уже не переразметятся (ревью).
+        # Задания detect ждут в очереди; Хаар — только явным --detector haar.
+        return DetectorChoice(
+            None,
+            f"нет весов YuNet в {models.models_dir()}: {models.download_hint('yunet')} "
+            "(или analyze --download-models); детекция ждёт в очереди",
+        )
+    if choice == "haar" and not HaarDetector.available():
+        raise models.ModelError(
+            f"каскады Хаара недоступны в OpenCV {cv2.__version__} (в 5.x убраны из пакета); "
+            "используйте --detector auto или yunet"
+        )
     if HaarDetector.available():
-        message = "детектор: haar (запасной)"
-        if choice == "auto":
-            message += f"; для YuNet: {models.download_hint('yunet')}"
-        return DetectorChoice(HaarDetector(), message)
+        return DetectorChoice(
+            HaarDetector(),
+            f"детектор: haar (запасной, явно выбран); для YuNet: {models.download_hint('yunet')}",
+        )
     return DetectorChoice(
         None,
         "нет ни весов YuNet, ни каскадов Хаара в этой сборке OpenCV; "

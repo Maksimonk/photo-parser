@@ -28,14 +28,17 @@ images: downloaded, sha256, path ──sync──► analysis_images ─► anal
 pip install -r requirements-analysis.txt
 
 # веса моделей: YuNet (~230 КБ) и SFace (~37 МБ) → ./models, sha256 проверяется
-PYTHONPATH=code/collector python -m parser.analysis models download
-PYTHONPATH=code/collector python -m parser.analysis models list
+python -m scraper models download
+python -m scraper models list
 
 # весь конвейер; можно прервать (Ctrl+C, kill -9) и запустить ту же команду снова
-PYTHONPATH=code/collector python -m parser.analysis analyze
+python -m scraper analyze
 
 # лучшие кадры персон → ./export/best/
-PYTHONPATH=code/collector python -m parser.analysis export
+python -m scraper export
+
+# то же без общего CLI (из корня проекта):
+# PYTHONPATH=code/collector python -m parser.analysis analyze
 ```
 
 Без `PYTHONPATH` то же самое: `python code/collector/parser/analysis/__main__.py analyze`
@@ -54,7 +57,7 @@ PYTHONPATH=code/collector python -m parser.analysis export
 | `--limit N` | не больше N заданий на каждом этапе за запуск |
 | `--recluster` | пересобрать персоны с нуля (средняя связь) и пересчитать лучшие кадры |
 | `--download-models` | скачать недостающие веса перед анализом (без флага сеть не трогается) |
-| `--detector auto\|yunet\|haar` | `auto`: YuNet, если веса есть, иначе Haar, иначе этап ждёт |
+| `--detector auto\|yunet\|haar` | `auto`/`yunet`: YuNet, если веса есть, иначе этап ждёт; `haar` — только явно |
 | `--batch N` | сколько заданий брать в аренду за раз (по умолчанию 32) |
 | `--max-attempts N` | попыток на задание до окончательного `failed` (по умолчанию 5) |
 | `--json` | сводку — JSON в stdout; ход работы, предупреждения и ошибки заданий — в stderr |
@@ -201,10 +204,13 @@ SELECT sha256, MIN(image_id), path, …
 * **YuNet** (`cv2.FaceDetectorYN`, `face_detection_yunet_2023mar.onnx`) —
   основной: рамка, уверенность, 5 точек. Порог самого детектора
   `detect_score_floor` = 0.5; более слабые лица не возвращаются.
-* **Haar** — запасной, включается сам, если весов YuNet нет: каскад лица анфас +
-  каскад глаз (точки глаз приблизительно, нос/рот неизвестны). В OpenCV 5
-  `CascadeClassifier` из основной сборки убран — тогда Haar недоступен, этап
-  detect честно ждёт (задания остаются `pending`) и печатает, что запустить.
+* **Haar** — запасной, **только явно** (`--detector haar`): каскад лица анфас +
+  каскад глаз (точки глаз приблизительно, нос/рот неизвестны, такие лица SFace не
+  встраивает). Сам по себе Haar не включается: иначе картинки, размеченные им до
+  появления весов YuNet, так и остались бы без нормальной разметки. Без весов
+  YuNet этап detect честно ждёт (задания `pending`) и печатает, что запустить.
+  В OpenCV 5 `CascadeClassifier` из основной сборки убран — `--detector haar`
+  тогда сразу сообщает об этом и завершается с ошибкой.
   В `faces.detector` всегда записано, кто нашёл лицо.
 * Кадры больше `detect_max_side` (1280 px по длинной стороне) уменьшаются
   перед детекцией (INTER_AREA), рамки и точки пересчитываются обратно.

@@ -270,10 +270,15 @@ def test_detector_choice_without_weights(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_MODELS_DIR", str(tmp_path))
     monkeypatch.setattr(detectors.HaarDetector, "available", classmethod(lambda cls: False))
     cfg = AnalysisConfig()
-    for choice in ("auto", "yunet", "haar"):
+    for choice in ("auto", "yunet"):
         made = detectors.create_detector(choice, cfg, log=lambda _m: None)
         assert made.detector is None
         assert "models download yunet" in made.message
+    # явный --detector haar без каскадов — понятная ошибка, а не молчаливый пропуск
+    from parser.analysis.models import ModelError
+
+    with pytest.raises(ModelError, match="Хаара"):
+        detectors.create_detector("haar", cfg, log=lambda _m: None)
     with pytest.raises(ValueError):
         detectors.create_detector("dlib", cfg)
 

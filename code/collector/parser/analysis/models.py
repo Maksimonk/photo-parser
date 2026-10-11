@@ -103,7 +103,7 @@ def verify_model(name: str, directory: Optional[str] = None) -> bool:
 
 def download_hint(name: str) -> str:
     """Готовая команда для терминала: что запустить, чтобы модель появилась."""
-    return f"python -m parser.analysis models download {name}"
+    return f"python -m scraper models download {name}"
 
 
 def _default_fetch(url: str, timeout: float) -> IO[bytes]:
@@ -134,6 +134,7 @@ def download_model(
     if not force and os.path.isfile(target) and file_sha256(target) == spec.sha256:
         log(f"[=] модель {spec.name} уже на месте: {target}")
         return target
+    _remove_stale_parts(target)
     part = f"{target}.part-{os.getpid()}"
     digest = hashlib.sha256()
     size = 0
@@ -156,6 +157,7 @@ def download_model(
                 f"получили {actual} ({size} байт) — файл отброшен"
             )
         os.replace(part, target)
+        _fsync_dir(target_dir)
     except ModelError:
         _remove_quietly(part)
         raise
@@ -164,6 +166,48 @@ def download_model(
         raise ModelError(f"не удалось скачать {spec.name}: {type(exc).__name__}: {exc}") from exc
     log(f"[+] модель {spec.name}: {target} ({size} байт, sha256 ok)")
     return target
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _remove_stale_parts(target: str) -> None:
+    """Обрывки прошлых загрузок (`<target>.part-<pid>`), чей процесс уже мёртв."""
+    directory, base = os.path.split(target)
+    prefix = f"{base}.part-"
+    try:
+        names = os.listdir(directory or ".")
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        try:
+            pid = int(name[len(prefix):])
+        except ValueError:
+            continue
+        if pid != os.getpid() and not _pid_alive(pid):
+            _remove_quietly(os.path.join(directory, name))
+
+
+def _fsync_dir(directory: str) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _remove_quietly(path: str) -> None:

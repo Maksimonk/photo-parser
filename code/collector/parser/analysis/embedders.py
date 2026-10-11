@@ -86,13 +86,18 @@ def create_embedder(
     download: bool = False,
     log: Callable[[str], None] = print,
 ) -> EmbedderChoice:
-    if download and not models.is_available("sface"):
-        models.download_model("sface", log=log)
+    if download and not models.verify_model("sface"):
+        models.download_model("sface", log=log, force=True)
     if models.is_available("sface"):
-        return EmbedderChoice(
-            SFaceEmbedder(models.model_path("sface")),
-            f"эмбеддер: sface ({models.model_path('sface')})",
-        )
+        try:
+            embedder = SFaceEmbedder(models.model_path("sface"))
+        except (cv2.error, OSError) as exc:
+            raise models.ModelError(
+                f"не удалось загрузить SFace ({models.model_path('sface')}): {exc}; "
+                f"перекачайте: {models.download_hint('sface')} "
+                "(analyze --download-models перекачает при несовпадении sha256)"
+            ) from exc
+        return EmbedderChoice(embedder, f"эмбеддер: sface ({models.model_path('sface')})")
     return EmbedderChoice(
         None,
         f"нет весов SFace в {models.models_dir()} — эмбеддинги и кластеризация "

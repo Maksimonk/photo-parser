@@ -1,7 +1,7 @@
 """Интеграция с настоящими моделями (YuNet + SFace) на публичном портрете NASA.
 
 Сеть не нужна: веса берутся из ``models_dir()``; если их нет — тест
-пропускается с подсказкой, как скачать (``python -m parser.analysis models download``).
+пропускается с подсказкой, как скачать (``python -m scraper models download``).
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def real_models():
     if missing:
         pytest.skip(
             f"нет весов {', '.join(missing)} в {models.models_dir()}: "
-            "python -m parser.analysis models download"
+            "python -m scraper models download"
         )
 
 
@@ -125,3 +125,34 @@ def test_real_variants_dedup_keeps_original(variants):
     for name in ("orig", "rot", "flip"):
         assert images[variants[name].sha256]["status"] == "done", name
     assert summary["persons"] == 1
+
+
+def test_stale_partial_downloads_are_removed(tmp_path):
+    """Обрывок загрузки после SIGKILL (pid мёртв) убирается при следующей загрузке."""
+    import io
+
+    from parser.analysis.models import ModelSpec, download_model
+
+    body = b"weights"
+    import hashlib
+
+    spec = ModelSpec(name="tiny", url="https://example.invalid/tiny.onnx",
+                     sha256=hashlib.sha256(body).hexdigest(), filename="tiny.onnx", size=len(body),
+                     description="test")
+    stale = tmp_path / "tiny.onnx.part-999999999"
+    stale.write_bytes(b"half")
+    download_model("tiny", directory=str(tmp_path), spec=spec,
+                   fetch=lambda url, timeout: io.BytesIO(body), log=lambda m: None)
+    assert not stale.exists() and (tmp_path / "tiny.onnx").read_bytes() == body
+
+
+def test_corrupted_weights_give_model_error(tmp_path, monkeypatch):
+    from parser.analysis import models
+    from parser.analysis.config import AnalysisConfig
+    from parser.analysis.detectors import create_detector
+
+    monkeypatch.setenv("PHOTO_PARSER_MODELS_DIR", str(tmp_path))
+    spec = models.get_spec("yunet")
+    (tmp_path / spec.filename).write_bytes(b"\0" * spec.size)  # размер совпал, содержимое — нет
+    with pytest.raises(models.ModelError):
+        create_detector("yunet", AnalysisConfig(), log=lambda m: None)
