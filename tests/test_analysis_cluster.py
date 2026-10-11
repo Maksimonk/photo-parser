@@ -104,6 +104,20 @@ def test_person_index_incremental_centroid():
     assert float(np.linalg.norm(index.centroid(7))) == pytest.approx(1.0)
 
 
+def test_person_index_grows_without_losing_rows():
+    index = C.PersonIndex()
+    for person_id in range(100):
+        index.add_person(1000 + person_id, identity(person_id))
+    assert len(index) == 100
+    sims = index.similarities(np.vstack([identity(3), identity(20)]))
+    assert sims.shape == (2, 100)
+    # identity(k) повторяется с периодом DIM; argmax берёт первую персону
+    assert index.person_ids[int(np.argmax(sims[0]))] == 1003
+    assert float(sims[0].max()) == pytest.approx(1.0)
+    assert float(sims[0][3 + DIM]) == pytest.approx(1.0)
+    assert index.count(1050) == 1
+
+
 def test_incremental_assignment_joins_or_creates():
     rng = np.random.default_rng(3)
     a, b = identity(1), identity(2)

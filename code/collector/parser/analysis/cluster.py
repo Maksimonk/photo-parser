@@ -61,18 +61,34 @@ def is_cluster_eligible(reject_reason: Optional[str]) -> bool:
 
 
 class PersonIndex:
-    """Центроиды персон для инкрементального присвоения."""
+    """Центроиды персон для инкрементального присвоения.
+
+    Массивы растут удвоением ёмкости: добавление персоны — амортизированно
+    O(dim), а не копия всей матрицы (при десятках тысяч персон это важно).
+    """
 
     def __init__(self, dim: Optional[int] = None):
         self.dim = dim
         self._ids: list[int] = []
         self._row: dict[int, int] = {}
-        self._sums = np.zeros((0, dim or 0), dtype=np.float64)
         self._counts: list[int] = []
+        self._sums = np.zeros((0, dim or 0), dtype=np.float64)
         self._centroids = np.zeros((0, dim or 0), dtype=np.float32)
 
     def __len__(self) -> int:
         return len(self._ids)
+
+    def _ensure_capacity(self, need: int) -> None:
+        capacity = self._sums.shape[0]
+        if need <= capacity:
+            return
+        size = len(self._ids)
+        new_capacity = max(need, capacity * 2, 16)
+        sums = np.zeros((new_capacity, self.dim or 0), dtype=np.float64)
+        centroids = np.zeros((new_capacity, self.dim or 0), dtype=np.float32)
+        sums[:size] = self._sums[:size]
+        centroids[:size] = self._centroids[:size]
+        self._sums, self._centroids = sums, centroids
 
     @property
     def person_ids(self) -> list[int]:
@@ -115,13 +131,16 @@ class PersonIndex:
     def add_person(self, person_id: int, vector: np.ndarray) -> None:
         if self.dim is None:
             self._reset_dim(np.asarray(vector).size)
-        vector64 = np.asarray(vector, dtype=np.float64).reshape(1, -1)
-        self._row[int(person_id)] = len(self._ids)
+        vector64 = np.asarray(vector, dtype=np.float64).reshape(-1)
+        row = len(self._ids)
+        self._ensure_capacity(row + 1)
+        self._row[int(person_id)] = row
         self._ids.append(int(person_id))
         self._counts.append(1)
-        self._sums = np.vstack([self._sums, vector64])
-        centroid = l2_normalize(vector64.reshape(-1))
-        self._centroids = np.vstack([self._centroids, centroid.reshape(1, -1)])
+        self._sums[row] = vector64
+        centroid = l2_normalize(vector64)
+        # нулевой вектор ни на кого не похож: центроид остаётся нулевым
+        self._centroids[row] = centroid if centroid is not None else 0.0
 
     def add_member(self, person_id: int, vector: np.ndarray) -> None:
         row = self._row[int(person_id)]
@@ -155,7 +174,7 @@ class PersonIndex:
         matrix = np.asarray(vectors, dtype=np.float32).reshape(len(vectors), -1)
         if not self._ids:
             return np.zeros((matrix.shape[0], 0), dtype=np.float32)
-        return matrix @ self._centroids.T
+        return matrix @ self._centroids[: len(self._ids)].T
 
 
 @dataclass(frozen=True)

@@ -16,7 +16,7 @@ from parser.analysis.decode import (
     dhash_image,
     load_rgb,
 )
-from parser.analysis.dedup import NearDupIndex, _bands, decide
+from parser.analysis.dedup import NearDupIndex, band_radius, decide, flip_masks
 
 
 def encode(image: Image.Image, fmt: str, **kwargs) -> bytes:
@@ -125,12 +125,25 @@ def test_dhash_matches_collector_algorithm():
 # --- почти-дубликаты ----------------------------------------------------------------
 
 
-def test_bands_cover_all_bits():
-    for threshold in (0, 1, 6, 10, 63):
-        bands = _bands(threshold)
-        assert len(bands) == min(threshold + 1, 64)
-        total = sum(mask.bit_length() for _shift, mask in bands)
-        assert total == 64
+def test_band_neighbourhood_size():
+    assert band_radius(6) == 1 and band_radius(3) == 0 and band_radius(10) == 2
+    assert flip_masks(0) == [0]
+    assert len(flip_masks(1)) == 17
+    assert len(flip_masks(2)) == 1 + 16 + 120
+    assert all(bin(m).count("1") <= 2 for m in flip_masks(2))
+
+
+@pytest.mark.parametrize("threshold", [0, 3, 6, 10])
+def test_index_is_exact_for_any_threshold(threshold):
+    rng = random.Random(threshold)
+    index = NearDupIndex(threshold)
+    base = rng.getrandbits(64)
+    index.add("base", f"{base:016x}", area=1)
+    for distance in range(0, threshold + 4):
+        for _ in range(5):
+            probe = flip_bits(base, distance, rng)
+            found = [m.key for m in index.query(f"{probe:016x}")]
+            assert found == (["base"] if distance <= threshold else []), distance
 
 
 def flip_bits(value: int, count: int, rng: random.Random) -> int:
