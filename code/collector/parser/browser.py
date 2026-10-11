@@ -2031,6 +2031,10 @@ RESIZE_QUERY_KEYS = {
 }
 
 
+# хост миниатюр → хост полноразмерных оригиналов (известные CDN)
+ORIGINAL_HOSTS = {"thumb.wikimedia.org": "upload.wikimedia.org"}
+
+
 def upgrade_candidates(urls: list[str]) -> list[str]:
     """Heuristics for a bigger original: drop resize path segments and query params."""
     extra: list[str] = []
@@ -2044,7 +2048,13 @@ def upgrade_candidates(urls: list[str]) -> list[str]:
             base, _, rest = cleaned.partition("/thumb/")
             parts = rest.split("/")
             if len(parts) >= 3:
-                extra.append(base + "/" + "/".join(parts[:-1]))
+                # MediaWiki: …/thumb/a/ab/Имя.jpg/500px-Имя.jpg → …/a/ab/Имя.jpg
+                original = base + "/" + "/".join(parts[:-1])
+                # Wikimedia отдаёт миниатюры с thumb.wikimedia.org, а оригиналы — только
+                # с upload.wikimedia.org (thumb.* на путь оригинала отвечает HTML)
+                for thumb_host, upload_host in ORIGINAL_HOSTS.items():
+                    original = original.replace(f"//{thumb_host}/", f"//{upload_host}/", 1)
+                extra.append(original)
         if cleaned != url:
             extra.append(cleaned)
         parsed = urlparse(url)
