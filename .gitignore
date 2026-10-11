@@ -24,3 +24,10 @@ export/
 .ruff_cache/
 .coverage
 htmlcov/
+
+# --- личные заметки и отчёты (не описывают код) ---
+AUDIT.md
+BACKLOG.md
+MORNING_REPORT.md
+NIGHT_LOG.md
+LLM_INTEGRATION_PROPOSALS.md
