@@ -135,18 +135,25 @@ class NearDupIndex:
 class DupDecision:
     """Итог для новой картинки: она дубликат ``canonical`` или сама канон.
 
-    ``demote`` — бывший канон, который теперь становится дубликатом новой
-    (новая картинка крупнее).
+    ``demote`` — бывшие каноны в пределах порога, которые меньше новой картинки
+    и теперь становятся её дубликатами (все, а не только ближайший).
     """
 
     canonical: Optional[str]
-    demote: Optional[str]
+    demote: tuple[str, ...] = ()
 
 
 def decide(new_key: str, new_area: int, matches: list[Match]) -> DupDecision:
+    """Канон группы — самая крупная картинка, а не ближайшая по хэшу.
+
+    Ревью: при выборе по расстоянию новая картинка могла разжаловать маленький
+    близкий канон и стать каноном рядом с более крупным, но дальним — два канона
+    в пределах порога, одно лицо дважды в персоне.
+    """
     if not matches:
-        return DupDecision(canonical=None, demote=None)
-    best = matches[0]
+        return DupDecision(canonical=None)
+    best = max(matches, key=lambda m: (m.area, -m.distance, m.key))
     if int(new_area) > best.area:
-        return DupDecision(canonical=None, demote=best.key)
-    return DupDecision(canonical=best.key, demote=None)
+        smaller = tuple(m.key for m in matches if m.area < int(new_area))
+        return DupDecision(canonical=None, demote=smaller)
+    return DupDecision(canonical=best.key)

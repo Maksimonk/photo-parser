@@ -200,7 +200,39 @@ def test_decide_keeps_highest_resolution():
     matches = index.query("0f0f0f0f0f0f0f0e")
     assert decide("new", 100 * 75, matches).canonical == "old"
     bigger = decide("new", 400 * 300, matches)
-    assert bigger.canonical is None and bigger.demote == "old"
+    assert bigger.canonical is None and bigger.demote == ("old",)
     same = decide("new", 200 * 150, matches)
     assert same.canonical == "old"  # равенство — остаётся тот, кто пришёл раньше
     assert decide("new", 10, []).canonical is None
+
+
+
+def test_canonical_is_the_largest_match_not_the_closest():
+    """Ревью: C1 (100) ближе, C2 (1000) дальше — новая (500) не должна стать каноном."""
+    from parser.analysis.dedup import Match
+
+    c1 = Match(key="C1", distance=2, area=100)
+    c2 = Match(key="C2", distance=5, area=1000)
+    decision = decide("N", 500, [c1, c2])
+    assert decision.canonical == "C2" and decision.demote == ()
+    bigger = decide("N", 5000, [c1, c2])
+    assert bigger.canonical is None and set(bigger.demote) == {"C1", "C2"}
+
+
+
+def test_16bit_frame_keeps_its_exposure():
+    """Ревью: тёмный 16-битный снимок растягивался до «светлого» (среднее 44 → 176)."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    from parser.analysis.decode import decode_rgb
+
+    dark8 = np.full((64, 64), 40, dtype=np.uint8)
+    dark8[20:40, 20:40] = 60
+    wide = (dark8.astype(np.uint16) * 257)
+    buf = io.BytesIO()
+    Image.fromarray(wide).save(buf, format="PNG")  # Pillow откроет как I;16
+    decoded = np.asarray(decode_rgb(buf.getvalue()).convert("L"), dtype=np.float64)
+    assert abs(decoded.mean() - dark8.mean()) < 1.5

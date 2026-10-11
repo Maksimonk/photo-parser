@@ -106,16 +106,34 @@ def to_rgb(im: Image.Image) -> Image.Image:
 
 
 def _wide_to_rgb(im: Image.Image) -> Image.Image:
-    """16/32-битные и float-кадры: растянуть фактический диапазон в 0..255."""
+    """16/32-битные и float-кадры → 0..255 по разрядности, а не по факту.
+
+    Растягивание фактического min..max (как было) делало тёмный 16-битный снимок
+    «хорошо экспонированным» и искажало экспозицию и выгрузку (ревью). Теперь:
+    I;16* — /257; I — как есть до 255, /257 до 65535, иначе min-max; F — ×255,
+    если значения в [0, 1], иначе обрезка в 0..255. min-max — только крайний случай.
+    """
     import numpy as np
 
-    data = np.asarray(im, dtype=np.float64)
-    low = float(np.nanmin(data)) if data.size else 0.0
-    high = float(np.nanmax(data)) if data.size else 0.0
-    if high <= low:
-        scaled = np.zeros(data.shape, dtype=np.uint8)
+    data = np.nan_to_num(np.asarray(im, dtype=np.float64))
+    mode = im.mode or ""
+    high = float(data.max()) if data.size else 0.0
+    low = float(data.min()) if data.size else 0.0
+    if mode.startswith("I;16"):
+        scaled = data / 257.0
+    elif mode == "I" and low >= 0 and high <= 255:
+        scaled = data
+    elif mode == "I" and low >= 0 and high <= 65535:
+        scaled = data / 257.0
+    elif mode == "F" and low >= 0.0 and high <= 1.0:
+        scaled = data * 255.0
+    elif mode == "F":
+        scaled = data
+    elif high > low:
+        scaled = (data - low) * (255.0 / (high - low))
     else:
-        scaled = np.clip((data - low) * (255.0 / (high - low)), 0, 255).astype(np.uint8)
+        scaled = np.zeros(data.shape)
+    scaled = np.clip(scaled, 0, 255).astype(np.uint8)
     # двумерный uint8 Pillow сам открывает как режим L
     return Image.fromarray(scaled).convert("RGB")
 

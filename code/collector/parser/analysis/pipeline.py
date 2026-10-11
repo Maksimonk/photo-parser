@@ -506,8 +506,8 @@ class Pipeline:
                     """,
                     (width, height, phash, job.sha256),
                 )
-                if decision.demote:
-                    self._demote(decision.demote, job.sha256, now)
+                for old_key in decision.demote:
+                    self._demote(old_key, job.sha256, now)
                 self.queue.enqueue(job.sha256, STAGE_DETECT)
             self.queue.complete(job)
         stats.done += 1
@@ -516,10 +516,10 @@ class Pipeline:
             return
         if index is not None and phash:
             index.add(job.sha256, phash, area)
-        if decision.demote:
+        for old_key in decision.demote:
             stats.rejected[REASON_DUPLICATE] += 1
             if index is not None:
-                index.remove(decision.demote)
+                index.remove(old_key)
 
     def _demote(self, old: str, new: str, now: float) -> None:
         """Бывший канон стал дубликатом новой (более крупной) картинки.
