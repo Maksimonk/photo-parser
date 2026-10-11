@@ -959,3 +959,18 @@ def test_queue_only_empty_prints_and_visits_nothing(db, capsys):
     assert stats.pages == 0
     assert "очередь пуста" in capsys.readouterr().out
 
+
+
+def test_malformed_href_is_skipped_not_fatal():
+    """`http://h:abc/` (битый порт) раньше ронял страницу целиком."""
+    out = resolve_hrefs(["http://h:abc/x", "/ok", "https://example.com/next"], "https://example.com/")
+    assert out == ["https://example.com/ok", "https://example.com/next"]
+    assert not is_followable("http://h:abc/x")
+
+
+def test_crawl_traps_and_downloads_are_not_followed():
+    assert not is_followable("https://example.com/report.pdf")
+    assert not is_followable("https://example.com/app.dmg")
+    assert not is_followable("https://example.com/a/b/a/b/a/b/a/")
+    assert not is_followable("https://example.com/cal?d=" + "x" * 3000)
+    assert is_followable("https://example.com/news/2026/10/11/story")

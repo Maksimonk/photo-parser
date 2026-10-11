@@ -36,7 +36,9 @@ def unbind_session() -> None:
 
 
 def _stdin_has_line(timeout: float = 0.0) -> bool:
-    if not sys.stdin or not sys.stdin.isatty():
+    from ..interactive import can_ask
+
+    if not can_ask():
         return False
     try:
         ready, _, _ = select.select([sys.stdin], [], [], timeout)
@@ -152,8 +154,14 @@ def handle_if_captcha(
     timeout_seconds: Optional[int] = DEFAULT_TIMEOUT_SECONDS,
     headed: Optional[bool] = None,
 ) -> bool:
-    """Если на странице капча — пауза. True, если сработал обработчик."""
-    if not enabled:
+    """Если на странице капча — пауза. True, если сработал обработчик.
+
+    В автономном режиме человека ждать бессмысленно: сразу выходим, страницу
+    отложит вызывающий (CaptchaBlocked).
+    """
+    from ..interactive import unattended
+
+    if not enabled or unattended():
         return False
     reason = page_captcha_reason(page)
     if not reason:

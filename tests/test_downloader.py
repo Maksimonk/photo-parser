@@ -1,0 +1,201 @@
+"""Быстрый HTTP-загрузчик (очередь downloads) против локального сайта-фикстуры."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from parser.db import DownloadRepository, ImageRepository
+from parser.downloader import HttpDownloader
+from parser.storage import ImageStore
+from parser.throttle import DomainThrottle
+
+
+@pytest.fixture
+def setup(site, db):
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    downloader = HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner="test:1",
+                                workers=3, read_timeout=5.0, max_attempts=2)
+    downloader.start()
+    yield site, store, repo, images, downloader
+    downloader.stop()
+
+
+def _status(repo, url):
+    """Строка очереди по нормализованному ключу (в БД URL хранится без меток и перекодирован)."""
+    from parser import urls
+
+    key = urls.url_key(urls.stored_http_url(url))
+    return repo.db.query_one("SELECT * FROM downloads WHERE source_url_key = ?", (key,))
+
+
+def test_statuses_and_validation(setup):
+    site, store, repo, images, dl = setup
+    u = site.url
+    page = u("/page.html")
+    dl.enqueue([
+        (u("/img/dl-ok.jpg"), "img"),
+        (u("/status/404"), "img"),
+        (u("/status/429"), "img"),
+        (u("/special/html.jpg"), "img"),
+        (u("/status/404?guess=1"), "speculative"),
+        (u("/special/truncated.jpg"), "img"),
+        (u("/redirect/2?to=/img/dl-redirected.jpg"), "img"),
+        (u("/redirect-loop/a"), "img"),
+        (u("/special/logo.svg"), "meta"),
+        (u("/special/icon.png"), "img"),
+    ], page_url=page, run_id=1)
+    t0 = time.monotonic()
+    assert dl.drain(timeout=60)
+    elapsed = time.monotonic() - t0
+    assert _status(repo, u("/img/dl-ok.jpg"))["status"] == "done"
+    assert images.find_by_url(u("/img/dl-ok.jpg"))["download_status"] == "downloaded"
+    assert _status(repo, u("/status/404"))["status"] == "gone"
+    # 429 с Retry-After: 2 → повтор не раньше чем через 2 с; после max_attempts=2 — dead
+    r429 = _status(repo, u("/status/429"))
+    assert r429["status"] == "dead" and r429["attempts"] == 2 and r429["http_status"] == 429
+    assert site.stats.snapshot()["/status/429"] == 2 and elapsed >= 2.0
+    assert _status(repo, u("/special/html.jpg"))["status"] == "skipped"
+    assert images.find_by_url(u("/special/html.jpg"))["download_status"] == "skipped"
+    # догадка «оригинала» не подтвердилась — в images ничего
+    assert _status(repo, u("/status/404?guess=1"))["status"] == "gone"
+    assert images.find_by_url(u("/status/404?guess=1")) is None
+    assert _status(repo, u("/special/truncated.jpg"))["status"] in ("failed", "dead")
+    assert _status(repo, u("/redirect/2?to=/img/dl-redirected.jpg"))["status"] == "done"
+    assert _status(repo, u("/redirect-loop/a"))["status"] == "gone"
+    assert _status(repo, u("/special/logo.svg"))["status"] == "skipped"
+    assert _status(repo, u("/special/icon.png"))["last_error"].startswith("too_small")
+
+
+def test_each_url_is_fetched_once_forever(setup):
+    site, store, repo, images, dl = setup
+    url = site.url("/img/dl-once.jpg")
+    dl.enqueue([(url, "img")], page_url=site.url("/a"), run_id=1)
+    dl.drain(timeout=30)
+    site.stats.reset()
+    # тот же URL с другой страницы и в следующем «прогоне» — не качается снова
+    assert dl.enqueue([(url, "img")], page_url=site.url("/b"), run_id=2) == 0
+    dl.drain(timeout=10)
+    assert "/img/dl-once.jpg" not in site.stats.snapshot()
+
+
+def test_size_cap(site, db):
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, max_bytes=50_000)
+    repo = DownloadRepository(db)
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner="t:2", workers=1).start()
+    try:
+        dl.enqueue([(site.url("/special/huge.jpg"), "img")], page_url=site.url("/p"), run_id=1)
+        dl.drain(timeout=60)
+        row = _status(repo, site.url("/special/huge.jpg"))
+        assert row["status"] == "skipped" and "too_large" in row["last_error"]
+    finally:
+        dl.stop()
+
+
+def test_abandoned_in_progress_returns_to_queue(db):
+    repo = DownloadRepository(db)
+    repo.enqueue([("https://cdn.example.com/a.jpg", "img")], page_url=None, run_id=1)
+    import socket
+
+    dead_owner = f"{socket.gethostname()}:999999999"  # этот хост, процесса уже нет
+    claimed = repo.claim(dead_owner, lease_seconds=3600)
+    assert claimed is not None and repo.claim("me:2") is None  # живая аренда
+    assert repo.release_stale("me:2") == 1
+    again = repo.claim("me:2")
+    assert again is not None and again["attempts"] == 2
+
+
+def test_downloader_path_in_real_page_capture(site, chromium, db):
+    """Страница целиком: DOM-кандидаты уходят в очередь и докачиваются пулом."""
+    from e2e_support import capture_once, saved_paths
+
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner="t:3", workers=4).start()
+    try:
+        capture_once(site.url("/meta_noscript.html"), store, downloader=dl)
+        dl.drain(timeout=60)
+    finally:
+        dl.stop()
+    got = saved_paths(store)
+    for path in ("/img/og-image.jpg", "/img/noscript-01.jpg", "/img/orig-01.jpg?w=1600&h=1200"):
+        assert path in got, path
+    assert repo.stats().get("done", 0) >= 3
+
+
+def test_orphaned_own_lease_is_processed_by_drain(site, db):
+    """Захват прошёл, а обработка — нет (сбой между UPDATE и выборкой): drain вернёт
+    такую строку в очередь и докачает, а не завершится с недокачанным."""
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images)
+    repo = DownloadRepository(db)
+    owner = "me:42"
+    url = site.url("/img/orphan-lease.jpg")
+    repo.enqueue([(url, "img")], page_url=site.url("/p"), run_id=1)
+    assert repo.claim(owner) is not None  # «потерянный» захват
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner=owner, workers=2).start()
+    try:
+        assert dl.drain(timeout=30)
+    finally:
+        dl.stop()
+    assert _status(repo, url)["status"] == "done"
+    assert repo.owned_in_progress(owner) == 0
+
+
+def _one_worker(store, repo):
+    return HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner="test:guess",
+                          workers=1, read_timeout=5.0, max_attempts=2).start()
+
+
+def test_guessing_stops_on_a_host_where_no_guess_ever_hits(site, db):
+    """Догадки об «оригинале» на хосте, где ни одна не подтвердилась, после
+    GUESS_MISS_LIMIT промахов больше не запрашиваются; обычные картинки — качаются."""
+    from parser.downloader import GUESS_MISS_LIMIT
+
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    dl = _one_worker(store, repo)
+    try:
+        page = site.url("/page.html")
+        guesses = [(site.url(f"/status/404?guess={i}"), "speculative") for i in range(4)]
+        # <a href="….jpg"> на HTML-страницу (как File: на MediaWiki) и «картинка»-обманка
+        guesses += [(site.url(f"/special/html-ct.jpg?file={i}"), "href-original") for i in range(2)]
+        guesses += [(site.url(f"/special/html.jpg?file={i}"), "href-original") for i in range(2)]
+        site.stats.reset()
+        dl.enqueue(guesses, page_url=page, run_id=1)
+        assert dl.drain(timeout=60)
+        hits = site.stats.snapshot()
+        fetched = sum(hits.get(p, 0) for p in ("/status/404", "/special/html-ct.jpg", "/special/html.jpg"))
+        assert fetched == GUESS_MISS_LIMIT
+        off = [_status(repo, url) for url, _ in guesses[GUESS_MISS_LIMIT:]]
+        assert all(r["status"] == "skipped" and r["last_error"].startswith("guess_off") for r in off)
+        # обычная картинка того же хоста не страдает
+        dl.enqueue([(site.url("/img/after-guess-off.jpg"), "img")], page_url=page, run_id=1)
+        assert dl.drain(timeout=30)
+        assert _status(repo, site.url("/img/after-guess-off.jpg"))["status"] == "done"
+    finally:
+        dl.stop()
+
+
+def test_one_confirmed_guess_keeps_guessing_on(site, db):
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    dl = _one_worker(store, repo)
+    try:
+        page = site.url("/page.html")
+        guesses = [(site.url("/img/guess-ok.jpg"), "speculative")]
+        guesses += [(site.url(f"/status/404?miss={i}"), "speculative") for i in range(7)]
+        site.stats.reset()
+        dl.enqueue(guesses, page_url=page, run_id=1)
+        assert dl.drain(timeout=60)
+        assert _status(repo, site.url("/img/guess-ok.jpg"))["status"] == "done"
+        assert site.stats.snapshot().get("/status/404", 0) == 7
+    finally:
+        dl.stop()

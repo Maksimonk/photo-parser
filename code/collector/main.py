@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import shutil
 import sys
 import time
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Optional
 
@@ -18,14 +21,31 @@ from parser.browser import (
 )
 from parser.stopkey import PageStop
 from parser.tabs import set_popup_recorder
-from parser.crawl import crawl_site
+from parser.crawl import HrefList, crawl_site, page_domain
 from parser.db import (
+    DEFAULT_MAX_ATTEMPTS,
     BlockedAttemptRepository,
+    DownloadRepository,
     ImageRepository,
     LinkRepository,
     RunRepository,
+    SiteRepository,
     initialize_database,
 )
+from parser.locks import LockBusy, ProcessLock, owner_id
+from parser.outcomes import (
+    CaptchaBlocked,
+    CrawlInterrupted,
+    DiskLow,
+    StopRequested,
+    TimeLimitReached,
+    graceful_signals,
+)
+from parser.watchdog import PageWatchdog, browser_rss_mb, kill_browser_processes
+from parser.outcomes import PageOutcome
+from parser.robots import RobotsPolicy
+from parser.throttle import DomainThrottle
+from parser.downloader import HttpDownloader
 from parser.envfile import load_dotenv
 from parser.enrich import enrich_phash, fill_page_titles, link_phash_duplicates
 from parser.menu import run_clean_all, run_menu, run_set_clean_password
@@ -72,7 +92,8 @@ def _capture_args_from(base, **overrides):
     return args
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Парсер флагов сбора; новый CLI (python -m scraper) берёт из него умолчания."""
     ap = argparse.ArgumentParser(
         description="Собрать image-ресурсы страницы; с --crawl-depth — рекурсивно по ссылкам сайта"
     )
@@ -276,7 +297,72 @@ def main() -> int:
         help=f"Порт дашборда (по умолчанию {config.DEFAULT_DASHBOARD_PORT} "
              "или PHOTO_PARSER_DASHBOARD_PORT)",
     )
-    ap.set_defaults(captcha_assist=True, humanize=True, log_known_links=False)
+    ap.add_argument(
+        "--unattended",
+        action="store_true",
+        help="Автономный режим: никаких вопросов в терминале, капча откладывается",
+    )
+    ap.add_argument(
+        "--max-attempts",
+        type=int,
+        default=DEFAULT_MAX_ATTEMPTS,
+        help="После стольких падений страницы подряд она получает статус dead (3)",
+    )
+    ap.add_argument(
+        "--min-image-side",
+        type=int,
+        default=32,
+        help="Меньшая сторона картинки меньше этого (px) — иконка, не сохраняем (32)",
+    )
+    ap.add_argument(
+        "--max-image-mb",
+        type=int,
+        default=50,
+        help="Тело картинки больше стольких МБ не сохраняем (50)",
+    )
+    ap.add_argument(
+        "--min-free-disk-mb",
+        type=int,
+        default=500,
+        help="Мягкая остановка, если на диске меньше стольких МБ (500; 0 = не проверять)",
+    )
+    ap.add_argument(
+        "--page-deadline-seconds",
+        type=int,
+        default=None,
+        help="Сторож: столько секунд на одну страницу, потом перезапуск браузера "
+             "(по умолчанию — с запасом над лимитами скролла)",
+    )
+    ap.add_argument(
+        "--ignore-robots",
+        dest="respect_robots",
+        action="store_false",
+        help="Не учитывать robots.txt (по умолчанию найденные ссылки ему подчиняются)",
+    )
+    ap.add_argument(
+        "--min-domain-delay",
+        type=float,
+        default=config.min_domain_delay_default(),
+        help="Минимум секунд между запросами к одному домену (1.0; больше — если Crawl-delay)",
+    )
+    ap.add_argument(
+        "--download-workers",
+        type=int,
+        default=4,
+        help="Потоков прямой загрузки картинок из DOM (4; 0 — по-старому, через браузер)",
+    )
+    ap.add_argument(
+        "--download-drain-seconds",
+        type=int,
+        default=600,
+        help="Сколько ждать докачки очереди в конце прогона (600; остаток — в следующий run)",
+    )
+    ap.set_defaults(captcha_assist=True, humanize=True, log_known_links=False, respect_robots=True)
+    return ap
+
+
+def main() -> int:
+    ap = build_parser()
     args = ap.parse_args()
     load_dotenv()
     install_console()
@@ -420,7 +506,140 @@ def main() -> int:
             db.close()
 
 
+# коды выхода сборщика (для скриптов и ночных прогонов)
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_BUSY = 3          # другой процесс уже собирает этот датасет
+EXIT_INTERRUPTED = 4   # остановлено (Ctrl+C, SIGTERM, лимит времени, диск) — можно продолжить
+# столько 5xx подряд на домене — уже признак перегрузки сайта, а не одной страницы
+SERVER_ERROR_STREAK = 3
+
+
+class _BrowserHolder:
+    """Браузер прогона, который можно перезапустить после падения.
+
+    ``browser_session`` — контекст-менеджер; держим его в ExitStack, чтобы закрыть
+    мёртвую сессию и открыть новую посреди обхода.
+    """
+
+    def __init__(self, factory, on_open=None, max_restarts: int = 5):
+        self.factory = factory
+        self.on_open = on_open
+        self.max_restarts = max_restarts
+        self.restarts = 0
+        self.page = None
+        self._stack: Optional[ExitStack] = None
+
+    def open(self):
+        stack = ExitStack()
+        try:
+            self.page = stack.enter_context(self.factory())
+        except BaseException:
+            stack.close()
+            raise
+        self._stack = stack
+        if self.on_open is not None:
+            self.on_open(self.page)
+        return self.page
+
+    def close(self) -> None:
+        stack, self._stack = self._stack, None
+        self.page = None
+        if stack is None:
+            return
+        try:
+            stack.close()
+        except Exception as exc:  # noqa: BLE001 — мёртвый браузер закрывается с ошибкой
+            report_exc("browser_close", "session", exc)
+
+    def restart(self, reason: BaseException) -> bool:
+        """Закрыть упавшую сессию, добить остатки Chromium, открыть новую."""
+        if self.restarts >= self.max_restarts:
+            report("browser_restart_limit", "session",
+                   f"перезапусков {self.restarts}, последний сбой: {reason}")
+            return False
+        self.restarts += 1
+        print(f"[!] Браузер упал ({reason}) — перезапуск {self.restarts}/{self.max_restarts}")
+        activity_log("browser_restart", "session", f"n={self.restarts} reason={reason}",
+                     level="warn")
+        self.close()
+        kill_browser_processes()
+        try:
+            self.open()
+        except Exception as exc:  # noqa: BLE001
+            report_exc("browser_restart", "session", exc)
+            return False
+        return True
+
+
+def _site_backoff_seconds(outcome, consecutive: int, captcha_hits: int) -> float:
+    """Пауза домена: Retry-After, иначе экспонента (капча — дольше)."""
+    if outcome.retry_after:
+        return float(outcome.retry_after)
+    if isinstance(outcome, CaptchaBlocked):
+        # заглушка антибота — про весь домен; виджет на одной странице — коротко
+        base = 1800.0 if getattr(outcome, "strong", True) else 60.0
+        return min(24 * 3600.0, base * (2 ** max(0, captcha_hits)))
+    return min(6 * 3600.0, 300.0 * (2 ** max(0, consecutive)))
+
+
+def _page_deadline(args) -> float:
+    """Дедлайн сторожа на страницу: с запасом над всеми лимитами скролла."""
+    explicit = getattr(args, "page_deadline_seconds", None)
+    if explicit:
+        return float(explicit)
+    scroll = max(0, int(getattr(args, "max_scroll_seconds", 600) or 600))
+    passes = max(1, int(getattr(args, "scroll_passes", 2) or 1))
+    return float(min(4 * 3600, 600 + passes * (scroll + 120)))
+
+
 def run_capture(args, images, runs, links) -> int:
+    """Прогон сбора. Повторный запуск на той же БД продолжает очередь.
+
+    Отказоустойчивость: один сборщик на датасет (flock), сверка прогонов и аренд
+    после kill -9, SIGTERM = мягкая остановка, перезапуск упавшего браузера,
+    сторож страницы, проверка места на диске.
+    """
+    from parser.interactive import set_unattended, unattended
+
+    was_unattended = unattended()
+    if getattr(args, "unattended", False):
+        set_unattended(True)
+    try:
+        if unattended():
+            # ночной режим: никаких input() — капча откладывается, а не ждёт человека
+            args.pause_after_load = False
+        return _run_capture_with_lock(args, images, runs, links)
+    finally:
+        # меню вызывает сбор в том же процессе: после прогона вопросы снова можно задавать
+        set_unattended(was_unattended)
+
+
+def _run_capture_with_lock(args, images, runs, links) -> int:
+    slot = getattr(args, "worker_slot", None)
+    # воркер N держит свой слот; главный lock держит родитель (python -m scraper run --workers)
+    lock_path = config.collector_lock_path() if slot is None else (
+        f"{config.collector_lock_path()}.w{int(slot)}"
+    )
+    lock = ProcessLock(lock_path, purpose="collector" if slot is None else f"worker {slot}")
+    try:
+        lock.acquire()
+    except LockBusy as busy:
+        holder = busy.holder
+        print(
+            f"[!] Сбор этого датасета уже идёт: pid={holder.get('pid')} "
+            f"({holder.get('host', '?')}). Второй экземпляр не запускаю."
+        )
+        activity_log("collector_busy", config.collector_lock_path(), str(holder), level="warn")
+        return EXIT_BUSY
+    try:
+        with graceful_signals():
+            return _run_capture_locked(args, images, runs, links)
+    finally:
+        lock.release()
+
+
+def _run_capture_locked(args, images, runs, links) -> int:
     policy = load_policy()
     if (
         policy.blocklist.domains
@@ -446,22 +665,43 @@ def run_capture(args, images, runs, links) -> int:
 
     crawl_depth = getattr(args, "crawl_depth", 0)
     max_pages = getattr(args, "max_pages", 200)
+    time_limit = getattr(args, "time_limit_seconds", None)
+    queue_only = bool(getattr(args, "queue_only", False))
     same_domain_only = bool(
         getattr(args, "crawl_whole_site", False) or getattr(args, "same_domain_only", False)
     )
-    time_limit = getattr(args, "time_limit_seconds", None)
-    queue_only = bool(getattr(args, "queue_only", False))
-    if getattr(args, "crawl_whole_site", False):
-        same_domain_only = True
-        if crawl_depth == 0:
-            crawl_depth = UNLIMITED_DEPTH
+    if getattr(args, "crawl_whole_site", False) and crawl_depth == 0:
+        crawl_depth = UNLIMITED_DEPTH
+    max_attempts = int(getattr(args, "max_attempts", None) or DEFAULT_MAX_ATTEMPTS)
+    min_free_mb = int(getattr(args, "min_free_disk_mb", None) or 0)
+    owner = owner_id()
+
+    worker_mode = getattr(args, "worker_slot", None) is not None
+    # --- сверка после прошлого обрыва (kill -9, сбой питания) -----------------
+    if runs is not None:
+        stale = runs.reconcile_stale()
+        if stale:
+            print(f"[*] Прогоны без владельца помечены interrupted: {stale}")
+    if links is not None:
+        reclaimed = links.reclaim_stale(owner)
+        if reclaimed:
+            print(f"[*] Вернул в очередь брошенные страницы (parsing после обрыва): {reclaimed}")
+            activity_log("queue_reclaim", "links", f"count={reclaimed}", level="ok")
+
     if queue_only and links is not None and not links.iter_queue():
         print("[*] очередь пуста: нет неспарсенных ссылок")
         activity_log("parse_queue", "links", "empty")
-        return 0
+        return EXIT_OK
 
-    run_no = next_run_number(runs=runs)
-    store = ImageStore(run_no=run_no, images=images, batch_size=args.db_batch_size)
+    # номер прогона — атомарно: воркеры стартуют одновременно
+    run_no = runs.allocate() if runs is not None else next_run_number(runs=runs)
+    store = ImageStore(
+        run_no=run_no,
+        images=images,
+        batch_size=args.db_batch_size,
+        min_side=int(getattr(args, "min_image_side", None) or 2),
+        max_bytes=int(getattr(args, "max_image_mb", None) or 50) * 1024 * 1024,
+    )
     if runs is not None:
         runs.start(
             run_no,
@@ -469,6 +709,7 @@ def run_capture(args, images, runs, links) -> int:
             all_dir=store.all_dir,
             parser_version=config.PARSER_VERSION,
             started_at=store.started_at,
+            config_json=_config_snapshot(args),
         )
     capture = NetworkImageCapture(store, page_url=args.url)
     activity_log(
@@ -481,6 +722,36 @@ def run_capture(args, images, runs, links) -> int:
     blocked_attempts = (
         BlockedAttemptRepository(images.db) if images is not None else None
     )
+    sites = SiteRepository(images.db) if images is not None else None
+    respect_robots = getattr(args, "respect_robots", True) is not False
+    robots = RobotsPolicy(sites, enabled=respect_robots)
+    throttle = DomainThrottle(
+        min_delay=float(
+            getattr(args, "min_domain_delay", None)
+            if getattr(args, "min_domain_delay", None) is not None
+            else config.min_domain_delay_default()
+        ),
+        sites=sites,
+        crawl_delay=robots.crawl_delay if respect_robots else None,
+    )
+    downloader = None
+    if images is not None and int(getattr(args, "download_workers", 4) or 0) > 0:
+        download_repo = DownloadRepository(images.db)
+        released = download_repo.release_stale(owner)
+        if released:
+            print(f"[*] Вернул в очередь недокачанные загрузки: {released}")
+        downloader = HttpDownloader(
+            store,
+            download_repo,
+            DomainThrottle(
+                min_delay=float(getattr(args, "download_min_delay", None) or 0.25),
+                sites=None,
+                crawl_delay=robots.crawl_delay if respect_robots else None,
+            ),
+            owner=owner,
+            workers=int(getattr(args, "download_workers", 4) or 4),
+            max_attempts=max_attempts,
+        )
     page_kwargs = dict(
         scroll=not args.no_scroll,
         scroll_passes=args.scroll_passes,
@@ -497,10 +768,22 @@ def run_capture(args, images, runs, links) -> int:
         captcha_timeout=getattr(args, "captcha_timeout", 300),
         headed=args.headed,
         humanize=getattr(args, "humanize", True) is not False,
+        downloader=downloader,
     )
-    crawl_stats = None
-    try:
-        with browser_session(
+
+    def install_popups(page) -> None:
+        ctx = getattr(page, "context", None)
+        if links is None or ctx is None:
+            return
+
+        def record_popup(url: str, source_url: str) -> None:
+            if links.mark_popup_closed(url, source_url=source_url or url):
+                print(f"[*] popup в links: {url}")
+
+        set_popup_recorder(ctx, record_popup)
+
+    holder = _BrowserHolder(
+        lambda: browser_session(
             headed=args.headed,
             slow_mo=args.slow_mo,
             device_scale_factor=args.device_scale_factor,
@@ -508,128 +791,235 @@ def run_capture(args, images, runs, links) -> int:
             user_data_dir=user_data_dir,
             profile_directory=args.profile_directory,
             cdp_url=args.cdp,
-        ) as page:
-            ctx = getattr(page, "context", None)
-            if links is not None and ctx is not None:
-                def record_popup(url: str, source_url: str) -> None:
-                    if links.mark_popup_closed(url, source_url=source_url or url):
-                        print(f"[*] popup в links: {url}")
+        ),
+        on_open=install_popups,
+    )
+    watchdog = PageWatchdog(_page_deadline(args))
+    page_seconds: list[float] = []
+    browser_memory_mb: list[float] = []
+    crawl_stats = None
+    status = "finished"
+    stop_reason: Optional[str] = None
+    exit_code = EXIT_OK
+    pending_exc: Optional[BaseException] = None
+    try:
+        holder.open()
+        watchdog.start()
+        if downloader is not None:
+            downloader.start()
 
-                set_popup_recorder(ctx, record_popup)
+        def check_disk() -> None:
+            if not min_free_mb:
+                return
+            try:
+                free = shutil.disk_usage(store.all_dir).free // (1024 * 1024)
+            except OSError:
+                return
+            if free < min_free_mb:
+                raise DiskLow(f"свободно {free} МБ < {min_free_mb} МБ на {store.all_dir}")
 
-            def visit(url: str, depth: int, is_first: bool, record_hrefs=None):
-                nonlocal page
-                if time_limit is not None and time.monotonic() - started >= time_limit:
-                    print("[*] Лимит времени прогона исчерпан")
-                    return []
-                capture.page_url = url
-                print(f"[*] Страница {depth}/{crawl_depth}: {url}")
+        def visit(url: str, depth: int, is_first: bool, record_hrefs=None):
+            if time_limit is not None and time.monotonic() - started >= time_limit:
+                raise TimeLimitReached("лимит времени прогона исчерпан")
+            check_disk()
+            capture.page_url = url
+            print(f"[*] Страница {depth}/{crawl_depth}: {url}")
 
-                def remember(next_page) -> None:
-                    nonlocal page
-                    page = next_page
+            def remember(next_page) -> None:
+                holder.page = next_page
 
+            domain = throttle.acquire(url)
+            page_started = time.monotonic()
+            succeeded = False
+            throttled = False
+            watchdog.arm(url)
+            try:
                 page = _run_capture_on_page(
-                    page,
+                    holder.page,
                     url,
                     store,
                     capture,
                     pause_after_load=bool(is_first and args.pause_after_load),
                     attach=True,
-                    new_tab=not is_first,
+                    new_tab=not is_first or holder.restarts > 0,
                     on_page=remember,
                     on_hrefs=record_hrefs,
                     **page_kwargs,
                 )
-                hrefs = collect_site_links(page)
-                print(f"[*] Ссылок в DOM: {len(hrefs)}")
-                return hrefs
-
-            if links is None:
-                if queue_only:
-                    print("[!] --parse-queue требует БД")
-                    return 1
-                hit = policy.evaluate(args.url)
-                notify_blocked(
-                    args.url, hit, attempts=blocked_attempts, run_id=run_no
+                succeeded = True
+            except PageOutcome as outcome:
+                throttled = isinstance(outcome, CaptchaBlocked) or bool(
+                    getattr(outcome, "throttled", False)
                 )
-                if hit.skip:
-                    print("[*] Стартовый URL в запрете — страница не открывалась")
-                else:
-                    visit(args.url, 0, True)
-            else:
-                stopper = PageStop()
-                with stopper:
-                    crawl_stats = crawl_site(
-                        args.url,
-                        visit=visit,
-                        links=links,
-                        crawl_depth=crawl_depth,
-                        max_pages=max_pages,
-                        same_domain_only=same_domain_only,
-                        time_limit_seconds=time_limit,
-                        block_policy=policy,
-                        blocked_attempts=blocked_attempts,
-                        run_id=run_no,
-                        queue_only=queue_only,
-                        abort_requested=lambda: stopper.requested,
-                        confirm_abort=stopper.ask,
-                        log_known_links=(
-                            True if getattr(args, "log_known_links", False) else None
-                        ),
-                        stop=lambda: bool(
-                            (args.max_images and len(store.saved) >= args.max_images)
-                            or (
-                                time_limit is not None
-                                and time.monotonic() - started >= time_limit
-                            )
-                        ),
-                    )
-        store.flush()
-    except BaseException:
-        try:
-            store.close()
-        except Exception as flush_error:  # noqa: BLE001
-            report_exc("db_flush", f"run_id={run_no}", flush_error)
-        if runs is not None:
+                raise
+            finally:
+                watchdog.disarm()
+                throttle.release(domain, ok=succeeded, throttled=throttled)
+                page_seconds.append(time.monotonic() - page_started)
+                if len(page_seconds) % 10 == 1:
+                    rss = browser_rss_mb()
+                    if rss:
+                        browser_memory_mb.append(rss)
+            holder.page = page
+            hrefs = HrefList(collect_site_links(page))
             try:
-                runs.finish(
-                    run_no,
-                    saved=len(store.saved),
-                    skipped_duplicates=store.skipped_duplicates,
-                    skipped_empty=store.skipped_empty,
-                    capture_errors=capture.errors,
-                    status="failed",
+                final = page.url
+            except Exception:  # noqa: BLE001
+                final = None
+            if final and final.startswith(("http://", "https://")):
+                hrefs.final_url = final
+            print(f"[*] Ссылок в DOM: {len(hrefs)}")
+            if sites is not None:
+                sites.record_ok(page_domain(url))
+            if runs is not None:
+                runs.heartbeat(run_no)
+            return hrefs
+
+        def on_outcome(url: str, outcome) -> None:
+            """Пауза домена: 429/503 и капча — сразу; прочие 5xx — только серией.
+
+            Одиночный 500 на одной странице — проблема страницы (она сама повторится
+            позже), а не перегрузка сайта: из-за него весь домен не ждёт.
+            """
+            if sites is None:
+                return
+            domain = page_domain(url)
+            throttled = isinstance(outcome, CaptchaBlocked) or getattr(outcome, "throttled", False)
+            if not throttled:
+                if (outcome.http_status or 0) < 500:
+                    return
+                if sites.record_error(domain) < SERVER_ERROR_STREAK:
+                    return
+            consecutive, captchas = sites.counters(domain)
+            seconds = _site_backoff_seconds(outcome, consecutive, captchas)
+            sites.backoff(domain, seconds, reason=outcome.detail,
+                          captcha=isinstance(outcome, CaptchaBlocked))
+            print(f"[*] Домен {domain} на паузе {int(seconds)} с ({outcome.detail})")
+
+        if links is None:
+            if queue_only:
+                print("[!] --parse-queue требует БД")
+                return EXIT_FAILED
+            hit = policy.evaluate(args.url)
+            notify_blocked(
+                args.url, hit, attempts=blocked_attempts, run_id=run_no
+            )
+            if hit.skip:
+                print("[*] Стартовый URL в запрете — страница не открывалась")
+            else:
+                visit(args.url, 0, True)
+        else:
+            stopper = PageStop()
+            with stopper:
+                crawl_stats = crawl_site(
+                    args.url,
+                    visit=visit,
+                    links=links,
+                    crawl_depth=crawl_depth,
+                    max_pages=max_pages,
+                    same_domain_only=same_domain_only,
+                    time_limit_seconds=time_limit,
+                    block_policy=policy,
+                    blocked_attempts=blocked_attempts,
+                    run_id=run_no,
+                    queue_only=queue_only,
+                    abort_requested=lambda: stopper.requested,
+                    confirm_abort=stopper.ask,
+                    log_known_links=(
+                        True if getattr(args, "log_known_links", False) else None
+                    ),
+                    stop=lambda: bool(
+                        (args.max_images and len(store.saved) >= args.max_images)
+                        or (
+                            time_limit is not None
+                            and time.monotonic() - started >= time_limit
+                        )
+                    ),
+                    owner=owner,
+                    lease_seconds=_page_deadline(args) + 300,
+                    max_attempts=max_attempts,
+                    on_browser_crash=holder.restart,
+                    on_outcome=on_outcome,
+                    resume=bool(getattr(args, "resume", False)),
+                    robots=robots.disallow_reason if respect_robots else None,
+                    worker_mode=worker_mode,
                 )
-            except Exception as finish_error:  # noqa: BLE001
-                report_exc("db_finish_run", f"run_id={run_no}", finish_error)
-        report("run_failed", f"run_id={run_no}", "прогон прерван, status=failed")
-        raise
-    store.close()
-    if runs is not None:
-        runs.finish(
-            run_no,
-            saved=len(store.saved),
-            skipped_duplicates=store.skipped_duplicates,
-            skipped_empty=store.skipped_empty,
-            capture_errors=capture.errors,
-            status="finished",
+        if downloader is not None:
+            drain_s = float(getattr(args, "download_drain_seconds", None) or 600)
+            left = downloader.repo.pending_count()
+            if left:
+                print(f"[*] Докачиваю очередь загрузок: {left} (не дольше {int(drain_s)} с)")
+            if not downloader.drain(timeout=drain_s):
+                print("[*] Очередь загрузок не опустела — остаток докачает следующий run")
+        store.flush()
+    except (CrawlInterrupted, KeyboardInterrupt) as exc:
+        # мягкая остановка: всё собранное уже в БД, ссылка вернулась в очередь
+        status = "interrupted"
+        stop_reason = getattr(exc, "stop_reason", None) or (
+            "signal" if isinstance(exc, StopRequested) else "keyboard_interrupt"
         )
+        exit_code = EXIT_INTERRUPTED
+        pending_exc = exc
+        print(f"\n[!] Прогон остановлен ({stop_reason}): {exc}")
+    except BaseException as exc:
+        status = "failed"
+        stop_reason = f"{type(exc).__name__}: {exc}"[:300]
+        pending_exc = exc
+    finally:
+        if downloader is not None:
+            downloader.stop()
+        watchdog.stop()
+        holder.close()
+
+    try:
+        store.close()
+    except Exception as flush_error:  # noqa: BLE001
+        report_exc("db_flush", f"run_id={run_no}", flush_error)
+        if status == "finished":
+            status, stop_reason, exit_code = "failed", "db_flush", EXIT_FAILED
+    if runs is not None:
+        try:
+            runs.finish(
+                run_no,
+                saved=len(store.saved),
+                skipped_duplicates=store.skipped_duplicates,
+                skipped_empty=store.skipped_empty,
+                capture_errors=capture.errors,
+                status=status,
+                stop_reason=stop_reason,
+                stats_json=_run_stats_json(store, crawl_stats, holder, time.monotonic() - started,
+                                           downloader=downloader, throttle=throttle,
+                                           page_seconds=page_seconds,
+                                           browser_memory_mb=browser_memory_mb),
+            )
+        except Exception as finish_error:  # noqa: BLE001
+            report_exc("db_finish_run", f"run_id={run_no}", finish_error)
+    if status == "failed":
+        report("run_failed", f"run_id={run_no}", f"прогон прерван, status=failed: {stop_reason}")
+        assert pending_exc is not None
+        raise pending_exc
+    if status == "interrupted":
+        report("run_interrupted", f"run_id={run_no}", f"status=interrupted: {stop_reason}",
+               quiet=True)
+        if isinstance(pending_exc, KeyboardInterrupt) and not isinstance(pending_exc, StopRequested):
+            raise pending_exc
+
     print(
         f"[+] Сохранено картинок: {len(store.saved)} "
         f"(дубликаты: {store.skipped_duplicates}, пустые: {store.skipped_empty}, "
         f"трекеры: {store.skipped_trackers}, svg: {store.skipped_svg}, "
+        f"мелкие: {store.skipped_small}, не картинки/битые: {store.skipped_invalid}, "
         f"ошибки capture: {capture.errors})"
     )
     print(f"[+] Каталог: {store.all_dir}")
     activity_log(
         "capture_finish",
         args.url,
-        f"run_id={run_no} saved={len(store.saved)} "
+        f"run_id={run_no} status={status} saved={len(store.saved)} "
         f"dups={store.skipped_duplicates} empty={store.skipped_empty} "
         f"trackers={store.skipped_trackers} svg={store.skipped_svg} "
         f"errors={capture.errors}",
-        level="ok",
+        level="ok" if status == "finished" else "warn",
     )
     if crawl_stats is not None:
         print(
@@ -637,6 +1027,10 @@ def run_capture(args, images, runs, links) -> int:
             f"(ошибок страниц: {crawl_stats.visit_errors}, "
             f"новых ссылок: {crawl_stats.links_stored})"
         )
+        if crawl_stats.outcomes:
+            print(f"[+] Вердикты без контента: {dict(crawl_stats.outcomes)}")
+        if crawl_stats.browser_restarts:
+            print(f"[+] Перезапусков браузера: {crawl_stats.browser_restarts}")
         if crawl_stats.aborted:
             print(
                 f"[+] Прогон остановлен после страницы, "
@@ -647,7 +1041,58 @@ def run_capture(args, images, runs, links) -> int:
                 f"[+] Запрещённые URL: пропущено {crawl_stats.blocked_skipped}, "
                 f"спарсено с предупреждением {crawl_stats.blocked_warned}"
             )
-    return 0
+    return exit_code
+
+
+def _config_snapshot(args) -> str:
+    """Настройки прогона в runs.config_json (без секретов: только параметры сбора)."""
+    keys = (
+        "url", "crawl_depth", "max_pages", "max_images", "time_limit_seconds", "headed",
+        "channel", "scroll_passes", "settle_ms", "wait_ms", "quiet_ms", "idle_rounds",
+        "max_scrolls", "max_scroll_seconds", "humanize", "captcha_assist", "max_attempts",
+        "min_image_side", "max_image_mb", "unattended", "queue_only",
+    )
+    return json.dumps({k: getattr(args, k, None) for k in keys}, ensure_ascii=False, default=str)
+
+
+def _percentile(values: list[float], q: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
+    return round(ordered[index], 2)
+
+
+def _run_stats_json(store, crawl_stats, holder, elapsed: float, *, downloader=None,
+                    throttle=None, page_seconds=(), browser_memory_mb=()) -> str:
+    pages = crawl_stats.pages if crawl_stats is not None else 0
+    minutes = max(elapsed / 60.0, 1e-9)
+    data = {
+        "elapsed_s": round(elapsed, 1),
+        "pages": pages,
+        "images": len(store.saved),
+        "bytes": store.bytes_saved,
+        "pages_per_min": round(pages / minutes, 2),
+        "images_per_min": round(len(store.saved) / minutes, 2),
+        "bytes_per_s": round(store.bytes_saved / max(elapsed, 1e-9), 1),
+        "browser_restarts": holder.restarts,
+        "page_seconds_p50": _percentile(list(page_seconds), 0.5),
+        "page_seconds_p95": _percentile(list(page_seconds), 0.95),
+        "browser_memory_mb_max": max(browser_memory_mb) if browser_memory_mb else None,
+        "outcomes": dict(crawl_stats.outcomes) if crawl_stats is not None else {},
+        "visit_errors": crawl_stats.visit_errors if crawl_stats is not None else 0,
+        "downloads": dict(downloader.stats) if downloader is not None else {},
+        "domains": throttle.snapshot() if throttle is not None else {},
+        "skipped": {
+            "duplicates": store.skipped_duplicates,
+            "empty": store.skipped_empty,
+            "trackers": store.skipped_trackers,
+            "svg": store.skipped_svg,
+            "small": store.skipped_small,
+            "invalid": store.skipped_invalid,
+        },
+    }
+    return json.dumps(data, ensure_ascii=False)
 
 
 if __name__ == "__main__":

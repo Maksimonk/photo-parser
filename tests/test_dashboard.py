@@ -47,7 +47,11 @@ def _json(url: str):
 
 def _free_port() -> int:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
+    try:
+        sock.bind(("127.0.0.1", 0))
+    except PermissionError:
+        sock.close()
+        pytest.skip("нельзя открыть локальный порт (песочница)")
     port = sock.getsockname()[1]
     sock.close()
     return port
@@ -237,6 +241,7 @@ def test_resolve_photo_path_rejects_escape(dataset):
 
 
 def test_busy_foreign_port_does_not_kill_and_picks_next(dataset):
+    _free_port()  # пропуск, если bind запрещён песочницей
     occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     occupied.bind(("127.0.0.1", 0))
@@ -447,3 +452,52 @@ def test_index_has_excel_and_reset(dashboard):
     assert "/api/export/" in body
     assert "resetFilterPopUi" in body
     assert "refresh({ force: true })" in body
+
+
+def test_running_collector_is_never_killed_by_new_dashboard(dataset):
+    """Процесс, который держит блокировку сборщика, — идущий сбор: его не убиваем."""
+    port = _free_port()
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = os.environ.copy()
+    env["PHOTO_PARSER_DATA_DIR"] = str(dataset)
+    env["PHOTO_PARSER_DASHBOARD"] = "1"
+    env["PHOTO_PARSER_ROOT"] = root
+    env["DASH_PORT"] = str(port)
+    script = (
+        "import os, sys, time\n"
+        "root = os.environ['PHOTO_PARSER_ROOT']\n"
+        "sys.path.insert(0, root)\n"
+        "sys.path.insert(0, os.path.join(root, 'code', 'collector'))\n"
+        "from parser import config\n"
+        "from parser.locks import ProcessLock\n"
+        "from parser.dashboard import start_dashboard\n"
+        "lock = ProcessLock(config.collector_lock_path(), purpose='collector').acquire()\n"
+        "h = start_dashboard(port=int(os.environ['DASH_PORT']))\n"
+        "print('READY', h.port, flush=True)\n"
+        "time.sleep(45)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    handle = None
+    try:
+        deadline = time.time() + 8
+        ready = False
+        while time.time() < deadline:
+            try:
+                if _json(f"http://127.0.0.1:{port}/api/health").get("pid") == proc.pid:
+                    ready = True
+                    break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+                time.sleep(0.1)
+        assert ready, proc.stderr.read() if proc.stderr else "child did not start"
+
+        handle = start_dashboard(port=port)
+        assert handle.port != port  # порт занят сбором — взяли соседний
+        time.sleep(0.5)
+        assert proc.poll() is None  # сбор жив
+    finally:
+        if handle is not None:
+            stop_dashboard(handle)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)

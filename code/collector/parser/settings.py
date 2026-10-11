@@ -249,6 +249,52 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         minimum=1, group="page", default="1",
     ),
     SettingSpec(
+        "unattended", "unattended", "bool",
+        "Автономный режим: ни одного вопроса в терминале (y/n, Enter), капча не "
+        "ждёт человека, а откладывается с паузой домена. Для ночных прогонов.",
+        group="robust", default="false",
+    ),
+    SettingSpec(
+        "max_attempts", "max_attempts", "int",
+        "Сколько раз подряд страница может упасть, прежде чем получит статус dead "
+        "(вернуть в очередь: python -m scraper retry-failed).",
+        minimum=1, group="robust", default="3",
+    ),
+    SettingSpec(
+        "min_image_side", "min_image_side", "int",
+        "Минимальная сторона картинки, px. Меньше — иконка/спрайт, не сохраняем.",
+        minimum=1, group="robust", default="32",
+    ),
+    SettingSpec(
+        "max_image_mb", "max_image_mb", "int",
+        "Максимальный размер одной картинки, МБ. Больше — строка skipped (too_large).",
+        minimum=1, group="robust", default="50",
+    ),
+    SettingSpec(
+        "min_free_disk_mb", "min_free_disk_mb", "int",
+        "Если свободного места меньше, прогон мягко останавливается (0 — не проверять).",
+        minimum=0, group="robust", default="500",
+    ),
+    SettingSpec(
+        "page_deadline_seconds", "page_deadline_seconds", "int",
+        "Сторож страницы: дольше — браузер перезапускается, страница повторяется. "
+        "None = с запасом над лимитами скролла.",
+        minimum=30, group="robust", default="auto",
+    ),
+    SettingSpec(
+        "respect_robots", "respect_robots", "bool",
+        "Учитывать robots.txt: найденные обходом ссылки под запретом получают статус "
+        "robots, Crawl-delay задаёт паузу домена. URL, заданный явно в --url / run URL, "
+        "открывается всегда (с предупреждением). None = true.",
+        group="robust", default="true",
+    ),
+    SettingSpec(
+        "min_domain_delay", "min_domain_delay", "float",
+        "Минимум секунд между запросами к одному домену (дальше темп подстраивается сам: "
+        "AIMD по 429/503/капче).",
+        minimum=0.0, group="robust", default="1.0",
+    ),
+    SettingSpec(
         "log_known_links", "log_known_links", "bool",
         "Писать в терминал «ссылка уже в базе» на каждую известную ссылку. "
         "None и false — молчать (по умолчанию: таких сообщений слишком много). "
@@ -308,6 +354,14 @@ class RunSettings:
     device_scale_factor: Optional[float] = None
     db_batch_size: Optional[int] = None
     log_known_links: Optional[bool] = None
+    unattended: Optional[bool] = None
+    max_attempts: Optional[int] = None
+    min_image_side: Optional[int] = None
+    max_image_mb: Optional[int] = None
+    min_free_disk_mb: Optional[int] = None
+    page_deadline_seconds: Optional[int] = None
+    respect_robots: Optional[bool] = None
+    min_domain_delay: Optional[float] = None
 
     def resolve_crawl(self) -> dict[str, Any]:
         """Конкретные лимиты для crawl.
@@ -386,6 +440,12 @@ class RunSettings:
             args.db_batch_size = self.db_batch_size
         if self.log_known_links is not None:
             args.log_known_links = self.log_known_links
+        for name in ("unattended", "max_attempts", "min_image_side", "max_image_mb",
+                     "min_free_disk_mb", "page_deadline_seconds", "respect_robots",
+                     "min_domain_delay"):
+            value = getattr(self, name)
+            if value is not None:
+                setattr(args, name, value)
         return args
 
     def to_json(self) -> dict[str, Any]:
@@ -524,14 +584,6 @@ def current_setting_lines(
     if spec.kind == "pattern_list":
         return format_blocklist_lines(blocklist.patterns if blocklist else [])
     return [format_value(getattr(settings, spec.field))]
-
-
-def current_setting_value(
-    spec: SettingSpec,
-    settings: RunSettings,
-    blocklist: Optional[Blocklist] = None,
-) -> str:
-    return "\n".join(current_setting_lines(spec, settings, blocklist))
 
 
 def kind_label(kind: str) -> str:

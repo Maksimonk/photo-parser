@@ -1,0 +1,223 @@
+"""Настройки этапа анализа лиц: пороги, веса, пути.
+
+Значения по умолчанию подобраны и объяснены в ``ANALYSIS.md``. Переопределить
+можно JSON-файлом ``<database_dir>/analysis_settings.json`` (путь меняет
+``PHOTO_PARSER_ANALYSIS_SETTINGS``): отсутствующие ключи берутся по умолчанию,
+неизвестные — игнорируются с предупреждением. Веса качества ``weights``
+сливаются со значениями по умолчанию по ключам.
+
+Пути, как и в ``parser.config``, — функции, а не константы: тесты и CLI
+меняют окружение на ходу.
+
+    PHOTO_PARSER_MODELS_DIR            веса моделей (по умолчанию <корень проекта>/models)
+    PHOTO_PARSER_EXPORT_DIR            выгрузка лучших кадров (по умолчанию <корень>/export)
+    PHOTO_PARSER_ANALYSIS_SETTINGS     JSON с порогами (по умолчанию <database>/analysis_settings.json)
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from .. import config as base_config
+
+SETTINGS_FILENAME = "analysis_settings.json"
+LOCK_FILENAME = "analysis.lock"
+MODELS_DIRNAME = "models"
+EXPORT_DIRNAME = "export"
+
+# Компоненты качества «похожести на фото на документ» и их веса в total.
+# Сумма не обязана быть 1: total нормируется на сумму весов.
+DEFAULT_WEIGHTS: dict[str, float] = {
+    "pose": 0.25,
+    "sharpness": 0.20,
+    "resolution": 0.20,
+    "exposure": 0.10,
+    "eyes_open": 0.05,
+    "occlusion": 0.10,
+    "centering": 0.10,
+}
+
+
+@dataclass
+class AnalysisConfig:
+    """Все пороги и веса этапа анализа. Единицы — в комментариях к полям."""
+
+    # --- prefilter -------------------------------------------------------
+    min_side: int = 64  # px: меньшая сторона картинки ниже — too_small
+    # Хэмминг по 64-битному dHash; < 0 — поиск почти-дубликатов выключен
+    phash_threshold: int = 6
+
+    # --- detect ----------------------------------------------------------
+    detect_max_side: int = 1280  # px: большие кадры уменьшаются перед детектором
+    detect_score_floor: float = 0.5  # ниже — детектор вообще не возвращает лицо
+    detect_nms_threshold: float = 0.3
+    detect_top_k: int = 5000
+    min_det_score: float = 0.7  # ниже — faces.reject_reason = low_confidence
+    # лицо меньше этой доли меньшей стороны кадра — фон/толпа (too_small)
+    min_face_fraction: float = 0.05
+    min_face_px: int = 40  # абсолютный минимум меньшей стороны рамки лица
+    cartoon_filter: bool = True  # эвристика «рисунок/мультфильм» → not_photo
+    # доля «плоских» пикселей внутри лица, начиная с которой лицо — не фото
+    cartoon_flat_fraction: float = 0.55
+
+    # --- quality ---------------------------------------------------------
+    min_inter_eye_px: float = 16.0  # px между глазами: меньше — too_small
+    resolution_target_px: float = 90.0  # px между глазами, дающие resolution_score = 1
+    # резкость = дисперсия лапласиана нормированного кропа 112×112;
+    # score = 1 - exp(-sharpness / sharpness_scale)
+    # шкала LoG-резкости (замер на портрете NASA, лицо 90 px: резкий ≈63,
+    # размытие σ=1 ≈24, σ=2 ≈8, σ=3 ≈3.5; лицо 36 px резкий ≈31)
+    sharpness_scale: float = 20.0
+    blur_min_sharpness: float = 12.0  # ниже — blurry (отсекает размытие от σ≈2)
+    # geometric — отношения по осям (по умолчанию); pnp — cv2.solvePnP (SQPnP)
+    pose_method: str = "geometric"
+    pose_sigma_yaw: float = 20.0  # градусы: ширина гауссова спада pose_score
+    pose_sigma_pitch: float = 20.0
+    pose_sigma_roll: float = 30.0
+    max_yaw: float = 45.0  # градусы: больше — extreme_pose
+    max_pitch: float = 35.0
+    margin_fraction: float = 0.25  # желаемое поле вокруг лица, доля размера лица
+    weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
+
+    # --- cluster ---------------------------------------------------------
+    # средний косинус лица ко всем лицам персоны (средняя связь, как в
+    # --recluster); 0.363 — порог OpenCV для пары лиц SFace, берём строже (ANALYSIS.md)
+    cluster_threshold: float = 0.40
+    # больше — жадная перекластеризация вместо O(n²) памяти (5000 лиц ≈ 100 МБ)
+    recluster_max_faces: int = 5000
+
+    # --- очередь ---------------------------------------------------------
+    batch_size: int = 32
+    max_attempts: int = 5
+    retry_base_seconds: float = 30.0
+    retry_max_seconds: float = 6 * 3600.0
+    lease_seconds: float = 600.0
+
+    # --- export ----------------------------------------------------------
+    export_jpeg_quality: int = 95
+    face_crop_margin: float = 0.4  # поле вокруг рамки лица в _face.jpg, доля размера
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    def normalized_weights(self) -> dict[str, float]:
+        """Веса с отброшенными неизвестными ключами и отрицательными значениями."""
+        weights = {}
+        for name in DEFAULT_WEIGHTS:
+            value = float(self.weights.get(name, DEFAULT_WEIGHTS[name]))
+            weights[name] = max(0.0, value)
+        return weights
+
+
+def settings_path() -> str:
+    return os.environ.get("PHOTO_PARSER_ANALYSIS_SETTINGS") or os.path.join(
+        base_config.database_dir(), SETTINGS_FILENAME
+    )
+
+
+def lock_path(analysis_db: Optional[str] = None) -> str:
+    """Замок единственного экземпляра лежит рядом с analysis.sqlite."""
+    target = analysis_db or base_config.analysis_db_path()
+    return os.path.join(os.path.dirname(os.path.abspath(target)), LOCK_FILENAME)
+
+
+def project_root() -> str:
+    """Каталог с корневым ``main.py`` (рядом лежит ``code/collector``)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    current = here
+    while True:
+        if os.path.isfile(os.path.join(current, "main.py")) and os.path.isdir(
+            os.path.join(current, "code", "collector")
+        ):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return os.getcwd()
+        current = parent
+
+
+def models_dir() -> str:
+    return os.environ.get("PHOTO_PARSER_MODELS_DIR") or os.path.join(
+        project_root(), MODELS_DIRNAME
+    )
+
+
+def export_dir() -> str:
+    return os.environ.get("PHOTO_PARSER_EXPORT_DIR") or os.path.join(
+        project_root(), EXPORT_DIRNAME
+    )
+
+
+def _coerce(name: str, default: Any, value: Any) -> Any:
+    """Привести значение из JSON к типу значения по умолчанию."""
+    if isinstance(default, bool):
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+    if isinstance(default, int):
+        return int(value)
+    if isinstance(default, float):
+        return float(value)
+    if isinstance(default, dict):
+        if not isinstance(value, dict):
+            raise ValueError(f"{name}: ожидался объект")
+        merged = dict(default)
+        for key, item in value.items():
+            if key in default:
+                merged[key] = float(item)
+        return merged
+    return value
+
+
+def config_from_dict(
+    data: dict[str, Any],
+    *,
+    warn: Optional[Callable[[str], None]] = None,
+) -> AnalysisConfig:
+    """Собрать конфиг из словаря: пропуски — по умолчанию, мусор — предупреждение."""
+    cfg = AnalysisConfig()
+    known = {f.name for f in dataclasses.fields(AnalysisConfig)}
+    for key, value in data.items():
+        if key not in known:
+            if warn:
+                warn(f"analysis_settings: неизвестный ключ {key!r} пропущен")
+            continue
+        default = getattr(cfg, key)
+        try:
+            setattr(cfg, key, _coerce(key, default, value))
+        except (TypeError, ValueError) as exc:
+            if warn:
+                warn(f"analysis_settings: {key!r} = {value!r} не подходит ({exc}), "
+                     f"оставлено {default!r}")
+    if isinstance(data.get("weights"), dict) and warn:
+        for key in data["weights"]:
+            if key not in DEFAULT_WEIGHTS:
+                warn(f"analysis_settings: неизвестный вес {key!r} пропущен")
+    return cfg
+
+
+def load_config(
+    path: Optional[str] = None,
+    *,
+    warn: Optional[Callable[[str], None]] = None,
+) -> AnalysisConfig:
+    """Прочитать analysis_settings.json; файла нет — значения по умолчанию."""
+    target = path or settings_path()
+    if not os.path.isfile(target):
+        return AnalysisConfig()
+    try:
+        with open(target, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        if warn:
+            warn(f"analysis_settings: не удалось прочитать {target}: {exc}")
+        return AnalysisConfig()
+    if not isinstance(data, dict):
+        if warn:
+            warn(f"analysis_settings: {target} должен содержать JSON-объект")
+        return AnalysisConfig()
+    return config_from_dict(data, warn=warn)

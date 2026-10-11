@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Optional
 
 from .filters import is_image
 from .storage import ImageStore
+
+# запрос картинки, на который так и не пришло событие (вкладку закрыли), — забыть
+STALE_INFLIGHT_SECONDS = 15.0
 
 
 class NetworkImageCapture:
@@ -14,19 +19,62 @@ class NetworkImageCapture:
         self.page_url = page_url
         self.seen_urls: set[str] = set()
         self.errors = 0
+        # сеть самой страницы: сколько image-ответов пришло и что ещё в полёте.
+        # «Тишина» страницы считается по ним, а не по store.saved: туда же пишет
+        # фоновый загрузчик, и его работа не значит, что страница ещё грузится.
+        self.responses = 0
+        self._inflight: dict[int, float] = {}
+        self._lock = threading.Lock()
 
     def attach(self, page) -> None:
         page.on("response", lambda response: self._on_response(response))
+        page.on("request", self._on_request)
+        page.on("requestfinished", self._on_request_done)
+        page.on("requestfailed", self._on_request_done)
+
+    @staticmethod
+    def _is_image_request(request) -> bool:
+        try:
+            if request.resource_type == "image":
+                return True
+            return is_image(request.url, "")
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _on_request(self, request) -> None:
+        if self._is_image_request(request):
+            with self._lock:
+                self._inflight[id(request)] = time.monotonic()
+
+    def _on_request_done(self, request) -> None:
+        with self._lock:
+            self._inflight.pop(id(request), None)
+
+    def inflight(self) -> int:
+        """Картинок в полёте (без зависших дольше STALE_INFLIGHT_SECONDS)."""
+        now = time.monotonic()
+        with self._lock:
+            stale = [k for k, t in self._inflight.items() if now - t > STALE_INFLIGHT_SECONDS]
+            for key in stale:
+                self._inflight.pop(key, None)
+            return len(self._inflight)
 
     def _on_response(self, response) -> None:
         try:
             url = response.url
             if url in self.seen_urls:
                 return
+            if url.startswith(("blob:", "data:")):
+                # blob:/data: — копия в памяти страницы со случайным именем; настоящий
+                # сетевой ответ с этими байтами ловится отдельно. Иначе каждое
+                # открытие страницы плодило бы новую строку (не идемпотентно).
+                self.seen_urls.add(url)
+                return
             headers = response.headers or {}
             content_type = headers.get("content-type", "")
             if not is_image(url, content_type):
                 return
+            self.responses += 1
             status = response.status
             if 300 <= status < 400:
                 # у редиректа нет тела; конечный ответ придёт отдельным событием

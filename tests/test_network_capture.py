@@ -98,3 +98,100 @@ def test_svg_never_creates_a_database_row(dataset, images):
     store.flush()
     assert images.count() == 0
     assert store.recorded_failures == 0
+
+
+def test_blob_and_data_responses_are_ignored(dataset, images):
+    from parser.network_capture import NetworkImageCapture
+    from parser.storage import ImageStore
+
+    store = ImageStore(run_no=1, images=images)
+    capture = NetworkImageCapture(store, page_url="https://example.com/")
+
+    class Resp:
+        url = "blob:https://example.com/0f1e2d3c-uuid"
+        status = 200
+        headers = {"content-type": "image/png"}
+
+        def body(self):
+            raise AssertionError("тело blob читать не нужно")
+
+    capture._on_response(Resp())
+    assert images.count() == 0 and capture.errors == 0
+
+
+class FakeRequest:
+    def __init__(self, url, resource_type="image"):
+        self.url = url
+        self.resource_type = resource_type
+
+
+class FakePage:
+    """Страница с виртуальными часами: wait_for_timeout двигает время и
+    по расписанию «доставляет» сетевые события."""
+
+    def __init__(self, events=None):
+        self.now = 0
+        self.events = sorted(events or [], key=lambda e: e[0])
+
+    def wait_for_timeout(self, ms):
+        self.now += ms
+        while self.events and self.events[0][0] <= self.now:
+            self.events.pop(0)[1]()
+
+
+def test_inflight_counts_only_image_requests_and_expires(dataset, images, monkeypatch):
+    import parser.network_capture as nc
+
+    capture, _ = capture_for(images)
+    img, script = FakeRequest("https://cdn.example.com/a.jpg"), FakeRequest("https://x/app.js", "script")
+    capture._on_request(img)
+    capture._on_request(script)
+    assert capture.inflight() == 1
+    capture._on_request_done(img)
+    assert capture.inflight() == 0
+    # запрос, на который не пришло ни finished, ни failed (вкладку закрыли), — забывается
+    capture._on_request(FakeRequest("https://cdn.example.com/b.jpg"))
+    clock = [1000.0]
+    monkeypatch.setattr(nc.time, "monotonic", lambda: clock[0])
+    capture._on_request(FakeRequest("https://cdn.example.com/c.jpg"))
+    clock[0] += nc.STALE_INFLIGHT_SECONDS + 1
+    assert capture.inflight() == 0
+
+
+def test_background_downloads_do_not_keep_page_busy(dataset, images):
+    """Фоновый загрузчик пишет в тот же store; ожидание тишины страницы не должно
+    из-за этого затягиваться до max_ms."""
+    from parser.browser import wait_until_quiet
+
+    capture, store = capture_for(images)
+
+    def background_save():
+        store.saved.append(object())  # то, что делает HttpDownloader через store
+
+    page = FakePage([(t, background_save) for t in range(100, 20000, 300)])
+    wait_until_quiet(page, capture, quiet_ms=800, max_ms=20000)
+    assert page.now <= 900
+
+
+def test_quiet_waits_for_slow_image_in_flight(dataset, images):
+    from parser.browser import wait_until_quiet
+
+    capture, _ = capture_for(images)
+    slow = FakeRequest("https://cdn.example.com/slow.jpg")
+    page = FakePage([(300, lambda: capture._on_request(slow)),
+                     (3000, lambda: capture._on_request_done(slow))])
+    wait_until_quiet(page, capture, quiet_ms=800, max_ms=20000)
+    # без учёта «в полёте» вернулись бы на 800 мс; теперь — тишина после окончания загрузки
+    assert 3700 <= page.now <= 3900
+
+
+def test_new_page_images_reset_quiet_window(dataset, images):
+    from parser.browser import wait_until_quiet
+
+    capture, _ = capture_for(images)
+    responses = [(t, lambda i=t: capture._on_response(
+        FakeResponse(f"https://cdn.example.com/{i}.png", status=404))) for t in (500, 1000, 1500)]
+    page = FakePage(responses)
+    wait_until_quiet(page, capture, quiet_ms=800, max_ms=20000)
+    assert capture.responses == 3
+    assert 2300 <= page.now <= 2400

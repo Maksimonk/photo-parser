@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Static gallery</title></head>
+<body>
+<h1>Static gallery</h1>
+<div class="grid">
+  <figure><img src="/img/static-01.jpg" alt="photo 1" width="320"><figcaption>Первая</figcaption></figure>
+  <figure><img src="/img/static-02.jpg" alt="photo 2" width="320"></figure>
+  <figure><img src="/img/static-03.png" alt="photo 3" width="320"></figure>
+  <figure><img src="/img/static-04.webp" alt="photo 4" width="320"></figure>
+  <figure><img src="/img/static-05.jpg" alt="photo 5" width="320"></figure>
+  <figure><img src="/img/static-06.jpg" alt="photo 6" width="320"></figure>
+  <figure><img src="/img/static-07.jpg" alt="photo 7" width="320"></figure>
+  <figure><img src="/img/static-08.jpg" alt="photo 8" width="320"></figure>
+  <!-- тот же файл под другим URL (CDN-параметр трекинга) и тот же URL дважды -->
+  <figure><img src="/img/static-01.jpg?utm_source=feed" alt="dup url" width="320"></figure>
+  <figure><img src="/img/static-02.jpg" alt="same url" width="320"></figure>
+</div>
+<p><a href="/lazy.html">next</a> <a href="/index.html">home</a></p>
+</body></html>

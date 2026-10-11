@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import sys
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import urljoin, urlparse
@@ -11,16 +11,35 @@ from urllib.parse import urljoin, urlparse
 from . import urls
 from .activity import log as activity_log
 from .block import BlockPolicy, notify_blocked
-from .db import BlockedAttemptRepository, LinkRepository
+from .db import DEFAULT_MAX_ATTEMPTS, BlockedAttemptRepository, LinkRepository
+from .db.repository import backoff_delay
 from .errors import report
 from .filters import IMAGE_EXT
+from .outcomes import BrowserCrashed, CrawlInterrupted, HttpErrorPage, PageOutcome
 from .stopkey import pause_keys
+
+# первая пауза перед повтором временного отказа (429/503/5xx), дальше ×2
+RETRY_BASE_SECONDS = 60.0
+# сколько раз подряд можно перезапустить упавший браузер на одной странице
+MAX_CRASH_RETRIES_PER_PAGE = 2
 
 # не уводить залогиненную сессию
 _SKIP_PATH_MARKERS = (
     "/logout", "/log-out", "/signout", "/sign-out", "/sign_out",
 )
 _SKIP_SCHEMES = ("mailto", "tel", "javascript", "data", "blob", "file")
+# ловушки обхода: календари/фильтры генерируют бесконечные URL
+MAX_URL_LENGTH = 2048
+# сегмент пути, повторённый столько раз (/a/b/a/b/a/b), — петля относительных ссылок
+MAX_SEGMENT_REPEATS = 3
+# не страницы: скачивание файлов, медиа, служебные ресурсы
+NON_PAGE_EXT = (
+    ".pdf", ".zip", ".rar", ".7z", ".gz", ".tgz", ".tar", ".bz2", ".xz", ".exe", ".dmg",
+    ".pkg", ".apk", ".msi", ".iso", ".bin", ".doc", ".docx", ".xls", ".xlsx", ".ppt",
+    ".pptx", ".odt", ".ods", ".rtf", ".csv", ".mp3", ".wav", ".ogg", ".flac", ".m4a",
+    ".mp4", ".webm", ".avi", ".mov", ".mkv", ".m3u8", ".css", ".js", ".mjs", ".json",
+    ".xml", ".ics", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".ico", ".svg",
+)
 
 
 VisitFn = Callable[..., Sequence[str]]
@@ -33,7 +52,17 @@ _STATUS_RU = {
     "parsed": "уже спарсена",
     "blocked": "в запрете",
     "popup_closed": "всплывающая вкладка (не парсим)",
+    "captcha": "закрыта капчей (повтор позже)",
+    "gone": "страницы нет (404/410)",
+    "dead": "исчерпаны попытки",
+    "robots": "запрещена robots.txt",
 }
+
+
+class HrefList(list):
+    """Ссылки со страницы плюс финальный URL после редиректов (если отличается)."""
+
+    final_url: Optional[str] = None
 
 
 @dataclass
@@ -46,7 +75,10 @@ class CrawlStats:
     blocked_warned: int = 0
     aborted: bool = False
     rolled_back: int = 0
+    browser_restarts: int = 0
     visited: list[str] = field(default_factory=list)
+    # вердикты без контента: gone / failed(HTTP) / captcha / robots
+    outcomes: Counter = field(default_factory=Counter)
 
 
 def link_status_text(status: Optional[str]) -> str:
@@ -78,7 +110,9 @@ def resolve_log_known_links(explicit: Optional[bool]) -> bool:
 
 def ask_reparse(url: str) -> bool:
     """y/n в терминале. Не TTY и обрыв ввода — нет (ничего не трогаем)."""
-    if not sys.stdin.isatty():
+    from .interactive import can_ask
+
+    if not can_ask():
         print("[*] повторно не спрашиваю (не интерактивный запуск) — оставляю как есть")
         return False
     try:
@@ -117,7 +151,16 @@ def is_followable(url: str) -> bool:
     path = (parsed.path or "").lower()
     if any(marker in path for marker in _SKIP_PATH_MARKERS):
         return False
-    if path.endswith(IMAGE_EXT):
+    if path.endswith(IMAGE_EXT) or path.endswith(NON_PAGE_EXT):
+        return False
+    if len(url) > MAX_URL_LENGTH:
+        return False
+    segments = [seg for seg in path.split("/") if seg]
+    if segments and max(segments.count(seg) for seg in set(segments)) >= MAX_SEGMENT_REPEATS:
+        return False
+    try:
+        parsed.port  # noqa: B018 — битый порт: ValueError
+    except ValueError:
         return False
     return True
 
@@ -131,10 +174,11 @@ def resolve_hrefs(raw: Sequence[str], page_url: str) -> list[str]:
             continue
         try:
             absolute = urljoin(page_url, href.strip())
+            absolute = urls.stored_http_url(absolute)
+            key = urls.page_url_key(absolute)
         except ValueError:
+            # один кривой href не должен валить разбор всей страницы
             continue
-        absolute = urls.stored_http_url(absolute)
-        key = urls.page_url_key(absolute)
         if not key or key in seen:
             continue
         seen.add(key)
@@ -161,6 +205,15 @@ def crawl_site(
     abort_requested: Optional[Callable[[], bool]] = None,
     confirm_abort: Optional[Callable[[], bool]] = None,
     log_known_links: Optional[bool] = None,
+    owner: Optional[str] = None,
+    lease_seconds: Optional[float] = None,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    on_browser_crash: Optional[Callable[[BaseException], bool]] = None,
+    on_outcome: Optional[Callable[[str, PageOutcome], None]] = None,
+    resume: bool = False,
+    robots: Optional[Callable[[str], Optional[str]]] = None,
+    worker_mode: bool = False,
+    idle_wait_seconds: float = 2.0,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -186,6 +239,24 @@ def crawl_site(
     удаляются, разобранная страница остаётся.
     ``log_known_links`` — печатать «ссылка уже в базе». None — из
     settings.json (по умолчанию выключено).
+
+    Отказоустойчивость: ``owner``/``lease_seconds`` — аренда ссылки на время
+    разбора; ``max_attempts`` — после стольких падений подряд ссылка ``dead``.
+    Внешний вердикт (``PageOutcome``: 404/429/капча/robots) даёт ссылке свой
+    статус, обход идёт дальше; ``on_outcome`` — для паузы домена.
+    ``robots(url)`` — причина запрета robots.txt или None. Найденные обходом
+    ссылки с запретом получают статус ``robots``; явно заданные человеком
+    (стартовая, depth 0) открываются с предупреждением.
+    ``worker_mode`` — один из нескольких процессов-воркеров над общей очередью:
+    захват страницы эксклюзивный (``mark_parsing(exclusive=True)``), домены,
+    где уже работает сосед, пропускаются (одна страница на домен за раз), а
+    пустая очередь при живых соседях — повод подождать: они могут найти ссылки.
+    ``resume`` — продолжить очередь без стартовой страницы: все не разобранные
+    ссылки глубиной 0…``crawl_depth`` (включая прерванные стартовые), новые
+    ссылки в пределах глубины тоже берутся — до пустой очереди.
+    ``CrawlInterrupted`` (диск, лимит времени) возвращает ссылку в очередь и
+    останавливает обход. ``BrowserCrashed`` передаётся в ``on_browser_crash``:
+    True — браузер перезапущен, продолжаем; иначе обход останавливается.
     """
     show_known = resolve_log_known_links(log_known_links)
     start_url = urls.stored_http_url(start_url)
@@ -195,6 +266,7 @@ def crawl_site(
         activity_log("link_strip_tracking", "links", f"count={cleaned}", level="ok")
 
     planned: Optional[set[str]] = None
+    resume_domains: Optional[list[str]] = None
     if queue_only:
         planned = {row["url_key"] for row in links.iter_queue()}
         if not planned:
@@ -210,6 +282,15 @@ def crawl_site(
         start_domain = site_domain or (
             (seed["domain"] if seed is not None else "") or page_domain(start_url)
         )
+    elif resume:
+        resume_domains = links.seed_domains() if same_domain_only else None
+        seed = links.next_unparsed("", max_depth=max(crawl_depth, 0), min_depth=0,
+                                   allowed_domains=resume_domains)
+        start_domain = site_domain or ((seed["domain"] if seed is not None else "") or "")
+        if seed is None:
+            print("[*] очередь пуста: продолжать нечего")
+            activity_log("resume", "links", "empty")
+            return CrawlStats()
     else:
         start_domain = site_domain or page_domain(start_url)
     current_domain = start_domain
@@ -311,6 +392,18 @@ def crawl_site(
                     return
                 print("[*] собираю повторно, те же фото не перезапишу")
                 activity_log("reparse_yes", url, "status=parsed", level="ok")
+        if robots is not None:
+            reason = robots(url)
+            if reason:
+                if depth == 0:
+                    print(f"[!] {url}: {reason} — открываю, потому что URL задан явно")
+                    activity_log("robots_override", url, reason, level="warn")
+                else:
+                    links.mark_outcome(url, "robots", error=reason)
+                    stats.outcomes["robots"] += 1
+                    print(f"[*] {url}: {reason} — пропускаю")
+                    activity_log("robots_skip", url, reason)
+                    return
         if block_policy is not None:
             hit = block_policy.evaluate(url)
             notify_blocked(
@@ -322,12 +415,18 @@ def crawl_site(
                 return
             if hit.matched:
                 stats.blocked_warned += 1
-        links.mark_parsing(
+        attempt = links.mark_parsing(
             url,
             source_url=url,
             depth=depth,
             allow_reparse=bool(existing_row and existing_row["status"] == "parsed"),
+            owner=owner,
+            lease_seconds=lease_seconds,
+            run_id=run_id,
+            exclusive=worker_mode,
         )
+        if worker_mode and attempt == 0:
+            return  # страницу перехватил другой воркер
 
         def record_hrefs(raw_hrefs: Sequence[str]) -> None:
             followable = [
@@ -360,23 +459,84 @@ def crawl_site(
         try:
             raw_hrefs = visit(url, depth, is_first, record_hrefs=record_hrefs)
             record_hrefs(raw_hrefs)
+            final_url = getattr(raw_hrefs, "final_url", None)
             # parsed — только после полного успеха (фото + ссылки).
-            links.mark_parsed(url, source_url=url, depth=depth)
-        except Exception:
+            links.mark_parsed(url, source_url=url, depth=depth, final_url=final_url)
+            if final_url and urls.page_url_key(final_url) != urls.page_url_key(url):
+                # редирект: конечный адрес — та же страница, второй раз не открываем
+                links.mark_parsed(final_url, source_url=url, depth=depth)
+        except PageOutcome as outcome:
+            handle_outcome(url, outcome, attempt)
+            return
+        except CrawlInterrupted as exc:
+            links.release(url, keep_attempt=exc.keep_attempt)
+            raise
+        except KeyboardInterrupt:
+            links.release(url, keep_attempt=False)
+            raise
+        except Exception as exc:
             stats.visit_errors += 1
-            links.mark_failed(url)
+            links.mark_failed(
+                url, error=f"{type(exc).__name__}: {exc}"[:500], max_attempts=max_attempts
+            )
             raise
         stats.pages += 1
         stats.visited.append(url)
 
+    def handle_outcome(url: str, outcome: PageOutcome, attempt: int) -> None:
+        """404 → gone; 429/503/5xx → failed с повтором; капча → пауза; robots."""
+        status = outcome.link_status
+        if status == "failed":
+            retry_in = outcome.retry_after
+            if retry_in is None and isinstance(outcome, HttpErrorPage):
+                retry_in = backoff_delay(max(1, attempt), RETRY_BASE_SECONDS)
+            final = links.mark_failed(
+                url, error=outcome.detail, http_status=outcome.http_status,
+                retry_in=retry_in, max_attempts=max_attempts,
+            )
+        else:
+            final = links.mark_outcome(
+                url, status, error=outcome.detail, http_status=outcome.http_status,
+                retry_in=outcome.retry_after, max_attempts=max_attempts,
+            )
+        stats.outcomes[final] += 1
+        print(f"[!] {url}: {outcome.detail} → {final}")
+        activity_log(f"page_{final}", url, outcome.detail, level="warn")
+        if on_outcome is not None:
+            try:
+                on_outcome(url, outcome)
+            except Exception as exc:  # noqa: BLE001 — пауза домена не должна ронять обход
+                report("site_backoff", url, f"{type(exc).__name__}: {exc}")
+
+    def process_with_restarts(url: str, depth: int, is_first: bool) -> None:
+        """Падение браузера на странице: перезапуск и повтор (не больше N раз подряд)."""
+        crashes = 0
+        while True:
+            try:
+                process(url, depth, is_first)
+                return
+            except BrowserCrashed as exc:
+                crashes += 1
+                if on_browser_crash is None or crashes > MAX_CRASH_RETRIES_PER_PAGE:
+                    raise
+                if not on_browser_crash(exc):
+                    raise
+                stats.browser_restarts += 1
+                row = links.get(url)
+                if row is not None and row["status"] not in (None, "parsing"):
+                    return  # страница уже получила вердикт (например, dead)
+                if row is not None and int(row["attempts"] or 0) >= max_attempts:
+                    links.mark_failed(url, error=f"browser crashed: {exc}", max_attempts=max_attempts)
+                    return
+
     first_in_run = True
-    if not queue_only:
-        process(start_url, 0, True)
+    if not queue_only and not resume:
+        process_with_restarts(start_url, 0, True)
         first_in_run = False
         if maybe_abort_after_page():
             return stats
 
-    while stats.pages < max_pages and (crawl_depth >= 1 or queue_only):
+    while stats.pages < max_pages and (crawl_depth >= 1 or queue_only or resume):
         if timed_out():
             print("[*] Лимит времени прогона исчерпан")
             activity_log(
@@ -392,17 +552,26 @@ def crawl_site(
             nxt = links.next_unparsed(
                 current_domain,
                 max_depth=crawl_depth,
-                exclude_keys=attempted,
-                same_domain_only=same_domain_only,
+                # с run_id «уже пробовали» отсекает колонка last_run_id в SQL
+                exclude_keys=() if run_id is not None else attempted,
+                same_domain_only=same_domain_only and not resume,
                 start_domain=start_domain,
+                run_id=run_id,
+                min_depth=0 if resume else 1,
+                allowed_domains=resume_domains,
+                busy_owner=owner if worker_mode else None,
             )
         if nxt is None:
+            if worker_mode and links.others_busy(owner):
+                # соседи ещё разбирают страницы и могут добавить ссылки — подождём
+                time.sleep(idle_wait_seconds)
+                continue
             break
         url = nxt["url"]
         depth = int(nxt["depth"])
         nxt_domain = nxt["domain"] or page_domain(url)
         if nxt_domain and nxt_domain != current_domain:
-            if same_domain_only and not queue_only:
+            if same_domain_only and not queue_only and not resume:
                 break
             print(
                 f"[*] Домен {current_domain} исчерпан, переход на {nxt_domain}"
@@ -416,7 +585,9 @@ def crawl_site(
             continue
         before = stats.pages
         try:
-            process(url, depth, first_in_run)
+            process_with_restarts(url, depth, first_in_run)
+        except CrawlInterrupted:
+            raise
         except Exception as e:  # noqa: BLE001 — страница сломалась, идём дальше
             report(
                 "page_parse",

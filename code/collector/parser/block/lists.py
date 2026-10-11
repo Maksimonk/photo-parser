@@ -39,10 +39,6 @@ class Blocklist:
     def invalidate(self) -> None:
         self._compiled = None
 
-    def matches_domain(self, url: str) -> bool:
-        host = urls.normalize_domain(url)
-        return bool(host) and any(domain_covers_host(listed, host) for listed in self.domain_set())
-
     def matches_url(self, url: str) -> bool:
         key = urls.page_url_key(url)
         return bool(key) and key in self.url_keys()
@@ -254,12 +250,3 @@ def format_blocklist_lines(items: list[str]) -> list[str]:
     if not items:
         return ["None"]
     return sorted_blocklist_items(items)
-
-
-def format_blocklist_value(items: list[str], *, limit: int = 48) -> str:
-    if not items:
-        return "None"
-    lines = format_blocklist_lines(items)
-    if len(lines) == 1 and len(lines[0]) <= limit:
-        return lines[0]
-    return "\n".join(lines)

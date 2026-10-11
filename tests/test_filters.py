@@ -93,3 +93,14 @@ def test_upgrade_candidates_strip_resize_markers():
     assert "https://cdn.x/photos/a.jpg?w=600&utm_source=x" in candidates
     # без дублей
     assert len(candidates) == len(set(candidates))
+
+
+def test_wikimedia_thumbnail_upgrades_to_upload_original():
+    thumb = ("https://thumb.wikimedia.org/wikipedia/commons/thumb/b/bd/"
+             "A_Stream_of_Stars_over_Paranal.jpg/500px-A_Stream_of_Stars_over_Paranal.jpg")
+    candidates = upgrade_candidates([thumb])
+    assert ("https://upload.wikimedia.org/wikipedia/commons/b/bd/"
+            "A_Stream_of_Stars_over_Paranal.jpg") in candidates
+    # старый вид (миниатюра на upload.*) — по-прежнему тот же хост
+    legacy = ("https://upload.wikimedia.org/wikipedia/commons/thumb/f/fe/X.jpg/250px-X.jpg")
+    assert "https://upload.wikimedia.org/wikipedia/commons/f/fe/X.jpg" in upgrade_candidates([legacy])

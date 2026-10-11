@@ -1,0 +1,158 @@
+"""Исходы страницы и причины остановки обхода.
+
+Два семейства исключений:
+
+* ``PageOutcome`` — страница не удалась по внешней причине (HTTP 404/429/5xx,
+  капча, robots.txt). Это не баг парсера: ссылка получает свой статус
+  (``gone`` / ``failed`` с повтором / ``captcha`` / ``robots``), обход идёт дальше.
+* ``CrawlInterrupted`` — остановить обход сейчас (диск полон, лимит времени,
+  умер браузер). Ссылка возвращается в очередь без вердикта; падение браузера
+  можно пережить перезапуском сессии.
+
+``StopRequested`` — SIGTERM/SIGHUP: наследник KeyboardInterrupt, поэтому все
+существующие ветки «Ctrl+C» (закрыть браузер, записать прогон) срабатывают сами.
+"""
+
+from __future__ import annotations
+
+import signal
+from contextlib import contextmanager
+from typing import Iterator, Optional
+
+# HTTP-коды документа, после которых страницы нет (повторять бессмысленно)
+GONE_STATUSES = frozenset({404, 410})
+# временные отказы: повтор с бэкоффом и пауза домена
+THROTTLE_STATUSES = frozenset({429, 503})
+
+
+class PageOutcome(Exception):
+    """Страница получила вердикт без собранного контента."""
+
+    link_status = "failed"
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        http_status: Optional[int] = None,
+        retry_after: Optional[float] = None,
+        final_url: Optional[str] = None,
+    ):
+        super().__init__(detail)
+        self.detail = detail
+        self.http_status = http_status
+        self.retry_after = retry_after
+        self.final_url = final_url
+
+
+class HttpErrorPage(PageOutcome):
+    """Документ ответил 4xx/5xx."""
+
+    def __init__(self, status: int, *, retry_after: Optional[float] = None,
+                 final_url: Optional[str] = None):
+        super().__init__(
+            f"HTTP {status}", http_status=status, retry_after=retry_after, final_url=final_url
+        )
+        if status in GONE_STATUSES:
+            self.link_status = "gone"
+        else:
+            self.link_status = "failed"
+
+    @property
+    def throttled(self) -> bool:
+        return self.http_status in THROTTLE_STATUSES
+
+
+class CaptchaBlocked(PageOutcome):
+    """Капча/антибот закрывает страницу. Не обходим: откладываем домен.
+
+    ``strong`` — страница-заглушка антибота (Cloudflare и т.п.): это про весь
+    домен, пауза длинная. Слабый случай — виджет на почти пустой странице
+    (форма входа): пауза домена короткая и растёт, только если это повторяется.
+    """
+
+    link_status = "captcha"
+
+    def __init__(self, detail: str, *, strong: bool = True, **kwargs):
+        super().__init__(detail, **kwargs)
+        self.strong = strong
+
+
+class RobotsDisallowed(PageOutcome):
+    """robots.txt запрещает эту страницу."""
+
+    link_status = "robots"
+
+
+class CrawlInterrupted(RuntimeError):
+    """Остановить обход; текущую ссылку вернуть в очередь."""
+
+    # засчитывать ли попытку странице (падение браузера — да: она могла его уронить)
+    keep_attempt = False
+    stop_reason = "interrupted"
+
+
+class TimeLimitReached(CrawlInterrupted):
+    stop_reason = "time_limit"
+
+
+class BrowserCrashed(CrawlInterrupted):
+    """Chromium/вкладка умерли или зависли (watchdog). Лечится перезапуском сессии."""
+
+    keep_attempt = True
+    stop_reason = "browser_crashed"
+
+
+class DiskLow(CrawlInterrupted):
+    stop_reason = "disk_low"
+
+
+class StopRequested(KeyboardInterrupt):
+    """SIGTERM/SIGHUP — мягкая остановка, как Ctrl+C."""
+
+
+def parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """``Retry-After``: секунды или HTTP-дата. None — не понять/нет."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(int(text)))
+    except ValueError:
+        pass
+    try:
+        from datetime import datetime, timezone
+        from email.utils import parsedate_to_datetime
+
+        when = parsedate_to_datetime(text)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+@contextmanager
+def graceful_signals() -> Iterator[None]:
+    """SIGTERM/SIGHUP → StopRequested в главном потоке; по выходу — прежние обработчики."""
+    previous: dict[int, object] = {}
+
+    def handler(signum, frame):  # noqa: ARG001
+        raise StopRequested(f"signal {signum}")
+
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            previous[sig] = signal.signal(sig, handler)
+        except (ValueError, OSError):  # не главный поток — оставляем как есть
+            continue
+    try:
+        yield
+    finally:
+        for sig, old in previous.items():
+            try:
+                signal.signal(sig, old)  # type: ignore[arg-type]
+            except (ValueError, OSError):
+                pass

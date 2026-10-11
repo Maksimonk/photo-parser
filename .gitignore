@@ -10,3 +10,17 @@ data/
 .env
 .env.local
 
+# --- локальные артефакты, не для git ---
+# анализ лиц: веса моделей и выгрузка лучших кадров не коммитятся
+models/
+*.onnx
+export/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/

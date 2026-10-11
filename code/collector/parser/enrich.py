@@ -9,13 +9,12 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
 
 from . import config, imageinfo
 from .activity import log as activity_log
 from .db import ImageRepository
 
-PHASH_ALGO = "dhash8"
+PHASH_ALGO = imageinfo.PHASH_ALGO
 
 
 def enrich_phash(

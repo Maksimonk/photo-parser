@@ -12,9 +12,10 @@ from typing import Callable, Iterator, Optional, Sequence
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlunparse
 
 from .activity import log as activity_log
-from .captcha import bind_session, handle_if_captcha, unbind_session
+from .captcha import bind_session, handle_if_captcha, page_captcha_verdict, unbind_session
 from .errors import report
 from .filters import is_image
+from .outcomes import BrowserCrashed, CaptchaBlocked, HttpErrorPage, parse_retry_after
 from .humanize import Humanize, click_locator, from_flag, human_scroll_down
 from .humanize.pointer import CURSOR_OVERLAY_JS
 from .humanize.timing import scale_ms
@@ -26,6 +27,8 @@ from .tabs import BLOCK_WINDOW_OPEN_JS, install_popup_guard, open_url_in_new_tab
 DEFAULT_VIEWPORT = {"width": 1920, "height": 1080}
 # спекулятивные URL из srcset/ресайза: без потолка 20 с × N легко съедают весь прогон
 MAX_HIRES_CANDIDATES = 150
+# в очередь загрузок со страницы — не больше (каждый URL качается один раз навсегда)
+MAX_QUEUED_CANDIDATES = 1000
 # getComputedStyle по каждому узлу DOM — O(N) layout; больше 4000 почти не даёт новых URL
 MAX_BG_STYLE_NODES = 4000
 
@@ -150,6 +153,28 @@ def system_chrome_is_running() -> bool:
         return False
 
 
+# Признаки «браузер/вкладка мертвы»: дальше работать с этой сессией нельзя.
+_DEAD_BROWSER_MARKERS = (
+    "target page, context or browser has been closed",
+    "browser has been closed",
+    "target closed",
+    "target crashed",
+    "page crashed",
+    "browser closed",
+    "connection closed",
+    "has been disconnected",
+    "websocket error",
+)
+
+
+def is_browser_dead(exc: BaseException) -> bool:
+    """Исключение Playwright означает смерть браузера/вкладки, а не ошибку страницы."""
+    if type(exc).__name__ == "TargetClosedError":
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in _DEAD_BROWSER_MARKERS)
+
+
 def page_scroll_height(page) -> int:
     try:
         return int(page.evaluate(
@@ -239,7 +264,9 @@ def ask_extend_feed(kind: str, amount: int) -> Optional[int]:
     forms = _FEED_LIMIT_FORMS.get(kind, (kind, kind, kind))
     label = ru_count(amount, *forms)
     prompt = f"спарсить ещё {label}? y/n (или своё число)"
-    if not sys.stdin or not sys.stdin.isatty():
+    from .interactive import can_ask
+
+    if not can_ask():
         print("[*] лимит ленты: не спрашиваю (не интерактивный запуск) — останавливаюсь")
         return None
     while True:
@@ -302,7 +329,14 @@ def adaptive_scroll(
     scrolls = 0
     idle = 0
     limited = False
-    last_count = len(store.saved)
+
+    def page_images() -> int:
+        # новые картинки самой страницы; store.saved растёт и от фонового загрузчика,
+        # из-за чего лента считалась «живой» и крутилась лишние круги
+        responses = getattr(capture, "responses", None)
+        return len(store.saved) if responses is None else responses
+
+    last_count = page_images()
     last_height = page_scroll_height(page)
 
     def batch_stats() -> tuple[int, int, float]:
@@ -431,9 +465,10 @@ def adaptive_scroll(
             )
 
         count = len(store.saved)
+        seen = page_images()
         height = page_scroll_height(page)
         grew = height > last_height
-        got_new = count > last_count
+        got_new = seen > last_count
         try:
             at_bottom = bool(page.evaluate(
                 "(window.innerHeight + window.scrollY) >= "
@@ -451,7 +486,7 @@ def adaptive_scroll(
             if more:
                 idle = 0
                 last_height = max(last_height, page_scroll_height(page))
-                last_count = len(store.saved)
+                last_count = page_images()
                 continue
             # дно достигнуто и лента больше ничего не подгружает
             idle += 1
@@ -470,11 +505,12 @@ def adaptive_scroll(
             print(f"[*] Прокруток: {scrolls}, картинок: {count}, высота: {height}px")
             _safe_emit_hrefs(page, on_hrefs)
 
-        last_count = count
+        last_count = seen
         last_height = max(height, last_height)
 
         if scrolls == 1 or scrolls % 5 == 0:
             try_dismiss_auth(page)
+            dismiss_modals(page)
 
     _safe_emit_hrefs(page, on_hrefs)
     page.evaluate("window.scrollTo(0, 0)")
@@ -585,14 +621,10 @@ MAX_SLIDE_STEPS = 10
 MAX_ALBUM_SLIDES = 20
 # сторис/хайлайт: до 100 кадров; на вебе листается стрелкой / ArrowRight
 MAX_STORY_STEPS = 100
-MAX_INSTAGRAM_SLIDES = MAX_ALBUM_SLIDES
-MAX_INSTAGRAM_STORY_STEPS = MAX_STORY_STEPS
 CAROUSEL_IDLE_STOP = 2
 CAROUSEL_PAUSE_MS = scale_ms(280)
 ALBUM_SLIDE_PAUSE_MS = scale_ms(650)
 STORY_PAUSE_MS = scale_ms(800)
-INSTAGRAM_SLIDE_PAUSE_MS = ALBUM_SLIDE_PAUSE_MS
-INSTAGRAM_STORY_PAUSE_MS = STORY_PAUSE_MS
 # хеши Instagram (сейчас next=_9zm2, prev=_9zm0); если сменятся — останется aria-label
 _IG_NEXT_CLASSES = frozenset({"_9zm2"})
 _IG_PREV_CLASSES = frozenset({"_9zm0"})
@@ -820,10 +852,6 @@ def is_story_open_label(text: str) -> bool:
     if _STORY_OPEN_SKIP_RE.search(blob):
         return False
     return bool(_STORY_OPEN_RE.search(blob))
-
-
-def is_instagram_story_open_label(text: str) -> bool:
-    return is_story_open_label(text)
 
 
 def is_instagram_next_class(class_name: str) -> bool:
@@ -1054,9 +1082,6 @@ _MARK_ALBUM_NEXT_JS = """() => {
   return 0;
 }"""
 
-_MARK_INSTAGRAM_NEXT_JS = _MARK_ALBUM_NEXT_JS
-
-
 def _control_disabled(btn) -> bool:
     try:
         if btn.get_attribute("disabled") is not None:
@@ -1178,10 +1203,6 @@ def open_story_viewer(page) -> str:
     return last
 
 
-def open_instagram_story_viewer(page) -> str:
-    return open_story_viewer(page)
-
-
 def _story_media_key(page) -> str:
     try:
         return str(page.evaluate(_STORY_MEDIA_JS) or "")
@@ -1301,18 +1322,6 @@ def advance_social_slides(
     return clicks
 
 
-def advance_instagram_slides(
-    page,
-    store=None,
-    *,
-    pause_ms: int = ALBUM_SLIDE_PAUSE_MS,
-    in_viewport_only: bool = False,
-) -> int:
-    return advance_social_slides(
-        page, store, pause_ms=pause_ms, in_viewport_only=in_viewport_only
-    )
-
-
 def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
                       in_viewport_only: bool = False,
                       humanize: Optional[Humanize] = None) -> int:
@@ -1322,7 +1331,7 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
     без scrollIntoView (иначе сбивается позиция прокрутки). Уже пройденные
     помечаются и на следующих шагах пропускаются.
     """
-    ig = advance_instagram_slides(
+    ig = advance_social_slides(
         page, store, in_viewport_only=in_viewport_only
     )
     try:
@@ -1549,35 +1558,191 @@ def reveal_hidden_panels(page, store=None, *, pause_ms: int = REVEAL_PAUSE_MS,
     return clicked
 
 
-def try_accept_cookies(page) -> None:
-    """Best-effort click on cookie banners, including ones inside iframes."""
+# Кнопка согласия: вся надпись целиком, а не подстрока («OK» в форме — не cookie).
+COOKIE_ACCEPT_PATTERN = (
+    r"^\s*(принять(\s+(все|всё))?(\s+(cookies?|куки|файлы\s+cookie))?|разрешить(\s+(все|всё))?"
+    r"(\s+(cookies?|куки))?|согласен|согласна|соглашаюсь|хорошо|понятно|ок|ok|okay|"
+    r"accept(\s+all)?(\s+cookies)?|allow(\s+all)?(\s+cookies)?|i\s+agree|agree|got\s+it|"
+    r"understood|alle\s+akzeptieren|accepter(\s+tout)?)\s*[.!]?\s*$"
+)
+# Контекст баннера: где-то среди предков кнопки должны говорить про cookie/согласие.
+COOKIE_CONTEXT_PATTERN = r"cookie|куки|consent|gdpr|cmp\b|согласие на обработку"
+# Возрастной барьер: подтверждать возраст за человека не будем никогда.
+AGE_GATE_PATTERN = (
+    r"(18|21)\s*\+|(18|21)\s*(лет|года|years|or\s+older)|исполнилось|старше\s+18|"
+    r"age\s+verification|verify\s+your\s+age|are\s+you\s+(over|of\s+legal)|legal\s+age|adults?\s+only"
+)
+# Рассылка/промо-окно: можно закрыть крестиком, ничего не подтверждая.
+NEWSLETTER_PATTERN = r"подпиш|подпис|рассылк|newsletter|subscribe|скидк|discount|promo|акци"
+MODAL_CLOSE_PATTERN = (
+    r"^\s*(×|✕|✖|x|close|закрыть|закрыть окно|нет,?\s*спасибо|no,?\s*thanks|не сейчас|"
+    r"not now|позже|later|skip|пропустить|dismiss)\s*$"
+)
+
+_MARK_CONSENT_JS = r"""(args) => {
+  const accept = new RegExp(args.accept, 'i');
+  const context = new RegExp(args.context, 'i');
+  const vis = (el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 4 && r.height > 4 && s.visibility !== 'hidden' && s.display !== 'none'
+      && Number(s.opacity) > 0.05;
+  };
+  document.querySelectorAll('[data-parser-consent]').forEach((el) => el.removeAttribute('data-parser-consent'));
+  const inConsent = (el) => {
+    let node = el.parentElement;
+    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+      // body/html содержат весь текст страницы, включая сам баннер, — не контекст
+      if (node === document.body || node === document.documentElement) break;
+      const marks = (node.id || '') + ' ' + (typeof node.className === 'string' ? node.className : '')
+        + ' ' + (node.getAttribute('aria-label') || '');
+      if (context.test(marks)) return true;
+      const text = node.innerText || '';
+      if (text.length <= 3000 && context.test(text)) return true;
+    }
+    return false;
+  };
+  for (const b of document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
+    if (!vis(b)) continue;
+    const label = ((b.innerText || b.value || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
+    if (!label || label.length > 40 || !accept.test(label)) continue;
+    // форма входа/регистрации/подписки: её кнопки не трогаем ни при каких надписях
+    const form = b.closest('form');
+    if (form && form.querySelector('input[type="password"], input[type="email"], input[type="tel"]')) continue;
+    if (!inConsent(b)) continue;
+    b.setAttribute('data-parser-consent', '1');
+    return label;
+  }
+  return null;
+}"""
+
+_MODALS_JS = r"""(args) => {
+  const age = new RegExp(args.age, 'i');
+  const news = new RegExp(args.news, 'i');
+  const close = new RegExp(args.close, 'i');
+  const vis = (el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 4 && r.height > 4 && s.visibility !== 'hidden' && s.display !== 'none'
+      && Number(s.opacity) > 0.05;
+  };
+  document.querySelectorAll('[data-parser-close]').forEach((el) => el.removeAttribute('data-parser-close'));
+  const result = { age: null, closed: null };
+  const sel = '[role="dialog"], [aria-modal="true"], [role="alertdialog"], .modal, .popup, '
+    + '[class*="newsletter" i], [id*="newsletter" i], [class*="subscribe" i], [class*="popup" i], '
+    + '[class*="age-gate" i], [id*="age-gate" i], [class*="agegate" i]';
+  for (const el of document.querySelectorAll(sel)) {
+    if (!vis(el)) continue;
+    const text = (el.innerText || '').slice(0, 2000);
+    if (age.test(text)) { result.age = text.replace(/\s+/g, ' ').slice(0, 120); continue; }
+    if (!news.test(text)) continue;
+    // крупные фото внутри — это просмотрщик галереи, его не закрываем
+    const viewer = [...el.querySelectorAll('img, video')].some((m) => {
+      const r = m.getBoundingClientRect();
+      return r.width > 300 && r.height > 300;
+    });
+    if (viewer) continue;
+    for (const b of el.querySelectorAll('button, [role="button"], a, [aria-label]')) {
+      const label = ((b.getAttribute('aria-label') || b.innerText || b.getAttribute('title') || '') + '')
+        .replace(/\s+/g, ' ').trim();
+      if (label && close.test(label) && vis(b)) {
+        (b.closest('button, [role="button"], a') || b).setAttribute('data-parser-close', '1');
+        result.closed = label;
+        return result;
+      }
+    }
+    result.closed = 'Escape';
+    return result;
+  }
+  return result;
+}"""
+
+
+def is_cookie_accept_label(label: str) -> bool:
+    """Надпись кнопки согласия целиком (а не «OK» внутри «Book now» и т.п.)."""
+    return bool(re.match(COOKIE_ACCEPT_PATTERN, label or "", re.I))
+
+
+def try_accept_cookies(page) -> Optional[str]:
+    """Закрыть cookie-баннер согласием. Только кнопки внутри баннера согласия.
+
+    Сначала — известные CMP (OneTrust и т.п.) по точному селектору; затем во всех
+    фреймах — кнопка с надписью согласия целиком, у которой среди предков есть
+    текст/класс про cookie/consent. Кнопки форм с паролем/e-mail/телефоном не
+    нажимаются никогда. Возвращает надпись нажатой кнопки или None.
+    """
     for selector in COOKIE_SELECTORS:
         try:
             loc = page.locator(selector)
-            if loc.count() > 0:
+            if loc.count() > 0 and loc.first.is_visible():
                 loc.first.click(timeout=1500)
                 page.wait_for_timeout(500)
-                return
+                activity_log("cookies", page.url, f"selector={selector}")
+                return selector
         except Exception:  # noqa: BLE001
             continue
-    for frame in [page, *page.frames]:
-        for label in COOKIE_LABELS:
+    frames = [page]
+    try:
+        frames.extend(f for f in page.frames if f is not page.main_frame)
+    except Exception:  # noqa: BLE001
+        pass
+    for frame in frames:
+        try:
+            label = frame.evaluate(
+                _MARK_CONSENT_JS,
+                {"accept": COOKIE_ACCEPT_PATTERN, "context": COOKIE_CONTEXT_PATTERN},
+            )
+        except Exception:  # noqa: BLE001 — фрейм уже уничтожен
+            continue
+        if not label:
+            continue
+        try:
+            frame.locator('[data-parser-consent="1"]').first.click(timeout=1500)
+        except Exception:  # noqa: BLE001
+            continue
+        page.wait_for_timeout(500)
+        print(f"[*] Нажал кнопку cookies: «{label}»")
+        activity_log("cookies", page.url, f"label={label}")
+        return str(label)
+    return None
+
+
+def dismiss_modals(page) -> dict:
+    """Закрыть окно рассылки/промо; возрастной барьер только записать.
+
+    Подтверждать возраст или другие юридические заявления за человека нельзя:
+    такой барьер логируется (``age_gate``), страница собирается как есть.
+    """
+    try:
+        found = page.evaluate(
+            _MODALS_JS,
+            {"age": AGE_GATE_PATTERN, "news": NEWSLETTER_PATTERN, "close": MODAL_CLOSE_PATTERN},
+        ) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+    url = getattr(page, "url", "")
+    if found.get("age"):
+        seen = getattr(page, "_parser_age_logged", False)
+        if not seen:
+            print("[*] Возрастной барьер — не подтверждаю (решает человек), собираю, что видно")
+            activity_log("age_gate", url, str(found["age"]), level="warn")
             try:
-                loc = frame.get_by_role("button", name=label, exact=False)
-                if loc.count() == 0:
-                    continue
-                target = loc.first
-                try:
-                    target.scroll_into_view_if_needed(timeout=1000)
-                except Exception:  # noqa: BLE001
-                    pass
-                target.click(timeout=1500)
-                page.wait_for_timeout(500)
-                print(f"[*] Нажал кнопку cookies: «{label}»")
-                activity_log("cookies", page.url, f"label={label}")
-                return
+                page._parser_age_logged = True
             except Exception:  # noqa: BLE001
-                continue
+                pass
+    closed = found.get("closed")
+    if closed:
+        try:
+            if closed == "Escape":
+                page.keyboard.press("Escape")
+            else:
+                page.locator('[data-parser-close="1"]').first.click(timeout=1500)
+            page.wait_for_timeout(300)
+            print(f"[*] Закрыл всплывающее окно: «{closed}»")
+            activity_log("modal_close", url, f"label={closed}")
+        except Exception:  # noqa: BLE001
+            found["closed"] = None
+    return found
 
 
 def try_dismiss_auth(page) -> int:
@@ -1628,73 +1793,207 @@ def try_dismiss_auth(page) -> int:
 
 def wait_until_quiet(page, capture: NetworkImageCapture, quiet_ms: int = 2500,
                      max_ms: int = 20000) -> None:
-    """Wait until no new images arrive for quiet_ms (ads/lazy-load keep trickling in)."""
+    """Ждать, пока страница затихнет: ``quiet_ms`` без новых ответов и без запросов
+    картинок в полёте (реклама и lazy-load подтягиваются не сразу).
+
+    Считается сеть самой страницы (``capture``), а не ``store.saved``: туда же пишет
+    фоновый загрузчик, и раньше каждая его загрузка сбрасывала ожидание браузера.
+    Медленная картинка в полёте теперь держит ожидание (раньше его мог закончить
+    случайный тихий промежуток), а пустая страница отпускается через ``quiet_ms``.
+    """
+    step = 100
     waited = 0
-    last_count = len(capture.store.saved)
     stable_for = 0
-    step = 500
+    last = getattr(capture, "responses", None)
+    if last is None:  # старый объект без счётчиков (тесты-подделки)
+        last = len(capture.store.saved)
     while waited < max_ms:
         page.wait_for_timeout(step)
         waited += step
-        count = len(capture.store.saved)
-        if count == last_count:
+        current = getattr(capture, "responses", None)
+        if current is None:
+            current = len(capture.store.saved)
+        busy = capture.inflight() if hasattr(capture, "inflight") else 0
+        if current == last and busy == 0:
             stable_for += step
             if stable_for >= quiet_ms:
                 return
         else:
             stable_for = 0
-            last_count = count
+            last = current
+
+
+# Атрибуты «ленивой» загрузки у img: значение — URL картинки (без srcset).
+LAZY_URL_ATTRS = (
+    "src", "data-src", "data-original", "data-lazy-src", "data-lazy", "data-full",
+    "data-large", "data-original-src", "data-hi-res-src", "data-zoom-image",
+    "data-large_image", "data-image", "data-full-src", "data-orig-file", "data-medium-file",
+)
+LAZY_SRCSET_ATTRS = ("srcset", "data-srcset", "data-lazy-srcset")
+# у любого элемента: фон, который проставит скрипт ленивой загрузки
+LAZY_BG_ATTRS = ("data-bg", "data-background", "data-background-image", "data-bg-src")
+
+# Сбор кандидатов из DOM. Возвращает пары [url, вид]; вид нужен для статистики
+# и для очереди загрузок. Разбор srcset — по алгоритму HTML: URL идёт до пробела,
+# поэтому запятая внутри URL (?crop=0,0,600,400) не режет кандидата.
+_DOM_CANDIDATES_JS = r"""(opts) => {
+  const out = new Map();
+  const base = document.baseURI || location.href;
+  const abs = (v) => { try { return new URL(v, base).href; } catch (e) { return null; } };
+  const push = (v, kind) => {
+    if (v === null || v === undefined) return;
+    v = String(v).trim();
+    if (!v || /^(data|blob|javascript|about):/i.test(v)) return;
+    const a = abs(v);
+    if (a && /^https?:/i.test(a) && !out.has(a)) out.set(a, kind);
+  };
+  const isWs = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f';
+  const parseSrcset = (s) => {
+    const res = [];
+    s = String(s || '');
+    let i = 0;
+    const n = s.length;
+    while (i < n) {
+      while (i < n && (isWs(s[i]) || s[i] === ',')) i++;
+      if (i >= n) break;
+      let j = i;
+      while (j < n && !isWs(s[j])) j++;
+      let url = s.slice(i, j);
+      let k = url.length;
+      while (k > 0 && url[k - 1] === ',') k--;
+      const endsCandidate = k < url.length;
+      url = url.slice(0, k);
+      i = j;
+      let desc = '';
+      if (!endsCandidate) {
+        let depth = 0, d = i;
+        while (d < n) {
+          const c = s[d];
+          if (c === '(') depth++;
+          else if (c === ')') depth = Math.max(0, depth - 1);
+          else if (c === ',' && depth === 0) break;
+          d++;
+        }
+        desc = s.slice(i, d).trim();
+        i = d + 1;
+      }
+      if (url) res.push({ url, desc });
+    }
+    return res;
+  };
+  const largest = (srcset) => {
+    let best = null, bestScore = -1;
+    for (const { url, desc } of parseSrcset(srcset)) {
+      if (/^data:/i.test(url)) continue;
+      let score = 1;
+      const w = /(\d+(?:\.\d+)?)w(?![a-z])/i.exec(desc);
+      const x = /(\d+(?:\.\d+)?)x(?![a-z])/i.exec(desc);
+      if (w) score = parseFloat(w[1]);
+      else if (x) score = parseFloat(x[1]) * 2000;
+      if (score >= bestScore) { bestScore = score; best = url; }
+    }
+    return best;
+  };
+  const urlsInCss = (value) => {
+    const found = [];
+    const re = /url\(\s*(['"]?)(.*?)\1\s*\)/g;
+    let m;
+    while ((m = re.exec(value || '')) !== null) if (m[2]) found.push(m[2]);
+    return found;
+  };
+  const fromImg = (el, kind) => {
+    for (const attr of opts.srcsetAttrs) push(largest(el.getAttribute(attr)), kind + ':srcset');
+    for (const attr of opts.urlAttrs) push(el.getAttribute(attr), kind);
+  };
+  const roots = [document];
+  // открытые shadow root (веб-компоненты галерей)
+  const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+  let guard = 0;
+  while (walker.nextNode() && guard < opts.maxShadowScan) {
+    guard++;
+    if (walker.currentNode.shadowRoot) roots.push(walker.currentNode.shadowRoot);
+  }
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('img')) fromImg(el, 'img');
+    for (const el of root.querySelectorAll('source')) {
+      for (const attr of opts.srcsetAttrs) push(largest(el.getAttribute(attr)), 'source');
+    }
+    for (const el of root.querySelectorAll('video[poster]')) push(el.getAttribute('poster'), 'poster');
+    for (const el of root.querySelectorAll('[style*="url("]')) {
+      for (const u of urlsInCss(el.getAttribute('style'))) push(u, 'inline-bg');
+    }
+    for (const attr of opts.bgAttrs) {
+      for (const el of root.querySelectorAll('[' + attr + ']')) push(el.getAttribute(attr), 'data-bg');
+    }
+  }
+  for (const a of document.querySelectorAll('a[href]')) {
+    const href = a.getAttribute('href') || '';
+    if (/\.(jpe?g|png|webp|gif|avif|bmp|tiff?)(\?|#|$)/i.test(href)) push(href, 'href-original');
+  }
+  const metaSel = [
+    'meta[property="og:image"]', 'meta[property="og:image:url"]', 'meta[property="og:image:secure_url"]',
+    'meta[name="twitter:image"]', 'meta[name="twitter:image:src"]', 'meta[property="twitter:image"]',
+    'meta[itemprop="image"]', 'link[rel="image_src"]', 'link[rel="preload"][as="image"]',
+  ].join(',');
+  for (const el of document.querySelectorAll(metaSel)) {
+    push(el.getAttribute('content') || el.getAttribute('href'), 'meta');
+  }
+  // <noscript><img src>: браузер с JS этот HTML не разбирает — разбираем сами
+  const parser = new DOMParser();
+  for (const ns of document.querySelectorAll('noscript')) {
+    const html = ns.textContent || ns.innerHTML || '';
+    if (!/<img|<source/i.test(html)) continue;
+    const doc = parser.parseFromString(html, 'text/html');
+    for (const el of doc.querySelectorAll('img')) fromImg(el, 'noscript');
+    for (const el of doc.querySelectorAll('source')) push(largest(el.getAttribute('srcset')), 'noscript');
+  }
+  // JSON-LD: "image" / "contentUrl" / "thumbnailUrl" — строки, массивы, {url}
+  const walk = (node, depth) => {
+    if (!node || depth > 6) return;
+    if (Array.isArray(node)) { for (const v of node) walk(v, depth + 1); return; }
+    if (typeof node !== 'object') return;
+    for (const key of ['image', 'contentUrl', 'thumbnailUrl']) {
+      const v = node[key];
+      if (typeof v === 'string') push(v, 'jsonld');
+      else if (v && typeof v === 'object' && typeof v.url === 'string') push(v.url, 'jsonld');
+    }
+    for (const v of Object.values(node)) if (v && typeof v === 'object') walk(v, depth + 1);
+  };
+  for (const sc of document.querySelectorAll('script[type="application/ld+json"]')) {
+    try { walk(JSON.parse(sc.textContent || 'null'), 0); } catch (e) {}
+  }
+  // computed background-image: все url(), включая image-set() и несколько слоёв
+  const skip = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'HEAD', 'NOSCRIPT', 'BR', 'HR', 'SOURCE', 'TRACK']);
+  const all = document.getElementsByTagName('*');
+  const limit = Math.min(all.length, opts.maxBgNodes);
+  for (let i = 0; i < limit; i++) {
+    const el = all[i];
+    if (skip.has(el.tagName)) continue;
+    const bg = getComputedStyle(el).backgroundImage || '';
+    if (bg && bg !== 'none') for (const u of urlsInCss(bg)) push(u, 'css-bg');
+  }
+  return [...out.entries()];
+}"""
+
+
+def collect_dom_candidates(page) -> list[tuple[str, str]]:
+    """Все URL картинок из DOM: ``[(url, вид)]``, без дублей, абсолютные http(s)."""
+    raw = page.evaluate(
+        _DOM_CANDIDATES_JS,
+        {
+            "urlAttrs": list(LAZY_URL_ATTRS),
+            "srcsetAttrs": list(LAZY_SRCSET_ATTRS),
+            "bgAttrs": list(LAZY_BG_ATTRS),
+            "maxBgNodes": MAX_BG_STYLE_NODES,
+            "maxShadowScan": 20000,
+        },
+    )
+    return [(str(url), str(kind)) for url, kind in (raw or [])]
 
 
 def collect_largest_srcset_urls(page) -> list[str]:
-    """Parse DOM srcset/src/background-image and return the widest candidates."""
-    return page.evaluate(
-        """() => {
-          const out = new Set();
-          const pickLargest = (srcset) => {
-            if (!srcset) return null;
-            let bestUrl = null, bestW = -1;
-            for (const part of srcset.split(',')) {
-              const bits = part.trim().split(/\\s+/);
-              if (!bits[0]) continue;
-              let w = 0;
-              for (const b of bits.slice(1)) {
-                if (b.endsWith('w')) w = parseInt(b, 10) || 0;
-                if (b.endsWith('x')) w = Math.round((parseFloat(b) || 1) * 2000);
-              }
-              if (w >= bestW) { bestW = w; bestUrl = bits[0]; }
-            }
-            return bestUrl;
-          };
-          const abs = (v) => { try { return new URL(v, location.href).href; } catch (e) { return null; } };
-          const push = (v) => { if (v && !v.startsWith('data:')) { const a = abs(v); if (a) out.add(a); } };
-
-          for (const el of document.querySelectorAll('img')) {
-            push(pickLargest(el.getAttribute('srcset') || el.getAttribute('data-srcset')));
-            for (const attr of ['src', 'data-src', 'data-original', 'data-lazy-src', 'data-full', 'data-large']) {
-              push(el.getAttribute(attr));
-            }
-          }
-          for (const el of document.querySelectorAll('source[srcset], source[data-srcset]')) {
-            push(pickLargest(el.getAttribute('srcset') || el.getAttribute('data-srcset')));
-          }
-          for (const a of document.querySelectorAll('a[href]')) {
-            const href = a.getAttribute('href') || '';
-            if (/\\.(jpe?g|png|webp|gif|avif|bmp)(\\?|$)/i.test(href)) push(href);
-          }
-          const skip = new Set(['SCRIPT','STYLE','LINK','META','HEAD','NOSCRIPT','BR','HR','SOURCE','TRACK']);
-          const all = document.getElementsByTagName('*');
-          const n = Math.min(all.length, """ + str(MAX_BG_STYLE_NODES) + """);
-          for (let i = 0; i < n; i++) {
-            const el = all[i];
-            if (skip.has(el.tagName)) continue;
-            const bg = getComputedStyle(el).backgroundImage || '';
-            const m = /url\\(["']?(.*?)["']?\\)/.exec(bg);
-            if (m && m[1]) push(m[1]);
-          }
-          return [...out];
-        }"""
-    )
+    """URL кандидатов из DOM (см. ``collect_dom_candidates``)."""
+    return [url for url, _kind in collect_dom_candidates(page)]
 
 
 def collect_dom_image_meta(page) -> dict[str, dict[str, str]]:
@@ -1732,6 +2031,10 @@ RESIZE_QUERY_KEYS = {
 }
 
 
+# хост миниатюр → хост полноразмерных оригиналов (известные CDN)
+ORIGINAL_HOSTS = {"thumb.wikimedia.org": "upload.wikimedia.org"}
+
+
 def upgrade_candidates(urls: list[str]) -> list[str]:
     """Heuristics for a bigger original: drop resize path segments and query params."""
     extra: list[str] = []
@@ -1745,7 +2048,13 @@ def upgrade_candidates(urls: list[str]) -> list[str]:
             base, _, rest = cleaned.partition("/thumb/")
             parts = rest.split("/")
             if len(parts) >= 3:
-                extra.append(base + "/" + "/".join(parts[:-1]))
+                # MediaWiki: …/thumb/a/ab/Имя.jpg/500px-Имя.jpg → …/a/ab/Имя.jpg
+                original = base + "/" + "/".join(parts[:-1])
+                # Wikimedia отдаёт миниатюры с thumb.wikimedia.org, а оригиналы — только
+                # с upload.wikimedia.org (thumb.* на путь оригинала отвечает HTML)
+                for thumb_host, upload_host in ORIGINAL_HOSTS.items():
+                    original = original.replace(f"//{thumb_host}/", f"//{upload_host}/", 1)
+                extra.append(original)
         if cleaned != url:
             extra.append(cleaned)
         parsed = urlparse(url)
@@ -1769,17 +2078,27 @@ def fetch_hires_candidates(page, urls: list[str], store: ImageStore, page_url: s
     """Догрузить кандидатов из srcset тем же контекстом (те же cookies).
 
     Неудачи не пишем в БД: это спекулятивные URL, которых на сайте могло не быть.
-    Реальные 4xx со страницы фиксирует NetworkImageCapture.
+    Реальные 4xx со страницы фиксирует NetworkImageCapture. Каждый ответ
+    освобождается (``dispose``): иначе тела копятся в памяти драйвера весь прогон.
+    Тело больше лимита хранилища не читается вовсе (смотрим Content-Length).
     """
     saved = 0
     request = page.context.request
     referer = quote(page_url, safe=":/?&=#%+,;@!$'()*~")
+    limit = getattr(store, "max_bytes", 0) or 0
     for url in urls[:MAX_HIRES_CANDIDATES]:
+        response = None
         try:
             response = request.get(url, timeout=timeout_ms, headers={"referer": referer})
             headers = response.headers or {}
             content_type = headers.get("content-type", "")
             if not response.ok or not is_image(url, content_type):
+                continue
+            try:
+                declared = int(headers.get("content-length") or 0)
+            except ValueError:
+                declared = 0
+            if limit and declared > limit:
                 continue
             if store.add(
                 body=response.body(), url=url, page_url=page_url,
@@ -1787,12 +2106,67 @@ def fetch_hires_candidates(page, urls: list[str], store: ImageStore, page_url: s
                 etag=headers.get("etag"), last_modified=headers.get("last-modified"),
             ):
                 saved += 1
-        except Exception:  # noqa: BLE001 — таймаут, закрытая вкладка, не картинка
+        except Exception as exc:  # noqa: BLE001 — таймаут, не картинка
+            if is_browser_dead(exc) or getattr(store, "fatal_error", None) is not None:
+                raise
             continue
+        finally:
+            if response is not None:
+                try:
+                    response.dispose()
+                except Exception:  # noqa: BLE001
+                    pass
     return saved
 
 
-def _run_capture_on_page(
+def _run_capture_on_page(page, url: str, store: ImageStore, capture: NetworkImageCapture,
+                         **kwargs):
+    """Разобрать одну страницу. Смерть браузера/вкладки → ``BrowserCrashed``.
+
+    Внешние вердикты страницы (HTTP 4xx/5xx документа, капча) выходят как
+    ``PageOutcome``; фатальная ошибка записи — как ``StorageFatal``.
+    """
+    try:
+        page = _capture_page(page, url, store, capture, **kwargs)
+    except (HttpErrorPage, CaptchaBlocked):
+        raise
+    except Exception as exc:
+        if store.fatal_error is not None:
+            raise store.fatal_error from exc
+        if is_browser_dead(exc):
+            raise BrowserCrashed(f"{type(exc).__name__}: {exc}"[:300]) from exc
+        raise
+    if store.fatal_error is not None:
+        raise store.fatal_error
+    return page
+
+
+def _check_document(page, response) -> None:
+    """HTTP-статус документа и капча сразу после перехода.
+
+    403/429/503 со страницей-заглушкой антибота — это капча, а не «нет страницы».
+    """
+    status = getattr(response, "status", None) if response is not None else None
+    if status is None or status < 400:
+        return
+    reason, blocking = page_captcha_verdict(page)
+    try:
+        final_url = page.url
+    except Exception:  # noqa: BLE001
+        final_url = None
+    if reason and (blocking or status in (403, 429, 503)):
+        raise CaptchaBlocked(f"капча/антибот: {reason} (HTTP {status})",
+                             http_status=status, final_url=final_url, strong=True)
+    headers = {}
+    try:
+        headers = response.headers or {}
+    except Exception:  # noqa: BLE001
+        pass
+    raise HttpErrorPage(status, retry_after=parse_retry_after(headers.get("retry-after")),
+                        final_url=final_url)
+
+
+def _capture_page(
     page,
     url: str,
     store: ImageStore,
@@ -1819,9 +2193,11 @@ def _run_capture_on_page(
     new_tab: bool = False,
     on_page: Optional[Callable] = None,
     confirm_extend: Optional[ConfirmExtend] = None,
+    downloader=None,
 ):
     print(f"[*] Открываю: {url}")
     activity_log("page_open", url)
+    response = None
     try:
         if new_tab:
             page = open_url_in_new_tab(
@@ -1830,6 +2206,7 @@ def _run_capture_on_page(
                 timeout_ms=timeout_ms,
                 on_created=capture.attach if attach else None,
             )
+            response = getattr(page, "_parser_nav_response", None)
         else:
             if attach:
                 capture.attach(page)
@@ -1837,7 +2214,7 @@ def _run_capture_on_page(
                 page.bring_to_front()
             except Exception:  # noqa: BLE001
                 pass
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as e:  # noqa: BLE001
         report(
             "page_open",
@@ -1847,6 +2224,7 @@ def _run_capture_on_page(
         raise
     if on_page is not None:
         on_page(page)
+    _check_document(page, response)
     print(f"[*] Загружено: {page.url}")
     activity_log("page_loaded", page.url, f"requested={url}", level="ok")
     if headed:
@@ -1881,6 +2259,7 @@ def _run_capture_on_page(
     try_accept_cookies(page)
     if not pause_after_load:
         try_dismiss_auth(page)
+        dismiss_modals(page)
     motion = from_flag(humanize)
     handle_if_captcha(
         page,
@@ -1888,6 +2267,14 @@ def _run_capture_on_page(
         timeout_seconds=captcha_timeout,
         headed=headed,
     )
+    # капча так и осталась (человек не прошёл / автономный режим) — не собираем
+    # картинки заглушки и не помечаем страницу parsed: ссылка получит captcha
+    reason, blocking = page_captcha_verdict(page)
+    if blocking:
+        from .captcha.detect import is_strong_signal_on_page
+
+        raise CaptchaBlocked(f"капча/антибот: {reason}", final_url=page.url,
+                             strong=is_strong_signal_on_page(page))
 
     _safe_emit_hrefs(page, on_hrefs)
 
@@ -1910,7 +2297,7 @@ def _run_capture_on_page(
         _safe_emit_hrefs(page, on_hrefs)
 
     if reveal_tabs:
-        advance_instagram_slides(page, store)
+        advance_social_slides(page, store)
         reveal_hidden_panels(page, store=store, humanize=motion)
         _safe_emit_hrefs(page, on_hrefs)
 
@@ -1971,32 +2358,49 @@ def _run_capture_on_page(
 
     print("[*] Ищу максимальные варианты (srcset / без resize-параметров) …")
     try:
-        raw_candidates = collect_largest_srcset_urls(page)
+        dom_candidates = collect_dom_candidates(page)
     except Exception as e:  # noqa: BLE001 — DOM уже разобран, картинки собраны
+        if is_browser_dead(e):
+            raise
         report("srcset", url, f"{type(e).__name__}: {e}")
-        raw_candidates = []
+        dom_candidates = []
+    raw_candidates = [u for u, _kind in dom_candidates]
     candidates = [u for u in upgrade_candidates(raw_candidates) if u not in capture.seen_urls]
-    if len(candidates) > MAX_HIRES_CANDIDATES:
-        print(f"[*] Кандидатов {len(candidates)}, беру первые {MAX_HIRES_CANDIDATES}")
-        candidates = candidates[:MAX_HIRES_CANDIDATES]
-    print(f"[*] Кандидатов на догрузку: {len(candidates)}")
-    extra = fetch_hires_candidates(page, candidates, store, url)
-    print(f"[*] Догружено крупных версий: {extra}")
-    if extra:
-        activity_log("hires", url, f"extra={extra} candidates={len(candidates)}")
+    if downloader is not None:
+        # быстрая часть: очередь downloads + пул HTTP-загрузок параллельно с обходом
+        kinds = dict(dom_candidates)
+        pairs = [(u, kinds.get(u, "speculative")) for u in candidates[:MAX_QUEUED_CANDIDATES]]
+        try:
+            cookies = page.context.cookies()
+        except Exception:  # noqa: BLE001
+            cookies = []
+        added = downloader.enqueue(pairs, page_url=url, run_id=store.run_no, cookies=cookies)
+        print(f"[*] В очередь загрузок: {added} новых из {len(pairs)} кандидатов")
+        if added:
+            activity_log("hires_queued", url, f"added={added} candidates={len(pairs)}")
+    else:
+        if len(candidates) > MAX_HIRES_CANDIDATES:
+            print(f"[*] Кандидатов {len(candidates)}, беру первые {MAX_HIRES_CANDIDATES}")
+            candidates = candidates[:MAX_HIRES_CANDIDATES]
+        print(f"[*] Кандидатов на догрузку: {len(candidates)}")
+        extra = fetch_hires_candidates(page, candidates, store, url)
+        print(f"[*] Догружено крупных версий: {extra}")
+        if extra:
+            activity_log("hires", url, f"extra={extra} candidates={len(candidates)}")
     wait_until_quiet(page, capture, quiet_ms=quiet_ms)
     _safe_emit_hrefs(page, on_hrefs)
     return page
 
 
 def collect_site_links(page) -> list[str]:
-    """Сырые href со страницы (относительные тоже). Фильтр — в crawl.is_followable."""
+    """href со страницы. ``a.href`` уже разрешён браузером относительно
+    конечного URL (после редиректов) и ``<base href>``; фильтр — в crawl.is_followable."""
     try:
         raw = page.evaluate(
             """() => {
               const out = [];
               for (const a of document.querySelectorAll('a[href]')) {
-                const href = a.getAttribute('href');
+                const href = a.href || a.getAttribute('href');
                 if (href) out.push(href);
               }
               return out;
@@ -2151,64 +2555,3 @@ def browser_session(
                     browser.close()
                 except Exception:  # noqa: BLE001
                     pass
-
-
-def capture_page_images(
-    url: str,
-    store: ImageStore,
-    *,
-    headed: bool = True,
-    scroll: bool = True,
-    scroll_passes: int = 2,
-    settle_ms: int = 5000,
-    wait_ms: int = 3000,
-    quiet_ms: int = 2500,
-    timeout_ms: int = 45000,
-    slow_mo: int = 0,
-    device_scale_factor: float = 2.0,
-    channel: str = "chromium",
-    user_data_dir: str = "",
-    profile_directory: str = "Default",
-    cdp_url: str = "",
-    pause_after_load: bool = False,
-    idle_rounds: int = 3,
-    max_scrolls: int = 300,
-    max_seconds: int = 600,
-    max_images: int = 0,
-    reveal_tabs: bool = True,
-    captcha_assist: bool = True,
-    captcha_timeout: Optional[int] = 300,
-    humanize: bool = True,
-    on_hrefs: Optional[Callable[[Sequence[str]], None]] = None,
-) -> NetworkImageCapture:
-    capture = NetworkImageCapture(store, page_url=url)
-    run_kwargs = dict(
-        scroll=scroll,
-        scroll_passes=scroll_passes,
-        settle_ms=settle_ms,
-        wait_ms=wait_ms,
-        quiet_ms=quiet_ms,
-        timeout_ms=timeout_ms,
-        pause_after_load=pause_after_load,
-        idle_rounds=idle_rounds,
-        max_scrolls=max_scrolls,
-        max_seconds=max_seconds,
-        max_images=max_images,
-        reveal_tabs=reveal_tabs,
-        captcha_assist=captcha_assist,
-        captcha_timeout=captcha_timeout,
-        headed=headed,
-        humanize=humanize,
-        on_hrefs=on_hrefs,
-    )
-    with browser_session(
-        headed=headed,
-        slow_mo=slow_mo,
-        device_scale_factor=device_scale_factor,
-        channel=channel,
-        user_data_dir=user_data_dir,
-        profile_directory=profile_directory,
-        cdp_url=cdp_url,
-    ) as page:
-        _run_capture_on_page(page, url, store, capture, **run_kwargs)
-    return capture

@@ -17,8 +17,13 @@ from .models import (
     DOWNLOAD_SKIPPED,
     DOWNLOAD_STATUSES,
     ImageRecord,
+    DEFAULT_MAX_ATTEMPTS,
     LINK_BLOCKED,
+    LINK_CAPTCHA,
+    LINK_DEAD,
     LINK_FAILED,
+    LINK_GONE,
+    LINK_ROBOTS,
     LINK_PARSED,
     LINK_PARSING,
     LINK_POPUP_CLOSED,
@@ -26,19 +31,24 @@ from .models import (
 )
 from .repository import (
     BlockedAttemptRepository,
+    DownloadRepository,
     ImageRepository,
     LinkRepository,
     RunRepository,
+    SiteRepository,
 )
 
 __all__ = [
     "Database",
     "DatabaseError",
+    "SchemaTooNew",
     "BlockedAttemptRepository",
+    "DownloadRepository",
     "ImageRecord",
     "ImageRepository",
     "LinkRepository",
     "RunRepository",
+    "SiteRepository",
     "apply_migrations",
     "current_version",
     "initialize_database",
@@ -51,8 +61,13 @@ __all__ = [
     "DOWNLOAD_SKIPPED",
     "DOWNLOAD_DELETED",
     "DOWNLOAD_STATUSES",
+    "DEFAULT_MAX_ATTEMPTS",
     "LINK_BLOCKED",
+    "LINK_CAPTCHA",
+    "LINK_DEAD",
     "LINK_FAILED",
+    "LINK_GONE",
+    "LINK_ROBOTS",
     "LINK_PARSED",
     "LINK_PARSING",
     "LINK_POPUP_CLOSED",
@@ -60,10 +75,37 @@ __all__ = [
 ]
 
 
-def initialize_database(path: Optional[str] = None, *, verbose: bool = False) -> Database:
-    """Открыть (создав при необходимости) БД и догнать схему до последней версии."""
+class SchemaTooNew(DatabaseError):
+    """База создана более новой версией парсера — старый код её не трогает."""
+
+
+def initialize_database(
+    path: Optional[str] = None, *, verbose: bool = False, backup: bool = True
+) -> Database:
+    """Открыть (создав при необходимости) БД и догнать схему до последней версии.
+
+    Перед первой новой миграцией непустой базы делается резервная копия в
+    ``<каталог БД>/backups/`` (``backup=False`` — только для тестов скорости).
+    """
+    import os
+
+    from .backup import backup_database, has_user_data
+
     db = Database(path or config.db_path())
     try:
+        version = current_version(db)
+        if version > LATEST_VERSION:
+            raise SchemaTooNew(
+                f"схема {db.path} версии {version}, а код знает только до {LATEST_VERSION}: "
+                "обновите парсер (старый код не трогает новую базу)"
+            )
+        if backup and 0 < version < LATEST_VERSION and has_user_data(db):
+            dest = backup_database(
+                db,
+                os.path.join(os.path.dirname(os.path.abspath(db.path)), "backups"),
+                label=f"v{version}",
+            )
+            print(f"[db] резервная копия перед миграцией v{version}→v{LATEST_VERSION}: {dest}")
         applied = apply_migrations(db)
     except Exception:
         db.close()

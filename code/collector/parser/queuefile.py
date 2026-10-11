@@ -94,7 +94,7 @@ def import_queue(
             result.skipped_lines.append(line)
             continue
         host_part = line.split("/")[0]
-        if "://" not in line and (not "." in host_part or " " in line):
+        if "://" not in line and ("." not in host_part or " " in line):
             result.skipped += 1
             result.skipped_lines.append(line)
             continue

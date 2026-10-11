@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Lazy loading</title>
+<style>.spacer{height:1400px} img{display:block;width:320px;min-height:20px}</style></head>
+<body>
+<h1>Lazy loading</h1>
+<!-- 1) data-src + IntersectionObserver: браузер запросит, только когда img в кадре -->
+<div class="spacer"></div>
+<img class="io" data-src="/img/lazy-io-01.jpg" alt="io 1">
+<div class="spacer"></div>
+<img class="io" data-src="/img/lazy-io-02.jpg" alt="io 2">
+<div class="spacer"></div>
+<!-- 2) data-lazy без скрипта: только разбор DOM находит -->
+<img data-lazy="/img/lazy-attr-01.jpg" alt="lazy attr">
+<img data-original="/img/lazy-orig-01.jpg" alt="data-original">
+<!-- 3) srcset с w-дескрипторами и sizes: крупнейший 1600w -->
+<img src="/img/srcset-w.jpg?w=320&h=240"
+     srcset="/img/srcset-w.jpg?w=320&h=240 320w, /img/srcset-w.jpg?w=800&h=600 800w, /img/srcset-w.jpg?w=1600&h=1200 1600w"
+     sizes="(max-width: 600px) 100vw, 320px" alt="srcset w">
+<!-- 4) srcset с x-дескрипторами: крупнейший 3x -->
+<img src="/img/srcset-x.jpg?w=300&h=200"
+     srcset="/img/srcset-x.jpg?w=300&h=200 1x, /img/srcset-x.jpg?w=900&h=600 3x, /img/srcset-x.jpg?w=600&h=400 2x" alt="srcset x">
+<!-- 5) picture/source: webp и jpeg, крупнейший — 1200w webp -->
+<picture>
+  <source type="image/webp" srcset="/img/picture.webp?w=600&h=400 600w, /img/picture.webp?w=1200&h=800 1200w">
+  <source type="image/jpeg" srcset="/img/picture.jpg?w=600&h=400 600w">
+  <img src="/img/picture.jpg?w=300&h=200" alt="picture">
+</picture>
+<!-- 6) нативный loading=lazy далеко внизу -->
+<div class="spacer"></div>
+<img loading="lazy" src="/img/lazy-native-01.jpg" alt="native lazy">
+<div class="spacer"></div>
+<img loading="lazy" src="/img/lazy-native-02.jpg" alt="native lazy 2">
+<!-- 7) srcset, где URL содержит запятую -->
+<img srcset="/img/comma.jpg?crop=0,0,600,400&w=600&h=400 600w" alt="comma url">
+<script>
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (e.isIntersecting) { e.target.src = e.target.dataset.src; io.unobserve(e.target); }
+    }
+  }, {rootMargin: '0px'});
+  document.querySelectorAll('img.io').forEach((el) => io.observe(el));
+</script>
+<p><a href="/css_bg.html">next</a></p>
+</body></html>

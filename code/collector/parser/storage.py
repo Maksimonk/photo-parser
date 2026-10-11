@@ -1,14 +1,30 @@
-"""Save captured image bytes with sha256 dedup into the global library.
+"""Запись пойманных картинок: проверка, хранение по содержимому, строка в SQLite.
 
-Файлы лежат в ``raw_all``, метаданные — в SQLite (см. parser/db).
+Файлы лежат в ``raw_all`` по содержимому: ``raw_all/ab/cd/<sha256>.<ext>``.
+Имя — функция байтов, поэтому:
+
+* повторная запись тех же байтов идемпотентна (файл уже есть — не пишем);
+* два процесса не могут затереть чужой файл (раньше номер брался из листинга);
+* файл, записанный перед ``kill -9`` до коммита строки, при следующей встрече
+  тех же байтов просто «усыновляется», а не дублируется второй копией.
+
+Порядок записи: временный файл → fsync → атомарный rename → fsync каталога →
+одна транзакция SQLite (реестр ``image_files`` + строка ``images`` + связь
+дубликата + вхождение на странице). Обрыв в любой точке оставляет либо ничего,
+либо целый файл без строки (его подберёт следующая встреча или ``sweep``).
+
+Старые файлы с 20-значными именами продолжают работать: в БД хранится путь.
 БД необязательна: без репозитория класс пишет только файлы.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
-import re
+import threading
+import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -17,17 +33,32 @@ from .activity import log as activity_log
 from .db import (
     DOWNLOAD_DOWNLOADED,
     DOWNLOAD_DUPLICATE,
+    DatabaseError,
     ImageRecord,
     ImageRepository,
     RunRepository,
 )
-from .filters import ext_for, is_svg, is_tiny_beacon
+from .filters import ext_for, is_svg
+from .outcomes import CrawlInterrupted
 
-NUM_WIDTH = 20
 DEFAULT_BATCH_SIZE = 1
+# минимальная сторона по умолчанию для класса: только пиксели-трекеры 1×N.
+# CLI и settings.json ставят своё значение (min_image_side, по умолчанию 32).
+DEFAULT_MIN_SIDE = 2
+# столько sha256 держим в памяти; дальше — поиск в БД (лишь чуть медленнее)
+KNOWN_SHA_CACHE = 50_000
 
-# digits + optional legacy ``_raw`` + extension
-_PHOTO_NAME_RE = re.compile(r"^(\d+)(?:_raw)?\.[^.]+$")
+
+class StorageFatal(CrawlInterrupted):
+    """Запись невозможна (диск полон, ошибка ввода-вывода, БД недоступна).
+
+    Это не ошибка страницы: прогон нужно остановить, страницу не помечать ``parsed``.
+    """
+
+    stop_reason = "storage_fatal"
+
+
+_FATAL_ERRNOS = {errno.ENOSPC, errno.EIO, errno.EROFS, errno.EDQUOT}
 
 
 @dataclass
@@ -47,6 +78,7 @@ class CapturedImage:
     run_no: Optional[int] = None
     db_id: Optional[int] = None
     frame_url: Optional[str] = None
+    phash: Optional[str] = None
 
 
 @dataclass
@@ -90,32 +122,14 @@ class _Original:
 
 @dataclass
 class _Pending:
-    """Строка, ожидающая записи в БД."""
+    """Строка, ожидающая записи в БД (вместе с файлом и вхождением — одной транзакцией)."""
 
     record: ImageRecord
     item: Optional[CapturedImage] = None
     # оригинал из текущего прогона: его image_id известен только после flush
     duplicate_of_item: Optional[CapturedImage] = None
-
-
-def _max_number(directory: str, pattern: re.Pattern[str], dirs_only: bool = False) -> int:
-    """Largest number captured by ``pattern`` among entries of ``directory`` (0 if none)."""
-    if not os.path.isdir(directory):
-        return 0
-    highest = 0
-    for name in os.listdir(directory):
-        m = pattern.match(name)
-        if not m:
-            continue
-        if dirs_only and not os.path.isdir(os.path.join(directory, name)):
-            continue
-        highest = max(highest, int(m.group(1)))
-    return highest
-
-
-def next_image_number(all_dir: Optional[str] = None) -> int:
-    """Next global photo number: max existing + 1, gaps are never reused."""
-    return _max_number(all_dir or config.raw_all_dir(), _PHOTO_NAME_RE) + 1
+    file_row: Optional[dict[str, Any]] = None
+    occurrence_page: Optional[str] = None
 
 
 def next_run_number(runs: Optional[RunRepository] = None) -> int:
@@ -125,21 +139,40 @@ def next_run_number(runs: Optional[RunRepository] = None) -> int:
     return runs.max_run_id() + 1
 
 
+def content_path(all_dir: str, digest: str, ext: str) -> str:
+    """``raw_all/ab/cd/<sha256>.<ext>`` — два уровня по 256 каталогов."""
+    return os.path.join(all_dir, digest[:2], digest[2:4], f"{digest}{ext}")
+
+
+def _fsync_dir(directory: str) -> None:
+    try:
+        dirfd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dirfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dirfd)
+
+
 def _atomic_write(path: str, body: bytes) -> None:
-    """Пишем во временный файл и переименовываем: обрыв не оставляет обрезанный JPEG."""
-    tmp = f"{path}.tmp"
+    """Временный файл (уникальное имя) → fsync → rename → fsync каталога.
+
+    Обрыв не оставляет обрезанный файл под финальным именем. Имя временного
+    файла уникально, поэтому два процесса не пишут в один ``.tmp``.
+    """
     directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         with open(tmp, "wb") as f:
             f.write(body)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
-        dirfd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(dirfd)
-        finally:
-            os.close(dirfd)
+        _fsync_dir(directory)
     except Exception:
         if os.path.isfile(tmp):
             try:
@@ -147,6 +180,10 @@ def _atomic_write(path: str, body: bytes) -> None:
             except OSError:
                 pass
         raise
+
+
+def _is_fatal(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) and exc.errno in _FATAL_ERRNOS
 
 
 class ImageStore:
@@ -158,24 +195,37 @@ class ImageStore:
         images: Optional[ImageRepository] = None,
         source_type: str = "website",
         batch_size: int = DEFAULT_BATCH_SIZE,
+        min_side: int = DEFAULT_MIN_SIDE,
+        max_bytes: int = imageinfo.DEFAULT_MAX_BYTES,
     ):
         self.all_dir = all_dir or config.raw_all_dir()
         self.run_no = run_no
         self.images = images
         self.source_type = source_type
         self.batch_size = max(1, batch_size)
+        self.min_side = max(0, int(min_side))
+        self.max_bytes = max(0, int(max_bytes))
         self.page_title: Optional[str] = None
         os.makedirs(self.all_dir, exist_ok=True)
-        self.known_sha: dict[str, _Original] = {}
+        self.known_sha: "OrderedDict[str, _Original]" = OrderedDict()
         self.saved: list[CapturedImage] = []
         self.skipped_duplicates = 0
         self.skipped_empty = 0
         self.skipped_trackers = 0
         self.skipped_svg = 0
+        self.skipped_small = 0
+        self.skipped_invalid = 0
         self.recorded_failures = 0
+        self.bytes_saved = 0
+        # первая фатальная ошибка записи: обработчик ответов не может бросить
+        # исключение в обход Playwright, поэтому обход проверяет этот флаг
+        self.fatal_error: Optional[StorageFatal] = None
+        # причина последнего отказа add() (для очереди загрузок): too_small, not_an_image…
+        self.last_reject: Optional[str] = None
         self.started_at = clock.stamp()
-        self._counter = next_image_number(self.all_dir) - 1
         self._pending: list[_Pending] = []
+        # обработчик ответов Playwright и загрузчик могут звать add из разных потоков
+        self._lock = threading.RLock()
         if self.images is not None and self.run_no is not None:
             RunRepository(self.images.db).ensure(
                 self.run_no,
@@ -196,7 +246,40 @@ class ImageStore:
         frame_url: Optional[str] = None,
         etag: Optional[str] = None,
         last_modified: Optional[str] = None,
+        record_rejects: bool = True,
     ) -> Optional[CapturedImage]:
+        """Сохранить байты ответа. ``record_rejects=False`` — для спекулятивных URL
+        (догадки «оригинала»): не-картинка не оставляет строку в images."""
+        with self._lock:
+            try:
+                return self._add(
+                    body=body, url=url, page_url=page_url, content_type=content_type,
+                    status=status, frame_url=frame_url, etag=etag, last_modified=last_modified,
+                    record_rejects=record_rejects,
+                )
+            except StorageFatal:
+                raise
+            except (OSError, DatabaseError) as exc:
+                if isinstance(exc, DatabaseError) or _is_fatal(exc):
+                    fatal = StorageFatal(f"{type(exc).__name__}: {exc}")
+                    self.fatal_error = self.fatal_error or fatal
+                    raise fatal from exc
+                raise
+
+    def _add(
+        self,
+        *,
+        body: bytes,
+        url: str,
+        page_url: str,
+        content_type: str,
+        status: int,
+        frame_url: Optional[str],
+        etag: Optional[str],
+        last_modified: Optional[str],
+        record_rejects: bool = True,
+    ) -> Optional[CapturedImage]:
+        self.last_reject = None
         if not body:
             self.skipped_empty += 1
             activity_log("image_skip_empty", url, f"page={page_url}")
@@ -204,25 +287,20 @@ class ImageStore:
         if self._skip_svg(url, content_type):
             activity_log("image_skip_svg", url, f"page={page_url}")
             return None
-        info = imageinfo.probe(body)
-        if self._skip_svg(url, content_type, info.format):
-            activity_log("image_skip_svg", url, f"page={page_url} format={info.format}")
-            return None
-        if is_tiny_beacon(info.width, info.height):
-            self.skipped_trackers += 1
-            activity_log(
-                "image_skip_tracker",
-                url,
-                f"page={page_url} {info.width}x{info.height}",
-            )
+        verdict = imageinfo.validate(body, min_side=self.min_side, max_bytes=self.max_bytes)
+        info = verdict.info
+        if not verdict.ok:
+            self.last_reject = verdict.reason
+            self._reject(verdict, url=url, page_url=page_url, status=status,
+                         content_type=content_type, record=record_rejects)
             return None
         digest = hashlib.sha256(body).hexdigest()
-        original = self.known_sha.get(digest) or self._known_copy(digest, url)
+        original = self._known(digest) or self._known_copy(digest, url)
         if original is not None:
             # тот же файл уже есть на диске: второй копии не создаём,
             # но URL сохраняем отдельной строкой со ссылкой на оригинал
             self.skipped_duplicates += 1
-            self.known_sha[digest] = original
+            self._remember(digest, original)
             self._queue_duplicate(
                 original,
                 body=body,
@@ -230,6 +308,7 @@ class ImageStore:
                 page_url=page_url,
                 digest=digest,
                 frame_url=frame_url,
+                phash=verdict.phash,
             )
             activity_log(
                 "image_duplicate",
@@ -239,16 +318,13 @@ class ImageStore:
             )
             return None
 
-        self._counter += 1
-        image_id = f"{self._counter:0{NUM_WIDTH}d}"
-        ext = ext_for(content_type, url) if not info.format else f".{info.format}"
-        if ext == ".jpeg":
-            ext = ".jpg"
-        filename = f"{image_id}{ext}"
-        global_path = os.path.join(self.all_dir, filename)
-        _atomic_write(global_path, body)
+        ext = imageinfo.ext_for_format(info.format) or ext_for(content_type, url)
+        global_path = self._file_location(digest, ext)
+        if not (os.path.isfile(global_path) and os.path.getsize(global_path) == len(body)):
+            _atomic_write(global_path, body)
+        rel_path = config.relative_to_dataset(global_path)
         item = CapturedImage(
-            image_id=image_id,
+            image_id=digest[:20],
             path=global_path,
             global_path=global_path,
             url=url,
@@ -262,9 +338,11 @@ class ImageStore:
             format=info.format,
             run_no=self.run_no,
             frame_url=frame_url,
+            phash=verdict.phash,
         )
         self.saved.append(item)
-        self.known_sha[digest] = _Original.from_item(item)
+        self.bytes_saved += len(body)
+        self._remember(digest, _Original.from_item(item))
         self._queue(
             ImageRecord(
                 source_url=url,
@@ -272,7 +350,7 @@ class ImageStore:
                 page_title=self.page_title,
                 source_type=self.source_type,
                 run_id=self.run_no,
-                path=config.relative_to_dataset(global_path),
+                path=rel_path,
                 format=info.format,
                 file_size=len(body),
                 width=info.width,
@@ -280,6 +358,8 @@ class ImageStore:
                 color_mode=info.color_mode,
                 frame_count=info.frame_count,
                 sha256=digest,
+                phash=verdict.phash,
+                phash_algo=imageinfo.PHASH_ALGO if verdict.phash else None,
                 frame_url=frame_url,
                 downloaded_at=None,
                 download_status=DOWNLOAD_DOWNLOADED,
@@ -289,14 +369,66 @@ class ImageStore:
                 last_modified=last_modified,
             ),
             item,
+            file_row=dict(
+                sha256=digest,
+                path=rel_path,
+                file_size=len(body),
+                width=info.width,
+                height=info.height,
+                format=info.format,
+                phash=verdict.phash,
+                phash_algo=imageinfo.PHASH_ALGO if verdict.phash else None,
+            ),
+            occurrence_page=page_url,
         )
         activity_log(
             "image_saved",
             url,
-            f"file={filename} {info.width}x{info.height} size={len(body)} page={page_url}",
+            f"file={os.path.basename(global_path)} {info.width}x{info.height} "
+            f"size={len(body)} page={page_url}",
             level="ok",
         )
         return item
+
+    def _reject(
+        self,
+        verdict: imageinfo.Verdict,
+        *,
+        url: str,
+        page_url: str,
+        status: int,
+        content_type: str,
+        record: bool = True,
+    ) -> None:
+        """Ответ не стал файлом. Строку в images заводим только для «не картинки»
+        и битых файлов — трекеры, иконки и пустые тела в историю не пишем."""
+        reason = verdict.reason or "invalid"
+        if reason == "empty_body":
+            self.skipped_empty += 1
+        elif reason == "svg":
+            self.skipped_svg += 1
+        elif reason == "tracker":
+            self.skipped_trackers += 1
+        elif reason == "too_small":
+            self.skipped_small += 1
+        else:
+            self.skipped_invalid += 1
+        level = "warn" if verdict.row_status else "info"
+        activity_log(
+            f"image_skip_{reason}",
+            url,
+            f"page={page_url} ct={content_type} {verdict.detail}".strip(),
+            level=level,
+        )
+        if verdict.row_status is None or not record:
+            return
+        self.record_failure(
+            url=url,
+            page_url=page_url,
+            http_status=status,
+            error=f"{reason}: {verdict.detail}".strip(": "),
+            status=verdict.row_status,
+        )
 
     def record_failure(
         self,
@@ -316,21 +448,22 @@ class ImageStore:
             return
         if self.images is None:
             return
-        self._queue(
-            ImageRecord(
-                source_url=url,
-                page_url=page_url,
-                page_title=self.page_title,
-                source_type=self.source_type,
-                run_id=self.run_no,
-                http_status=http_status,
-                error=error[:500] if error else None,
-                download_status=status,
-                download_attempts=1,
-            ),
-            None,
-        )
-        self.recorded_failures += 1
+        with self._lock:
+            self._queue(
+                ImageRecord(
+                    source_url=url,
+                    page_url=page_url,
+                    page_title=self.page_title,
+                    source_type=self.source_type,
+                    run_id=self.run_no,
+                    http_status=http_status,
+                    error=error[:500] if error else None,
+                    download_status=status,
+                    download_attempts=1,
+                ),
+                None,
+            )
+            self.recorded_failures += 1
         activity_log(
             "image_fail",
             url,
@@ -344,12 +477,13 @@ class ImageStore:
         self.page_title = title
         if not title:
             return
-        for pending in self._pending:
-            if pending.record.page_title:
-                continue
-            if page_url and pending.record.page_url != page_url:
-                continue
-            pending.record.page_title = title
+        with self._lock:
+            for pending in self._pending:
+                if pending.record.page_title:
+                    continue
+                if page_url and pending.record.page_url != page_url:
+                    continue
+                pending.record.page_title = title
         if self.images is not None and page_url:
             self.images.fill_page_title_for_url(page_url, title)
 
@@ -371,11 +505,37 @@ class ImageStore:
             return True
         return False
 
+    def _known(self, digest: str) -> Optional[_Original]:
+        found = self.known_sha.get(digest)
+        if found is not None:
+            self.known_sha.move_to_end(digest)
+        return found
+
+    def _remember(self, digest: str, original: _Original) -> None:
+        self.known_sha[digest] = original
+        self.known_sha.move_to_end(digest)
+        while len(self.known_sha) > KNOWN_SHA_CACHE:
+            self.known_sha.popitem(last=False)
+
+    def _file_location(self, digest: str, ext: str) -> str:
+        """Куда положить байты: уже зарегистрированный файл того же содержимого
+        (например, старое 20-значное имя), иначе путь по sha256."""
+        if self.images is not None:
+            row = self.images.file_for_sha(digest)
+            if row is not None and row["path"]:
+                existing = os.path.join(config.data_dir(), row["path"])
+                if os.path.isfile(existing):
+                    return existing
+        return content_path(self.all_dir, digest, ext)
+
     def _queue(
         self,
         record: ImageRecord,
         item: Optional[CapturedImage],
         duplicate_of_item: Optional[CapturedImage] = None,
+        *,
+        file_row: Optional[dict[str, Any]] = None,
+        occurrence_page: Optional[str] = None,
     ) -> None:
         if self.images is None:
             return
@@ -384,7 +544,9 @@ class ImageStore:
             return
         if record.download_status == DOWNLOAD_DOWNLOADED:
             record.downloaded_at = record.downloaded_at or self._now()
-        self._pending.append(_Pending(record, item, duplicate_of_item))
+        self._pending.append(
+            _Pending(record, item, duplicate_of_item, file_row, occurrence_page)
+        )
         if len(self._pending) >= self.batch_size:
             self.flush()
 
@@ -397,12 +559,16 @@ class ImageStore:
         page_url: str,
         digest: str,
         frame_url: Optional[str],
+        phash: Optional[str],
     ) -> None:
         if self.images is None:
             return
         if urls.url_key(url) == urls.url_key(original.source_url):
             # тот же самый URL, а не второй адрес того же файла: строка уже есть,
-            # и переписывать её как дубликат саму на себя нельзя
+            # и переписывать её как дубликат саму на себя нельзя. Помним только,
+            # что картинка встретилась и на этой странице.
+            if original.image_id is not None:
+                self.images.add_occurrence(original.image_id, page_url, self.run_no)
             return
         record = ImageRecord(
             source_url=url,
@@ -416,6 +582,8 @@ class ImageStore:
             width=original.width,
             height=original.height,
             sha256=digest,
+            phash=phash,
+            phash_algo=imageinfo.PHASH_ALGO if phash else None,
             frame_url=frame_url,
             # своей копии файла нет: path ведёт на оригинал, downloaded_at пуст
             download_status=DOWNLOAD_DUPLICATE,
@@ -423,37 +591,76 @@ class ImageStore:
         )
         if original.image_id is not None:
             record.duplicate_of = self.images.resolve_original(original.image_id)
-            self._queue(record, None)
+            self._queue(record, None, occurrence_page=page_url)
         else:
-            # оригинал ещё не в БД — ссылку доставим в flush, когда получим его id
-            self._queue(record, None, duplicate_of_item=original.item)
+            # оригинал ещё не в БД — ссылку поставим в той же транзакции flush
+            self._queue(
+                record, None, duplicate_of_item=original.item, occurrence_page=page_url
+            )
 
     def flush(self) -> int:
-        """Слить накопленные строки одной транзакцией."""
-        if self.images is None or not self._pending:
-            return 0
-        batch = self._pending
-        self._pending = []
-        try:
-            ids = self.images.save_many([pending.record for pending in batch])
-            links: list[tuple[int, int]] = []
-            for image_id, pending in zip(ids, batch):
-                if pending.item is not None:
-                    pending.item.db_id = image_id
-                original = pending.duplicate_of_item
-                if original is not None and original.db_id is not None:
-                    links.append((image_id, original.db_id))
-            if links:
+        """Слить накопленные строки ОДНОЙ транзакцией.
+
+        В ней же: реестр файлов, связь дубликата с оригиналом, вхождения на
+        страницах и счётчики прогона. Обрыв не оставит дубликат без duplicate_of.
+        """
+        with self._lock:
+            if self.images is None or not self._pending:
+                return 0
+            batch = self._pending
+            self._pending = []
+            try:
+                ids: list[int] = []
                 with self.images.db.transaction():
-                    for duplicate_id, original_id in links:
-                        self.images.mark_duplicate(duplicate_id, original_id)
-            self._sync_run_progress()
-            return len(ids)
-        except Exception:
-            # диск/БД отказали: вернём пачку в очередь — close() или следующий
-            # flush попробуют ещё раз, а не молча потеряют метаданные
-            self._pending = batch + self._pending
-            raise
+                    for pending in batch:
+                        if pending.file_row is not None:
+                            first = self.images.register_file(**pending.file_row)
+                            if not first:
+                                self._yield_to_owner(pending)
+                        image_id = self.images.save(pending.record)
+                        ids.append(image_id)
+                        if pending.item is not None:
+                            pending.item.db_id = image_id
+                        original = pending.duplicate_of_item
+                        if original is not None and original.db_id is not None:
+                            self.images.mark_duplicate(image_id, original.db_id)
+                        if pending.occurrence_page:
+                            self.images.add_occurrence(
+                                image_id, pending.occurrence_page, self.run_no
+                            )
+                    self._sync_run_progress()
+                for digest_holder in batch:
+                    item = digest_holder.item
+                    if item is not None and item.db_id is not None:
+                        cached = self.known_sha.get(item.sha256)
+                        if cached is not None and cached.item is item:
+                            cached.image_id = item.db_id
+                return len(ids)
+            except Exception:
+                # диск/БД отказали: вернём пачку в очередь — close() или следующий
+                # flush попробуют ещё раз, а не молча потеряют метаданные
+                self._pending = batch + self._pending
+                raise
+
+    def _yield_to_owner(self, pending: _Pending) -> None:
+        """Те же байты успел сохранить другой писатель (поток загрузчика, другой
+        процесс-воркер): наша строка — дубликат его строки, а не второй «оригинал».
+        Выполняется внутри транзакции flush (BEGIN IMMEDIATE сериализует писателей)."""
+        record = pending.record
+        if record.download_status != DOWNLOAD_DOWNLOADED or not record.sha256:
+            return
+        key = urls.url_key(urls.stored_http_url(record.source_url))
+        owners = [
+            row for row in self.images.find_stored_by_sha256(record.sha256)
+            if row["source_url_key"] != key and row["download_status"] == DOWNLOAD_DOWNLOADED
+        ]
+        if not owners:
+            return
+        owner = owners[0]
+        record.download_status = DOWNLOAD_DUPLICATE
+        record.duplicate_of = self.images.resolve_original(int(owner["image_id"]))
+        record.path = owner["path"]
+        record.downloaded_at = None
 
     def _sync_run_progress(self) -> None:
         """Чтобы дашборд видел saved/дубли до конца прогона, а не только после finish."""
@@ -468,10 +675,6 @@ class ImageStore:
         )
 
     def close(self) -> None:
-        self.flush()
-
-    def write_manifest(self) -> None:
-        """Совместимость: раньше писал manifest.jsonl. Теперь только flush в БД."""
         self.flush()
 
     def _known_copy(self, digest: str, url: str) -> Optional[_Original]:

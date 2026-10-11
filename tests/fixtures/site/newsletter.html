@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Newsletter popup</title>
+<style>.modal{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:50}
+.modal .box{background:#fff;margin:100px auto;width:400px;padding:20px}</style></head>
+<body>
+<h1>Article</h1>
+<img src="/img/news-01.jpg" alt="n1" width="320">
+<div class="modal" role="dialog" aria-modal="true" id="nl"><div class="box">
+  <h2>Подпишитесь на рассылку</h2><input type="email" placeholder="email">
+  <button>Подписаться</button>
+  <button aria-label="Закрыть" id="close">×</button></div></div>
+<script>document.getElementById('close').onclick = () => {
+  document.getElementById('nl').remove();
+  document.body.insertAdjacentHTML('beforeend', '<img src="/img/news-after-close.jpg">');
+};
+document.querySelector('#nl button').onclick = () => {
+  document.body.insertAdjacentHTML('beforeend', '<img src="/img/news-subscribed-wrongly.jpg">');
+};</script>
+</body></html>
