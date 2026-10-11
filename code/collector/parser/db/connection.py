@@ -82,6 +82,20 @@ class Database:
             except sqlite3.Error as e:
                 raise DatabaseError(f"SQL error: {e}\n{sql}") from e
 
+    def execute_returning(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        """``INSERT/UPDATE … RETURNING``: выполнить и дочитать строки под замком.
+
+        Соединение общее для потоков (обработчик Playwright, загрузчик). Если
+        дочитывать курсор вне замка, другой поток успеет выполнить свой запрос на
+        том же соединении посреди незавершённого оператора — изменение уже
+        применено, а строка до вызывающего не доходит («захват» теряется).
+        """
+        with self._lock:
+            try:
+                return self.conn.execute(sql, params).fetchall()
+            except sqlite3.Error as e:
+                raise DatabaseError(f"SQL error: {e}\n{sql}") from e
+
     def query_one(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
         return self.execute(sql, params).fetchone()
 

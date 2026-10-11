@@ -126,3 +126,22 @@ def test_downloader_path_in_real_page_capture(site, chromium, db):
     for path in ("/img/og-image.jpg", "/img/noscript-01.jpg", "/img/orig-01.jpg?w=1600&h=1200"):
         assert path in got, path
     assert repo.stats().get("done", 0) >= 3
+
+
+def test_orphaned_own_lease_is_processed_by_drain(site, db):
+    """Захват прошёл, а обработка — нет (сбой между UPDATE и выборкой): drain вернёт
+    такую строку в очередь и докачает, а не завершится с недокачанным."""
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images)
+    repo = DownloadRepository(db)
+    owner = "me:42"
+    url = site.url("/img/orphan-lease.jpg")
+    repo.enqueue([(url, "img")], page_url=site.url("/p"), run_id=1)
+    assert repo.claim(owner) is not None  # «потерянный» захват
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner=owner, workers=2).start()
+    try:
+        assert dl.drain(timeout=30)
+    finally:
+        dl.stop()
+    assert _status(repo, url)["status"] == "done"
+    assert repo.owned_in_progress(owner) == 0

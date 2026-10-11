@@ -110,13 +110,24 @@ class HttpDownloader:
         self._wake.set()
 
     def drain(self, timeout: Optional[float] = None) -> bool:
-        """Дождаться, пока очередь опустеет. False — вышло время (остаток — в БД)."""
+        """Дождаться, пока очередь опустеет. False — вышло время (остаток — в БД).
+
+        Свои ``in_progress`` при простаивающем пуле — осиротевшие аренды (захват
+        прошёл, а до обработки дело не дошло): они возвращаются в очередь, иначе
+        «законченный» прогон оставил бы недокачанные картинки до следующего запуска.
+        """
         deadline = time.monotonic() + timeout if timeout else None
         self.wake()
         while True:
             with self._busy_lock:
                 busy = self._busy
-            if busy == 0 and self.repo.pending_count() == 0:
+            if busy == 0 and self.repo.owned_in_progress(self.owner):
+                with self._busy_lock:
+                    still_idle = self._busy == 0
+                if still_idle and self.repo.release_owned(self.owner):
+                    self.wake()
+                    continue
+            if busy == 0 and self.repo.pending_count() == 0 and not self.repo.owned_in_progress(self.owner):
                 return True
             if deadline is not None and time.monotonic() >= deadline:
                 return False
@@ -129,6 +140,11 @@ class HttpDownloader:
         for thread in self._threads:
             thread.join(timeout=10)
         self._threads.clear()
+        try:
+            # недокачанное этим процессом — сразу в очередь (не ждать истечения аренды)
+            self.repo.release_owned(self.owner)
+        except Exception:  # noqa: BLE001
+            pass
         if self._client is not None:
             try:
                 self._client.close()
@@ -176,16 +192,19 @@ class HttpDownloader:
         while not self._stop.is_set():
             if getattr(self.store, "fatal_error", None) is not None:
                 return  # диск/БД отказали — обход сам остановится, не жжём попытки
+            # «занят» — до захвата: drain не должен увидеть пустой пул при уже взятой строке
+            with self._busy_lock:
+                self._busy += 1
             try:
                 row = self.repo.claim(self.owner)
             except Exception:  # noqa: BLE001 — БД занята: подождём
                 row = None
             if row is None:
+                with self._busy_lock:
+                    self._busy -= 1
                 self._wake.wait(timeout=1.0)
                 self._wake.clear()
                 continue
-            with self._busy_lock:
-                self._busy += 1
             try:
                 self._process(row)
             except Exception as exc:  # noqa: BLE001 — одна загрузка не роняет пул

@@ -113,10 +113,9 @@ class ImageRepository:
         )
         params = [row[c] for c in columns]
         if SUPPORTS_RETURNING:
-            cursor = self.db.execute(f"{sql} RETURNING image_id", params)
-            fetched = cursor.fetchone()
+            fetched = self.db.execute_returning(f"{sql} RETURNING image_id", params)
             if fetched:
-                return int(fetched[0])
+                return int(fetched[0][0])
         self.db.execute(sql, params)
         existing = self.db.query_one(
             "SELECT image_id FROM images WHERE source_url_key = ?", (row["source_url_key"],)
@@ -1770,7 +1769,7 @@ class DownloadRepository:
 
     def claim(self, owner: str, *, lease_seconds: float = 300.0) -> Optional[sqlite3.Row]:
         now = _now()
-        cursor = self.db.execute(
+        rows = self.db.execute_returning(
             f"""
             UPDATE downloads
                SET status = 'in_progress', lease_owner = ?, lease_expires_at = ?,
@@ -1784,7 +1783,23 @@ class DownloadRepository:
             """,
             (owner, now + lease_seconds, now, now, now),
         )
-        return cursor.fetchone()
+        return rows[0] if rows else None
+
+    def owned_in_progress(self, owner: str) -> int:
+        row = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM downloads WHERE status = 'in_progress' AND lease_owner = ?",
+            (owner,),
+        )
+        return int(row["n"]) if row else 0
+
+    def release_owned(self, owner: str) -> int:
+        """Свои незавершённые аренды — обратно в очередь (остановка, сироты)."""
+        cursor = self.db.execute(
+            "UPDATE downloads SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, "
+            "attempts = MAX(attempts - 1, 0) WHERE status = 'in_progress' AND lease_owner = ?",
+            (owner,),
+        )
+        return cursor.rowcount or 0
 
     def _finish(self, download_id: int, status: str, **fields: Any) -> None:
         sets = ["status = ?", "lease_owner = NULL", "lease_expires_at = NULL", "updated_at = ?"]

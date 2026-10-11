@@ -266,6 +266,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/img/"):
             self._send_image(path[len("/img/"):], query, head=head)
             return
+        if path.startswith("/bench/"):
+            self._send_bench(path, head=head)
+            return
         if path in ("", "/"):
             path = "/index.html"
         self._send_page(path, head=head)
@@ -291,6 +294,24 @@ class _Handler(BaseHTTPRequestHandler):
         elif full.endswith(".cp1251.html"):
             ctype = "text/html; charset=windows-1251"
         self._send(200, {"Content-Type": ctype}, body, head=head)
+
+    def _send_bench(self, path: str, *, head: bool) -> None:
+        """Страница бенчмарка: 6 уникальных для хоста картинок на двух экранах, ссылки дальше."""
+        try:
+            n = int(path.rsplit("/", 1)[1].split(".")[0])
+        except ValueError:
+            n = 0
+        label = (self.headers.get("Host", "") or "x").split(":")[0].replace(".", "-")
+        imgs = "\n".join(
+            f'<div style="height:420px"><img src="/img/bench-{label}-{n}-{k}.jpg?w=800&h=600" '
+            f'width="400" alt="b{k}"></div>'
+            for k in range(6)
+        )
+        html = (
+            f"<!doctype html><html><head><meta charset='utf-8'><title>Bench {n}</title></head>"
+            f"<body><h1>Bench {n}</h1>{imgs}<p><a href='/bench/{n + 1}.html'>next</a></p></body></html>"
+        )
+        self._html(200, html)
 
     def _send_image(self, name: str, query: dict[str, list[str]], *, head: bool) -> None:
         stem, _, ext = name.rpartition(".")
