@@ -275,6 +275,20 @@ def test_download_models_flag_failure_is_reported(dataset, tmp_path, monkeypatch
     assert "нет сети для yunet" in capsys.readouterr().out
 
 
+def test_locked_analysis_exits_before_touching_models(dataset, tmp_path, monkeypatch, capsys):
+    pytest.importorskip("cv2")
+    from parser import config
+    from parser.analysis.lock import analysis_lock
+
+    monkeypatch.setenv("PHOTO_PARSER_MODELS_DIR", str(tmp_path / "models"))
+    calls = []
+    monkeypatch.setattr(models, "download_model", lambda name, **kw: calls.append(name))
+    with analysis_lock(lock_path(config.analysis_db_path())):
+        assert main(["analyze", "--download-models"]) == 2
+    assert calls == []
+    assert "анализ уже запущен" in capsys.readouterr().out
+
+
 def test_build_parser_requires_command():
     with pytest.raises(SystemExit):
         build_parser().parse_args([])

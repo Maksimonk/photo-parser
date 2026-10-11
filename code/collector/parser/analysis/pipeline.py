@@ -14,6 +14,7 @@ sync ставит задания через ``ON CONFLICT DO NOTHING``, этап
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -785,7 +786,8 @@ def run_analysis(
     ``limit`` — сколько заданий максимум взять на каждом этапе.
     Модели качаются только при ``download_models=True``.
     """
-    cfg = cfg or load_config(warn=log)
+    # копия: флаги CLI не должны менять объект настроек вызывающего
+    cfg = dataclasses.replace(cfg) if cfg is not None else load_config(warn=log)
     if batch:
         cfg.batch_size = int(batch)
     if max_attempts:
@@ -805,19 +807,21 @@ def run_analysis(
         summary["messages"].append(message)
         log(f"[*] {message}")
 
-    detector_message = embedder_message = ""
-    if detector is None and STAGE_DETECT in stage_list:
-        choice = create_detector(detector_choice, cfg, download=download_models, log=log)
-        detector, detector_message = choice.detector, choice.message
-        note(detector_message)
-    if embedder is None and STAGE_EMBED in stage_list:
-        made = create_embedder(cfg, download=download_models, log=log)
-        embedder, embedder_message = made.embedder, made.message
-        note(embedder_message)
-    summary["detector"] = getattr(detector, "name", None)
-    summary["embedder"] = getattr(embedder, "name", None)
-
     def body() -> None:
+        # модели — уже под замком: второй экземпляр не должен качать веса зря
+        active_detector, active_embedder = detector, embedder
+        detector_message = embedder_message = ""
+        if active_detector is None and STAGE_DETECT in stage_list:
+            choice = create_detector(detector_choice, cfg, download=download_models, log=log)
+            active_detector, detector_message = choice.detector, choice.message
+            note(detector_message)
+        if active_embedder is None and STAGE_EMBED in stage_list:
+            made = create_embedder(cfg, download=download_models, log=log)
+            active_embedder, embedder_message = made.embedder, made.message
+            note(embedder_message)
+        summary["detector"] = getattr(active_detector, "name", None)
+        summary["embedder"] = getattr(active_embedder, "name", None)
+        activity_log("analysis_start", analysis_path, ",".join(stage_list))
         db = initialize_analysis_database(analysis_path)
         try:
             queue = JobQueue(
@@ -837,8 +841,8 @@ def run_analysis(
                 cfg,
                 queue,
                 data_dir=dataset_root,
-                detector=detector,
-                embedder=embedder,
+                detector=active_detector,
+                embedder=active_embedder,
                 detector_message=detector_message,
                 embedder_message=embedder_message,
                 now=now,
@@ -869,7 +873,6 @@ def run_analysis(
         finally:
             db.close()
 
-    activity_log("analysis_start", analysis_path, ",".join(stage_list))
     if use_lock:
         with analysis_lock(lock_path(analysis_path)):
             body()
