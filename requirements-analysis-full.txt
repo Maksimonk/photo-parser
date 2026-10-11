@@ -1,0 +1,7 @@
+# Анализ лиц, группа analysis-full (тяжелее, по желанию): CLIP zero-shot, FaceNet.
+# Сначала requirements-analysis.txt. Ставятся CPU-сборки.
+-r requirements-analysis.txt
+torch>=2.2
+torchvision>=0.17
+open_clip_torch>=2.24      # CLIP ViT-B/32 (OpenAI) и ViT-B/16 (LAION) для zero-shot атрибутов
+facenet-pytorch>=2.5       # FaceNet InceptionResnetV1 VGGFace2 — третий эмбеддер

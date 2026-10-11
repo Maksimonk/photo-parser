@@ -1,4 +1,13 @@
-# Этап анализа лиц (python -m parser.analysis / analyze). Сбору фото не нужен.
-# OpenCV >= 4.8 даёт cv2.FaceDetectorYN и cv2.FaceRecognizerSF.
-opencv-python-headless>=4.8
+# Анализ лиц, группа analysis-lite (CPU, без torch): python -m scraper analyze.
+# Сбору фото не нужна. Модели скачивает: python -m scraper models download
+# Изображения
+pillow-heif>=0.18          # HEIC/HEIF
+imagehash>=4.3             # pHash / dHash для почти-дубликатов
 numpy>=1.24
+opencv-python-headless>=4.8  # FaceDetectorYN (YuNet), FaceRecognizerSF (SFace)
+# Модели
+onnxruntime>=1.18          # InsightFace (SCRFD, ArcFace, genderage, 3D-ориентиры), BiSeNet-разбор лица
+insightface>=0.7.3         # обёртки и выравнивание; веса buffalo_l — только некоммерческие (MODELS.md)
+mediapipe>=0.10.14         # Face Detector, Face Landmarker (478 точек, blendshapes, радужка)
+scikit-learn>=1.4          # кластеризация, метрики сравнения моделей
+faiss-cpu>=1.8             # индекс эмбеддингов по модели

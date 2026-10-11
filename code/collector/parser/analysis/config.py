@@ -146,6 +146,31 @@ def models_dir() -> str:
     )
 
 
+CACHE_DIRNAME = ".cache"
+
+
+def cache_dir() -> str:
+    """Кэши библиотек моделей (HuggingFace, torch): ``./.cache`` проекта, не домашний."""
+    return os.environ.get("PHOTO_PARSER_CACHE_DIR") or os.path.join(project_root(), CACHE_DIRNAME)
+
+
+def apply_cache_env(*, offline: bool = True) -> None:
+    """Направить кэши библиотек в ``./.cache`` и запретить им сеть.
+
+    ``offline=True`` (анализ): HuggingFace/torch не качают ничего молча — веса
+    появляются только командой ``models download`` (там ``offline=False``).
+    Уже заданные пользователем переменные не трогаем.
+    """
+    root = cache_dir()
+    os.environ.setdefault("HF_HOME", os.path.join(root, "huggingface"))
+    os.environ.setdefault("TORCH_HOME", os.path.join(root, "torch"))
+    os.environ.setdefault("XDG_CACHE_HOME", root)
+    os.environ.setdefault("INSIGHTFACE_HOME", os.path.join(models_dir(), "insightface"))
+    flag = "1" if offline else "0"
+    os.environ["HF_HUB_OFFLINE"] = flag
+    os.environ["TRANSFORMERS_OFFLINE"] = flag
+
+
 def export_dir() -> str:
     return os.environ.get("PHOTO_PARSER_EXPORT_DIR") or os.path.join(
         project_root(), EXPORT_DIRNAME

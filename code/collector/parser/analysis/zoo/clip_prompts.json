@@ -1,0 +1,148 @@
+{
+  "_comment": "CLIP zero-shot: несколько подсказок на класс, вероятности — softmax по классам атрибута. scope: face — кроп лица с полем, image — кадр целиком. Класс unable_to_identify ансамбль ставит сам по порогам.",
+  "gender": {
+    "scope": "face",
+    "classes": {
+      "male": ["a photo of a man", "a photo of a male face", "a close-up portrait of a man"],
+      "female": ["a photo of a woman", "a photo of a female face", "a close-up portrait of a woman"]
+    }
+  },
+  "age_group": {
+    "scope": "face",
+    "classes": {
+      "0-12": ["a photo of a child", "a photo of a young kid's face"],
+      "13-17": ["a photo of a teenager", "a photo of an adolescent's face"],
+      "18-25": ["a photo of a young adult in their early twenties", "a photo of a college-age person"],
+      "26-35": ["a photo of an adult around thirty years old", "a photo of a person in their late twenties or early thirties"],
+      "36-50": ["a photo of a middle-aged adult around forty", "a photo of a person in their forties"],
+      "51-65": ["a photo of an older adult around sixty", "a photo of a person in their fifties"],
+      "65+": ["a photo of an elderly person", "a photo of a senior citizen over seventy"]
+    }
+  },
+  "glasses": {
+    "scope": "face",
+    "classes": {
+      "none": ["a photo of a face without glasses", "a person not wearing glasses"],
+      "eyeglasses": ["a photo of a person wearing eyeglasses", "a face with clear prescription glasses"],
+      "sunglasses": ["a photo of a person wearing sunglasses", "a face with dark sunglasses covering the eyes"]
+    }
+  },
+  "headwear": {
+    "scope": "face",
+    "classes": {
+      "none": ["a photo of a person with a bare head", "a person not wearing anything on the head"],
+      "hat": ["a photo of a person wearing a hat", "a person in a brimmed hat"],
+      "cap": ["a photo of a person wearing a baseball cap", "a person in a cap"],
+      "hood": ["a photo of a person wearing a hood", "a person with a hoodie hood up"],
+      "headscarf": ["a photo of a person wearing a headscarf", "a person with a scarf covering the hair"],
+      "helmet": ["a photo of a person wearing a helmet", "a person in a protective helmet"],
+      "other": ["a photo of a person wearing a headband or other headwear", "a person wearing a crown or head accessory"]
+    }
+  },
+  "face_mask": {
+    "scope": "face",
+    "classes": {
+      "none": ["a photo of an uncovered face", "a face with visible nose and mouth"],
+      "medical_mask": ["a photo of a person wearing a medical face mask", "a face with a surgical mask"],
+      "other_covering": ["a photo of a face covered by a scarf or balaclava", "a person with the lower face covered"]
+    }
+  },
+  "facial_hair": {
+    "scope": "face",
+    "classes": {
+      "none": ["a photo of a clean-shaven face", "a face without facial hair"],
+      "stubble": ["a photo of a face with stubble", "a face with light unshaven stubble"],
+      "mustache": ["a photo of a man with a mustache", "a face with a moustache only"],
+      "beard": ["a photo of a man with a beard", "a face with a full beard"]
+    }
+  },
+  "tattoo_visible": {
+    "scope": "face",
+    "classes": {
+      "yes": ["a photo of a person with a tattoo on the face or neck", "a face with visible tattoos"],
+      "no": ["a photo of a person without tattoos", "a face with no tattoos"]
+    }
+  },
+  "piercing_visible": {
+    "scope": "face",
+    "classes": {
+      "yes": ["a photo of a person with a facial piercing or earrings", "a face with a nose ring or lip piercing"],
+      "no": ["a photo of a person without piercings or earrings", "a face with no piercings"]
+    }
+  },
+  "heavy_makeup_or_filter": {
+    "scope": "face",
+    "classes": {
+      "yes": ["a photo of a face with heavy makeup", "a face with a beauty filter applied", "an airbrushed retouched face"],
+      "no": ["a photo of a natural face without makeup", "an unedited natural photo of a face"]
+    }
+  },
+  "eyes": {
+    "scope": "face",
+    "classes": {
+      "open": ["a photo of a person with open eyes", "a face with eyes open"],
+      "closed": ["a photo of a person with closed eyes", "a face with eyes shut"]
+    }
+  },
+  "mouth": {
+    "scope": "face",
+    "classes": {
+      "closed": ["a photo of a face with a closed mouth", "a person with lips together"],
+      "open": ["a photo of a face with an open mouth", "a person with the mouth open"]
+    }
+  },
+  "expression": {
+    "scope": "face",
+    "classes": {
+      "neutral": ["a photo of a face with a neutral expression", "a calm expressionless face"],
+      "smile": ["a photo of a smiling face", "a person smiling"],
+      "other": ["a photo of a surprised, angry or sad face", "a face with a strong emotional expression"]
+    }
+  },
+  "gaze_at_camera": {
+    "scope": "face",
+    "classes": {
+      "yes": ["a photo of a person looking straight at the camera", "a face looking at the viewer"],
+      "no": ["a photo of a person looking away from the camera", "a face looking to the side"]
+    }
+  },
+  "hair_over_eyes": {
+    "scope": "face",
+    "classes": {
+      "yes": ["a photo of a face with hair covering the eyes", "bangs falling over the eyes"],
+      "no": ["a photo of a face with clearly visible eyes", "a face with hair away from the eyes"]
+    }
+  },
+  "lighting": {
+    "scope": "face",
+    "classes": {
+      "even": ["a well and evenly lit portrait", "a face with even soft lighting"],
+      "uneven": ["a portrait with harsh shadows on one side of the face", "a face with uneven lighting"],
+      "too_dark": ["a dark underexposed photo of a face", "a face in very low light"],
+      "overexposed": ["an overexposed washed-out photo of a face", "a face blown out by bright light"]
+    }
+  },
+  "background": {
+    "scope": "image",
+    "classes": {
+      "plain": ["a portrait on a plain uniform background", "a person in front of a blank wall"],
+      "busy": ["a person in front of a busy cluttered background", "a person in a crowded scene"]
+    }
+  },
+  "image_type": {
+    "scope": "image",
+    "classes": {
+      "photo": ["a real photograph of a person", "a candid camera photo"],
+      "drawing": ["a drawing or painting of a person", "a cartoon or illustration of a person"],
+      "screenshot": ["a screenshot of a phone or computer screen", "a screenshot with user interface elements"],
+      "render": ["a 3D render of a person", "a computer-generated image of a character"]
+    }
+  },
+  "relevance": {
+    "scope": "image",
+    "classes": {
+      "relevant": ["a clear photo of a real person's face", "a portrait photo of a person"],
+      "irrelevant": ["a picture without a real human face", "a logo, text, object or animal picture"]
+    }
+  }
+}

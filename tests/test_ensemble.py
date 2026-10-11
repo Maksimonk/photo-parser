@@ -1,0 +1,74 @@
+"""Ансамбль: голосование, согласие, конфликты, флаги ручной проверки."""
+
+from __future__ import annotations
+
+from parser.analysis.ensemble import ModelVote, combine
+from parser.analysis.taxonomy import UNABLE, EnsembleRules
+from parser.analysis.zoo.attributes import COARSE_NOT_NONE
+from parser.analysis.zoo.base import Prediction
+
+
+def vote(model, attr, scores=None, num=None, conf=1.0):
+    if num is not None:
+        return ModelVote(model, "v1", Prediction.numeric(attr, num, conf))
+    return ModelVote(model, "v1", Prediction.categorical(attr, scores))
+
+
+def test_agreeing_models_give_confident_value_without_flags():
+    r = combine("glasses", [vote("a", "glasses", {"none": .9, "eyeglasses": .1}),
+                            vote("b", "glasses", {"none": .8, "sunglasses": .2})])
+    assert r.value == "none" and r.confidence > .8 and r.agreement == 1.0 and not r.flags
+
+
+def test_strong_conflict_is_unable_and_flagged():
+    """«CLIP-A: sunglasses 0.86, Parsing: no glasses 0.81» из задания."""
+    r = combine("glasses", [vote("clip_b32", "glasses", {"sunglasses": .86, "none": .14}),
+                            vote("parsing_r18", "glasses", {"none": .81, "sunglasses": .19})])
+    assert r.value == UNABLE
+    assert [f.reason for f in r.flags] == ["models_disagree"]
+    assert "clip_b32: sunglasses 0.86" in r.flags[0].text
+
+
+def test_moderate_conflict_keeps_winner_and_flags():
+    r = combine("eyes", [vote("a", "eyes", {"open": .95, "closed": .05}),
+                         vote("b", "eyes", {"open": .95, "closed": .05}),
+                         vote("c", "eyes", {"closed": .75, "open": .25})])
+    assert r.value == "open" and r.flags[0].reason == "models_disagree"
+
+
+def test_coarse_model_compared_at_none_vs_any_level():
+    """Разбор лица видит «есть головной убор», CLIP — «шапка»: это согласие."""
+    r = combine("headwear", [vote("parsing", "headwear", {"none": .1, COARSE_NOT_NONE: .9}),
+                             vote("clip", "headwear", {"hat": .8, "none": .1, "cap": .1})])
+    assert r.value == "hat" and r.agreement == 1.0 and not r.flags
+    r = combine("headwear", [vote("parsing", "headwear", {"none": .95, COARSE_NOT_NONE: .05}),
+                             vote("clip", "headwear", {"helmet": .9, "none": .1})])
+    assert r.flags and r.flags[0].reason == "models_disagree"
+
+
+def test_low_confidence_becomes_unable_and_single_critical_model_flags():
+    r = combine("expression", [vote("only", "expression", {"neutral": .4, "smile": .35, "other": .25})])
+    assert r.value == UNABLE
+    assert [f.reason for f in r.flags] == ["single_model_low_conf"]
+
+
+def test_numeric_spread_and_magnitude():
+    r = combine("yaw", [vote("a", "yaw", num=10.0), vote("b", "yaw", num=-12.0)])
+    assert not r.flags  # модули 10 и 12 — согласны (знаки моделей не выверены)
+    r = combine("yaw", [vote("a", "yaw", num=5.0), vote("b", "yaw", num=40.0)])
+    assert r.flags[0].reason == "numeric_spread"
+    r = combine("age_estimate", [vote("a", "age_estimate", num=30.0), vote("b", "age_estimate", num=33.0)])
+    assert abs(r.value_num - 31.5) < 0.01 and not r.flags
+
+
+def test_weights_from_rules_change_the_winner():
+    votes = [vote("a", "gender", {"male": .7, "female": .3}), vote("b", "gender", {"female": .72, "male": .28})]
+    assert combine("gender", votes, EnsembleRules(model_weights={"a": 3.0})).value in ("male", UNABLE)
+    assert combine("gender", votes, EnsembleRules(model_weights={"b": 3.0})).value in ("female", UNABLE)
+
+
+def test_null_predictions_are_listed_but_not_counted():
+    votes = [vote("a", "eyes", {"open": .9, "closed": .1}),
+             ModelVote("b", "v1", Prediction("eyes", null_reason="face_too_small"))]
+    r = combine("eyes", votes)
+    assert r.n_models == 1 and len(r.contributing) == 2 and r.value == "open"

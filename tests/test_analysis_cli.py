@@ -161,7 +161,8 @@ def test_availability_checks_size(tmp_path, monkeypatch):
     assert not models.is_available("yunet")
     assert not models.verify_model("yunet")
     rows = {row["name"]: row for row in models.list_models()}
-    assert set(rows) == {"yunet", "sface"} and rows["yunet"]["present"] is False
+    assert {"yunet", "sface", "scrfd", "arcface", "clip_b32"} <= set(rows)
+    assert rows["yunet"]["present"] is False
 
 
 # --- CLI ----------------------------------------------------------------------------

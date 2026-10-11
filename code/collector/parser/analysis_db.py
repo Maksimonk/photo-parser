@@ -190,6 +190,183 @@ _FACE_PIPELINE_INDEXES = (
     "WHERE status = 'in_progress'",
 )
 
+# --- 002: ансамбль моделей, ручная разметка, флаги проверки ------------------------
+# Ответы моделей, итог ансамбля и ручные метки хранятся раздельно и никогда не
+# перезаписывают друг друга; «действующее» значение — представление
+# effective_attributes (ручная метка, если есть, иначе ансамбль).
+_ENSEMBLE_SCHEMA = (
+    """
+    CREATE TABLE face_detections (
+        det_id         INTEGER PRIMARY KEY,
+        sha256         TEXT    NOT NULL,
+        face_id        INTEGER,                -- консенсусное лицо (NULL — не совпало)
+        model_name     TEXT    NOT NULL,
+        model_version  TEXT    NOT NULL,
+        x REAL, y REAL, w REAL, h REAL,
+        score          REAL,
+        landmarks_json TEXT,
+        computed_at    REAL    NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_fdet_sha ON face_detections(sha256, model_name)",
+    "CREATE INDEX idx_fdet_face ON face_detections(face_id)",
+    """
+    CREATE TABLE face_embeddings (
+        face_id        INTEGER NOT NULL,
+        model_name     TEXT    NOT NULL,
+        model_version  TEXT    NOT NULL,
+        dim            INTEGER NOT NULL,
+        vector         BLOB    NOT NULL,       -- float32, L2-нормирован
+        computed_at    REAL    NOT NULL,
+        PRIMARY KEY (face_id, model_name, model_version)
+    )
+    """,
+    """
+    CREATE TABLE image_embeddings (
+        sha256         TEXT    NOT NULL,
+        image_id       INTEGER,
+        model_name     TEXT    NOT NULL,
+        model_version  TEXT    NOT NULL,
+        dim            INTEGER NOT NULL,
+        vector         BLOB    NOT NULL,
+        computed_at    REAL    NOT NULL,
+        PRIMARY KEY (sha256, model_name, model_version)
+    )
+    """,
+    """
+    CREATE TABLE face_attribute_predictions (
+        face_id          INTEGER NOT NULL,
+        attribute        TEXT    NOT NULL,
+        value            TEXT,
+        value_num        REAL,
+        confidence       REAL,
+        raw_scores_json  TEXT,
+        null_reason      TEXT,
+        model_name       TEXT    NOT NULL,
+        model_version    TEXT    NOT NULL,
+        pipeline_version TEXT,
+        computed_at      REAL    NOT NULL,
+        UNIQUE (face_id, attribute, model_name, model_version)
+    )
+    """,
+    "CREATE INDEX idx_fap_attr ON face_attribute_predictions(attribute, value)",
+    "CREATE INDEX idx_fap_model ON face_attribute_predictions(model_name, model_version)",
+    """
+    CREATE TABLE face_attribute_ensemble (
+        face_id                  INTEGER NOT NULL,
+        attribute                TEXT    NOT NULL,
+        value                    TEXT,
+        value_num                REAL,
+        confidence               REAL,
+        agreement_score          REAL,
+        n_models                 INTEGER,
+        contributing_models_json TEXT,
+        rule_version             TEXT,
+        computed_at              REAL    NOT NULL,
+        PRIMARY KEY (face_id, attribute)
+    )
+    """,
+    "CREATE INDEX idx_fae_attr ON face_attribute_ensemble(attribute, value)",
+    "CREATE INDEX idx_fae_conf ON face_attribute_ensemble(attribute, confidence)",
+    # только дописывается; текущая — superseded_by IS NULL; value NULL — «снята»
+    """
+    CREATE TABLE manual_labels (
+        id            INTEGER PRIMARY KEY,
+        face_id       INTEGER NOT NULL,
+        attribute     TEXT    NOT NULL,
+        value         TEXT,
+        reviewer      TEXT,
+        created_at    REAL    NOT NULL,
+        note          TEXT,
+        superseded_by INTEGER
+    )
+    """,
+    "CREATE INDEX idx_ml_current ON manual_labels(face_id, attribute) WHERE superseded_by IS NULL",
+    "CREATE INDEX idx_ml_attr ON manual_labels(attribute, value) WHERE superseded_by IS NULL",
+    """
+    CREATE VIEW effective_attributes AS
+    SELECT e.face_id, e.attribute,
+           CASE WHEN m.value IS NOT NULL THEN m.value ELSE e.value END AS value,
+           e.value_num,
+           CASE WHEN m.value IS NOT NULL THEN 'manual' ELSE 'model' END AS source,
+           CASE WHEN m.value IS NOT NULL THEN 1.0 ELSE e.confidence END AS confidence,
+           CASE WHEN m.value IS NOT NULL THEN 1 ELSE 0 END AS manually_verified,
+           e.value AS model_value, e.confidence AS model_confidence,
+           e.agreement_score, e.n_models, e.rule_version,
+           m.reviewer, m.created_at AS labeled_at
+      FROM face_attribute_ensemble e
+      LEFT JOIN manual_labels m
+        ON m.face_id = e.face_id AND m.attribute = e.attribute AND m.superseded_by IS NULL
+    UNION ALL
+    SELECT m.face_id, m.attribute, m.value, NULL, 'manual', 1.0, 1, NULL, NULL, NULL, NULL, NULL,
+           m.reviewer, m.created_at
+      FROM manual_labels m
+     WHERE m.superseded_by IS NULL AND m.value IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM face_attribute_ensemble e
+                        WHERE e.face_id = m.face_id AND e.attribute = m.attribute)
+    """,
+    """
+    CREATE TABLE review_flags (
+        id                INTEGER PRIMARY KEY,
+        face_id           INTEGER,
+        person_id         INTEGER,
+        face_pair_json    TEXT,
+        attribute_or_check TEXT   NOT NULL,
+        reason            TEXT    NOT NULL,
+        severity          REAL    NOT NULL DEFAULT 0.5,
+        details_json      TEXT,
+        status            TEXT    NOT NULL DEFAULT 'open'
+                          CHECK (status IN ('open', 'resolved', 'dismissed')),
+        created_at        REAL    NOT NULL,
+        resolved_at       REAL,
+        resolved_by       TEXT
+    )
+    """,
+    "CREATE INDEX idx_flags_status ON review_flags(status, severity)",
+    "CREATE INDEX idx_flags_face ON review_flags(face_id, attribute_or_check, status)",
+    "CREATE INDEX idx_flags_person ON review_flags(person_id)",
+    # ручные решения по людям — жёсткие ограничения, автоматика их не меняет
+    """
+    CREATE TABLE manual_person_assignments (
+        id INTEGER PRIMARY KEY, face_id INTEGER NOT NULL, person_id INTEGER NOT NULL,
+        reviewer TEXT, created_at REAL NOT NULL, superseded_by INTEGER
+    )
+    """,
+    "CREATE INDEX idx_mpa_face ON manual_person_assignments(face_id) WHERE superseded_by IS NULL",
+    """
+    CREATE TABLE manual_face_constraints (
+        id INTEGER PRIMARY KEY, face_a INTEGER NOT NULL, face_b INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('same_person', 'different_person')),
+        reviewer TEXT, created_at REAL NOT NULL, superseded_by INTEGER
+    )
+    """,
+    "CREATE INDEX idx_mfc_pair ON manual_face_constraints(face_a, face_b) WHERE superseded_by IS NULL",
+    """
+    CREATE TABLE manual_best_face (
+        id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL, face_id INTEGER NOT NULL,
+        reviewer TEXT, created_at REAL NOT NULL, superseded_by INTEGER
+    )
+    """,
+    """
+    CREATE TABLE manual_relevance (
+        id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL, value TEXT NOT NULL,
+        reviewer TEXT, created_at REAL NOT NULL, superseded_by INTEGER
+    )
+    """,
+    """
+    CREATE TABLE manual_dup_representative (
+        id INTEGER PRIMARY KEY, group_sha256 TEXT NOT NULL, sha256 TEXT NOT NULL,
+        reviewer TEXT, created_at REAL NOT NULL, superseded_by INTEGER
+    )
+    """,
+    """
+    CREATE TABLE ensemble_rules (
+        rule_version TEXT PRIMARY KEY, rules_json TEXT NOT NULL,
+        source TEXT, created_at REAL NOT NULL
+    )
+    """,
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -209,6 +386,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
             *_FACE_PIPELINE_INDEXES,
         ),
     ),
+    Migration(2, "002_ensemble_review", _ENSEMBLE_SCHEMA),
 )
 
 

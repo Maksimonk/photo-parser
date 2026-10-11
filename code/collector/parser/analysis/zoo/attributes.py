@@ -1,0 +1,536 @@
+"""Атрибутные модели зоопарка: поза, глаза, рот, выражение, пол/возраст, очки…
+
+Каждая модель — независимое мнение; ансамбль (``ensemble.py``) сводит их и
+поднимает флаг ручной проверки при расхождении. Модель, которая различает
+меньше классов, чем таксономия, голосует «грубо»: ключ ``~none`` в ``scores`` —
+«что угодно, кроме none» (разбор лица видит головной убор, но не его тип).
+
+Знаки углов — как у ``quality.geometric_pose``: yaw > 0 — нос смещён к левому
+краю кадра, pitch > 0 — голова опущена, roll > 0 — линия глаз по часовой.
+Согласование знаков проверено на отражённом/повёрнутом кадре (тест zoo).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from .base import FaceContext, Prediction, head_pose_bins, rotation_to_euler, sigmoid
+
+COARSE_NOT_NONE = "~none"
+
+
+def _pose_predictions(yaw: Optional[float], pitch: Optional[float], roll: Optional[float],
+                      confidence: float) -> list[Prediction]:
+    out = [Prediction.numeric("yaw", yaw, confidence), Prediction.numeric("pitch", pitch, confidence),
+           Prediction.numeric("roll", roll, confidence)]
+    bins = head_pose_bins(yaw)
+    out.append(Prediction.categorical("head_pose", bins) if bins
+               else Prediction("head_pose", null_reason="no_pose"))
+    return out
+
+
+# --- поза по 5 точкам консенсуса ------------------------------------------------
+
+
+class GeometricPose:
+    """yaw и roll из 5 точек консенсусной рамки.
+
+    pitch не даём: формула ``quality.geometric_pose`` откалибрована по точкам YuNet,
+    а нос у SCRFD/MediaPipe стоит ниже — на портрете NASA pitch выходил 36° вместо
+    ~5°, и через поправку на наклон портил и yaw. Здесь yaw — без этой поправки.
+    """
+
+    name = "geometric5"
+    version = "geometric-v2-yaw-roll"
+    attributes = ("yaw", "roll", "head_pose")
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        points = ctx.detection.landmarks
+        if points is None:
+            return [Prediction(a, null_reason="no_landmarks") for a in self.attributes]
+        pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        if pts.shape != (5, 2) or not np.all(np.isfinite(pts[:3])):
+            return [Prediction(a, null_reason="no_landmarks") for a in self.attributes]
+        delta = pts[1] - pts[0]
+        iod = float(np.hypot(*delta))
+        if iod < 1e-6:
+            return [Prediction(a, null_reason="no_landmarks") for a in self.attributes]
+        roll = math.degrees(math.atan2(delta[1], delta[0]))
+        angle = -math.radians(roll)
+        rot = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+        nose = (pts[2] - (pts[0] + pts[1]) / 2.0) @ rot.T
+        d = float(nose[0]) / (iod / 2.0)
+        yaw = math.degrees(math.atan2(-d * 31.5, 24.0))
+        out = [Prediction.numeric("yaw", yaw, 0.6), Prediction.numeric("roll", roll, 0.8)]
+        out.append(Prediction.categorical("head_pose", head_pose_bins(yaw)))
+        return out
+
+
+# --- InsightFace: пол/возраст, 3D-68 (поза), 2D-106 (глаза, рот) -------------------
+
+
+def _insight_face(ctx: FaceContext):
+    from insightface.app.common import Face
+
+    x0, y0, x1, y1 = ctx.box
+    kps = None if ctx.detection.landmarks is None else np.asarray(ctx.detection.landmarks, np.float32)
+    return Face(bbox=np.array([x0, y0, x1, y1], dtype=np.float32), kps=kps,
+                det_score=ctx.detection.score)
+
+
+AGE_GROUPS = ("0-12", "13-17", "18-25", "26-35", "36-50", "51-65", "65+")
+_AGE_CENTERS = (8.0, 15.0, 21.5, 30.5, 43.0, 58.0, 72.0)
+
+
+def age_group_scores(age: float, sigma: float = 6.0) -> dict[str, float]:
+    """Числовой возраст → мягкое распределение по группам (неуверенность у границ)."""
+    return {g: math.exp(-((age - c) / sigma) ** 2) for g, c in zip(AGE_GROUPS, _AGE_CENTERS, strict=True)}
+
+
+class InsightGenderAge:
+    name = "genderage"
+    version = "genderage/insightface-buffalo_l"
+    attributes = ("gender", "age_estimate", "age_group")
+
+    def __init__(self, model_path: str):
+        from insightface.model_zoo.attribute import Attribute
+
+        self._net = Attribute(model_file=model_path)
+        self._net.prepare(ctx_id=-1)
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        from insightface.utils import face_align
+
+        net = self._net
+        x0, y0, x1, y1 = ctx.box
+        w, h = x1 - x0, y1 - y0
+        center = ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+        scale = net.input_size[0] / (max(w, h) * 1.5)
+        aimg, _ = face_align.transform(ctx.bgr, center, net.input_size[0], scale, 0)
+        blob = cv2.dnn.blobFromImages([aimg], 1.0 / net.input_std, tuple(net.input_size),
+                                      (net.input_mean,) * 3, swapRB=True)
+        pred = net.session.run(net.output_names, {net.input_name: blob})[0][0]
+        logits = np.asarray(pred[:2], dtype=np.float64)
+        if not (np.all(logits >= 0) and abs(float(logits.sum()) - 1.0) < 1e-3):
+            e = np.exp(logits - logits.max())
+            logits = e / e.sum()
+        age = float(pred[2]) * 100.0
+        return [
+            Prediction.categorical("gender", {"female": float(logits[0]), "male": float(logits[1])}),
+            Prediction.numeric("age_estimate", age, 0.7),
+            Prediction.categorical("age_group", age_group_scores(age)),
+        ]
+
+
+class InsightLandmark3D:
+    """1k3d68: 68 точек в 3D и поза из подгонки к средней модели."""
+
+    name = "landmark3d68"
+    version = "1k3d68/insightface-buffalo_l"
+    attributes = ("yaw", "pitch", "roll", "head_pose")
+
+    def __init__(self, model_path: str):
+        from insightface.model_zoo.landmark import Landmark
+
+        self._net = Landmark(model_file=model_path)
+        self._net.prepare(ctx_id=-1)
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        face = _insight_face(ctx)
+        self._net.get(ctx.bgr, face)
+        pose = face.get("pose")
+        if pose is None:
+            return [Prediction(a, null_reason="no_pose") for a in self.attributes]
+        pitch, yaw, roll = (float(v) for v in pose)
+        # к соглашению анализа: см. тест согласования знаков
+        return _pose_predictions(-yaw, -pitch, roll, confidence=0.8)
+
+
+def _region_points(points: np.ndarray, center: np.ndarray, radius: float) -> np.ndarray:
+    d = np.hypot(points[:, 0] - center[0], points[:, 1] - center[1])
+    return points[d <= radius]
+
+
+def openness(points: np.ndarray, axis_angle: float) -> Optional[float]:
+    """Высота/ширина облака точек в системе координат линии глаз."""
+    if len(points) < 4:
+        return None
+    c, s = math.cos(-axis_angle), math.sin(-axis_angle)
+    rot = points @ np.array([[c, -s], [s, c]]).T
+    width = float(rot[:, 0].max() - rot[:, 0].min())
+    height = float(rot[:, 1].max() - rot[:, 1].min())
+    return height / width if width > 1e-6 else None
+
+
+class InsightLandmark2D:
+    """2d106: контуры глаз и рта → открытость глаз (EAR) и рта (MAR).
+
+    Точки глаза/рта берутся как ближайшие к соответствующим точкам из 5
+    (без привязки к номерам разметки 106): устойчиво к версии модели.
+    Пороги — по разметке EAR/MAR из литературы; калибруются ``calibrate``.
+    """
+
+    name = "landmark2d106"
+    version = "2d106det/insightface-buffalo_l"
+    attributes = ("eyes", "eye_openness", "mouth", "mouth_openness")
+
+    def __init__(self, model_path: str):
+        from insightface.model_zoo.landmark import Landmark
+
+        self._net = Landmark(model_file=model_path)
+        self._net.prepare(ctx_id=-1)
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        if not ctx.detection.has_full_landmarks():
+            return [Prediction(a, null_reason="no_landmarks") for a in self.attributes]
+        face = _insight_face(ctx)
+        self._net.get(ctx.bgr, face)
+        pts = face.get("landmark_2d_106")
+        if pts is None:
+            return [Prediction(a, null_reason="no_landmarks") for a in self.attributes]
+        pts = np.asarray(pts, dtype=np.float64)
+        five = np.asarray(ctx.detection.landmarks, dtype=np.float64)
+        iod = float(np.hypot(*(five[1] - five[0])))
+        angle = math.atan2(five[1][1] - five[0][1], five[1][0] - five[0][0])
+        ears = [openness(_region_points(pts, five[i], 0.28 * iod), angle) for i in (0, 1)]
+        ears = [e for e in ears if e is not None]
+        mouth_center = (five[3] + five[4]) / 2.0
+        mouth_w = float(np.hypot(*(five[4] - five[3])))
+        mar = openness(_region_points(pts, mouth_center, 0.75 * mouth_w), angle)
+        out: list[Prediction] = []
+        if ears:
+            ear = float(np.mean(ears))
+            out.append(Prediction.numeric("eye_openness", ear, 0.6))
+            out.append(Prediction.binary("eyes", sigmoid((ear - 0.17) / 0.03), yes="open", no="closed"))
+        else:
+            out += [Prediction("eye_openness", null_reason="eyes_not_found"),
+                    Prediction("eyes", null_reason="eyes_not_found")]
+        if mar is not None:
+            out.append(Prediction.numeric("mouth_openness", mar, 0.6))
+            out.append(Prediction.binary("mouth", sigmoid((mar - 0.55) / 0.08), yes="open", no="closed"))
+        else:
+            out += [Prediction("mouth_openness", null_reason="mouth_not_found"),
+                    Prediction("mouth", null_reason="mouth_not_found")]
+        return out
+
+
+# --- MediaPipe Face Landmarker: 478 точек, радужка, blendshapes, поза ------------
+
+
+class MediaPipeLandmarker:
+    name = "mp_landmarker"
+    version = "face_landmarker/float16/1"
+    attributes = ("yaw", "pitch", "roll", "head_pose", "eyes", "mouth", "expression",
+                  "gaze_at_camera", "eye_openness", "mouth_openness")
+
+    def __init__(self, model_path: str):
+        from mediapipe.tasks.python import BaseOptions, vision
+
+        options = vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=model_path),
+            output_face_blendshapes=True,
+            output_facial_transformation_matrixes=True,
+            num_faces=1,
+        )
+        self._net = vision.FaceLandmarker.create_from_options(options)
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        import mediapipe as mp
+
+        crop, _ = ctx.crop(margin=0.5, square=True)
+        if crop.size == 0 or min(crop.shape[:2]) < 24:
+            return [Prediction(a, null_reason="face_too_small") for a in self.attributes]
+        image = mp.Image(image_format=mp.ImageFormat.SRGB,
+                         data=np.ascontiguousarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
+        result = self._net.detect(image)
+        if not result.face_landmarks:
+            return [Prediction(a, null_reason="landmarker_no_face") for a in self.attributes]
+        shapes = {c.category_name: float(c.score) for c in (result.face_blendshapes or [[]])[0]}
+        out: list[Prediction] = []
+        yaw = pitch = roll = None
+        if result.facial_transformation_matrixes:
+            y, p, r = rotation_to_euler(np.asarray(result.facial_transformation_matrixes[0]))
+            yaw, pitch, roll = -y, -p, -r
+        out += _pose_predictions(yaw, pitch, roll, confidence=0.85)
+        blink = (shapes.get("eyeBlinkLeft", 0.0) + shapes.get("eyeBlinkRight", 0.0)) / 2.0
+        out.append(Prediction.numeric("eye_openness", 1.0 - blink, 0.7))
+        out.append(Prediction.binary("eyes", 1.0 - sigmoid((blink - 0.5) / 0.08), yes="open", no="closed"))
+        jaw = shapes.get("jawOpen", 0.0)
+        out.append(Prediction.numeric("mouth_openness", jaw, 0.7))
+        out.append(Prediction.binary("mouth", sigmoid((jaw - 0.25) / 0.06), yes="open", no="closed"))
+        smile = (shapes.get("mouthSmileLeft", 0.0) + shapes.get("mouthSmileRight", 0.0)) / 2.0
+        other = max(shapes.get("browInnerUp", 0.0), shapes.get("mouthFrownLeft", 0.0),
+                    shapes.get("mouthFrownRight", 0.0), shapes.get("eyeWideLeft", 0.0),
+                    shapes.get("mouthPucker", 0.0), max(0.0, jaw - 0.3))
+        p_smile = sigmoid((smile - 0.35) / 0.08)
+        p_other = sigmoid((other - 0.45) / 0.08) * (1 - p_smile)
+        out.append(Prediction.categorical(
+            "expression", {"smile": p_smile, "other": p_other,
+                           "neutral": max(0.0, 1 - p_smile - p_other)}))
+        out.append(self._gaze(result.face_landmarks[0], yaw))
+        return out
+
+    @staticmethod
+    def _gaze(points, yaw: Optional[float]) -> Prediction:
+        # радужки: 468 (глаз на снимке слева) и 473; уголки глаз: 33/133 и 362/263
+        if len(points) < 478:
+            return Prediction("gaze_at_camera", null_reason="no_iris")
+        ratios = []
+        for iris, a, b in ((468, 33, 133), (473, 362, 263)):
+            span = points[b].x - points[a].x
+            if abs(span) > 1e-6:
+                ratios.append((points[iris].x - points[a].x) / span)
+        if not ratios:
+            return Prediction("gaze_at_camera", null_reason="no_iris")
+        offset = abs(float(np.mean(ratios)) - 0.5)
+        p_eyes = math.exp(-((offset / 0.12) ** 2))
+        p_head = math.exp(-(((yaw or 0.0) / 20.0) ** 2))
+        return Prediction.binary("gaze_at_camera", p_eyes * p_head)
+
+
+# --- разбор лица (BiSeNet, 19 классов CelebAMask-HQ) ------------------------------
+
+# порядок классов yakhyo/face-parsing (CelebAMask-HQ)
+PARSING_CLASSES = ("background", "skin", "l_brow", "r_brow", "l_eye", "r_eye", "eye_g",
+                   "l_ear", "r_ear", "ear_r", "nose", "mouth", "u_lip", "l_lip", "neck",
+                   "neck_l", "cloth", "hair", "hat")
+_FACE_PARTS = {1, 2, 3, 4, 5, 6, 10, 11, 12, 13}
+_C = {name: i for i, name in enumerate(PARSING_CLASSES)}
+
+
+class FaceParsing:
+    """BiSeNet: маска частей лица → видимость, очки, головной убор, маска, серьги."""
+
+    attributes = ("visible_pct", "face_visibility", "glasses", "headwear", "face_mask",
+                  "piercing_visible", "hair_over_eyes")
+
+    def __init__(self, name: str, model_path: str):
+        import onnxruntime as ort
+
+        self.name = name
+        self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1"
+        options = ort.SessionOptions()
+        options.log_severity_level = 3
+        self._session = ort.InferenceSession(model_path, options, providers=["CPUExecutionProvider"])
+        self._input = self._session.get_inputs()[0].name
+
+    def segment(self, ctx: FaceContext) -> tuple[np.ndarray, tuple[int, int], float]:
+        crop, offset = ctx.crop(margin=0.4, square=True)
+        size = 512
+        rgb = cv2.cvtColor(cv2.resize(crop, (size, size)), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        rgb = (rgb - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
+        logits = self._session.run(None, {self._input: rgb.transpose(2, 0, 1)[None]})[0][0]
+        seg = logits.argmax(axis=0).astype(np.uint8)
+        return seg, offset, size / float(max(crop.shape[:2]))
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        crop, _ = ctx.crop(margin=0.4, square=True)
+        if crop.size == 0 or min(crop.shape[:2]) < 32:
+            return [Prediction(a, null_reason="face_too_small") for a in self.attributes]
+        seg, (ox, oy), k = self.segment(ctx)
+        d = ctx.detection
+        # эллипс лица (рамка детектора) в координатах маски 512×512
+        ellipse = np.zeros_like(seg)
+        center = (int((d.x + d.w / 2 - ox) * k), int((d.y + d.h / 2 - oy) * k))
+        axes = (max(1, int(d.w * 0.45 * k)), max(1, int(d.h * 0.5 * k)))
+        cv2.ellipse(ellipse, center, axes, 0, 0, 360, 1, -1)
+        inside = ellipse.astype(bool)
+        area = max(1, int(inside.sum()))
+        face_px = np.isin(seg, list(_FACE_PARTS)) & inside
+        visible = min(100.0, 100.0 * float(face_px.sum()) / area / 0.92)
+        out = [Prediction.numeric("visible_pct", visible, 0.7)]
+        out.append(Prediction.categorical("face_visibility", {
+            "full": math.exp(-((visible - 100) / 10) ** 2),
+            "mostly": math.exp(-((visible - 80) / 10) ** 2),
+            "partial": math.exp(-((visible - 55) / 12) ** 2),
+            "low": math.exp(-((visible - 25) / 15) ** 2),
+        }))
+        out += self._eyes(ctx, seg, ox, oy, k)
+        # головной убор: класс hat над линией глаз
+        top = seg[: max(1, center[1]), :]
+        hat_frac = float((top == _C["hat"]).mean())
+        p_hat = sigmoid((hat_frac - 0.05) / 0.015)
+        out.append(Prediction.categorical("headwear", {"none": 1 - p_hat, COARSE_NOT_NONE: p_hat}))
+        # маска: нижняя половина эллипса — нос/рот/губы не видны, видна одежда/фон
+        lower = inside.copy()
+        lower[: center[1], :] = False
+        lower_area = max(1, int(lower.sum()))
+        mouth_nose = float((np.isin(seg, [_C["nose"], _C["mouth"], _C["u_lip"], _C["l_lip"]]) & lower).sum())
+        covered = float((np.isin(seg, [_C["cloth"], _C["background"], _C["neck_l"]]) & lower).sum())
+        p_mask = sigmoid(((covered / lower_area) - 0.35) / 0.08) * sigmoid((0.04 - mouth_nose / lower_area) / 0.015)
+        out.append(Prediction.categorical("face_mask", {"none": 1 - p_mask, COARSE_NOT_NONE: p_mask}))
+        earring = float((seg == _C["ear_r"]).mean())
+        out.append(Prediction.binary("piercing_visible", sigmoid((earring - 0.0008) / 0.0003)))
+        return out
+
+    def _eyes(self, ctx: FaceContext, seg: np.ndarray, ox: int, oy: int, k: float) -> list[Prediction]:
+        if not ctx.detection.has_eyes():
+            return [Prediction("glasses", null_reason="no_eye_landmarks"),
+                    Prediction("hair_over_eyes", null_reason="no_eye_landmarks")]
+        pts = np.asarray(ctx.detection.landmarks, dtype=np.float64)
+        iod = float(np.hypot(*(pts[1] - pts[0]))) * k
+        radius = max(2, int(0.3 * iod))
+        mask = np.zeros_like(seg)
+        for i in (0, 1):
+            cv2.circle(mask, (int((pts[i][0] - ox) * k), int((pts[i][1] - oy) * k)), radius, 1, -1)
+        region = mask.astype(bool)
+        n = max(1, int(region.sum()))
+        glasses = float((seg[region] == _C["eye_g"]).sum()) / n
+        eyes = float(np.isin(seg[region], [_C["l_eye"], _C["r_eye"]]).sum()) / n
+        hair = float((seg[region] == _C["hair"]).sum()) / n
+        p_glasses = sigmoid((glasses - 0.15) / 0.05)
+        p_dark = sigmoid((0.03 - eyes) / 0.01)  # глаз под очками не видно — тёмные
+        out = [Prediction.categorical("glasses", {
+            "none": 1 - p_glasses,
+            "eyeglasses": p_glasses * (1 - p_dark),
+            "sunglasses": p_glasses * p_dark,
+        })]
+        out.append(Prediction.binary("hair_over_eyes", sigmoid((hair - 0.25) / 0.06)))
+        return out
+
+
+# --- CLIP zero-shot (две независимые модели) -----------------------------------------
+
+_PROMPTS_PATH = os.path.join(os.path.dirname(__file__), "clip_prompts.json")
+
+
+def load_prompts(path: str = _PROMPTS_PATH) -> dict[str, dict]:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    return {k: v for k, v in data.items() if not k.startswith("_")}
+
+
+class ClipZeroShot:
+    """CLIP: средний текстовый эмбеддинг подсказок класса → softmax по классам."""
+
+    def __init__(self, name: str, arch: str, pretrained: str, prompts: Optional[dict] = None):
+        import open_clip
+        import torch
+
+        from ..config import apply_cache_env
+
+        apply_cache_env(offline=True)
+        self.name = name
+        self.version = f"{arch}/{pretrained}/open_clip-{open_clip.__version__}"
+        self._torch = torch
+        self._model, _, self._preprocess = open_clip.create_model_and_transforms(arch, pretrained=pretrained)
+        self._model.eval()
+        tokenizer = open_clip.get_tokenizer(arch)
+        self.prompts = prompts or load_prompts()
+        self.attributes = tuple(self.prompts)
+        self._text: dict[str, tuple[list[str], np.ndarray]] = {}
+        with torch.no_grad():
+            for attr, spec in self.prompts.items():
+                classes = list(spec["classes"])
+                vectors = []
+                for cls in classes:
+                    tokens = tokenizer(spec["classes"][cls])
+                    emb = self._model.encode_text(tokens).float()
+                    emb = emb / emb.norm(dim=-1, keepdim=True)
+                    mean = emb.mean(dim=0)
+                    vectors.append((mean / mean.norm()).numpy())
+                self._text[attr] = (classes, np.stack(vectors))
+        self.logit_scale = float(self._model.logit_scale.exp().item())
+
+    def encode(self, bgr: np.ndarray) -> np.ndarray:
+        from PIL import Image
+
+        image = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        with self._torch.no_grad():
+            emb = self._model.encode_image(self._preprocess(image).unsqueeze(0)).float()
+        emb = emb / emb.norm(dim=-1, keepdim=True)
+        return emb.numpy().reshape(-1)
+
+    def image_embedding(self, ctx: FaceContext) -> np.ndarray:
+        key = f"clip:{self.name}:image"
+        if key not in ctx._cache:
+            ctx._cache[key] = self.encode(ctx.bgr)
+        return ctx._cache[key]
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        crop, _ = ctx.crop(margin=0.5, square=True)
+        if crop.size == 0 or min(crop.shape[:2]) < 16:
+            return [Prediction(a, null_reason="face_too_small") for a in self.attributes]
+        face_emb = self.encode(crop)
+        image_emb = self.image_embedding(ctx)
+        out = []
+        for attr, (classes, text) in self._text.items():
+            emb = image_emb if self.prompts[attr].get("scope") == "image" else face_emb
+            logits = self.logit_scale * (text @ emb)
+            e = np.exp(logits - logits.max())
+            probs = e / e.sum()
+            scores = dict(zip(classes, (float(p) for p in probs), strict=True))
+            out.append(Prediction.categorical(attr, scores))
+            if attr == "age_group":
+                # второе числовое мнение о возрасте: матожидание по центрам групп
+                age = sum(scores.get(g, 0.0) * c for g, c in zip(AGE_GROUPS, _AGE_CENTERS, strict=True))
+                out.append(Prediction.numeric("age_estimate", age, max(scores.values())))
+        return out
+
+
+# --- эвристики OpenCV ---------------------------------------------------------------
+
+
+class CvHeuristics:
+    """Свет, фон, тип изображения, несколько лиц — классика OpenCV, без обучения."""
+
+    name = "cv"
+    version = "cv-heuristics-v1"
+    attributes = ("lighting", "background", "image_type", "multiple_faces")
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        out = []
+        x0, y0, x1, y1 = ctx.box
+        face = cv2.cvtColor(ctx.bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+        if face.size < 64:
+            out.append(Prediction("lighting", null_reason="face_too_small"))
+        else:
+            mean = float(face.mean())
+            half = face.shape[1] // 2
+            left, right = float(face[:, :half].mean()), float(face[:, half:].mean())
+            imbalance = abs(left - right) / max(1.0, left + right)
+            clipped = float((face > 245).mean())
+            p_dark = sigmoid((60 - mean) / 10)
+            p_over = max(sigmoid((mean - 205) / 10), sigmoid((clipped - 0.25) / 0.05))
+            p_uneven = sigmoid((imbalance - 0.18) / 0.04) * (1 - p_dark) * (1 - p_over)
+            p_even = max(0.0, (1 - p_dark) * (1 - p_over) * (1 - p_uneven))
+            out.append(Prediction.categorical("lighting", {
+                "even": p_even, "uneven": p_uneven, "too_dark": p_dark, "overexposed": p_over}))
+        out.append(self._background(ctx))
+        out.append(self._image_type(ctx))
+        out.append(Prediction.categorical("multiple_faces", {
+            "yes": 1.0 if ctx.face_count > 1 else 0.0, "no": 0.0 if ctx.face_count > 1 else 1.0}))
+        return out
+
+    @staticmethod
+    def _background(ctx: FaceContext) -> Prediction:
+        gray = cv2.cvtColor(ctx.bgr, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 60, 160) > 0
+        mask = np.ones_like(edges, dtype=bool)
+        d = ctx.detection
+        h, w = gray.shape
+        # лицо и примерный силуэт (ниже лица) — не фон
+        mx0, mx1 = int(max(0, d.x - d.w * 0.8)), int(min(w, d.x + d.w * 1.8))
+        my0 = int(max(0, d.y - d.h * 0.6))
+        mask[my0:h, mx0:mx1] = False
+        if mask.sum() < 0.05 * mask.size:
+            return Prediction("background", null_reason="face_fills_frame")
+        density = float(edges[mask].mean())
+        return Prediction.binary("background", sigmoid((0.05 - density) / 0.015), yes="plain", no="busy")
+
+    @staticmethod
+    def _image_type(ctx: FaceContext) -> Prediction:
+        crop, _ = ctx.crop(margin=0.0)
+        if crop.size == 0:
+            return Prediction("image_type", null_reason="face_too_small")
+        small = cv2.resize(crop, (64, 64)).astype(np.int16)
+        flat = (np.abs(np.diff(small, axis=1)).sum(axis=2) < 6).mean()
+        p_drawing = sigmoid((float(flat) - 0.55) / 0.06)
+        # различает только фото/рисунок: screenshot/render решают модели CLIP
+        return Prediction.categorical("image_type", {"photo": 1 - p_drawing, "drawing": p_drawing})

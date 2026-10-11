@@ -1,0 +1,170 @@
+"""Реестр зоопарка: какие модели есть, в каких профилях, как их создать.
+
+Профили скорости (``analysis_settings.json``: ``profile``):
+
+* ``fast`` — по одной лёгкой модели на задачу;
+* ``balanced`` (по умолчанию) — по две на ключевые задачи;
+* ``max`` — все доступные.
+
+``enable`` / ``disable`` в настройках добавляют/убирают модели поверх профиля.
+Модель, у которой нет весов или библиотеки, пропускается с сообщением —
+ансамбль работает с тем, что есть.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable, Optional
+
+from .. import models
+
+PROFILES = ("fast", "balanced", "max")
+
+
+@dataclass(frozen=True)
+class ZooEntry:
+    name: str
+    task: str  # detect | embed | attributes
+    profiles: tuple[str, ...]
+    weights: tuple[str, ...]  # имена из models.REGISTRY
+    factory: Callable[[], Any]
+    note: str = ""
+
+
+def _path(name: str) -> str:
+    return models.model_path(name)
+
+
+def _yunet():
+    from ..detectors import YuNetDetector
+
+    return YuNetDetector(_path("yunet"))
+
+
+def _scrfd():
+    from .faces import ScrfdDetector
+
+    return ScrfdDetector(_path("scrfd"))
+
+
+def _mp_detector():
+    from .faces import MediaPipeDetector
+
+    return MediaPipeDetector(_path("mp_detector"))
+
+
+def _sface():
+    from ..embedders import SFaceEmbedder
+
+    return SFaceEmbedder(_path("sface"))
+
+
+def _arcface():
+    from .faces import ArcFaceEmbedder
+
+    return ArcFaceEmbedder(_path("arcface"))
+
+
+def _facenet():
+    from .faces import FaceNetEmbedder
+
+    return FaceNetEmbedder()
+
+
+def _attr(cls_name: str, *args: str):
+    def build():
+        from . import attributes
+
+        return getattr(attributes, cls_name)(*args)
+
+    return build
+
+
+def _attr_path(cls_name: str, weight: str, *, named: bool = False):
+    def build():
+        from . import attributes
+
+        cls = getattr(attributes, cls_name)
+        return cls(weight, _path(weight)) if named else cls(_path(weight))
+
+    return build
+
+
+ALL = ("fast", "balanced", "max")
+BAL = ("balanced", "max")
+MAX = ("max",)
+
+ZOO: dict[str, ZooEntry] = {e.name: e for e in (
+    ZooEntry("yunet", "detect", ALL, ("yunet",), _yunet),
+    ZooEntry("scrfd", "detect", BAL, ("scrfd",), _scrfd, "веса InsightFace — некоммерческие"),
+    ZooEntry("mp_detector", "detect", MAX, ("mp_detector",), _mp_detector),
+    ZooEntry("arcface", "embed", ALL, ("arcface",), _arcface, "веса InsightFace — некоммерческие"),
+    ZooEntry("sface", "embed", BAL, ("sface",), _sface),
+    ZooEntry("facenet", "embed", MAX, ("facenet",), _facenet, "нужен requirements-analysis-full"),
+    ZooEntry("geometric5", "attributes", ALL, (), _attr("GeometricPose")),
+    ZooEntry("cv", "attributes", ALL, (), _attr("CvHeuristics")),
+    ZooEntry("genderage", "attributes", ALL, ("genderage",), _attr_path("InsightGenderAge", "genderage")),
+    ZooEntry("mp_landmarker", "attributes", ALL, ("mp_landmarker",),
+             _attr_path("MediaPipeLandmarker", "mp_landmarker")),
+    ZooEntry("landmark2d106", "attributes", BAL, ("landmark2d106",),
+             _attr_path("InsightLandmark2D", "landmark2d106")),
+    ZooEntry("landmark3d68", "attributes", BAL, ("landmark3d68",),
+             _attr_path("InsightLandmark3D", "landmark3d68")),
+    ZooEntry("parsing_r18", "attributes", ALL, ("parsing_r18",),
+             _attr_path("FaceParsing", "parsing_r18", named=True)),
+    ZooEntry("parsing_r34", "attributes", MAX, ("parsing_r34",),
+             _attr_path("FaceParsing", "parsing_r34", named=True)),
+    ZooEntry("clip_b32", "attributes", BAL, ("clip_b32",),
+             _attr("ClipZeroShot", "clip_b32", "ViT-B-32", "openai"), "нужен requirements-analysis-full"),
+    ZooEntry("clip_b16", "attributes", MAX + ("balanced",), ("clip_b16",),
+             _attr("ClipZeroShot", "clip_b16", "ViT-B-16", "laion2b_s34b_b88k"),
+             "нужен requirements-analysis-full"),
+)}
+
+
+def select(profile: str = "balanced", *, task: Optional[str] = None,
+           enable: Iterable[str] = (), disable: Iterable[str] = ()) -> list[str]:
+    """Имена моделей профиля (с правками enable/disable), в порядке реестра."""
+    if profile not in PROFILES:
+        raise ValueError(f"профиль {profile!r}: есть {', '.join(PROFILES)}")
+    on, off = set(enable), set(disable)
+    names = []
+    for entry in ZOO.values():
+        if task is not None and entry.task != task:
+            continue
+        if (profile in entry.profiles or entry.name in on) and entry.name not in off:
+            names.append(entry.name)
+    return names
+
+
+def missing_weights(name: str) -> list[str]:
+    return [w for w in ZOO[name].weights if not models.is_available(w)]
+
+
+@dataclass
+class Loaded:
+    instances: dict[str, Any]
+    skipped: dict[str, str]  # имя → причина
+
+
+def load(names: Iterable[str], *, log: Callable[[str], None] = print) -> Loaded:
+    """Создать модели; без весов/библиотеки — пропустить с причиной."""
+    from ..config import apply_cache_env
+
+    apply_cache_env(offline=True)
+    instances: dict[str, Any] = {}
+    skipped: dict[str, str] = {}
+    for name in names:
+        lacking = missing_weights(name)
+        if lacking:
+            skipped[name] = f"нет весов {', '.join(lacking)}: python -m scraper models download"
+            continue
+        try:
+            instances[name] = ZOO[name].factory()
+        except ImportError as exc:
+            skipped[name] = f"нет библиотеки ({exc.name or exc}): см. requirements-analysis*.txt"
+        except Exception as exc:  # noqa: BLE001 — одна модель не роняет анализ
+            skipped[name] = f"{type(exc).__name__}: {exc}"
+    for name, why in skipped.items():
+        log(f"[!] модель {name} пропущена: {why}")
+    return Loaded(instances, skipped)
