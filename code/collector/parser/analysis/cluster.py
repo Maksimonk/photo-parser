@@ -170,11 +170,20 @@ class PersonIndex:
         return self._counts[self._row[int(person_id)]]
 
     def similarities(self, vectors: np.ndarray) -> np.ndarray:
-        """(m × k) косинусы лиц к центроидам."""
-        matrix = np.asarray(vectors, dtype=np.float32).reshape(len(vectors), -1)
-        if not self._ids:
+        """(m × k) средний косинус лица к участникам каждой персоны.
+
+        Это та же мера, что у ``average_linkage`` (средняя связь одиночки с
+        кластером): x · (Σv / n) при нормированных эмбеддингах. Косинус к
+        *нормированному* центроиду завышен в √(n / (1 + (n−1)·s̄)) раз и делал
+        инкрементальный режим мягче, чем ``--recluster`` при том же пороге.
+        """
+        matrix = np.asarray(vectors, dtype=np.float64).reshape(len(vectors), -1)
+        k = len(self._ids)
+        if not k:
             return np.zeros((matrix.shape[0], 0), dtype=np.float32)
-        return matrix @ self._centroids[: len(self._ids)].T
+        counts = np.asarray(self._counts, dtype=np.float64)[:, None]
+        means = self._sums[:k] / np.maximum(counts, 1.0)
+        return (matrix @ means.T).astype(np.float32)
 
 
 @dataclass(frozen=True)

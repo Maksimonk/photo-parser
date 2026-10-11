@@ -276,3 +276,39 @@ def test_detach_faces_updates_person(adb):
     assert from_blob(person["centroid"]) == pytest.approx(vector, abs=1e-6)
     C.update_best_shots(adb, now=4.0)
     assert adb.query_one("SELECT best_face_id FROM persons")["best_face_id"] == f1
+
+
+def test_incremental_uses_mean_pairwise_similarity_not_centroid():
+    """Ревью: косинус к нормированному центроиду завышен, двойники склеивались.
+
+    Персона из n=30 лиц с внутренним сходством ≈0.5. Новое лицо имеет средний
+    косинус к участникам 0.33 (ниже порога 0.40), но к центроиду — выше 0.40.
+    """
+    import numpy as np
+
+    from parser.analysis.cluster import PersonIndex
+
+    rng = np.random.default_rng(0)
+    dim = 128
+    core = rng.normal(size=dim)
+    core /= np.linalg.norm(core)
+    members = []
+    for _ in range(30):
+        noise = rng.normal(size=dim)
+        noise -= noise.dot(core) * core
+        noise /= np.linalg.norm(noise)
+        v = np.sqrt(0.5) * core + np.sqrt(0.5) * noise
+        members.append(v / np.linalg.norm(v))
+    index = PersonIndex(dim)
+    index.add_person(1, members[0])
+    for v in members[1:]:
+        index.add_member(1, v)
+    noise = rng.normal(size=dim)
+    noise -= noise.dot(core) * core
+    noise /= np.linalg.norm(noise)
+    x = 0.47 * core + np.sqrt(1 - 0.47 ** 2) * noise
+    mean_cos = float(np.mean([x.dot(v) for v in members]))
+    centroid_cos = float(x.dot(index.centroid(1)))
+    assert mean_cos < 0.40 < centroid_cos  # условия опыта
+    sim = float(index.similarities(x[None, :])[0, 0])
+    assert abs(sim - mean_cos) < 1e-4

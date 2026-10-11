@@ -82,8 +82,8 @@ class AnalysisConfig:
     weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
 
     # --- cluster ---------------------------------------------------------
-    # косинус к центроиду персоны; 0.363 — рекомендованный OpenCV порог SFace
-    # для пары лиц, берём строже (см. ANALYSIS.md)
+    # средний косинус лица ко всем лицам персоны (средняя связь, как в
+    # --recluster); 0.363 — порог OpenCV для пары лиц SFace, берём строже (ANALYSIS.md)
     cluster_threshold: float = 0.40
     # больше — жадная перекластеризация вместо O(n²) памяти (5000 лиц ≈ 100 МБ)
     recluster_max_faces: int = 5000
