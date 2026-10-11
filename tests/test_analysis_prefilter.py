@@ -1,0 +1,182 @@
+"""Prefilter: декодирование в RGB, dHash, индекс почти-дубликатов."""
+
+from __future__ import annotations
+
+import io
+import random
+
+import pytest
+from PIL import Image
+
+from parser import imageinfo
+from parser.analysis.decode import (
+    DecodeError,
+    MissingFileError,
+    decode_rgb,
+    dhash_image,
+    load_rgb,
+)
+from parser.analysis.dedup import NearDupIndex, _bands, decide
+
+
+def encode(image: Image.Image, fmt: str, **kwargs) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format=fmt, **kwargs)
+    return buffer.getvalue()
+
+
+def gradient(width: int = 120, height: int = 80) -> Image.Image:
+    image = Image.new("RGB", (width, height))
+    image.putdata([(x * 2 % 256, y * 3 % 256, (x + y) % 256) for y in range(height) for x in range(width)])
+    return image
+
+
+# --- декодирование -----------------------------------------------------------------
+
+
+def test_exif_orientation_is_applied():
+    image = Image.new("RGB", (120, 80), (200, 10, 10))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # повернуть на 90° по часовой
+    decoded = decode_rgb(encode(image, "JPEG", exif=exif.tobytes()))
+    assert decoded.size == (80, 120)
+    assert decoded.mode == "RGB"
+
+
+@pytest.mark.parametrize("mode", ["CMYK", "L", "LA", "RGBA", "1", "I;16"])
+def test_modes_become_rgb(mode):
+    if mode == "I;16":
+        image = Image.new("I;16", (40, 30))
+        image.putdata([i * 50 for i in range(40 * 30)])
+        body = encode(image, "PNG")
+    elif mode == "CMYK":
+        body = encode(Image.new("CMYK", (40, 30), (0, 255, 255, 0)), "JPEG")
+    elif mode in ("LA", "RGBA"):
+        body = encode(Image.new(mode, (40, 30)), "PNG")
+    else:
+        body = encode(Image.new(mode, (40, 30)), "PNG")
+    decoded = decode_rgb(body)
+    assert decoded.mode == "RGB" and decoded.size == (40, 30)
+
+
+def test_transparent_pixels_become_white():
+    image = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    assert decode_rgb(encode(image, "PNG")).getpixel((5, 5)) == (255, 255, 255)
+    palette = Image.new("P", (10, 10), 0)
+    palette.info["transparency"] = 0
+    assert decode_rgb(encode(palette, "PNG", transparency=0)).getpixel((1, 1)) == (255, 255, 255)
+
+
+def test_animated_gif_uses_first_frame():
+    frames = [Image.new("RGB", (20, 20), color) for color in ((250, 0, 0), (0, 0, 250))]
+    body = encode(frames[0], "GIF", save_all=True, append_images=frames[1:], duration=100)
+    red, green, blue = decode_rgb(body).getpixel((10, 10))
+    assert red > 200 and blue < 50
+
+
+def test_avif_is_decoded_when_pillow_supports_it():
+    from PIL import features
+
+    if not features.check("avif"):
+        pytest.skip("Pillow собран без AVIF")
+    decoded = decode_rgb(encode(Image.new("RGB", (64, 48), (10, 200, 10)), "AVIF"))
+    assert decoded.size == (64, 48)
+
+
+def test_heic_without_plugin_and_garbage_are_decode_errors():
+    from parser.analysis import decode
+
+    heic_head = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic" + b"\x00" * 64
+    if not decode.HEIF_AVAILABLE:
+        with pytest.raises(DecodeError):
+            decode_rgb(heic_head)
+    with pytest.raises(DecodeError):
+        decode_rgb(b"<html>not an image</html>")
+    with pytest.raises(DecodeError):
+        decode_rgb(b"")
+    truncated = encode(gradient(), "PNG")[:200]
+    with pytest.raises(DecodeError):
+        decode_rgb(truncated)
+
+
+def test_missing_file(tmp_path):
+    with pytest.raises(MissingFileError):
+        load_rgb(str(tmp_path / "nope.jpg"))
+    with pytest.raises(MissingFileError):
+        load_rgb(str(tmp_path))
+
+
+def test_dhash_matches_collector_algorithm():
+    body = encode(gradient(), "PNG")
+    assert dhash_image(decode_rgb(body)) == imageinfo.dhash(body)
+
+
+# --- почти-дубликаты ----------------------------------------------------------------
+
+
+def test_bands_cover_all_bits():
+    for threshold in (0, 1, 6, 10, 63):
+        bands = _bands(threshold)
+        assert len(bands) == min(threshold + 1, 64)
+        total = sum(mask.bit_length() for _shift, mask in bands)
+        assert total == 64
+
+
+def flip_bits(value: int, count: int, rng: random.Random) -> int:
+    for bit in rng.sample(range(64), count):
+        value ^= 1 << bit
+    return value
+
+
+def test_index_finds_everything_within_threshold():
+    rng = random.Random(1)
+    index = NearDupIndex(6)
+    base = rng.getrandbits(64)
+    index.add("base", f"{base:016x}", area=100)
+    for distance in range(0, 7):
+        probe = flip_bits(base, distance, rng)
+        [match] = index.query(f"{probe:016x}")
+        assert match.key == "base" and match.distance == distance
+    for distance in (7, 12, 30):
+        probe = flip_bits(base, distance, rng)
+        assert index.query(f"{probe:016x}") == []
+
+
+def test_index_matches_bruteforce_on_random_hashes():
+    rng = random.Random(2)
+    index = NearDupIndex(6)
+    stored = {}
+    base = rng.getrandbits(64)
+    for i in range(400):
+        # половина — родственники base, половина — случайные
+        value = flip_bits(base, rng.randint(0, 12), rng) if i % 2 else rng.getrandbits(64)
+        stored[f"k{i}"] = value
+        index.add(f"k{i}", f"{value:016x}", area=i)
+    for _ in range(50):
+        probe = flip_bits(base, rng.randint(0, 10), rng)
+        expected = {k for k, v in stored.items() if bin(v ^ probe).count("1") <= 6}
+        got = {m.key for m in index.query(f"{probe:016x}")}
+        assert got == expected
+
+
+def test_index_remove_and_disable():
+    index = NearDupIndex(6)
+    index.add("a", "00000000000000ff", area=10)
+    assert [m.key for m in index.query("00000000000000fe")] == ["a"]
+    index.remove("a")
+    assert index.query("00000000000000fe") == [] and len(index) == 0
+    off = NearDupIndex(-1)
+    off.add("a", "00000000000000ff", area=10)
+    assert off.query("00000000000000ff") == [] and not off.enabled
+
+
+def test_decide_keeps_highest_resolution():
+    index = NearDupIndex(6)
+    index.add("old", "0f0f0f0f0f0f0f0f", area=200 * 150)
+    matches = index.query("0f0f0f0f0f0f0f0e")
+    assert decide("new", 100 * 75, matches).canonical == "old"
+    bigger = decide("new", 400 * 300, matches)
+    assert bigger.canonical is None and bigger.demote == "old"
+    same = decide("new", 200 * 150, matches)
+    assert same.canonical == "old"  # равенство — остаётся тот, кто пришёл раньше
+    assert decide("new", 10, []).canonical is None
