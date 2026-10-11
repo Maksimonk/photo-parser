@@ -1,0 +1,23 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "browser: тест запускает настоящий headless Chromium (пропускается, если браузера нет)",
+    "slow: долгий тест (crash-test, бенчмарк); пропуск: -m 'not slow'",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+extend-exclude = [".venv", "data", "export", "models"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+ignore = ["E501", "B008", "B904", "I001"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = false
+check_untyped_defs = false
+mypy_path = "code/collector"
+explicit_package_bases = true

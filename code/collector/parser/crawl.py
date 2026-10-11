@@ -78,7 +78,7 @@ def resolve_log_known_links(explicit: Optional[bool]) -> bool:
 
 def ask_reparse(url: str) -> bool:
     """y/n в терминале. Не TTY и обрыв ввода — нет (ничего не трогаем)."""
-    if not sys.stdin.isatty():
+    if not sys.stdin or not sys.stdin.isatty():
         print("[*] повторно не спрашиваю (не интерактивный запуск) — оставляю как есть")
         return False
     try:

@@ -10,6 +10,49 @@ import pytest
 from parser.db import Database, ImageRepository, RunRepository, initialize_database
 
 
+@pytest.fixture(autouse=True)
+def _isolated_paths(tmp_path, monkeypatch):
+    """Любой тест пишет журналы и БД во временный каталог, а не в ./data проекта.
+
+    ``.env`` разработчика тоже не протекает в тесты: путь подменён на несуществующий.
+    Тесты, которым нужен свой датасет, используют фикстуру ``dataset`` (она поверх).
+    """
+    monkeypatch.setenv("PHOTO_PARSER_DATA_DIR", str(tmp_path / "isolated-data"))
+    monkeypatch.setenv("PHOTO_PARSER_ENV", str(tmp_path / "absent.env"))
+    monkeypatch.delenv("PHOTO_PARSER_CLEAN_PASSWORD_HASH", raising=False)
+    monkeypatch.setenv("PHOTO_PARSER_DASHBOARD", "0")
+
+
+def _skip_or_fail(reason: str) -> None:
+    """В CI с PHOTO_PARSER_REQUIRE_E2E=1 отсутствие браузера/порта — ошибка, а не пропуск."""
+    if os.environ.get("PHOTO_PARSER_REQUIRE_E2E") == "1":
+        pytest.fail(f"E2E обязателен, но: {reason}")
+    pytest.skip(reason)
+
+
+@pytest.fixture(scope="session")
+def site():
+    """Локальный сайт-фикстура на свободном порту (весь сеанс pytest)."""
+    from fixture_site import FixtureSite, can_bind_localhost
+
+    if not can_bind_localhost():
+        _skip_or_fail("нельзя открыть локальный порт (песочница)")
+    server = FixtureSite().start()
+    yield server
+    server.stop()
+
+
+@pytest.fixture(scope="session")
+def chromium():
+    """Пропустить тест, если headless Chromium не запускается в этой среде."""
+    from e2e_support import chromium_problem
+
+    problem = chromium_problem()
+    if problem:
+        _skip_or_fail(problem)
+    return True
+
+
 @pytest.fixture
 def dataset(tmp_path, monkeypatch):
     """Изолированный корень датасета: прод-база в data/ не задействована."""

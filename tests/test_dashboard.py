@@ -47,7 +47,11 @@ def _json(url: str):
 
 def _free_port() -> int:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
+    try:
+        sock.bind(("127.0.0.1", 0))
+    except PermissionError:
+        sock.close()
+        pytest.skip("нельзя открыть локальный порт (песочница)")
     port = sock.getsockname()[1]
     sock.close()
     return port
@@ -237,6 +241,7 @@ def test_resolve_photo_path_rejects_escape(dataset):
 
 
 def test_busy_foreign_port_does_not_kill_and_picks_next(dataset):
+    _free_port()  # пропуск, если bind запрещён песочницей
     occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     occupied.bind(("127.0.0.1", 0))
