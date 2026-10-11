@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>bullet carousel</title>
+<style>
+  .sc-pk-carousel { display: inline-block; width: 12px; height: 12px; margin: 4px;
+                    border-radius: 50%; background: #ccc; cursor: pointer; }
+  .pk-carousel__pagination--bullet-active { background: #333; }
+  .slide img { width: 400px; height: 300px; }
+</style>
+</head>
+<body>
+<h1>Карусель только с точками пагинации (как pk-carousel у UEFA)</h1>
+
+<!-- Stencil scoped: светлый DOM, точки — span без текста и без стрелок -->
+<pk-carousel id="light">
+  <div class="slide"><img id="light-img" alt="slide"></div>
+  <div class="pk-carousel__pagination sc-pk-carousel">
+    <span class="pk-carousel__pagination--bullet pk-carousel__pagination--bullet-active sc-pk-carousel"></span>
+    <span class="pk-carousel__pagination--bullet sc-pk-carousel"></span>
+    <span class="pk-carousel__pagination--bullet sc-pk-carousel"></span>
+    <span class="pk-carousel__pagination--bullet sc-pk-carousel"></span>
+  </div>
+</pk-carousel>
+
+<!-- то же внутри открытого shadow DOM -->
+<shadow-carousel id="shadow"></shadow-carousel>
+
+<script>
+  // адрес слайда собирается только по клику: в разметке его нет
+  const show = (img, group, i) => { img.src = '/img/' + group + '-slide-' + (i + 1) + '.jpg'; };
+
+  const light = document.getElementById('light');
+  const lightImg = document.getElementById('light-img');
+  const lightBullets = light.querySelectorAll('.pk-carousel__pagination--bullet');
+  show(lightImg, 'bullet', 0);
+  lightBullets.forEach((b, i) => b.addEventListener('click', () => {
+    lightBullets.forEach(x => x.classList.remove('pk-carousel__pagination--bullet-active'));
+    b.classList.add('pk-carousel__pagination--bullet-active');
+    show(lightImg, 'bullet', i);
+  }));
+
+  customElements.define('shadow-carousel', class extends HTMLElement {
+    connectedCallback() {
+      const root = this.attachShadow({mode: 'open'});
+      root.innerHTML = `
+        <style>.dot{display:inline-block;width:12px;height:12px;margin:4px;background:#ccc}
+               img{width:400px;height:300px}</style>
+        <div class="carousel"><img alt="slide">
+          <div class="carousel-dots">
+            <span class="dot active"></span><span class="dot"></span><span class="dot"></span>
+          </div></div>`;
+      const img = root.querySelector('img');
+      show(img, 'shadow', 0);
+      root.querySelectorAll('.dot').forEach((d, i) => d.addEventListener('click', () => show(img, 'shadow', i)));
+    }
+  });
+</script>
+</body>
+</html>

@@ -1329,6 +1329,101 @@ def advance_social_slides(
     return clicks
 
 
+# Карусели без стрелок — только точки пагинации (span/li без текста), в т.ч. в
+# открытом shadow DOM веб-компонентов (pk-carousel у UEFA, swiper, slick, glide…).
+# Группа = соседние «точки» под общим родителем внутри карусели. Каждой точке —
+# data-parser-bullet="<группа>-<номер>"; пройденная группа — data-parser-bullets-done.
+_MARK_CAROUSEL_BULLETS_JS = """() => {
+  const all = [];
+  const walk = (root) => {
+    for (const el of root.querySelectorAll('*')) {
+      all.push(el);
+      if (el.shadowRoot) walk(el.shadowRoot);
+    }
+  };
+  walk(document);
+  const cls = (el) => (el.getAttribute && el.getAttribute('class')) || '';
+  const bulletRe = /bullet|pagination__page|pagination-item|(^|[-_ ])dots?($|[-_ ])|indicator|owl-dot|glide__bullet/i;
+  const widgetRe = /carousel|slider|swiper|slick|splide|glide|owl|gallery|slideshow/i;
+  const groups = new Map();
+  for (const el of all) {
+    if (!bulletRe.test(cls(el))) continue;
+    if ((el.textContent || '').trim().length > 3) continue;  // не «страница 2 из 10»
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2 || r.width > 80 || r.height > 80) continue;
+    const parent = el.parentElement;
+    if (!parent || parent.hasAttribute('data-parser-bullets-done')) continue;
+    if (!groups.has(parent)) groups.set(parent, []);
+    groups.get(parent).push(el);
+  }
+  let gi = 0;
+  for (const [parent, items] of groups) {
+    if (items.length < 2 || items.length > 60) continue;
+    let ctx = parent, inCarousel = false;
+    for (let k = 0; k < 8 && ctx; k++) {
+      if (widgetRe.test(cls(ctx) + ' ' + (ctx.tagName || ''))) { inCarousel = true; break; }
+      const up = ctx.parentElement;
+      ctx = up || (ctx.getRootNode && ctx.getRootNode().host) || null;
+    }
+    if (!inCarousel) continue;
+    items.forEach((el, bi) => el.setAttribute('data-parser-bullet', gi + '-' + bi));
+    gi += 1;
+  }
+  return gi;
+}"""
+
+
+def advance_carousel_bullets(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
+                             in_viewport_only: bool = False,
+                             humanize: Optional[Humanize] = None) -> int:
+    """Прокликать точки пагинации каруселей по очереди, пока появляются новые фото."""
+    try:
+        groups = int(page.evaluate(_MARK_CAROUSEL_BULLETS_JS) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+    saved = (lambda: len(store.saved)) if store is not None else (lambda: 0)
+    clicks = 0
+    for gi in range(min(groups, MAX_CAROUSELS)):
+        # Playwright-селекторы проходят открытый shadow DOM сами
+        bullets = page.locator(f"[data-parser-bullet^='{gi}-']")
+        try:
+            count = bullets.count()
+        except Exception:  # noqa: BLE001
+            continue
+        idle = 0
+        for bi in range(1, min(count, MAX_SLIDE_STEPS * 3)):
+            bullet = bullets.nth(bi)
+            try:
+                if in_viewport_only and not _in_viewport(bullet):
+                    break
+                before = saved()
+                if humanize is not None and humanize.enabled:
+                    if not click_locator(page, bullet, humanize.rng):
+                        break
+                else:
+                    guarded_click(bullet, timeout=1200)
+                clicks += 1
+                page.wait_for_timeout(pause_ms)
+                if store is not None and saved() <= before:
+                    idle += 1
+                    if idle >= CAROUSEL_IDLE_STOP:
+                        break
+                else:
+                    idle = 0
+            except Exception:  # noqa: BLE001
+                break
+        try:
+            bullets.first.evaluate(
+                "el => el.parentElement && el.parentElement.setAttribute('data-parser-bullets-done', '1')"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    if clicks:
+        print(f"[*] Карусель без стрелок: прокликал точки пагинации {clicks} раз")
+        activity_log("slider_bullets", page.url, f"clicks={clicks} groups={groups}")
+    return clicks
+
+
 def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
                       in_viewport_only: bool = False,
                       humanize: Optional[Humanize] = None) -> int:
@@ -1341,6 +1436,8 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
     ig = advance_social_slides(
         page, store, in_viewport_only=in_viewport_only
     )
+    ig += advance_carousel_bullets(page, store, pause_ms=pause_ms,
+                                   in_viewport_only=in_viewport_only, humanize=humanize)
     try:
         found = int(page.evaluate(_MARK_CAROUSEL_NEXT_JS) or 0)
     except Exception:  # noqa: BLE001
@@ -2512,6 +2609,41 @@ def collect_site_links(page) -> list[str]:
         return []
 
 
+def recover_after_interrupted_playwright() -> bool:
+    """Убрать следы прерванного Playwright в этом процессе. True — было что убирать.
+
+    Sync API Playwright крутит свой asyncio-цикл в отдельном greenlet. Ctrl+C,
+    пришедший внутрь этого цикла (запуск/закрытие браузера), оставляет поток
+    помеченным «цикл работает». Следующий ``sync_playwright()`` либо цепляется к
+    мёртвому циклу (``'PlaywrightContextManager' … '_playwright'``), либо
+    отказывается: «Sync API inside the asyncio loop». В синхронном коде своего
+    цикла у нас нет — значит, пометка чужая: снимаем её и добиваем осиротевший
+    Chromium этого процесса. Так меню и перезапуск браузера живут дальше.
+    """
+    import asyncio
+
+    try:
+        stale = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    asyncio.events._set_running_loop(None)  # noqa: SLF001 — единственный способ снять пометку
+    try:
+        if not stale.is_running():
+            stale.close()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from .watchdog import kill_browser_processes
+
+        killed = kill_browser_processes()
+    except Exception:  # noqa: BLE001
+        killed = 0
+    print(f"[*] Браузер прошлого запуска был прерван — состояние сброшено"
+          f"{f', добил процессов Chromium: {killed}' if killed else ''}")
+    activity_log("playwright_recovered", "browser", f"killed={killed}", level="warn")
+    return True
+
+
 @contextmanager
 def browser_session(
     *,
@@ -2526,7 +2658,49 @@ def browser_session(
     """Один браузер на весь обход: следующая ссылка — новая вкладка, старая закрывается."""
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as p:
+    recover_after_interrupted_playwright()
+    try:
+        with _playwright_session(sync_playwright) as p:
+            yield from _browser_session_body(
+                p, headed=headed, slow_mo=slow_mo, device_scale_factor=device_scale_factor,
+                channel=channel, user_data_dir=user_data_dir,
+                profile_directory=profile_directory, cdp_url=cdp_url,
+            )
+    finally:
+        # прервали посреди запуска/закрытия (Ctrl+C) — следующий запуск в этом же
+        # процессе (меню, перезапуск браузера) не должен об это споткнуться
+        recover_after_interrupted_playwright()
+
+
+@contextmanager
+def _playwright_session(factory):
+    manager = factory()
+    try:
+        playwright = manager.__enter__()
+    except BaseException:
+        recover_after_interrupted_playwright()
+        raise
+    try:
+        yield playwright
+    finally:
+        try:
+            manager.__exit__(None, None, None)
+        except Exception as exc:  # noqa: BLE001 — закрытие не должно маскировать причину
+            report("playwright_stop", "browser", f"{type(exc).__name__}: {exc}")
+
+
+def _browser_session_body(
+    p,
+    *,
+    headed: bool,
+    slow_mo: int,
+    device_scale_factor: float,
+    channel: str,
+    user_data_dir: str,
+    profile_directory: str,
+    cdp_url: str,
+):
+    if True:
         browser = None
         context = None
         page = None

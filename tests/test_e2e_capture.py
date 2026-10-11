@@ -230,3 +230,12 @@ def test_links_are_collected_from_page(site, chromium, db):
     _, _, _, hrefs = _capture(site, db, "/index.html")
     for href in ("/static_gallery.html", "/lazy.html", "/page/1.html", "/carousel.html"):
         assert site.url(href) in hrefs
+
+
+def test_carousel_with_only_pagination_bullets(site, chromium, db):
+    """Карусель без стрелок — только точки пагинации (pk-carousel у UEFA) и такая же
+    в открытом shadow DOM: каждый слайд появляется лишь по клику на точку."""
+    store, _, _, _ = _capture(site, db, "/bullet_carousel.html")
+    got = saved_paths(store)
+    assert {f"/img/bullet-slide-{i}.jpg" for i in range(1, 5)} <= got, got
+    assert {f"/img/shadow-slide-{i}.jpg" for i in range(1, 4)} <= got, got
