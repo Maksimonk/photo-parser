@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Cookie banner</title>
+<style>#cb{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:99}
+#cb .box{background:#fff;padding:20px}</style></head>
+<body>
+<h1>Behind the cookie wall</h1>
+<img src="/img/cookie-01.jpg" alt="c1" width="320">
+<div id="later"></div>
+<div id="cb"><div class="box"><p>Мы используем cookies.</p>
+  <button id="onetrust-reject-all-handler">Отклонить</button>
+  <button id="accept">Принять все</button></div></div>
+<script>
+  document.getElementById('accept').addEventListener('click', () => {
+    document.getElementById('cb').remove();
+    document.getElementById('later').innerHTML = '<img src="/img/cookie-after-accept.jpg" alt="after">';
+  });
+  document.getElementById('onetrust-reject-all-handler').addEventListener('click', () => {
+    document.getElementById('cb').remove();
+    document.getElementById('later').innerHTML = '<img src="/img/cookie-after-reject.jpg" alt="after">';
+  });
+</script>
+</body></html>

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Broken images</title></head>
+<body>
+<h1>Edge-case images</h1>
+<img src="/special/zero.jpg" alt="zero">
+<img src="/special/html.jpg" alt="html as jpeg">
+<img src="/special/html-ct.jpg" alt="text/html on jpg url">
+<img src="/special/no-ct.jpg" alt="no content-type">
+<img src="/special/octet.jpg" alt="octet-stream">
+<img src="/special/truncated.jpg" alt="truncated">
+<img src="/special/huge.jpg" alt="huge" width="300">
+<img src="/special/pixel.gif" alt="pixel">
+<img src="/special/icon.png" alt="icon">
+<img src="/special/logo.svg" alt="svg">
+<img src="/special/animated.gif" alt="anim gif">
+<img src="/special/animated.webp" alt="anim webp">
+<img src="/special/cmyk.jpg" alt="cmyk">
+<img src="/special/exif-rotated.jpg" alt="exif">
+<img src="/special/photo.avif" alt="avif">
+<img src="/status/404" alt="404 image">
+<img src="/moved/img/moved-target.jpg" alt="301 image">
+<img src="/redirect/2?to=/img/redirected-target.jpg" alt="302 chain image">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" alt="data uri">
+<img id="blobimg" alt="blob">
+<script>
+  // blob: URL — картинка, созданная в странице из байтов
+  fetch('/img/blob-source.png').then(r => r.blob()).then(b => {
+    document.getElementById('blobimg').src = URL.createObjectURL(b);
+  });
+</script>
+</body></html>
