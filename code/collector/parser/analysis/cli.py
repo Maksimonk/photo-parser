@@ -67,7 +67,9 @@ def register(subparsers: Any) -> None:
     analyze.add_argument(
         "--max-attempts", type=int, default=None, metavar="N", help="попыток на задание"
     )
-    analyze.add_argument("--json", action="store_true", help="сводку — JSON в stdout")
+    analyze.add_argument(
+        "--json", action="store_true", help="сводку — JSON в stdout (журнал — в stderr)"
+    )
     analyze.set_defaults(func=cmd_analyze)
 
     export = subparsers.add_parser(
@@ -108,13 +110,20 @@ def db_paths(args: argparse.Namespace) -> tuple[Optional[str], Optional[str]]:
     return collector, analysis
 
 
+def _to_stderr(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
 def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    as_json = bool(getattr(args, "json", False))
+    # --json: stdout — только сводка; ход работы, предупреждения и ошибки — в stderr
+    human = _to_stderr if as_json else out
     try:
         from .lock import AnalysisLockedError
         from .models import ModelError
         from .pipeline import run_analysis
     except ImportError as exc:
-        out(f"{_MISSING_DEPS} ({exc})")
+        human(f"{_MISSING_DEPS} ({exc})")
         return 1
     collector_db, analysis_db = db_paths(args)
     try:
@@ -128,15 +137,15 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
             max_attempts=args.max_attempts,
             collector_db=collector_db,
             analysis_db=analysis_db,
-            log=(lambda _msg: None) if getattr(args, "json", False) else out,
+            log=human,
         )
     except AnalysisLockedError as exc:
-        out(f"[!] {exc}")
+        human(f"[!] {exc}")
         return 2
     except ModelError as exc:
-        out(f"[!] {exc}")
+        human(f"[!] {exc}")
         return 1
-    if getattr(args, "json", False):
+    if as_json:
         _print_json(summary)
     else:
         out(f"[+] персон: {summary.get('persons', 0)}; задания: {summary.get('jobs', {})}")

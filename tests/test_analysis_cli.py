@@ -222,6 +222,37 @@ def test_analyze_command_without_models(dataset, tmp_path, monkeypatch, capsys):
     assert not os.path.exists(tmp_path / "models")  # молча ничего не качали
 
 
+def test_analyze_json_stdout_stays_json_on_job_errors(dataset, tmp_path, monkeypatch, capsys):
+    """--json: в stdout только JSON; ошибки заданий и предупреждения — в stderr."""
+    pytest.importorskip("cv2")
+    pytest.importorskip("numpy")
+    from analysis_fakes import photo_like, png_bytes, store_image
+
+    from parser.analysis import pipeline
+    from parser.db import ImageRepository, initialize_database
+
+    monkeypatch.setenv("PHOTO_PARSER_MODELS_DIR", str(tmp_path / "no-models"))
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"unknown_key": 1}), encoding="utf-8")
+    monkeypatch.setenv("PHOTO_PARSER_ANALYSIS_SETTINGS", str(settings))
+    db = initialize_database()
+    try:
+        store_image(ImageRepository(db), "boom", png_bytes(photo_like(320, 240, 1)))
+    finally:
+        db.close()
+
+    def broken_decoder(_body):
+        raise RuntimeError("сбой декодера")
+
+    monkeypatch.setattr(pipeline, "decode_rgb", broken_decoder)
+    assert main(["analyze", "--json", "--stage", "prefilter"]) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert summary["stages"]["prefilter"]["failed"] == 1
+    assert "analysis_job" in captured.err and "сбой декодера" in captured.err
+    assert "unknown_key" in captured.err  # предупреждения не теряются
+
+
 def test_export_command_on_empty_analysis(dataset, tmp_path, capsys):
     pytest.importorskip("numpy")
     from parser.db import initialize_database

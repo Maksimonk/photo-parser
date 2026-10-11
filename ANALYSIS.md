@@ -57,7 +57,7 @@ PYTHONPATH=code/collector python -m parser.analysis export
 | `--detector auto\|yunet\|haar` | `auto`: YuNet, если веса есть, иначе Haar, иначе этап ждёт |
 | `--batch N` | сколько заданий брать в аренду за раз (по умолчанию 32) |
 | `--max-attempts N` | попыток на задание до окончательного `failed` (по умолчанию 5) |
-| `--json` | сводку — JSON в stdout |
+| `--json` | сводку — JSON в stdout; ход работы, предупреждения и ошибки заданий — в stderr |
 
 `export --out DIR` — каталог выгрузки (по умолчанию `PHOTO_PARSER_EXPORT_DIR` или `./export`).
 `models list` / `models download [yunet|sface]`.

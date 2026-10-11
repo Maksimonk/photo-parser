@@ -252,7 +252,11 @@ class Pipeline:
                     error = f"{type(exc).__name__}: {exc}"
                     retry_at = self.queue.fail(job, error)
                     tail = "без повтора (попытки исчерпаны)" if retry_at is None else "повтор позже"
-                    report("analysis_job", f"{stage} {job.sha256[:16]}", f"{error}; {tail}")
+                    where = f"{stage} {job.sha256[:16]}"
+                    # в errors.log — всегда; в терминал — через log: при --json это
+                    # stderr, и stdout остаётся чистым JSON
+                    report("analysis_job", where, f"{error}; {tail}", quiet=True)
+                    self.log(f"[!] analysis_job: {where}: {error}; {tail}")
             processed += len(jobs)
         return stats
 
