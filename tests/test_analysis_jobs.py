@@ -84,7 +84,7 @@ def test_claim_is_ordered_limited_and_per_stage(adb, clock):
     queue.enqueue("z" * 64, "detect")
     first = queue.claim("prefilter", 2)
     assert [j.sha256[0] for j in first] == ["a", "b"]
-    assert all(j.attempts == 1 for j in first)
+    assert all(j.attempts == 0 for j in first)  # попытку тратит start, а не claim
     second = queue.claim("prefilter", 10)
     assert [j.sha256[0] for j in second] == ["c", "d"]
     assert queue.claim("prefilter", 10) == []
@@ -99,12 +99,15 @@ def test_expired_lease_is_reclaimed(adb, clock):
     dead = make_queue(adb, clock, owner="dead")
     dead.enqueue("a" * 64, "detect")
     [job] = dead.claim("detect", 1)
+    job = dead.start(job)
     alive = make_queue(adb, clock, owner="alive")
     # аренда ещё действует — чужое задание не берём
     assert alive.claim("detect", 1) == []
     clock.t += 61.0
     [again] = alive.claim("detect", 1)
     assert again.job_id == job.job_id
+    assert again.attempts == 1
+    again = alive.start(again)
     assert again.attempts == 2
     assert job_row(adb, job.job_id)["lease_owner"] == "alive"
     # старый владелец уже не может отметить done
@@ -119,17 +122,20 @@ def test_expired_lease_is_reclaimed(adb, clock):
 def test_release_orphaned_leases_makes_foreign_jobs_claimable_now(adb, clock):
     dead = make_queue(adb, clock, owner="dead")
     dead.enqueue("a" * 64, "detect")
-    dead.claim("detect", 1)
+    [job] = dead.claim("detect", 1)
+    dead.start(job)
     alive = make_queue(adb, clock, owner="alive")
     assert alive.release_orphaned_leases() == 1
     [job] = alive.claim("detect", 1)
-    assert job.attempts == 2
+    assert job.attempts == 1
+    assert alive.start(job).attempts == 2
 
 
 def test_failure_backoff_and_retry(adb, clock):
     queue = make_queue(adb, clock)
     queue.enqueue("a" * 64, "detect")
     [job] = queue.claim("detect", 1)
+    job = queue.start(job)
     retry_at = queue.fail(job, "boom")
     # base·2^attempts = 10·2 = 20 с
     assert retry_at == pytest.approx(clock.t + 20.0)
@@ -142,6 +148,7 @@ def test_failure_backoff_and_retry(adb, clock):
     assert queue.claim("detect", 1) == []
     clock.t += 1.0
     [job2] = queue.claim("detect", 1)
+    job2 = queue.start(job2)
     assert job2.attempts == 2
     retry_at = queue.fail(job2, "boom again")
     assert retry_at == pytest.approx(clock.t + 40.0)
@@ -157,9 +164,10 @@ def test_max_attempts_leaves_job_failed_forever(adb, clock):
     queue = make_queue(adb, clock, max_attempts=2)
     queue.enqueue("a" * 64, "detect")
     [job] = queue.claim("detect", 1)
-    assert queue.fail(job, "1") is not None
+    assert queue.fail(queue.start(job), "1") is not None
     clock.t += 10_000
     [job] = queue.claim("detect", 1)
+    job = queue.start(job)
     assert job.attempts == 2
     assert queue.fail(job, "2") is None
     row = job_row(adb, job.job_id)
@@ -170,12 +178,14 @@ def test_max_attempts_leaves_job_failed_forever(adb, clock):
 
 
 def test_job_that_keeps_killing_the_process_is_given_up(adb, clock):
-    """Аренда истекает max_attempts раз подряд → failed без повтора."""
+    """Начатое задание бросается (аренда истекает) max_attempts раз → failed без повтора."""
     queue = make_queue(adb, clock, max_attempts=2)
     queue.enqueue("a" * 64, "detect")
-    queue.claim("detect", 1)
+    [job] = queue.claim("detect", 1)
+    queue.start(job)
     clock.t += 61
     [job] = queue.claim("detect", 1)
+    job = queue.start(job)
     assert job.attempts == 2
     clock.t += 61
     assert queue.claim("detect", 1) == []
@@ -197,7 +207,7 @@ def test_skip_and_requeue_only_missing_model(adb, clock):
     assert queue.requeue_skipped("embed") == 1
     [job] = queue.claim("embed", 5)
     assert job.sha256 == "a" * 64
-    assert job.attempts == 1
+    assert job.attempts == 0
 
 
 def test_counts(adb, clock):
@@ -228,3 +238,41 @@ def test_single_instance_lock(tmp_path):
     # после выхода замок свободен
     with analysis_lock(path):
         pass
+
+
+def test_only_started_job_spends_an_attempt(adb, clock):
+    """Пачка в аренде, процесс раз за разом умирает на первом задании.
+
+    Попытки тратит только начатое задание; невинные соседи по пачке остаются
+    с attempts = 0 и не уходят в failed вместе с ним.
+    """
+    queue = make_queue(adb, clock, max_attempts=2)
+    for letter in "abc":
+        queue.enqueue(letter * 64, "detect")
+    for expected in (1, 2):
+        jobs = queue.claim("detect", 3)
+        assert [j.sha256[0] for j in jobs] == ["a", "b", "c"]
+        assert all(j.attempts == expected - 1 for j in jobs[:1])
+        assert all(j.attempts == 0 for j in jobs[1:])
+        started = queue.start(jobs[0])  # «убийца» начат, b и c — нет
+        assert started.attempts == expected
+        assert job_row(adb, jobs[0].job_id)["attempts"] == expected  # сразу в БД
+        clock.t += 61  # процесс убит, аренда истекла
+    survivors = queue.claim("detect", 3)
+    assert [j.sha256[0] for j in survivors] == ["b", "c"]
+    assert all(j.attempts == 0 for j in survivors)
+    killer = adb.query_one("SELECT * FROM analysis_jobs WHERE sha256 = ?", ("a" * 64,))
+    assert killer["status"] == "failed" and killer["next_retry_at"] is None
+    assert "аренда истекла" in killer["last_error"]
+
+
+def test_start_requires_own_lease(adb, clock):
+    dead = make_queue(adb, clock, owner="dead")
+    dead.enqueue("a" * 64, "detect")
+    [job] = dead.claim("detect", 1)
+    clock.t += 61
+    alive = make_queue(adb, clock, owner="alive")
+    [again] = alive.claim("detect", 1)
+    with pytest.raises(LeaseLostError):
+        dead.start(job)
+    assert alive.start(again).attempts == 1

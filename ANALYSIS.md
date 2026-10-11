@@ -57,7 +57,7 @@ PYTHONPATH=code/collector python -m parser.analysis export
 | `--detector auto\|yunet\|haar` | `auto`: YuNet, если веса есть, иначе Haar, иначе этап ждёт |
 | `--batch N` | сколько заданий брать в аренду за раз (по умолчанию 32) |
 | `--max-attempts N` | попыток на задание до окончательного `failed` (по умолчанию 5) |
-| `--json` | сводку — JSON в stdout |
+| `--json` | сводку — JSON в stdout; ход работы, предупреждения и ошибки заданий — в stderr |
 
 `export --out DIR` — каталог выгрузки (по умолчанию `PHOTO_PARSER_EXPORT_DIR` или `./export`).
 `models list` / `models download [yunet|sface]`.
@@ -70,6 +70,12 @@ PYTHONPATH=code/collector python -m parser.analysis export
 | `PHOTO_PARSER_MODELS_DIR` | `<корень проекта>/models` (корень — каталог с `main.py`) |
 | `PHOTO_PARSER_EXPORT_DIR` | `<корень проекта>/export` |
 | `PHOTO_PARSER_ANALYSIS_SETTINGS` | `<data>/database/analysis_settings.json` |
+
+`.env` (путь — `PHOTO_PARSER_ENV`, по умолчанию `./.env`) читается до разбора
+аргументов для всех команд `python -m scraper`, в том числе `analyze` / `export` /
+`models`. Глобальный `python -m scraper --db X analyze|export` берёт базу
+коллектора из `X`, а `analysis.sqlite` (и замок `analysis.lock`) — рядом с ней,
+`<каталог X>/analysis.sqlite`, если путь не задан явно `PHOTO_PARSER_ANALYSIS_DB`.
 
 Каталоги `models/`, `export/` и файлы `*.onnx` в игнор-списке: веса и выгрузка не коммитятся.
 
@@ -132,7 +138,10 @@ SELECT sha256, MIN(image_id), path, …
 * **Постановка** — `INSERT … ON CONFLICT(sha256, stage) DO NOTHING`: повтор — no-op.
 * **Взятие** — один атомарный `UPDATE … WHERE job_id IN (SELECT … LIMIT ?) RETURNING`:
   `pending`, созревшие `failed` (`next_retry_at <= now AND attempts < max`) и
-  `in_progress` с просроченной арендой. `attempts` растёт при взятии.
+  `in_progress` с просроченной арендой. Взятие `attempts` не меняет: пачка
+  (`batch_size`) берётся заранее, а `attempts + 1` пишется отдельным автокоммитом
+  (`JobQueue.start`) прямо перед запуском обработчика — только тому заданию,
+  которое сейчас выполнится.
 * **Ошибка** — `failed`, `last_error`, `next_retry_at = now + base·2^attempts + jitter`
   (base 30 с, потолок 6 ч, jitter до base). После `max_attempts` — `failed` с
   `next_retry_at = NULL` навсегда. Детерминированные сбои (битый файл, нет файла)
@@ -147,9 +156,9 @@ SELECT sha256, MIN(image_id), path, …
 * **Перезапуск после kill.** Раз замок наш, живых чужих процессов анализа нет,
   поэтому при старте все чужие `in_progress` сразу считаются просроченными и
   берутся снова (без ожидания `lease_seconds` = 600 с). Задание, на котором
-  процесс умирает каждый раз (например, OOM), после `max_attempts` просроченных
-  аренд уходит в `failed` без повтора. Цена: задания, взятые в аренду пачкой, но
-  не начатые к моменту kill, тоже получают +1 попытку.
+  процесс умирает каждый раз (например, OOM), после `max_attempts` начатых и
+  брошенных запусков уходит в `failed` без повтора. Соседи по пачке, взятые в
+  аренду, но не начатые к моменту kill, попыток не тратят (проверено тестом).
 * **Идемпотентность.** Повторный `analyze` без новых данных ничего не меняет:
   sync не ставит новых заданий, этапы не находят работы, `best` пишет только
   изменившиеся строки (проверено тестом сравнением всех таблиц).

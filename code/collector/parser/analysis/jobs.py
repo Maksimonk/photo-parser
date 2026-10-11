@@ -2,7 +2,7 @@
 
 Задание = (sha256, stage). Жизненный цикл::
 
-    pending ──claim──> in_progress ──complete──> done
+    pending ──claim──> in_progress ──start──> (выполняется) ──complete──> done
                            │  └──skip──> skipped (нет модели; вернётся в pending,
                            │                      когда модель появится)
                            └──fail──> failed ──(next_retry_at наступил)──> claim
@@ -10,11 +10,15 @@
 
 * ``enqueue`` — ``INSERT … ON CONFLICT DO NOTHING``: повторная постановка — no-op.
 * ``claim`` — один атомарный ``UPDATE … RETURNING``: берёт pending, созревшие
-  failed и in_progress с просроченной арендой (процесс убит), увеличивая attempts.
+  failed и in_progress с просроченной арендой (процесс убит). attempts НЕ
+  трогает: пачка берётся заранее, а выполняется по одному заданию.
+* ``start`` — +1 попытка ровно тому заданию, которое сейчас начнётся, отдельным
+  автокоммитом до запуска обработчика: смерть процесса посреди задания уже
+  засчитана ему, а не соседям по пачке.
 * ``complete`` вызывается внутри той же транзакции, что и запись результатов
   этапа: kill между ними невозможен — либо есть и строки, и done, либо ничего.
 * Задание, которое раз за разом убивает процесс (OOM на «бомбе»), после
-  ``max_attempts`` просроченных аренд переводится в failed без повтора.
+  ``max_attempts`` начатых и брошенных запусков переводится в failed без повтора.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import random
 import socket
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Iterable, Optional
 
 from ..db.connection import Database
@@ -119,7 +123,11 @@ class JobQueue:
     # --- выборка -------------------------------------------------------------
 
     def reap_exhausted(self, stage: str) -> int:
-        """in_progress с просроченной арендой и исчерпанными попытками → failed навсегда."""
+        """in_progress с просроченной арендой и исчерпанными попытками → failed навсегда.
+
+        attempts растут только в ``start``, поэтому сюда попадает лишь задание,
+        которое начинали ``max_attempts`` раз, а не взятое пачкой и не начатое.
+        """
         now = self.now()
         cursor = self.db.execute(
             """
@@ -145,7 +153,8 @@ class JobQueue:
         раз замок наш, живых чужих процессов анализа нет, и любое in_progress —
         осиротевшее после kill. Без этого повторный запуск ждал бы истечения
         аренды (``lease_seconds``). attempts не трогаем: задание, которое
-        снова и снова убивает процесс, всё равно упрётся в max_attempts.
+        снова и снова убивает процесс, получает +1 в ``start`` при каждом
+        запуске и всё равно упрётся в max_attempts.
         """
         now = self.now()
         cursor = self.db.execute(
@@ -157,7 +166,7 @@ class JobQueue:
         return cursor.rowcount or 0
 
     def claim(self, stage: str, limit: int) -> list[Job]:
-        """Атомарно взять до ``limit`` заданий этапа в аренду."""
+        """Атомарно взять до ``limit`` заданий этапа в аренду (attempts не меняется)."""
         if limit <= 0:
             return []
         self.reap_exhausted(stage)
@@ -168,7 +177,6 @@ class JobQueue:
                SET status = 'in_progress',
                    lease_owner = ?,
                    lease_expires_at = ?,
-                   attempts = attempts + 1,
                    updated_at = ?
              WHERE job_id IN (
                    SELECT job_id FROM analysis_jobs
@@ -200,6 +208,25 @@ class JobQueue:
         ]
         jobs.sort(key=lambda job: job.job_id)
         return jobs
+
+    def start(self, job: Job) -> Job:
+        """Задание сейчас начнёт выполняться: +1 попытка. Возвращает Job с новым attempts.
+
+        Вызывать вне транзакции, прямо перед обработчиком: запись уходит
+        автокоммитом и переживает SIGKILL посреди задания. Аренда должна быть
+        нашей — иначе ``LeaseLostError``.
+        """
+        rows = self.db.query_all(
+            "UPDATE analysis_jobs SET attempts = attempts + 1, updated_at = ? "
+            "WHERE job_id = ? AND lease_owner = ? AND status = 'in_progress' "
+            "RETURNING attempts",
+            (self.now(), job.job_id, self.owner),
+        )
+        if not rows:
+            raise LeaseLostError(
+                f"задание {job.job_id} ({job.stage} {job.sha256[:12]}) уже не наше"
+            )
+        return replace(job, attempts=int(rows[0]["attempts"]))
 
     # --- завершение ----------------------------------------------------------
 

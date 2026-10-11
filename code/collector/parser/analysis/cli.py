@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Any, Callable, Optional, Sequence
 
+from .. import config as base_config
 from .jobs import JOB_STAGES
 
 STAGE_CHOICES = ("all", *JOB_STAGES, "best")
@@ -65,7 +67,9 @@ def register(subparsers: Any) -> None:
     analyze.add_argument(
         "--max-attempts", type=int, default=None, metavar="N", help="попыток на задание"
     )
-    analyze.add_argument("--json", action="store_true", help="сводку — JSON в stdout")
+    analyze.add_argument(
+        "--json", action="store_true", help="сводку — JSON в stdout (журнал — в stderr)"
+    )
     analyze.set_defaults(func=cmd_analyze)
 
     export = subparsers.add_parser(
@@ -90,14 +94,38 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
+def db_paths(args: argparse.Namespace) -> tuple[Optional[str], Optional[str]]:
+    """(база коллектора, analysis.sqlite) из глобального ``--db`` общего CLI.
+
+    ``python -m scraper --db X analyze``: коллектор — X, analysis.sqlite по
+    умолчанию рядом с X (как в ``data/database/``), если путь не задан явно
+    ``PHOTO_PARSER_ANALYSIS_DB``. Без флага — (None, None): пути из окружения.
+    """
+    collector = getattr(args, "db", None) or None
+    if not collector:
+        return None, None
+    analysis = os.environ.get("PHOTO_PARSER_ANALYSIS_DB") or os.path.join(
+        os.path.dirname(os.path.abspath(collector)), base_config.ANALYSIS_DB_FILENAME
+    )
+    return collector, analysis
+
+
+def _to_stderr(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
 def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    as_json = bool(getattr(args, "json", False))
+    # --json: stdout — только сводка; ход работы, предупреждения и ошибки — в stderr
+    human = _to_stderr if as_json else out
     try:
         from .lock import AnalysisLockedError
         from .models import ModelError
         from .pipeline import run_analysis
     except ImportError as exc:
-        out(f"{_MISSING_DEPS} ({exc})")
+        human(f"{_MISSING_DEPS} ({exc})")
         return 1
+    collector_db, analysis_db = db_paths(args)
     try:
         summary = run_analysis(
             stages=(args.stage,),
@@ -107,15 +135,17 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
             download_models=args.download_models,
             batch=args.batch,
             max_attempts=args.max_attempts,
-            log=(lambda _msg: None) if getattr(args, "json", False) else out,
+            collector_db=collector_db,
+            analysis_db=analysis_db,
+            log=human,
         )
     except AnalysisLockedError as exc:
-        out(f"[!] {exc}")
+        human(f"[!] {exc}")
         return 2
     except ModelError as exc:
-        out(f"[!] {exc}")
+        human(f"[!] {exc}")
         return 1
-    if getattr(args, "json", False):
+    if as_json:
         _print_json(summary)
     else:
         out(f"[+] персон: {summary.get('persons', 0)}; задания: {summary.get('jobs', {})}")
@@ -128,7 +158,10 @@ def cmd_export(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
     except ImportError as exc:
         out(f"{_MISSING_DEPS} ({exc})")
         return 1
-    result = export_best(out_dir=args.out, log=out)
+    collector_db, analysis_db = db_paths(args)
+    result = export_best(
+        out_dir=args.out, analysis_db=analysis_db, collector_db=collector_db, log=out
+    )
     if result.get("error"):
         out(f"[!] export: {result['error']}")
         return 1

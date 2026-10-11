@@ -222,6 +222,37 @@ def test_analyze_command_without_models(dataset, tmp_path, monkeypatch, capsys):
     assert not os.path.exists(tmp_path / "models")  # молча ничего не качали
 
 
+def test_analyze_json_stdout_stays_json_on_job_errors(dataset, tmp_path, monkeypatch, capsys):
+    """--json: в stdout только JSON; ошибки заданий и предупреждения — в stderr."""
+    pytest.importorskip("cv2")
+    pytest.importorskip("numpy")
+    from analysis_fakes import photo_like, png_bytes, store_image
+
+    from parser.analysis import pipeline
+    from parser.db import ImageRepository, initialize_database
+
+    monkeypatch.setenv("PHOTO_PARSER_MODELS_DIR", str(tmp_path / "no-models"))
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"unknown_key": 1}), encoding="utf-8")
+    monkeypatch.setenv("PHOTO_PARSER_ANALYSIS_SETTINGS", str(settings))
+    db = initialize_database()
+    try:
+        store_image(ImageRepository(db), "boom", png_bytes(photo_like(320, 240, 1)))
+    finally:
+        db.close()
+
+    def broken_decoder(_body):
+        raise RuntimeError("сбой декодера")
+
+    monkeypatch.setattr(pipeline, "decode_rgb", broken_decoder)
+    assert main(["analyze", "--json", "--stage", "prefilter"]) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert summary["stages"]["prefilter"]["failed"] == 1
+    assert "analysis_job" in captured.err and "сбой декодера" in captured.err
+    assert "unknown_key" in captured.err  # предупреждения не теряются
+
+
 def test_export_command_on_empty_analysis(dataset, tmp_path, capsys):
     pytest.importorskip("numpy")
     from parser.db import initialize_database
@@ -287,6 +318,70 @@ def test_locked_analysis_exits_before_touching_models(dataset, tmp_path, monkeyp
         assert main(["analyze", "--download-models"]) == 2
     assert calls == []
     assert "анализ уже запущен" in capsys.readouterr().out
+
+
+def test_scraper_cli_reads_dotenv_for_analysis_commands(tmp_path, monkeypatch, capsys):
+    """``python -m scraper models|analyze|export`` видит .env так же, как run."""
+    from parser import cli as scraper_cli
+
+    models_from_env = tmp_path / "models-from-env"
+    env_file = tmp_path / "project.env"
+    env_file.write_text(f"PHOTO_PARSER_MODELS_DIR={models_from_env}\n", encoding="utf-8")
+    monkeypatch.setenv("PHOTO_PARSER_ENV", str(env_file))
+    # setenv + delenv: monkeypatch уберёт и то, что допишет load_dotenv
+    monkeypatch.setenv("PHOTO_PARSER_MODELS_DIR", "unused")
+    monkeypatch.delenv("PHOTO_PARSER_MODELS_DIR")
+    assert scraper_cli.main(["models", "list"]) == 0
+    assert str(models_from_env) in capsys.readouterr().out
+
+
+def test_scraper_cli_db_flag_reaches_analyze_and_export(dataset, tmp_path, monkeypatch, capsys):
+    pytest.importorskip("cv2")
+    pytest.importorskip("numpy")
+    from analysis_fakes import photo_like, png_bytes, store_image
+
+    from parser import cli as scraper_cli
+    from parser import config
+    from parser.analysis_db import initialize_analysis_database
+    from parser.db import ImageRepository, initialize_database
+
+    def default_rows() -> int:
+        # analysis.sqlite по умолчанию (data/database) создаёт сам коллектор — он должен остаться пустым
+        adb = initialize_analysis_database(config.analysis_db_path())
+        try:
+            return int(adb.query_one("SELECT COUNT(*) AS n FROM analysis_images")["n"])
+        finally:
+            adb.close()
+
+    monkeypatch.setenv("PHOTO_PARSER_MODELS_DIR", str(tmp_path / "no-models"))
+    monkeypatch.setenv("PHOTO_PARSER_ANALYSIS_SETTINGS", str(tmp_path / "no-settings.json"))
+    custom = tmp_path / "elsewhere" / "collector.sqlite"
+    db = initialize_database(str(custom))
+    try:
+        store_image(ImageRepository(db), "custom", png_bytes(photo_like(320, 240, 1)))
+    finally:
+        db.close()
+
+    code = scraper_cli.main(["--db", str(custom), "analyze", "--stage", "prefilter", "--json"])
+    assert code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["collector_db"] == str(custom)
+    # analysis.sqlite по умолчанию — рядом с базой из --db, а не в data/database
+    assert summary["analysis_db"] == str(tmp_path / "elsewhere" / "analysis.sqlite")
+    assert summary["sync"]["units"] == 1
+    assert default_rows() == 0
+
+    out = tmp_path / "out"
+    assert scraper_cli.main(["--db", str(custom), "export", "--out", str(out)]) == 0
+    capsys.readouterr()
+    assert json.loads((out / "best" / "manifest.json").read_text(encoding="utf-8")) == []
+    assert default_rows() == 0
+
+    # явный PHOTO_PARSER_ANALYSIS_DB важнее «рядом с --db»
+    explicit = tmp_path / "explicit" / "analysis.sqlite"
+    monkeypatch.setenv("PHOTO_PARSER_ANALYSIS_DB", str(explicit))
+    assert scraper_cli.main(["--db", str(custom), "analyze", "--stage", "prefilter", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["analysis_db"] == str(explicit)
 
 
 def test_build_parser_requires_command():
