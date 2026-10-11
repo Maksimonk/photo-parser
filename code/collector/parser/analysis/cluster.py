@@ -362,12 +362,19 @@ def centroid_of(vectors: Iterable[np.ndarray]) -> Optional[np.ndarray]:
 
 
 def eligible_faces(db: Database) -> list[tuple[int, str, np.ndarray]]:
+    """Лица для перекластеризации. Если в базе эмбеддинги разной длины (сменили
+    эмбеддер, не пересчитав старые лица), берётся самая частая длина: векторы
+    разных моделей сравнивать нельзя."""
     rows = db.query_all(ELIGIBLE_FACES_SQL + " ORDER BY f.face_id")
     result = []
     for row in rows:
         vector = from_blob(row["embedding"], row["embedding_dim"])
         if vector is not None:
             result.append((int(row["face_id"]), str(row["sha256"]), vector))
+    sizes = Counter(item[2].size for item in result)
+    if len(sizes) > 1:
+        dim = sizes.most_common(1)[0][0]
+        result = [item for item in result if item[2].size == dim]
     return result
 
 
