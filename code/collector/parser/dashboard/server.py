@@ -862,7 +862,28 @@ def _make_handler(ctx: _DashboardContext):
             return
 
         def do_POST(self) -> None:
-            self._reject_write()
+            # запись — только раздел «Разметка» (analysis.sqlite), см. review_api.py
+            from . import review_api
+
+            path = unquote(urlparse(self.path).path)
+            if not path.startswith("/api/review/"):
+                self._reject_write()
+                return
+            if "application/json" not in (self.headers.get("Content-Type") or ""):
+                self._send_json({"error": "нужен application/json"}, status=415)
+                return
+            try:
+                length = min(int(self.headers.get("Content-Length") or 0), 1 << 20)
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, OSError):
+                self._send_json({"error": "плохой JSON"}, status=400)
+                return
+            if not isinstance(body, dict):
+                self._send_json({"error": "ожидался объект"}, status=400)
+                return
+            result = review_api.handle_post(path, body, self.headers, ctx)
+            status, payload = result if result else (404, {"error": "not found"})
+            self._send_json(payload, status=status)
 
         def do_PUT(self) -> None:
             self._reject_write()
@@ -967,6 +988,29 @@ def _make_handler(ctx: _DashboardContext):
                 return
             if path.startswith("/photo/"):
                 self._send_photo(path[len("/photo/") :])
+                return
+            if path in ("/review", "/review.html"):
+                self._send_static("review.html", "text/html; charset=utf-8")
+                return
+            if path.startswith("/face/") and path.endswith(".jpg"):
+                from . import review_api
+
+                try:
+                    face_id = int(path[len("/face/"):-len(".jpg")])
+                except ValueError:
+                    self._send_error(404, "not found")
+                    return
+                body = review_api.face_thumbnail(face_id, ctx)
+                if body is None:
+                    self._send_error(404, "not found")
+                    return
+                self._send(200, "image/jpeg", body)
+                return
+            if path.startswith("/api/review/"):
+                from . import review_api
+
+                status, payload = review_api.handle_get(path, query, ctx) or (404, {"error": "not found"})
+                self._send_json(payload, status=status)
                 return
             self._send_error(404, "not found")
 

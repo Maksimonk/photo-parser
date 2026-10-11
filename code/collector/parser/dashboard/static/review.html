@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Разметка · photo-parser</title>
+  <style>
+    :root {
+      --bg: #ececec; --paper: #fff; --line: #c8c8c8; --ink: #222; --muted: #666;
+      --link: #0b57d0; --ok: #0b7a2b; --bad: #b42318; --warn: #8a5a00; --focus: #0b57d0;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--ink); }
+    body { font: 13px/1.45 system-ui, "Segoe UI", Tahoma, sans-serif; min-height: 100vh; }
+    .mono, code, table { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+    header { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 10px 16px 8px;
+             background: var(--paper); border-bottom: 1px solid var(--line); }
+    h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    h1 a { color: var(--muted); font-weight: 400; text-decoration: none; font-size: 13px; }
+    .meta { color: var(--muted); font-size: 12px; margin-left: auto; display: flex; gap: 8px; align-items: center; }
+    nav { display: flex; padding: 0 16px; background: var(--paper); border-bottom: 1px solid var(--line); }
+    nav button { background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 8px 12px;
+                 cursor: pointer; font: inherit; color: var(--ink); }
+    nav button.active { border-bottom-color: var(--ink); font-weight: 600; }
+    nav .badge { background: var(--bad); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; margin-left: 4px; }
+    main { padding: 12px 16px 60px; }
+    .panel { display: none; } .panel.active { display: block; }
+    .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; background: var(--paper);
+           border: 1px solid var(--line); padding: 8px 10px; margin-bottom: 10px; }
+    .bar label { color: var(--muted); font-size: 12px; display: flex; gap: 4px; align-items: center; }
+    select, input, button { font: inherit; }
+    input[type=number] { width: 64px; }
+    button.btn { background: var(--paper); border: 1px solid var(--line); padding: 3px 9px; cursor: pointer; }
+    button.btn:hover { background: #f3f3f3; }
+    button.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+    .hint { color: var(--muted); font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+    .tile { background: var(--paper); border: 2px solid var(--line); position: relative; cursor: pointer; }
+    .tile img { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; background: #ddd; }
+    .tile.focus { border-color: var(--focus); box-shadow: 0 0 0 2px var(--focus); }
+    .tile.marked { outline: 3px dashed var(--warn); outline-offset: -3px; }
+    .tile.verified .val { background: var(--ok); }
+    .tile .val { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,.72); color: #fff;
+                 padding: 2px 5px; font-size: 12px; display: flex; justify-content: space-between; }
+    .tile .flag { position: absolute; top: 3px; right: 3px; background: var(--bad); color: #fff;
+                  font-size: 11px; padding: 0 5px; }
+    .tile.saving { opacity: .55; }
+    .progress { font-weight: 600; }
+    .cards { display: flex; flex-direction: column; gap: 10px; }
+    .card { background: var(--paper); border: 1px solid var(--line); padding: 10px; display: grid;
+            grid-template-columns: auto 1fr; gap: 12px; }
+    .card.focus { box-shadow: 0 0 0 2px var(--focus); }
+    .card .faces { display: flex; gap: 6px; }
+    .card .faces img { width: 150px; height: 150px; object-fit: cover; cursor: pointer; background: #ddd; border: 2px solid transparent; }
+    .card .faces img.drop { opacity: .35; border-color: var(--bad); }
+    .card .faces img.keep { border-color: var(--ok); }
+    table { border-collapse: collapse; font-size: 12px; }
+    td, th { border: 1px solid var(--line); padding: 2px 6px; text-align: left; vertical-align: top; }
+    th { background: #f3f3f3; font-weight: 600; }
+    .reason { font-weight: 600; } .sev { color: var(--bad); }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+    .groups { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .groups button.active { background: var(--ink); color: #fff; }
+    .modal { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; z-index: 10; overflow: auto; }
+    .modal.open { display: block; }
+    .modal .box { background: var(--paper); margin: 30px auto; max-width: 1150px; padding: 14px; }
+    .detail { display: grid; grid-template-columns: minmax(280px, 460px) 1fr; gap: 14px; }
+    .imgwrap { position: relative; } .imgwrap img { width: 100%; display: block; }
+    .imgwrap .box-overlay { position: absolute; border: 2px solid; pointer-events: none; }
+    .imgwrap .box-overlay span { position: absolute; top: -16px; left: -2px; font-size: 10px; color: #fff; padding: 0 3px; }
+    .muted { color: var(--muted); } .ok { color: var(--ok); } .bad { color: var(--bad); }
+    .empty { background: var(--paper); border: 1px solid var(--line); padding: 20px; color: var(--muted); }
+    .toast { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); background: var(--ink);
+             color: #fff; padding: 6px 14px; display: none; z-index: 20; }
+    .toast.show { display: block; }
+    kbd { border: 1px solid var(--line); border-bottom-width: 2px; padding: 0 4px; font-size: 11px; background: #fafafa; }
+    @media (max-width: 760px) { .detail { grid-template-columns: 1fr; } .card { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Разметка <a href="/">← дашборд</a></h1>
+  <span class="hint">Решения человека не трогает ни пересчёт, ни калибровка. Файлы не удаляются — «убрать» = не выгружать.</span>
+  <div class="meta">Кто проверяет: <input id="reviewer" size="12" placeholder="имя"></div>
+</header>
+<nav>
+  <button class="active" data-tab="verify">Проверка атрибутов</button>
+  <button data-tab="flags">Нужна проверка<span class="badge" id="flagsBadge">0</span></button>
+  <button data-tab="dups">Дубли лиц<span class="badge" id="dupsBadge">0</span></button>
+  <button data-tab="models">Модели</button>
+</nav>
+<main>
+  <section class="panel active" id="verify">
+    <div class="bar">
+      <label>Атрибут <select id="vAttr"></select></label>
+      <label>Значение <select id="vValue"><option value="">все</option></select></label>
+      <label>Источник <select id="vSource"><option value="">все</option><option value="model">модели</option><option value="manual">вручную</option></select></label>
+      <label>Проверено <select id="vVerified"><option value="">все</option><option value="0">нет</option><option value="1">да</option></select></label>
+      <label>Уверенность <input type="number" id="vConfMin" step="0.05" min="0" max="1" placeholder="от">–<input type="number" id="vConfMax" step="0.05" min="0" max="1" placeholder="до"></label>
+      <label>Согласие ≤ <input type="number" id="vAgreeMax" step="0.05" min="0" max="1"></label>
+      <label><input type="checkbox" id="vFlags"> с флагами</label>
+      <label><input type="checkbox" id="vBest"> только лучшие кадры</label>
+      <label>Сортировка <select id="vSort"><option value="confidence">уверенность ↑</option><option value="severity">флаги ↓</option><option value="quality">качество ↓</option><option value="date">новые</option></select></label>
+      <span class="progress" id="vProgress"></span>
+    </div>
+    <div class="bar hint" id="vKeys"></div>
+    <div class="grid" id="vGrid"></div>
+    <div class="actions">
+      <button class="btn primary" id="vConfirmPage">Подтвердить всё на странице, кроме отмеченных</button>
+      <button class="btn" id="vNext">Следующая страница →</button>
+      <span class="hint" id="vFacets"></span>
+    </div>
+  </section>
+
+  <section class="panel" id="flags">
+    <div class="groups" id="fGroups"></div>
+    <div class="bar">
+      <label>Причина <select id="fReason"><option value="">все</option><option>models_disagree</option><option>low_agreement</option><option>numeric_spread</option><option>single_model_low_conf</option><option>detectors_disagree</option><option>box_disagreement</option><option>face_count_mismatch</option><option>identity_disagree</option></select></label>
+      <label>Серьёзность ≥ <input type="number" id="fSev" step="0.1" min="0" max="1"></label>
+      <label>Модель <input id="fModel" size="10" placeholder="clip_b16"></label>
+      <span class="hint">Клавиши: <kbd>J</kbd>/<kbd>K</kbd> — по карточкам, <kbd>1</kbd>…<kbd>9</kbd> — значение, <kbd>U</kbd> — не определить, <kbd>Space</kbd> — согласиться с ансамблем, <kbd>D</kbd> — закрыть без метки</span>
+    </div>
+    <div class="cards" id="fList"></div>
+    <div class="actions"><button class="btn" id="fNext">Ещё →</button></div>
+  </section>
+
+  <section class="panel" id="dups">
+    <div class="groups" id="dSections"></div>
+    <div class="bar">
+      <label>Вид <select id="dKind"><option value="">все</option><option value="near_identical">тот же снимок</option><option value="same_person">тот же человек</option><option value="maybe_same">может быть тот же (разные персоны)</option></select></label>
+      <label>Похожесть ≥ <input type="number" id="dSim" step="0.05" min="0" max="1"></label>
+      <span class="hint">Клавиши: <kbd>A</kbd> — оставить левое, <kbd>B</kbd> — правое, <kbd>K</kbd> — оба, <kbd>D</kbd> — убрать оба, <kbd>N</kbd> — разные люди, <kbd>Space</kbd> — принять предложение, <kbd>Z</kbd> — отменить</span>
+      <button class="btn primary" id="dAcceptPage">Принять предложения на странице</button>
+    </div>
+    <div class="cards" id="dList"></div>
+    <div class="actions"><button class="btn" id="dNext">Ещё →</button></div>
+  </section>
+
+  <section class="panel" id="models"><div id="mBody" class="cards"></div></section>
+</main>
+
+<div class="modal" id="modal"><div class="box" id="modalBox"></div></div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const fmt = (v, d = 2) => (v === null || v === undefined || v === "") ? "—" : (typeof v === "number" ? v.toFixed(d) : esc(v));
+let SUMMARY = null;
+const undoStack = [];
+
+function toast(msg, bad) {
+  const t = $("#toast"); t.textContent = msg; t.style.background = bad ? "var(--bad)" : "var(--ink)";
+  t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2200);
+}
+async function getJSON(url) {
+  const r = await fetch(url); const data = await r.json();
+  if (!r.ok) throw new Error(data.error || r.status); return data;
+}
+async function post(path, body) {
+  const r = await fetch("/api/review/" + path, {method: "POST",
+    headers: {"Content-Type": "application/json", "X-Photo-Parser": "1"},
+    body: JSON.stringify({...body, reviewer: reviewer()})});
+  const data = await r.json(); if (!r.ok) throw new Error(data.error || r.status); return data;
+}
+function reviewer() { return $("#reviewer").value.trim() || "reviewer"; }
+(function initReviewer() {
+  const m = document.cookie.match(/(?:^|;\s*)reviewer=([^;]*)/);
+  $("#reviewer").value = m ? decodeURIComponent(m[1]) : (localStorage.getItem("reviewer") || "");
+  $("#reviewer").addEventListener("change", () => {
+    document.cookie = "reviewer=" + encodeURIComponent(reviewer()) + "; path=/; max-age=31536000; samesite=strict";
+    try { localStorage.setItem("reviewer", reviewer()); } catch (e) {}
+  });
+})();
+
+// --- состояние в URL --------------------------------------------------------------------
+function readState() { return Object.fromEntries(new URLSearchParams(location.hash.slice(1))); }
+function writeState(patch) {
+  const st = {...readState(), ...patch};
+  Object.keys(st).forEach((k) => (st[k] === "" || st[k] === undefined || st[k] === null) && delete st[k]);
+  history.replaceState(null, "", "#" + new URLSearchParams(st).toString());
+}
+
+// --- вкладки ---------------------------------------------------------------------------
+let activeTab = "verify";
+function showTab(name) {
+  activeTab = name; writeState({tab: name});
+  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === name));
+  if (name === "flags") loadFlags(true);
+  if (name === "dups") loadPairs(true);
+  if (name === "models") loadModels();
+}
+document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+
+async function loadSummary() {
+  SUMMARY = await getJSON("/api/review/summary");
+  if (SUMMARY.empty) { $("main").innerHTML = `<div class="empty">${esc(SUMMARY.message)}</div>`; return false; }
+  $("#flagsBadge").textContent = SUMMARY.open_flags;
+  $("#dupsBadge").textContent = (SUMMARY.pairs.manual || 0) + (SUMMARY.pairs.confident || 0);
+  return true;
+}
+
+// --- проверка атрибутов -------------------------------------------------------------------
+const V = {items: [], next: null, focus: 0, marked: new Set(), prefetched: null, attr: null};
+function attrSpec(name) { return SUMMARY.attributes.find((a) => a.name === name); }
+function fillAttrSelect() {
+  const sel = $("#vAttr"); sel.innerHTML = "";
+  SUMMARY.attributes.filter((a) => a.kind === "categorical").forEach((a) => {
+    const p = a.progress ? ` (${a.progress.verified}/${a.progress.total})` : "";
+    sel.insertAdjacentHTML("beforeend", `<option value="${esc(a.name)}">${esc(a.name)}${p}</option>`);
+  });
+  const st = readState(); sel.value = st.attr || "glasses";
+  ["vValue", "vSource", "vVerified", "vSort"].forEach((id) => st[id] && ($("#" + id).value = st[id]));
+}
+function fillValueSelect() {
+  const spec = attrSpec($("#vAttr").value); const sel = $("#vValue"); const keep = readState().vValue || "";
+  sel.innerHTML = '<option value="">все</option>' + spec.values.map((v) => `<option>${esc(v)}</option>`).join("");
+  sel.value = keep;
+  const keys = Object.entries(spec.hotkeys).map(([k, v]) => `<kbd>${k}</kbd> ${esc(v)}`).join(" · ");
+  $("#vKeys").innerHTML = `${keys} · <kbd>U</kbd> не определить · <kbd>Space</kbd>/<kbd>Y</kbd> подтвердить · <kbd>X</kbd> нерелевантно · <kbd>Z</kbd> отменить · <kbd>←→↑↓</kbd>/<kbd>J</kbd><kbd>K</kbd> перемещение · <kbd>Shift</kbd>+клик — отметить · <kbd>Enter</kbd> карточка`;
+}
+function facesQuery(after) {
+  const q = new URLSearchParams({attribute: $("#vAttr").value, sort: $("#vSort").value, limit: 60});
+  const map = {value: "#vValue", source: "#vSource", verified: "#vVerified", conf_min: "#vConfMin",
+               conf_max: "#vConfMax", agree_max: "#vAgreeMax"};
+  for (const [k, sel] of Object.entries(map)) if ($(sel).value !== "") q.set(k, $(sel).value);
+  if ($("#vFlags").checked) q.set("flags", "1");
+  if ($("#vBest").checked) q.set("best_only", "1");
+  if (after) q.set("after", JSON.stringify(after));
+  return "/api/review/faces?" + q.toString();
+}
+async function loadFaces(reset) {
+  writeState({attr: $("#vAttr").value, vValue: $("#vValue").value, vSource: $("#vSource").value,
+              vVerified: $("#vVerified").value, vSort: $("#vSort").value});
+  let data;
+  if (!reset && V.prefetched && V.prefetched.key === JSON.stringify(V.next)) data = V.prefetched.data;
+  else data = await getJSON(facesQuery(reset ? null : V.next));
+  V.items = data.items; V.next = data.next; V.focus = 0; V.marked.clear(); V.attr = data.attribute;
+  $("#vProgress").textContent = `проверено ${data.progress.verified} из ${data.progress.total}`;
+  $("#vFacets").textContent = Object.entries(data.facets).map(([k, n]) => `${k}: ${n}`).join(" · ");
+  renderGrid(); V.prefetched = null;
+  // следующая страница — заранее, чтобы переход был мгновенным
+  if (V.next) getJSON(facesQuery(V.next)).then((d) => V.prefetched = {key: JSON.stringify(V.next), data: d}).catch(() => {});
+}
+function tileHTML(it, i) {
+  const verified = it.manual_value !== null && it.manual_value !== undefined;
+  const conf = verified ? "✓" : fmt(it.confidence);
+  return `<div class="tile ${i === V.focus ? "focus" : ""} ${V.marked.has(it.face_id) ? "marked" : ""} ${verified ? "verified" : ""}" data-i="${i}">
+    <img loading="lazy" src="/face/${it.face_id}.jpg" alt="">
+    ${it.open_flags ? `<span class="flag">⚑ ${it.open_flags}</span>` : ""}
+    <div class="val"><span>${esc(it.value ?? "—")}</span><span>${conf}</span></div></div>`;
+}
+function renderGrid() {
+  const g = $("#vGrid");
+  if (!V.items.length) { g.innerHTML = '<div class="empty">Здесь пусто — поменяйте фильтры.</div>'; return; }
+  g.innerHTML = V.items.map(tileHTML).join("");
+  g.querySelectorAll(".tile").forEach((t) => t.addEventListener("click", (e) => {
+    const i = +t.dataset.i;
+    if (e.shiftKey) { toggleMark(i); return; }
+    V.focus = i; renderGrid(); openFace(V.items[i].face_id);
+  }));
+}
+function scrollFocus() { const t = document.querySelector("#vGrid .tile.focus"); if (t) t.scrollIntoView({block: "nearest"}); }
+function toggleMark(i) { const id = V.items[i].face_id; V.marked.has(id) ? V.marked.delete(id) : V.marked.add(id); renderGrid(); }
+
+async function labelFocused(value, attr) {
+  const it = V.items[V.focus]; if (!it) return;
+  attr = attr || V.attr;
+  const before = {face_id: it.face_id, attribute: attr};
+  // оптимистично: сразу на экране, сохранение в фоне
+  if (attr === V.attr) { it.manual_value = value; it.value = value; }
+  renderGrid();
+  try {
+    await post("label", {face_id: it.face_id, attribute: attr, value});
+    undoStack.push(before);
+  } catch (e) { toast("Не сохранилось: " + e.message, true); }
+  if (V.focus < V.items.length - 1) { V.focus++; renderGrid(); scrollFocus(); }
+}
+async function confirmFocused() {
+  const it = V.items[V.focus]; if (!it || it.value === null) return;
+  await labelFocused(it.value);
+}
+async function undoLast() {
+  const last = undoStack.pop(); if (!last) { toast("Отменять нечего"); return; }
+  try { await post("undo", last); toast("Отменено"); if (activeTab === "verify") loadFaces(true); }
+  catch (e) { toast(e.message, true); }
+}
+$("#vConfirmPage").addEventListener("click", async () => {
+  const ids = V.items.filter((it) => !V.marked.has(it.face_id) && it.value !== null).map((it) => it.face_id);
+  if (!ids.length) return;
+  try { const r = await post("confirm", {face_ids: ids, attribute: V.attr});
+        toast(`Подтверждено: ${r.confirmed}`); await loadSummary(); fillAttrSelect(); await loadFaces(false); }
+  catch (e) { toast(e.message, true); }
+});
+$("#vNext").addEventListener("click", () => V.next ? loadFaces(false) : toast("Это последняя страница"));
+["vAttr", "vValue", "vSource", "vVerified", "vSort", "vConfMin", "vConfMax", "vAgreeMax", "vFlags", "vBest"].forEach((id) =>
+  $("#" + id).addEventListener("change", () => { if (id === "vAttr") { writeState({vValue: ""}); fillValueSelect(); } loadFaces(true); }));
+
+// --- нужна проверка --------------------------------------------------------------------------
+const F = {items: [], next: null, focus: 0, check: ""};
+function flagsQuery(after) {
+  const q = new URLSearchParams({limit: 30});
+  if (F.check) q.set("check", F.check);
+  if ($("#fReason").value) q.set("reason", $("#fReason").value);
+  if ($("#fSev").value !== "") q.set("min_severity", $("#fSev").value);
+  if ($("#fModel").value) q.set("model", $("#fModel").value);
+  if (after) q.set("after", JSON.stringify(after));
+  return "/api/review/flags?" + q;
+}
+async function loadFlags(reset) {
+  const data = await getJSON(flagsQuery(reset ? null : F.next));
+  F.items = reset ? data.items : F.items.concat(data.items); F.next = data.next; if (reset) F.focus = 0;
+  $("#flagsBadge").textContent = data.open;
+  const seen = {};
+  data.groups.forEach((g) => { seen[g.attribute_or_check] = (seen[g.attribute_or_check] || 0) + g.n; });
+  $("#fGroups").innerHTML = `<button class="btn ${F.check ? "" : "active"}" data-c="">все (${data.open})</button>` +
+    Object.entries(seen).map(([c, n]) => `<button class="btn ${F.check === c ? "active" : ""}" data-c="${esc(c)}">${esc(c)} (${n})</button>`).join("");
+  $("#fGroups").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { F.check = b.dataset.c; loadFlags(true); }));
+  renderFlags();
+}
+function modelTable(details) {
+  const models = (details && details.models && details.models.models) || (details && details.models) || [];
+  const rows = Array.isArray(models) ? models : Object.entries(models).map(([m, v]) => ({model: m, ...v}));
+  if (!rows.length) return "";
+  return `<table><tr><th>модель</th><th>ответ</th><th>уверенность</th></tr>` + rows.map((r) =>
+    `<tr><td>${esc(r.model)}</td><td>${esc(r.value ?? (r.value_num !== undefined ? fmt(r.value_num, 1) : (r.verdict ?? r.similarity ?? (r.null_reason || "—"))))}</td><td>${fmt(r.confidence ?? r.score ?? r.similarity)}</td></tr>`).join("") + "</table>";
+}
+function renderFlags() {
+  const list = $("#fList");
+  if (!F.items.length) { list.innerHTML = '<div class="empty">Открытых флагов нет 🎉</div>'; return; }
+  list.innerHTML = F.items.map((f, i) => {
+    const faces = f.pair ? f.pair.map((id) => `<img src="/face/${id}.jpg" data-face="${id}">`).join("")
+                         : f.face_id ? `<img src="/face/${f.face_id}.jpg" data-face="${f.face_id}">` : "";
+    const spec = attrSpec(f.attribute_or_check);
+    const ens = f.ensemble ? `ансамбль: <b>${esc(f.ensemble.value ?? fmt(f.ensemble.value_num, 1))}</b> (уверенность ${fmt(f.ensemble.confidence)}, согласие ${fmt(f.ensemble.agreement_score)})` : "";
+    let buttons = "";
+    if (f.attribute_or_check === "identity") buttons = `<button class="btn" data-act="same">Тот же человек</button><button class="btn" data-act="diff">Разные люди</button>`;
+    else if (spec && spec.kind === "categorical") buttons = spec.values.map((v, k) => `<button class="btn" data-act="val" data-v="${esc(v)}">${k < 9 && v !== "unable_to_identify" ? `<kbd>${k + 1}</kbd> ` : ""}${esc(v)}</button>`).join("");
+    buttons += `<button class="btn" data-act="dismiss"><kbd>D</kbd> закрыть без метки</button>`;
+    return `<div class="card ${i === F.focus ? "focus" : ""}" data-i="${i}"><div class="faces">${faces}</div><div>
+      <div><span class="reason">${esc(f.attribute_or_check)} · ${esc(f.reason)}</span> <span class="sev">серьёзность ${fmt(f.severity)}</span></div>
+      <div>${esc(f.details && f.details.text || "")}</div><div class="muted">${ens}</div>
+      ${modelTable(f.details)}<div class="actions">${buttons}</div></div></div>`;
+  }).join("");
+  list.querySelectorAll("img[data-face]").forEach((img) => img.addEventListener("click", () => openFace(+img.dataset.face)));
+  list.querySelectorAll(".card").forEach((card) => card.querySelectorAll("button").forEach((b) =>
+    b.addEventListener("click", () => { F.focus = +card.dataset.i; flagAction(b.dataset.act, b.dataset.v); })));
+}
+async function flagAction(act, value) {
+  const f = F.items[F.focus]; if (!f) return;
+  try {
+    if (act === "dismiss") await post("flag/dismiss", {flag_id: f.id});
+    else if (act === "same" || act === "diff") await post("flag/identity", {flag_id: f.id, same: act === "same"});
+    else if (act === "val") { await post("label", {face_id: f.face_id, attribute: f.attribute_or_check, value});
+                              undoStack.push({face_id: f.face_id, attribute: f.attribute_or_check}); }
+    else if (act === "ens" && f.ensemble && f.ensemble.value) await post("label", {face_id: f.face_id, attribute: f.attribute_or_check, value: f.ensemble.value});
+    F.items.splice(F.focus, 1); F.focus = Math.min(F.focus, F.items.length - 1);
+    $("#flagsBadge").textContent = Math.max(0, +$("#flagsBadge").textContent - 1);
+    renderFlags(); if (F.items.length < 5 && F.next) loadFlags(false);
+  } catch (e) { toast(e.message, true); }
+}
+["fReason", "fSev", "fModel"].forEach((id) => $("#" + id).addEventListener("change", () => loadFlags(true)));
+$("#fNext").addEventListener("click", () => F.next ? loadFlags(false) : toast("Больше нет"));
+
+// --- дубли лиц ---------------------------------------------------------------------------------
+const D = {items: [], next: null, focus: 0, section: "manual"};
+const SECTION_NAMES = {manual: "Решить вручную", confident: "Уверенные — подтвердите", auto: "Скрыто автоматически (можно вернуть)", decided: "Уже решено"};
+const DECISION_NAMES = {keep_a: "оставить левое", keep_b: "оставить правое", keep_both: "оставить оба", drop_both: "убрать оба", not_same_person: "разные люди", undone: "в очереди"};
+function pairsQuery(after) {
+  const q = new URLSearchParams({section: D.section, limit: 30});
+  if ($("#dKind").value) q.set("kind", $("#dKind").value);
+  if ($("#dSim").value !== "") q.set("min_similarity", $("#dSim").value);
+  if (after) q.set("after", JSON.stringify(after));
+  return "/api/review/pairs?" + q;
+}
+async function loadPairs(reset) {
+  const data = await getJSON(pairsQuery(reset ? null : D.next));
+  D.items = reset ? data.items : D.items.concat(data.items); D.next = data.next; if (reset) D.focus = 0;
+  const c = data.counts;
+  $("#dupsBadge").textContent = (c.manual || 0) + (c.confident || 0);
+  $("#dSections").innerHTML = Object.entries(SECTION_NAMES).map(([k, n]) =>
+    `<button class="btn ${D.section === k ? "active" : ""}" data-s="${k}">${n} (${c[k] || 0})</button>`).join("") +
+    `<span class="hint">лиц убрано: ${c.excluded_faces || 0}</span>`;
+  $("#dSections").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { D.section = b.dataset.s; loadPairs(true); }));
+  renderPairs();
+}
+function renderPairs() {
+  const list = $("#dList");
+  if (!D.items.length) { list.innerHTML = '<div class="empty">Здесь пусто.</div>'; return; }
+  list.innerHTML = D.items.map((p, i) => {
+    const sims = JSON.parse(p.sims_json || "{}");
+    const dropA = ["keep_b", "drop_both"].includes(p.decision), dropB = ["keep_a", "drop_both"].includes(p.decision);
+    const sugg = p.suggestion ? `предложение: <b>${esc(DECISION_NAMES[p.suggestion])}</b> (уверенность ${fmt(p.confidence)})` : "";
+    const decided = p.decision ? `<div>решение: <b>${esc(DECISION_NAMES[p.decision] || p.decision)}</b> · ${esc(p.decision_source)} · ${esc(p.reviewer || "")}</div>` : "";
+    const kindName = {near_identical: "тот же снимок", same_person: "тот же человек, разные снимки", maybe_same: "похожи, но разные персоны"}[p.kind] || p.kind;
+    return `<div class="card ${i === D.focus ? "focus" : ""}" data-i="${i}">
+      <div class="faces"><img src="/face/${p.face_a}.jpg" data-face="${p.face_a}" class="${dropA ? "drop" : (p.decision ? "keep" : "")}">
+                         <img src="/face/${p.face_b}.jpg" data-face="${p.face_b}" class="${dropB ? "drop" : (p.decision ? "keep" : "")}"></div>
+      <div><div class="reason">${esc(kindName)} · похожесть ${fmt(p.similarity)} ${p.models_agree ? '<span class="ok">все модели: тот же</span>' : '<span class="bad">модели расходятся</span>'}</div>
+      <table><tr><th></th><th>левое (лицо ${p.face_a})</th><th>правое (лицо ${p.face_b})</th></tr>
+        <tr><td>качество</td><td>${fmt(p.quality_a)}</td><td>${fmt(p.quality_b)}</td></tr>
+        <tr><td>человек</td><td>${esc(p.person_a)}</td><td>${esc(p.person_b)}</td></tr></table>
+      <table><tr>${Object.keys(sims).map((m) => `<th>${esc(m)}</th>`).join("")}<th>dHash</th><th>CLIP картинок</th></tr>
+        <tr>${Object.values(sims).map((v) => `<td>${fmt(v)}</td>`).join("")}<td>${fmt(p.phash_dist, 0)}</td><td>${fmt(p.clip_image_sim)}</td></tr></table>
+      <div class="muted">${sugg}</div>${decided}
+      <div class="actions">
+        <button class="btn" data-d="keep_a"><kbd>A</kbd> оставить левое</button>
+        <button class="btn" data-d="keep_b"><kbd>B</kbd> оставить правое</button>
+        <button class="btn" data-d="keep_both"><kbd>K</kbd> оставить оба</button>
+        <button class="btn" data-d="drop_both"><kbd>D</kbd> убрать оба</button>
+        <button class="btn" data-d="not_same_person"><kbd>N</kbd> разные люди</button>
+        ${p.decision ? '<button class="btn" data-d="undo"><kbd>Z</kbd> отменить</button>' : ""}
+      </div></div></div>`;
+  }).join("");
+  list.querySelectorAll("img[data-face]").forEach((img) => img.addEventListener("click", () => openFace(+img.dataset.face)));
+  list.querySelectorAll(".card").forEach((card) => card.querySelectorAll("button").forEach((b) =>
+    b.addEventListener("click", () => { D.focus = +card.dataset.i; pairAction(b.dataset.d); })));
+}
+async function pairAction(decision) {
+  const p = D.items[D.focus]; if (!p) return;
+  try {
+    if (decision === "undo") await post("pair/undo", {pair_id: p.pair_id});
+    else await post("pair", {pair_id: p.pair_id, decision});
+    if (D.section === "manual" || D.section === "confident") { D.items.splice(D.focus, 1); D.focus = Math.min(D.focus, D.items.length - 1); renderPairs(); }
+    else await loadPairs(true);
+    if (D.items.length < 5 && D.next) loadPairs(false);
+  } catch (e) { toast(e.message, true); }
+}
+$("#dAcceptPage").addEventListener("click", async () => {
+  const ids = D.items.filter((p) => p.suggestion && !p.decision).map((p) => p.pair_id);
+  if (!ids.length) return;
+  try { const r = await post("pairs/accept", {pair_ids: ids}); toast(`Принято: ${r.decided}`); loadPairs(true); }
+  catch (e) { toast(e.message, true); }
+});
+["dKind", "dSim"].forEach((id) => $("#" + id).addEventListener("change", () => loadPairs(true)));
+$("#dNext").addEventListener("click", () => D.next ? loadPairs(false) : toast("Больше нет"));
+
+// --- модели ------------------------------------------------------------------------------------
+async function loadModels() {
+  const s = await getJSON("/api/review/models");
+  const table = (rows, cols) => rows.length ? `<table><tr>${cols.map((c) => `<th>${esc(c[1])}</th>`).join("")}</tr>` +
+    rows.map((r) => `<tr>${cols.map((c) => `<td>${typeof r[c[0]] === "number" ? fmt(r[c[0]]) : esc(r[c[0]])}</td>`).join("")}</tr>`).join("") + "</table>" : '<span class="muted">пока нет данных</span>';
+  $("#mBody").innerHTML = `
+    <div class="card" style="display:block"><b>Согласие моделей по атрибутам</b> ${s.rule_version ? `· правила ${esc(s.rule_version.rule_version)}` : "· правила по умолчанию"}<br>
+      ${table(s.agreement, [["attribute", "атрибут"], ["faces", "лиц"], ["mean_agreement", "среднее согласие"], ["unable", "не определить"]])}</div>
+    <div class="card" style="display:block"><b>Флаги по причинам</b><br>${table(s.flags, [["reason", "причина"], ["status", "статус"], ["n", "сколько"]])}</div>
+    <div class="card" style="display:block"><b>Точность против ваших меток</b> <span class="hint">(подробно — python -m scraper compare-models → MODEL_COMPARISON.md)</span><br>
+      ${table(s.ensemble_accuracy.map((r) => ({...r, model: "ансамбль"})).concat(s.model_accuracy), [["model", "модель"], ["attribute", "атрибут"], ["labeled", "меток"], ["accuracy", "точность"]])}</div>`;
+}
+
+// --- карточка лица и человека --------------------------------------------------------------------
+async function openFace(faceId) {
+  const d = await getJSON("/api/review/face/" + faceId);
+  const colors = ["#e11d48", "#2563eb", "#16a34a", "#d97706"];
+  const rows = Object.entries(d.attributes).sort().map(([name, a]) => {
+    const models = (a.models || []).map((m) => `${esc(m.model)}: ${esc(m.value ?? (m.value_num !== null ? fmt(m.value_num, 1) : (m.null_reason || "—")))} ${m.confidence !== null ? fmt(m.confidence) : ""}`).join("<br>");
+    const ens = a.ensemble ? `${esc(a.ensemble.value ?? fmt(a.ensemble.value_num, 1))} <span class="muted">${fmt(a.ensemble.confidence)} / согл. ${fmt(a.ensemble.agreement)}</span>` : "—";
+    const control = a.kind === "categorical" ? `<select data-attr="${esc(name)}"><option value="">—</option>${(a.values || []).map((v) => `<option ${a.manual === v ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>` : "";
+    const hist = (a.history || []).map((h) => `${new Date(h.created_at * 1000).toLocaleString()} ${esc(h.reviewer || "")}: ${esc(h.value ?? "снято")}`).join("<br>");
+    return `<tr><td><b>${esc(name)}</b></td><td>${models}</td><td>${ens}</td><td>${control}${hist ? `<div class="muted">${hist}</div>` : ""}</td></tr>`;
+  }).join("");
+  const boxes = (d.detections || []).map((b, k) => ({...b, color: colors[k % colors.length]}));
+  $("#modalBox").innerHTML = `
+    <div style="display:flex;justify-content:space-between"><b>Лицо ${d.face_id}</b>
+      <span>${d.person_id ? `<button class="btn" id="openPerson">Человек ${d.person_id} →</button>` : ""} <button class="btn" id="closeModal">Закрыть (Esc)</button></span></div>
+    ${d.excluded ? '<div class="bad">Лицо убрано решением по дублям (не выгружается)</div>' : ""}
+    <div class="detail"><div><div class="imgwrap" id="imgwrap"><img id="orig" src="/photo/${d.image_id}"></div>
+      <div class="muted">рамки: ${boxes.map((b) => `<span style="color:${b.color}">${esc(b.model_name)} ${fmt(b.score)}</span>`).join(" · ") || "консенсус"}</div>
+      <div>качество: ${fmt(d.quality)} · ${d.reject_reason ? `<span class="bad">${esc(d.reject_reason)}</span>` : "без отказа"}</div>
+      ${d.flags.length ? `<div><b>Флаги</b><br>${d.flags.map((f) => `${esc(f.attribute_or_check)} · ${esc(f.reason)} · ${esc(f.status)}`).join("<br>")}</div>` : ""}</div>
+    <div><table><tr><th>атрибут</th><th>модели</th><th>ансамбль</th><th>вручную / история</th></tr>${rows}</table></div></div>`;
+  $("#modal").classList.add("open");
+  const img = $("#orig");
+  img.addEventListener("load", () => {
+    const k = img.clientWidth / img.naturalWidth;
+    const draw = (b, color, label) => $("#imgwrap").insertAdjacentHTML("beforeend",
+      `<div class="box-overlay" style="left:${b.x * k}px;top:${b.y * k}px;width:${b.w * k}px;height:${b.h * k}px;border-color:${color}"><span style="background:${color}">${esc(label)}</span></div>`);
+    draw(d, "#facc15", "консенсус"); boxes.forEach((b) => draw(b, b.color, b.model_name));
+  });
+  $("#closeModal").addEventListener("click", closeModal);
+  if ($("#openPerson")) $("#openPerson").addEventListener("click", () => openPerson(d.person_id));
+  $("#modalBox").querySelectorAll("select[data-attr]").forEach((sel) => sel.addEventListener("change", async () => {
+    try { await post("label", {face_id: d.face_id, attribute: sel.dataset.attr, value: sel.value || null});
+          undoStack.push({face_id: d.face_id, attribute: sel.dataset.attr}); toast("Сохранено"); openFace(faceId); }
+    catch (e) { toast(e.message, true); }
+  }));
+}
+async function openPerson(personId) {
+  const d = await getJSON("/api/review/person/" + personId);
+  const chosen = new Set();
+  const render = () => {
+    $("#modalBox").innerHTML = `
+      <div style="display:flex;justify-content:space-between"><b>Человек ${personId}</b> <span class="muted">лиц: ${d.faces.length}; Shift+клик — выбрать; клик — карточка</span> <button class="btn" id="closeModal">Закрыть</button></div>
+      <div class="grid" style="margin:10px 0">${d.faces.map((f) => `<div class="tile ${chosen.has(f.face_id) ? "marked" : ""} ${f.is_best ? "focus" : ""}" data-id="${f.face_id}">
+        <img src="/face/${f.face_id}.jpg"><div class="val"><span>${f.is_best ? "★ лучший" : (f.excluded ? "убран" : "")}</span><span>${fmt(f.quality)}</span></div></div>`).join("")}</div>
+      <div class="actions">
+        <button class="btn" id="pBest">Сделать выбранное лучшим</button>
+        <button class="btn" id="pSplit">Выделить выбранные в нового человека</button>
+        <label>к человеку № <input type="number" id="pTarget" style="width:80px"></label>
+        <button class="btn" id="pMove">Перенести выбранные</button>
+        <button class="btn" id="pMerge">Влить этого человека в № выше</button></div>`;
+    $("#closeModal").addEventListener("click", closeModal);
+    $("#modalBox").querySelectorAll(".tile").forEach((t) => t.addEventListener("click", (e) => {
+      const id = +t.dataset.id;
+      if (e.shiftKey) { chosen.has(id) ? chosen.delete(id) : chosen.add(id); render(); } else openFace(id);
+    }));
+    const act = async (path, body, msg) => { try { await post(path, body); toast(msg); openPerson(personId); } catch (e) { toast(e.message, true); } };
+    $("#pBest").addEventListener("click", () => chosen.size === 1 ? act("person/best", {person_id: personId, face_id: [...chosen][0]}, "Лучший кадр выбран") : toast("Выберите одно лицо"));
+    $("#pSplit").addEventListener("click", () => chosen.size ? act("person/move", {face_ids: [...chosen], person_id: null}, "Выделено в нового человека") : toast("Выберите лица"));
+    $("#pMove").addEventListener("click", () => chosen.size && $("#pTarget").value ? act("person/move", {face_ids: [...chosen], person_id: +$("#pTarget").value}, "Перенесено") : toast("Выберите лица и номер"));
+    $("#pMerge").addEventListener("click", () => $("#pTarget").value ? act("person/merge", {keep: +$("#pTarget").value, other: personId}, "Объединено") : toast("Укажите номер"));
+  };
+  render(); $("#modal").classList.add("open");
+}
+function closeModal() { $("#modal").classList.remove("open"); }
+$("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
+
+// --- клавиатура ----------------------------------------------------------------------------------
+document.addEventListener("keydown", (e) => {
+  if (e.target.matches("input, select, textarea")) return;
+  if (e.key === "Escape") { closeModal(); return; }
+  if ($("#modal").classList.contains("open")) return;
+  const k = e.key.toLowerCase();
+  if (k === "z") { e.preventDefault(); activeTab === "dups" ? pairAction("undo") : undoLast(); return; }
+  if (activeTab === "verify") {
+    const cols = Math.max(1, Math.round($("#vGrid").clientWidth / 158));
+    const moves = {arrowright: 1, l: 1, arrowleft: -1, h: -1, arrowdown: cols, j: 1, arrowup: -cols, k: -1};
+    if (k in moves) { e.preventDefault(); V.focus = Math.max(0, Math.min(V.items.length - 1, V.focus + moves[k])); renderGrid(); scrollFocus(); return; }
+    if (k === " " || k === "y") { e.preventDefault(); confirmFocused(); return; }
+    if (k === "u") { labelFocused("unable_to_identify"); return; }
+    if (k === "x") { labelFocused("irrelevant", "relevance"); return; }
+    if (k === "enter" && V.items[V.focus]) { openFace(V.items[V.focus].face_id); return; }
+    const hot = attrSpec(V.attr || $("#vAttr").value)?.hotkeys || {};
+    if (hot[e.key]) { labelFocused(hot[e.key]); return; }
+  } else if (activeTab === "flags") {
+    if (k === "j" || k === "arrowdown") { e.preventDefault(); F.focus = Math.min(F.items.length - 1, F.focus + 1); renderFlags(); document.querySelector("#fList .focus")?.scrollIntoView({block: "nearest"}); return; }
+    if (k === "k" || k === "arrowup") { e.preventDefault(); F.focus = Math.max(0, F.focus - 1); renderFlags(); document.querySelector("#fList .focus")?.scrollIntoView({block: "nearest"}); return; }
+    if (k === "d") { flagAction("dismiss"); return; }
+    if (k === " ") { e.preventDefault(); flagAction("ens"); return; }
+    const f = F.items[F.focus]; const spec = f && attrSpec(f.attribute_or_check);
+    if (spec && k === "u") { flagAction("val", "unable_to_identify"); return; }
+    if (spec && spec.hotkeys[e.key]) { flagAction("val", spec.hotkeys[e.key]); return; }
+  } else if (activeTab === "dups") {
+    if (k === "j" || k === "arrowdown") { e.preventDefault(); D.focus = Math.min(D.items.length - 1, D.focus + 1); renderPairs(); document.querySelector("#dList .focus")?.scrollIntoView({block: "nearest"}); return; }
+    if (k === "arrowup") { e.preventDefault(); D.focus = Math.max(0, D.focus - 1); renderPairs(); return; }
+    const map = {a: "keep_a", b: "keep_b", k: "keep_both", d: "drop_both", n: "not_same_person"};
+    if (map[k]) { pairAction(map[k]); return; }
+    if (k === " ") { e.preventDefault(); const p = D.items[D.focus]; if (p && p.suggestion) pairAction(p.suggestion); }
+  }
+});
+
+// --- старт -----------------------------------------------------------------------------------------
+(async () => {
+  try {
+    if (!(await loadSummary())) return;
+    fillAttrSelect(); fillValueSelect(); await loadFaces(true);
+    const st = readState(); if (st.tab && st.tab !== "verify") showTab(st.tab);
+    setInterval(() => loadSummary().catch(() => {}), 30000);
+  } catch (e) { toast("Ошибка загрузки: " + e.message, true); }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,227 @@
+"""Раздел «Разметка» дашборда: JSON-API поверх ``analysis/review.py``.
+
+Остальной дашборд только смотрит; здесь запись есть, но только в таблицы
+ручной разметки ``analysis.sqlite`` (метки, решения по дублям, флаги, люди).
+Защита записи: POST, JSON и заголовок ``X-Photo-Parser: 1``. Чужой сайт в том
+же браузере такой заголовок без разрешения сервера (CORS) не отправит, а
+разрешения сервер не даёт. Сервер слушает только 127.0.0.1.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Any, Optional
+from urllib.parse import unquote
+
+from ..db.connection import Database
+
+WRITE_HEADER = "X-Photo-Parser"
+THUMB_SIZE = 256
+
+
+def _db(path: str) -> Optional[Database]:
+    if not os.path.isfile(path):
+        return None
+    from ..analysis_db import initialize_analysis_database
+
+    return initialize_analysis_database(path)
+
+
+def _one(query: dict[str, list[str]], key: str, default: Any = None) -> Any:
+    values = query.get(key)
+    return values[0] if values and values[0] != "" else default
+
+
+def _after(query: dict[str, list[str]]) -> Optional[list]:
+    raw = _one(query, "after")
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    return value if isinstance(value, list) else None
+
+
+def reviewer_of(headers: Any, body: Optional[dict] = None) -> str:
+    name = (body or {}).get("reviewer") or ""
+    if not name:
+        for part in (headers.get("Cookie") or "").split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == "reviewer":
+                name = unquote(value)
+    return (name or "reviewer").strip()[:60]
+
+
+def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tuple[int, Any]]:
+    """(код, объект для JSON) или None — маршрут не наш."""
+    if not path.startswith("/api/review/"):
+        return None
+    from ..analysis import face_dups, review
+    from ..analysis.taxonomy import ATTRIBUTES, hotkeys
+
+    db = _db(ctx.analysis_path)
+    if db is None:
+        return 200, {"empty": True, "message": "анализ ещё не запускался: python -m scraper analyze"}
+    try:
+        route = path[len("/api/review/"):]
+        if route == "summary":
+            attrs = [
+                {"name": n, "kind": s.kind, "values": list(s.allowed()), "hotkeys": hotkeys(n)
+                 if s.kind == "categorical" else {}, "critical": s.critical, "description": s.description,
+                 "progress": review.progress(db, n) if s.kind == "categorical" else None}
+                for n, s in ATTRIBUTES.items() if s.kind != "per_model"
+            ]
+            return 200, {"open_flags": review.open_flag_count(db), "pairs": face_dups.counts(db),
+                         "attributes": attrs}
+        if route == "faces":
+            filters = {k: _one(query, k) for k in (
+                "value", "source", "verified", "conf_min", "conf_max", "agree_min", "agree_max",
+                "quality_min", "quality_max", "flags", "person", "best_only", "rejected", "excluded",
+                "domain", "source_kind", "date_from", "date_to")}
+            data = review.list_faces(
+                db, attribute=_one(query, "attribute", "glasses"), filters=filters,
+                sort=_one(query, "sort", "confidence"), after=_after(query),
+                limit=min(200, int(_one(query, "limit", 60))), collector_path=ctx.db_path)
+            data["facets"] = review.facets(db, data["attribute"])
+            return 200, data
+        if route == "flags":
+            sev = _one(query, "min_severity")
+            return 200, review.list_flags(
+                db, check=_one(query, "check"), reason=_one(query, "reason"),
+                min_severity=float(sev) if sev is not None else None, model=_one(query, "model"),
+                status=_one(query, "status", "open"), after=_after(query),
+                limit=min(200, int(_one(query, "limit", 40))))
+        if route.startswith("face/"):
+            detail = review.face_detail(db, int(route[5:]))
+            return (200, detail) if detail else (404, {"error": "нет лица"})
+        if route.startswith("person/"):
+            return 200, review.person_detail(db, int(route[7:]))
+        if route == "pairs":
+            sim = _one(query, "min_similarity")
+            person = _one(query, "person")
+            after = _after(query)
+            items = face_dups.list_pairs(
+                db, section=_one(query, "section", "manual"), kind=_one(query, "kind"),
+                min_similarity=float(sim) if sim is not None else None,
+                person_id=int(person) if person else None,
+                after=(float(after[0]), int(after[1])) if after else None,
+                limit=min(100, int(_one(query, "limit", 30))))
+            nxt = [items[-1]["similarity"], items[-1]["pair_id"]] if len(items) == int(
+                _one(query, "limit", 30)) else None
+            return 200, {"items": items, "next": nxt, "counts": face_dups.counts(db)}
+        if route == "models":
+            return 200, review.model_stats(db)
+        return 404, {"error": "нет такого раздела"}
+    except (ValueError, KeyError) as exc:
+        return 400, {"error": str(exc)}
+    finally:
+        db.close()
+
+
+def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple[int, Any]]:
+    if not path.startswith("/api/review/"):
+        return None
+    if headers.get(WRITE_HEADER) != "1":
+        return 403, {"error": f"нужен заголовок {WRITE_HEADER}: 1"}
+    from ..analysis import face_dups, review
+
+    db = _db(ctx.analysis_path)
+    if db is None:
+        return 409, {"error": "нет analysis.sqlite"}
+    who = reviewer_of(headers, body)
+    now = time.time()
+    try:
+        route = path[len("/api/review/"):]
+        if route == "label":
+            return 200, review.set_label(db, int(body["face_id"]), body["attribute"], body.get("value"),
+                                         reviewer=who, now=now, note=body.get("note"))
+        if route == "confirm":
+            n = review.confirm(db, [int(x) for x in body["face_ids"]], body["attribute"],
+                               reviewer=who, now=now)
+            return 200, {"confirmed": n}
+        if route == "undo":
+            return 200, review.undo_label(db, int(body["face_id"]), body["attribute"], reviewer=who, now=now)
+        if route == "flag/dismiss":
+            review.dismiss_flag(db, int(body["flag_id"]), reviewer=who, now=now)
+            return 200, {"ok": True}
+        if route == "flag/identity":
+            review.resolve_identity_flag(db, int(body["flag_id"]), bool(body["same"]), reviewer=who, now=now)
+            return 200, {"ok": True}
+        if route == "pair":
+            return 200, face_dups.decide(db, int(body["pair_id"]), body["decision"], reviewer=who, now=now)
+        if route == "pair/undo":
+            return 200, face_dups.undo_last(db, int(body["pair_id"]), reviewer=who, now=now)
+        if route == "pairs/accept":
+            # принять предложения пачкой (страница «уверенные дубли»)
+            done = 0
+            for pair_id in body["pair_ids"]:
+                pair = db.query_one("SELECT suggestion FROM face_pairs WHERE pair_id = ?", (int(pair_id),))
+                if pair and pair["suggestion"]:
+                    face_dups.decide(db, int(pair_id), pair["suggestion"], reviewer=who, now=now)
+                    done += 1
+            return 200, {"decided": done}
+        if route == "person/best":
+            review.set_best_face(db, int(body["person_id"]), int(body["face_id"]), reviewer=who, now=now)
+            return 200, {"ok": True}
+        if route == "person/move":
+            target = body.get("person_id")
+            pid = review.move_faces(db, [int(x) for x in body["face_ids"]],
+                                    int(target) if target is not None else None, reviewer=who, now=now)
+            return 200, {"person_id": pid}
+        if route == "person/merge":
+            return 200, {"person_id": review.merge_persons(db, int(body["keep"]), int(body["other"]),
+                                                           reviewer=who, now=now)}
+        return 404, {"error": "нет такого действия"}
+    except (ValueError, KeyError, TypeError) as exc:
+        return 400, {"error": str(exc)}
+    finally:
+        db.close()
+
+
+def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
+    """Кроп лица с полем (JPEG ≤ 256 px), кэш на диске рядом с базой."""
+    cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), "thumbs")
+    cached = os.path.join(cache_dir, f"{face_id}.jpg")
+    if os.path.isfile(cached):
+        with open(cached, "rb") as fh:
+            return fh.read()
+    db = _db(ctx.analysis_path)
+    if db is None:
+        return None
+    try:
+        row = db.query_one("SELECT f.x, f.y, f.w, f.h, a.path FROM faces f JOIN analysis_images a "
+                           "ON a.sha256 = f.sha256 WHERE f.face_id = ?", (face_id,))
+    finally:
+        db.close()
+    if row is None or not row["path"]:
+        return None
+    from io import BytesIO
+
+    from ..analysis.decode import decode_rgb, read_bytes
+
+    try:
+        image = decode_rgb(read_bytes(os.path.join(ctx.data_dir, row["path"])))
+    except Exception:  # noqa: BLE001 — файла нет / битый
+        return None
+    m = 0.35
+    x0 = max(0, int(row["x"] - row["w"] * m))
+    y0 = max(0, int(row["y"] - row["h"] * m))
+    x1 = min(image.width, int(row["x"] + row["w"] * (1 + m)))
+    y1 = min(image.height, int(row["y"] + row["h"] * (1 + m)))
+    crop = image.crop((x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)))
+    crop.thumbnail((THUMB_SIZE, THUMB_SIZE))
+    out = BytesIO()
+    crop.save(out, format="JPEG", quality=88)
+    data = out.getvalue()
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = f"{cached}.tmp-{os.getpid()}"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, cached)
+    except OSError:
+        pass
+    return data

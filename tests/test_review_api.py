@@ -1,0 +1,61 @@
+"""API раздела «Разметка»: чтение, запись только с заголовком, ошибки — 400."""
+
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from parser.analysis import multimodel as mm
+from parser.analysis.taxonomy import EnsembleRules
+from parser.analysis.zoo.base import Prediction
+from parser.analysis_db import initialize_analysis_database
+from parser.dashboard import review_api
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    path = str(tmp_path / "analysis.sqlite")
+    db = initialize_analysis_database(path)
+    with db.transaction():
+        db.execute("INSERT INTO analysis_images (sha256, status) VALUES ('s', 'done')")
+        db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, created_at) VALUES (1, 's', 0, 0, 9, 9, 0)")
+        mm.store_predictions(db, 1, "clip", "v1", [Prediction.categorical("glasses", {"sunglasses": .9, "none": .1})], 0)
+        mm.store_predictions(db, 1, "parsing", "v1", [Prediction.categorical("glasses", {"none": .9, "sunglasses": .1})], 0)
+        mm.recompute_ensemble(db, 1, EnsembleRules(), time.time())
+    db.close()
+    return SimpleNamespace(analysis_path=path, db_path=str(tmp_path / "none.sqlite"), data_dir=str(tmp_path))
+
+
+def test_summary_faces_flags(ctx):
+    status, summary = review_api.handle_get("/api/review/summary", {}, ctx)
+    assert status == 200 and summary["open_flags"] == 1
+    assert any(a["name"] == "glasses" and a["hotkeys"]["3"] == "sunglasses" for a in summary["attributes"])
+    status, faces = review_api.handle_get("/api/review/faces", {"attribute": ["glasses"]}, ctx)
+    assert status == 200 and faces["items"][0]["value"] == "unable_to_identify"
+    status, flags = review_api.handle_get("/api/review/flags", {}, ctx)
+    assert flags["items"][0]["details"]["text"].startswith("clip: sunglasses 0.90")
+
+
+def test_write_requires_header_and_valid_values(ctx):
+    body = {"face_id": 1, "attribute": "glasses", "value": "eyeglasses"}
+    assert review_api.handle_post("/api/review/label", body, {}, ctx)[0] == 403
+    headers = {"X-Photo-Parser": "1", "Cookie": "reviewer=Максим"}
+    status, out = review_api.handle_post("/api/review/label", body, headers, ctx)
+    assert status == 200 and out["value"] == "eyeglasses"
+    assert review_api.handle_get("/api/review/summary", {}, ctx)[1]["open_flags"] == 0
+    bad = review_api.handle_post("/api/review/label", {**body, "value": "monocle"}, headers, ctx)
+    assert bad[0] == 400
+    status, out = review_api.handle_post("/api/review/undo", {"face_id": 1, "attribute": "glasses"}, headers, ctx)
+    assert status == 200 and out["undone"]
+    db = initialize_analysis_database(ctx.analysis_path)
+    try:
+        assert db.query_one("SELECT reviewer FROM manual_labels ORDER BY id LIMIT 1")["reviewer"] == "Максим"
+    finally:
+        db.close()
+
+
+def test_unknown_routes_are_not_ours(ctx):
+    assert review_api.handle_get("/api/images", {}, ctx) is None
+    assert review_api.handle_get("/api/review/nope", {}, ctx)[0] == 404

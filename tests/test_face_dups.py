@@ -158,3 +158,23 @@ def test_pair_count_grows_linearly_not_quadratically(adb):
     linked = {r["face_a"] for r in adb.query_all("SELECT face_a FROM face_pairs WHERE kind != 'maybe_same'")}
     linked |= {r["face_b"] for r in adb.query_all("SELECT face_b FROM face_pairs WHERE kind != 'maybe_same'")}
     assert len(linked) == 3000
+
+
+def test_knn_large_set_goes_to_child_faiss_and_matches_numpy():
+    """FAISS — только в дочернем процессе (две копии libomp с torch на macOS)."""
+    import importlib.util
+    import sys
+
+    from parser.analysis import knn
+
+    if importlib.util.find_spec("faiss") is None:  # importorskip загрузил бы его сюда
+        pytest.skip("faiss не установлен")
+
+    rng = np.random.default_rng(0)
+    base = rng.normal(size=(knn.NUMPY_LIMIT + 500, 64)).astype(np.float32)
+    base /= np.linalg.norm(base, axis=1, keepdims=True)
+    sims, idx = knn.search(base, base[:20], 3)
+    assert knn.LAST_BACKEND == "faiss-child"
+    assert "faiss" not in sys.modules  # в этот процесс FAISS не загружался
+    _, ref_idx = knn.numpy_search(base, base[:20], 3)
+    assert np.array_equal(idx[:, 0], ref_idx[:, 0]) and list(idx[:, 0]) == list(range(20))

@@ -30,11 +30,11 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 
 from ..db.connection import Database
+from . import knn
 from .embedders import from_blob
 
 IDENTITY_THRESHOLDS = {"sface": 0.363, "arcface": 0.30, "facenet": 0.50}
 DECISIONS = ("keep_a", "keep_b", "keep_both", "drop_both", "not_same_person", "undone")
-EXACT_SEARCH_LIMIT = 50_000
 
 
 @dataclass
@@ -53,42 +53,6 @@ def _hamming(a: Optional[str], b: Optional[str]) -> Optional[int]:
         return bin(int(a, 16) ^ int(b, 16)).count("1")
     except ValueError:
         return None
-
-
-class _Index:
-    """Поиск ближайших по косинусу (векторы L2-нормированы)."""
-
-    def __init__(self, vectors: np.ndarray):
-        self.vectors = np.ascontiguousarray(vectors, dtype=np.float32)
-        self._faiss = None
-        try:
-            import faiss
-
-            dim = self.vectors.shape[1]
-            if len(self.vectors) <= EXACT_SEARCH_LIMIT:
-                index = faiss.IndexFlatIP(dim)
-            else:
-                index = faiss.IndexHNSWFlat(dim, 32, faiss.METRIC_INNER_PRODUCT)
-                index.hnsw.efSearch = 96
-            index.add(self.vectors)
-            self._faiss = index
-        except ImportError:
-            pass
-
-    def search(self, queries: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
-        q = np.ascontiguousarray(queries, dtype=np.float32)
-        k = min(k, len(self.vectors))
-        if self._faiss is not None:
-            return self._faiss.search(q, k)
-        sims_out, idx_out = [], []
-        for start in range(0, len(q), 256):
-            sims = q[start:start + 256] @ self.vectors.T
-            top = np.argpartition(-sims, k - 1, axis=1)[:, :k]
-            part = np.take_along_axis(sims, top, axis=1)
-            order = np.argsort(-part, axis=1)
-            idx_out.append(np.take_along_axis(top, order, axis=1))
-            sims_out.append(np.take_along_axis(part, order, axis=1))
-        return np.vstack(sims_out), np.vstack(idx_out)
 
 
 def _model_vectors(db: Database, model: str, face_ids: Sequence[int]) -> dict[int, np.ndarray]:
@@ -133,8 +97,7 @@ def update_pairs(db: Database, settings: Optional[PairSettings] = None, *, now: 
     if not new_pos:
         return {"faces": len(faces), "new_faces": 0, "pairs": 0, "auto_removed": 0}
     vectors = np.vstack([from_blob(r["embedding"], r["embedding_dim"]) for r in faces])
-    index = _Index(vectors)
-    sims, idxs = index.search(vectors[new_pos], s.k + 1)
+    sims, idxs = knn.search(vectors, vectors[new_pos], s.k + 1)
     candidates: set[tuple[int, int]] = set()
     for row_i, pos in enumerate(new_pos):
         for sim, j in zip(sims[row_i], idxs[row_i], strict=True):
