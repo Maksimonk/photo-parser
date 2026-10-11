@@ -241,6 +241,8 @@ class Pipeline:
             for job in jobs:
                 stats.claimed += 1
                 try:
+                    # попытка засчитывается только начатому заданию, не всей пачке
+                    job = self.queue.start(job)
                     handler(job, stats)
                 except LeaseLostError as exc:
                     stats.lease_lost += 1
