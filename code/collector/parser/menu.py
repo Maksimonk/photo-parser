@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from typing import Any, Callable, Optional
 
 from . import config
@@ -196,39 +198,70 @@ def run_analysis_menu() -> None:
     print(
         "Анализ лиц (по уже собранным фото; база сбора только читается)\n"
         "  1) Всё сразу: модели (если нет) → анализ → выгрузка лучших кадров\n"
-        "  2) Только анализ (можно прервать Ctrl+C и продолжить)\n"
-        "  3) Выгрузить лучшие кадры в export/best/\n"
-        "  4) Пересобрать группы людей с нуля и выгрузить\n"
-        "  5) Модели: что скачано\n"
-        "  6) Сравнить модели → MODEL_COMPARISON.md\n"
-        "  7) Откалибровать ансамбль по моим ручным меткам (≥ 50 на атрибут)\n"
-        "  8) Открыть раздел «Разметка» (адрес в браузере)\n"
+        "  2) Анализ в фоне — отдельным процессом (меню свободно; журнал database/analysis.log)\n"
+        "  3) Анализ здесь, в этом окне (можно прервать Ctrl+C и продолжить)\n"
+        "  4) Выгрузить лучшие кадры в export/best/\n"
+        "  5) Пересобрать группы людей с нуля и выгрузить\n"
+        "  6) Папки фото: все фото / каждое лицо отдельно / с рамками → data/photos\n"
+        "  7) Модели: что скачано\n"
+        "  8) Сравнить модели → MODEL_COMPARISON.md\n"
+        "  9) Откалибровать ансамбль по моим ручным меткам (≥ 50 на атрибут)\n"
+        "  10) Открыть раздел «Разметка» (адрес в браузере)\n"
         "  0) Назад"
     )
-    choice = _ask("Пункт", "1")
+    choice = _ask("Пункт", "2")
     if choice == "1":
         if run("analyze", "--download-models") == 0:
             run("export")
     elif choice == "2":
-        run("analyze")
+        from .analysis_background import start_background_analysis
+
+        start_background_analysis(mode="background")
     elif choice == "3":
-        run("export")
+        run("analyze")
     elif choice == "4":
+        run("export")
+    elif choice == "5":
         if run("analyze", "--recluster") == 0:
             run("export")
-    elif choice == "5":
-        run("models", "list")
     elif choice == "6":
-        run("compare-models")
+        from .analysis.config import load_config
+
+        cfg = load_config(warn=lambda _m: None)
+        mode = _ask("Кроп лица: id — как на документы, tight — только лицо", cfg.face_crop_mode).lower()
+        argv = ["photos", "--mode", "tight" if mode.startswith("t") else "id"]
+        if not mode.startswith("t"):
+            share = _ask("Лицо — не больше доли высоты кадра (0.6 = 60 %)", str(cfg.face_crop_face_height))
+            argv += ["--face-height", share.replace(",", ".")]
+        run(*argv, "--save")
     elif choice == "7":
-        run("calibrate")
+        run("models", "list")
     elif choice == "8":
+        run("compare-models")
+    elif choice == "9":
+        run("calibrate")
+    elif choice == "10":
         from .dashboard import server as dashboard
 
         handle = getattr(dashboard, "_handle", None)
         url = (handle.url.rstrip("/") + "/review") if handle is not None and handle.alive else None
         print(f"[*] Разметка: {url}" if url else
               "[!] Дашборд не запущен: запустите main.py без --no-dashboard — адрес будет /review")
+
+
+def run_upgrade_from_menu(session: "MenuSession") -> bool:
+    """Обновление отдельным процессом: в этом процессе — старый код. True — выйти из меню."""
+    import subprocess
+
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    session.close_db()  # базу будут мигрировать — меню её отпускает
+    code = subprocess.call([sys.executable, os.path.join(root, "main.py"), "--upgrade"], cwd=root)
+    if code == 0:
+        print("[+] Обновлено. Перезапустите программу (python main.py), чтобы работал новый код.")
+        return True
+    print("[!] Обновление не завершено — подробности выше и в database/upgrade.log")
+    session.open_db()
+    return False
 
 
 def run_menu(
@@ -256,6 +289,7 @@ def run_menu(
         "9": "clean_all",
         "10": "errors",
         "11": "analysis",
+        "12": "upgrade",
         "0": "quit",
         "q": "quit",
         "quit": "quit",
@@ -277,6 +311,7 @@ def run_menu(
                 "  9) Clean-all (сброс БД + raw_all)\n"
                 "  10) Показать ошибки\n"
                 "  11) Анализ лиц и лучшие кадры…\n"
+                "  12) Обновить программу (копия баз → git pull → библиотеки → миграции → модели)\n"
                 "  0) Выход"
             )
             try:
@@ -300,6 +335,9 @@ def run_menu(
                     dump_to_terminal()
                 elif action == "analysis":
                     run_analysis_menu()
+                elif action == "upgrade":
+                    if run_upgrade_from_menu(session):
+                        return 0
                 elif action == "set_password":
                     run_set_clean_password()
                 elif action == "clean_all":

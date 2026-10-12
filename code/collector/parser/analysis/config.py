@@ -11,6 +11,7 @@
 
     PHOTO_PARSER_MODELS_DIR            веса моделей (по умолчанию <корень проекта>/models)
     PHOTO_PARSER_EXPORT_DIR            выгрузка лучших кадров (по умолчанию <корень>/export)
+    PHOTO_PARSER_PHOTOS_DIR            папки raw / faces / annotated (по умолчанию <data>/photos)
     PHOTO_PARSER_ANALYSIS_SETTINGS     JSON с порогами (по умолчанию <database>/analysis_settings.json)
 """
 
@@ -117,6 +118,16 @@ class AnalysisConfig:
     # сам, решение source=auto, откат одной кнопкой
     face_dup_auto_remove: bool = False
 
+    # --- папки для человека: data/photos/{raw,faces,annotated} (analysis/folders.py) ---
+    photos_folders: bool = True  # досчитывать в конце каждого анализа
+    face_crop_mode: str = "id"  # id — как фото на документы; tight — только лицо с полем
+    face_crop_face_height: float = 0.6  # id: лицо — не больше этой доли высоты кадра
+    face_crop_aspect: float = 0.75  # id: ширина / высота кадра (3:4)
+    face_crop_margin: float = 0.25  # tight: поле вокруг лица (доля его размера)
+    # tight: поле за краем исходника — replicate (края) | white. В режиме id не дорисовывается:
+    # лицо больше порога — фото целиком и флаг «Нужна проверка»
+    face_crop_padding: str = "replicate"
+
     # --- автокалибровка ансамбля по ручным меткам (analysis/autocal.py) --------------
     auto_calibrate: bool = True  # False — только командой calibrate
     auto_calibrate_every: int = 50  # новых ручных меток с прошлой калибровки
@@ -214,6 +225,13 @@ def apply_cache_env(*, offline: bool = True) -> None:
     os.environ["TRANSFORMERS_OFFLINE"] = flag
 
 
+def photos_dir() -> str:
+    """Папки для человека (все фото, лица, фото с рамками): ``<data>/photos``."""
+    from .. import config as base_config
+
+    return os.environ.get("PHOTO_PARSER_PHOTOS_DIR") or os.path.join(base_config.data_root(), "photos")
+
+
 def export_dir() -> str:
     return os.environ.get("PHOTO_PARSER_EXPORT_DIR") or os.path.join(
         project_root(), EXPORT_DIRNAME
@@ -236,6 +254,11 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
         if not isinstance(items, list):
             raise ValueError(f"{name}: ожидался список")
         return [str(item).strip() for item in items if str(item).strip()]
+    choices = {"face_crop_mode": ("id", "tight"), "face_crop_padding": ("replicate", "white")}
+    if name in choices:
+        if str(value) not in choices[name]:
+            raise ValueError(f"{name}: {', '.join(choices[name])}")
+        return str(value)
     if name == "profile":
         from .zoo.registry import PROFILES
 
@@ -278,6 +301,25 @@ def config_from_dict(
             if key not in DEFAULT_WEIGHTS:
                 warn(f"analysis_settings: неизвестный вес {key!r} пропущен")
     return cfg
+
+
+def save_settings(changes: dict[str, Any]) -> str:
+    """Дописать ключи в analysis_settings.json (остальные ключи файла не трогаются)."""
+    path = settings_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data.update(changes)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return path
 
 
 def load_config(

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Optional
 
 from . import config
@@ -537,6 +538,59 @@ _NUMERIC_LABELS_SCHEMA = (
     "ALTER TABLE ensemble_rules ADD COLUMN labels_at INTEGER",
 )
 
+# --- 007: чистка схемы (решение владельца 2026-10-12) ----------------------------------
+# image_analysis теряет пустые заготовки первой версии (keep_status, reviewed_at,
+# reviewed_by, aesthetic_score, embedding_path); has_person/person_count остаются и
+# заполняются анализом. manual_relevance и manual_dup_representative не использовались:
+# нерелевантность — manual_labels(relevance), выбор из дублей — face_dup_face_decisions.
+_IMAGE_ANALYSIS_V2 = """
+    CREATE TABLE image_analysis_v2 (
+        image_id        INTEGER PRIMARY KEY,
+        reject_reason   TEXT,
+        has_person      INTEGER,               -- 1 — на снимке есть годное лицо
+        person_count    INTEGER,               -- сколько годных лиц (людей) на снимке
+        has_face        INTEGER,
+        face_count      INTEGER,
+        quality_score   REAL,
+        blur_score      REAL,
+        metadata_json   TEXT,
+        created_at      TEXT    NOT NULL,
+        updated_at      TEXT    NOT NULL
+    )
+"""
+_KEPT = ("image_id, reject_reason, has_person, person_count, has_face, face_count, quality_score, "
+         "blur_score, metadata_json, created_at, updated_at")
+
+
+def _schema_cleanup(db: Database) -> None:
+    """Копия базы в backups/, затем перестройка image_analysis одной транзакцией.
+
+    Повторный запуск после обрыва безопасен: уже перестроенная таблица не трогается.
+    """
+    columns = {r["name"] for r in db.query_all("PRAGMA table_info(image_analysis)")}
+    if "keep_status" in columns:
+        rows = db.query_one("SELECT COUNT(*) AS n FROM image_analysis")
+        if rows and rows["n"] and db.path and db.path != ":memory:":
+            backups = os.path.join(os.path.dirname(os.path.abspath(db.path)), "backups")
+            os.makedirs(backups, exist_ok=True)
+            dest = os.path.join(backups, f"{os.path.basename(db.path)}.pre-007.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.bak")
+            db.execute("VACUUM INTO ?", (dest,))
+        with db.transaction():
+            db.execute("DROP TRIGGER IF EXISTS analysis_touch_updated_at")
+            db.execute("DROP INDEX IF EXISTS idx_analysis_keep_status")
+            db.execute("DROP TABLE IF EXISTS image_analysis_v2")
+            db.execute(_IMAGE_ANALYSIS_V2)
+            db.execute(f"INSERT INTO image_analysis_v2 ({_KEPT}) SELECT {_KEPT} FROM image_analysis")
+            db.execute("DROP TABLE image_analysis")
+            db.execute("ALTER TABLE image_analysis_v2 RENAME TO image_analysis")
+            for statement in _ANALYSIS_INDEXES[1:]:
+                db.execute(statement)
+            db.execute(_TOUCH)
+    with db.transaction():
+        db.execute("DROP TABLE IF EXISTS manual_relevance")
+        db.execute("DROP TABLE IF EXISTS manual_dup_representative")
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -561,6 +615,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(4, "004_face_dup_groups", _FACE_GROUPS_SCHEMA),
     Migration(5, "005_video_frames", _VIDEO_SCHEMA),
     Migration(6, "006_numeric_labels", _NUMERIC_LABELS_SCHEMA),
+    Migration(7, "007_schema_cleanup", run=_schema_cleanup),
 )
 
 

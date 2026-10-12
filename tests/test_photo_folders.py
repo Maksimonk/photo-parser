@@ -1,0 +1,124 @@
+"""Папки для человека: raw (все фото), faces (каждое лицо, кроп как на документы), annotated."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+
+import pytest
+
+np = pytest.importorskip("numpy")
+cv2 = pytest.importorskip("cv2")
+
+from analysis_fakes import store_image  # noqa: E402
+from parser import config  # noqa: E402
+from parser.analysis import folders  # noqa: E402
+from parser.analysis.folders import CropSettings, crop_box, cut, fit_box  # noqa: E402
+from parser.analysis_db import initialize_analysis_database  # noqa: E402
+from parser.db import ImageRepository, initialize_database  # noqa: E402
+
+
+def test_id_crop_keeps_face_at_most_60_percent_of_height():
+    s = CropSettings()
+    x0, y0, x1, y1 = crop_box(400, 300, 100, 120, s)
+    assert abs((y1 - y0) - 120 / 0.6) <= 1  # лицо — 60 % высоты кадра
+    assert abs((x1 - x0) / (y1 - y0) - 0.75) < 0.01  # 3:4
+    assert y0 < 300 and (300 - y0) > (y1 - 420)  # над лицом запаса больше, чем под ним
+    assert abs((x0 + x1) / 2 - 450) <= 1  # по центру лица
+    # другая доля — другой кадр (параметр настраивается)
+    a = crop_box(400, 300, 100, 120, CropSettings(face_height=0.4))
+    assert abs((a[3] - a[1]) - 300) <= 1
+
+
+def test_crop_near_edge_is_shifted_and_big_face_takes_whole_photo():
+    from parser.analysis.folders import face_crop
+
+    img = np.full((300, 300, 3), 128, np.uint8)
+    s = CropSettings()
+    box = crop_box(0, 100, 60, 60, s)  # кадр 75×100 выходит за левый край — сдвиг внутрь
+    assert box[0] < 0
+    fitted = fit_box(box, 300, 300)
+    assert fitted[0] == 0 and fitted[2] - fitted[0] == box[2] - box[0]
+    # лицо 280 из 300 (исходник уже обрезан по лицу): 60 % не выполнить — фото целиком
+    out, share = face_crop(img, {"x": 10, "y": 10, "w": 280, "h": 280}, s)
+    assert out.shape == img.shape and abs(share - 280 / 300) < 1e-9
+    # высоты хватает, ширины нет (узкий исходник) — кадр по ширине, порог соблюдён
+    narrow = np.full((400, 100, 3), 128, np.uint8)
+    out, share = face_crop(narrow, {"x": 20, "y": 150, "w": 60, "h": 90}, s)
+    assert share is None and out.shape[1] == 100 and out.shape[0] == 150
+    # tight — поле за краем дорисовывается
+    tight = cut(img, crop_box(0, 0, 280, 280, CropSettings(mode="tight")), "white")
+    assert tight.shape[0] > 300
+
+
+def _png(w=320, h=240):
+    buf = io.BytesIO()
+    from PIL import Image
+
+    Image.new("RGB", (w, h), (90, 120, 150)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
+    db = initialize_database()
+    repo = ImageRepository(db)
+    team = store_image(repo, "team", _png())
+    db.execute("UPDATE images SET alt_text = 'Сборная / 2026' WHERE image_id = ?", (team.image_id,))
+    repo_again = lambda: repo  # noqa: E731
+    adb = initialize_analysis_database(config.analysis_db_path())
+    adb.execute("INSERT INTO analysis_images (sha256, image_id, path, status) VALUES (?, ?, ?, 'done')",
+                (team.sha256, team.image_id, team.path))
+    faces = [(20, 50, 40, 50, 0.97, None), (120, 50, 40, 50, 0.91, None), (220, 50, 40, 50, 0.88, "blurry"),
+             (280, 200, 20, 20, 0.41, "low_confidence")]
+    # второй снимок — уже кроп лица: лицо на 92 % высоты
+    close = store_image(repo_again(), "closeup", _png(100, 120))
+    adb.execute("INSERT INTO analysis_images (sha256, image_id, path, status) VALUES (?, ?, ?, 'done')",
+                (close.sha256, close.image_id, close.path))
+    adb.execute("INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, reject_reason, created_at) "
+                "VALUES (?, ?, 5, 5, 90, 110, 0.99, NULL, 0)", (close.sha256, close.image_id))
+    db.close()
+    for x, y, w, h, score, reason in faces:
+        adb.execute("INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, reject_reason, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)", (team.sha256, team.image_id, x, y, w, h, score, reason))
+    out = str(tmp_path / "photos")
+    sync = lambda **kw: folders.sync(adb, data_dir=config.data_dir(), collector_path=config.db_path(),  # noqa: E731
+                                     out_dir=out, crop=kw.pop("crop", CropSettings()), log=lambda _m: None, **kw)
+    stats = sync()
+    assert stats == {"raw": 2, "faces": 4, "annotated": 2, "removed": 0, "errors": 0, "whole_photo": 1}
+    raw = sorted(os.listdir(os.path.join(out, "raw", "example.com")))
+    assert raw[0] == f"{team.image_id:06d}_Сборная_2026.png"  # подпись в имени, «/» убран
+    # кроп-исходник: фото целиком и флаг «Нужна проверка»
+    whole = cv2.imread(os.path.join(out, "faces", "example.com", f"{close.image_id:06d}_closeup_face1.jpg"))
+    assert whole.shape[:2] == (120, 100)
+    flag = adb.query_one("SELECT * FROM review_flags WHERE attribute_or_check = 'face_crop'")
+    assert flag["reason"] == "face_fills_frame" and flag["status"] == "open" and "92 %" in flag["details_json"]
+    # порог ниже доли лица снят (100 %) — лицо пересобрано кропом, флаг закрыт сам
+    stats = sync(crop=CropSettings(face_height=1.0))
+    assert stats["whole_photo"] == 0
+    assert adb.query_one("SELECT status FROM review_flags WHERE attribute_or_check = 'face_crop'")["status"] == "resolved"
+    sync()
+    faces_dir = os.path.join(out, "faces", "example.com")
+    names = sorted(n for n in os.listdir(faces_dir) if "Сборная" in n)
+    # 4 рамки, ложное (low_confidence) — не лицо: 3 файла, по одному на человека
+    assert names == [f"{team.image_id:06d}_Сборная_2026_face{n}.jpg" for n in (1, 2, 3)]
+    face = cv2.imread(os.path.join(faces_dir, names[0]))
+    assert abs(face.shape[0] - 50 / 0.6) <= 2 and abs(face.shape[1] / face.shape[0] - 0.75) < 0.03
+    ann = cv2.imread(os.path.join(out, "annotated", "example.com", f"{team.image_id:06d}_Сборная_2026.jpg"))
+    assert ann.shape[:2] == (240, 320)
+    # повторный запуск — ничего нового
+    assert sync() == {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "whole_photo": 0}
+    # другие параметры кропа — лица пересобраны, остальное нет
+    stats = sync(crop=CropSettings(mode="tight"))
+    assert stats["faces"] == 4 and stats["raw"] == 0 and stats["annotated"] == 0
+    tight = cv2.imread(os.path.join(faces_dir, names[0]))
+    assert tight.shape[0] == tight.shape[1]
+    # чужой файл в папке не трогается; своё устаревшее — убирается
+    open(os.path.join(faces_dir, "мой.jpg"), "wb").close()
+    adb.execute("DELETE FROM faces WHERE x = 220")
+    stats = sync(crop=CropSettings(mode="tight"))
+    assert stats["removed"] == 1 and stats["annotated"] == 1  # файл лица 3 убран, рамки перерисованы
+    assert "мой.jpg" in os.listdir(faces_dir) and len(os.listdir(faces_dir)) == 4
+    manifest = json.load(open(os.path.join(out, "faces", ".manifest.json"), encoding="utf-8"))
+    assert "мой.jpg" not in str(manifest)
+    adb.close()

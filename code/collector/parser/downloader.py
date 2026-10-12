@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Any, Callable, Optional, Sequence
 
+from . import netguard
 from . import urls
 from .activity import log as activity_log
 from .db import DEFAULT_MAX_ATTEMPTS, DownloadRepository, ImageRepository
@@ -96,6 +97,7 @@ class HttpDownloader:
         self._net_fail: dict[str, int] = {}
         self._net_ok: set[str] = set()
         self.dead_domains: set[str] = set()
+        self._offline = threading.Event()  # поток увидел, что связи нет
         self.per_item_seconds = PER_ITEM_SECONDS
         # видео (video_mode=frames): свой потолок размера и времени на файл
         self.video_max_bytes = VIDEO_MAX_BYTES
@@ -250,6 +252,11 @@ class HttpDownloader:
         while not self._stop.is_set():
             if getattr(self.store, "fatal_error", None) is not None:
                 return  # диск/БД отказали — обход сам остановится, не жжём попытки
+            if self._offline.is_set() or netguard.guard().down:
+                # нет связи: ждём вместе со сбором (сообщение печатает один поток)
+                if netguard.guard().wait_until_online(should_stop=self._stop.is_set) is None:
+                    return
+                self._offline.clear()
             # «занят» — до захвата: drain не должен увидеть пустой пул при уже взятой строке
             with self._busy_lock:
                 self._busy += 1
@@ -322,11 +329,17 @@ class HttpDownloader:
         ok = False
         throttled = False
         try:
+            # пока ждали очередь домена, загрузчик могли остановить (stop закрыл клиент):
+            # задание — обратно в очередь, а не «failed: 'NoneType' has no attribute 'stream'»
+            client = self._client
+            if client is None or self._stop.is_set():
+                self.repo.release_download(row["download_id"])
+                return
             headers = {}
             if row["page_url"]:
                 headers["Referer"] = row["page_url"]
             try:
-                with self._client.stream("GET", url, headers=headers,
+                with client.stream("GET", url, headers=headers,
                                          cookies=self._cookies_for(url) or None) as resp:
                     status = resp.status_code
                     if status in (404, 410):
@@ -391,6 +404,12 @@ class HttpDownloader:
                     last_modified = resp.headers.get("last-modified")
             except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError,
                     httpx.ConnectError) as exc:
+                if netguard.guard().offline_now(exc, [url]):
+                    # пропал интернет: не «домен не отвечает» и не неудача файла —
+                    # задание обратно в очередь без попытки, поток подождёт связь
+                    self.repo.release_download(row["download_id"])
+                    self._offline.set()
+                    return
                 # таймаут/обрыв — признак перегрузки или сети: повтор и тормоз домена
                 throttled = isinstance(exc, httpx.TimeoutException)
                 self._failed(row, None, f"{type(exc).__name__}: {exc}"[:300], throttled=throttled)

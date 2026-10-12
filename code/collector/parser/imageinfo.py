@@ -6,8 +6,8 @@ import io
 import re
 import warnings
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
 try:  # Pillow нужен только для метаданных; сбор картинок работает и без него
     from PIL import Image
@@ -65,6 +65,54 @@ class ImageInfo:
     format: Optional[str] = None
     color_mode: Optional[str] = None
     frame_count: Optional[int] = None
+    # EXIF без координат (GPS не читается): дата съёмки, камера, объектив, экспозиция, автор
+    exif: dict[str, Any] = field(default_factory=dict)
+
+
+# EXIF: имя → номер тега. Главный IFD и Exif-IFD; GPS-IFD (0x8825) не читается намеренно
+_EXIF_MAIN = {"make": 271, "model": 272, "software": 305, "datetime": 306, "artist": 315,
+              "copyright": 33432, "orientation": 274, "description": 270}
+_EXIF_SUB = {"datetime_original": 36867, "lens": 42036, "f_number": 33437, "exposure_time": 33434,
+             "iso": 34855, "focal_length": 37386}
+
+
+def _exif_value(value: Any) -> Any:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        value = value.replace("\x00", "").strip()
+        return value[:200] or None
+    if isinstance(value, (int, bool)):
+        return int(value)
+    try:
+        number = float(value)  # IFDRational и т. п.
+    except (TypeError, ValueError):
+        return None
+    return round(number, 6) if number == number else None
+
+
+def read_exif(im: Any) -> dict[str, Any]:
+    """Короткая выжимка EXIF для metadata_json; ошибки EXIF не мешают сбору."""
+    try:
+        exif = im.getexif()
+    except Exception:  # noqa: BLE001
+        return {}
+    if not exif:
+        return {}
+    out: dict[str, Any] = {}
+    for name, tag in _EXIF_MAIN.items():
+        value = _exif_value(exif.get(tag))
+        if value is not None:
+            out[name] = value
+    try:
+        sub = exif.get_ifd(0x8769)
+    except Exception:  # noqa: BLE001
+        sub = {}
+    for name, tag in _EXIF_SUB.items():
+        value = _exif_value(sub.get(tag)) if sub else None
+        if value is not None:
+            out[name] = value
+    return out
 
 
 def pillow_available() -> bool:
@@ -259,6 +307,7 @@ def validate(
                 format=fmt,
                 color_mode=im.mode or None,
                 frame_count=int(frames) if frames else 1,
+                exif=read_exif(im),
             )
             if min(im.width, im.height) <= 1:
                 return Verdict(False, info, "tracker")

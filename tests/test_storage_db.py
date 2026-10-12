@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 
 import pytest
@@ -328,6 +330,45 @@ def test_dom_meta_is_attached_to_existing_rows(dataset, images):
     row = images.find_by_url("https://cdn.example.com/a.png")
     assert updated == 1
     assert row["alt_text"] == "Иван" and row["caption"] == "Фото дня"
+
+
+def test_dom_meta_finds_the_saved_bigger_variant(dataset, images):
+    """Сохранён ?imwidth=2048, на странице показан ?imwidth=640: подпись не теряется."""
+    store = store_for(1, images)
+    add(store, make_png(), "https://cdn.example.com/p/news.jpeg?imwidth=2048")
+    add(store, make_png(color=(9, 9, 9)), "https://cdn.example.com/p/other.jpeg?imwidth=2048")
+    meta = {"https://cdn.example.com/p/news.jpeg?imwidth=640": {
+        "alt": "Матч", "caption": "Бавария — Аталанта", "context": {"caption_source": "card_text",
+                                                                  "link": "https://example.com/a"}}}
+    assert store.apply_dom_meta(meta, page_url="https://example.com/page") == 1
+    row = images.find_by_url("https://cdn.example.com/p/news.jpeg?imwidth=2048")
+    assert row["alt_text"] == "Матч" and row["caption"] == "Бавария — Аталанта"
+    assert json.loads(row["metadata_json"])["page"]["caption_source"] == "card_text"
+    # другая картинка той же страницы не задета
+    assert images.find_by_url("https://cdn.example.com/p/other.jpeg?imwidth=2048")["alt_text"] is None
+
+
+def test_exif_goes_to_metadata_json_without_gps(dataset, images):
+    from PIL import Image
+
+    im = Image.new("RGB", (64, 64), (120, 30, 30))
+    exif = Image.Exif()
+    exif[271] = "Canon"
+    exif[272] = "EOS 5D"
+    exif[0x8825] = {2: (55.0, 45.0, 0.0)}  # GPS — читать нельзя
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", exif=exif)
+    store = store_for(1, images)
+    store.add(body=buf.getvalue(), url="https://cdn.example.com/cam.jpg", page_url="https://example.com/page",
+              content_type="image/jpeg", status=200)
+    store.flush()
+    meta = json.loads(images.find_by_url("https://cdn.example.com/cam.jpg")["metadata_json"])
+    assert meta["exif"]["make"] == "Canon" and meta["exif"]["model"] == "EOS 5D"
+    assert "gps" not in json.dumps(meta).lower()
+    # подписи со страницы дописываются к EXIF, а не затирают его
+    store.apply_dom_meta({"https://cdn.example.com/cam.jpg": {"alt": "x", "context": {"loading": "lazy"}}})
+    meta = json.loads(images.find_by_url("https://cdn.example.com/cam.jpg")["metadata_json"])
+    assert meta["exif"]["make"] == "Canon" and meta["page"]["loading"] == "lazy"
 
 
 def test_flush_restores_pending_on_db_error(dataset, images):

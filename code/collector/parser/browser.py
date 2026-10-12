@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from typing import Callable, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlunparse
 
 from .activity import log as activity_log
@@ -2102,26 +2102,50 @@ def collect_largest_srcset_urls(page) -> list[str]:
     return [url for url, _kind in collect_dom_candidates(page)]
 
 
-def collect_dom_image_meta(page) -> dict[str, dict[str, str]]:
-    """URL картинки → alt/title/подпись из DOM (для метаданных датасета)."""
+def collect_dom_image_meta(page) -> dict[str, dict[str, Any]]:
+    """URL картинки → alt/title/подпись и контекст со страницы (для метаданных датасета).
+
+    Ключи — все варианты одной картинки (``currentSrc``, ``src``, каждый URL из
+    ``srcset`` и ``<picture><source>``): сохраняется обычно самый крупный, а не тот,
+    что показан. Подпись — ``<figcaption>``; если её нет — текст ссылки/карточки
+    вокруг картинки (на новостных сайтах это заголовок). Откуда взята — в контексте.
+    """
     try:
         raw = page.evaluate(
             """() => {
               const abs = (v) => { try { return new URL(v, location.href).href; } catch (e) { return null; } };
+              const fromSrcset = (v) => (v || '').split(',').map((p) => p.trim().split(/\\s+/)[0]).filter(Boolean);
+              const clean = (t, n) => (t || '').replace(/\\s+/g, ' ').trim().slice(0, n);
               const out = {};
               for (const el of document.querySelectorAll('img')) {
-                const src = abs(el.currentSrc || el.getAttribute('src') || '');
-                if (!src || src.startsWith('data:')) continue;
+                const urls = new Set();
+                for (const v of [el.currentSrc, el.getAttribute('src'), ...fromSrcset(el.getAttribute('srcset'))]) {
+                  const u = v && abs(v);
+                  if (u && !u.startsWith('data:')) urls.add(u);
+                }
+                const picture = el.closest('picture');
+                if (picture) for (const s of picture.querySelectorAll('source[srcset]'))
+                  for (const v of fromSrcset(s.getAttribute('srcset'))) { const u = abs(v); if (u) urls.add(u); }
+                if (!urls.size) continue;
+                const alt = clean(el.getAttribute('alt'), 500);
+                const title = clean(el.getAttribute('title'), 500);
                 const figure = el.closest('figure');
-                const caption = figure ? (figure.querySelector('figcaption')?.innerText || '') : '';
-                const alt = el.getAttribute('alt') || '';
-                const title = el.getAttribute('title') || '';
-                if (!alt && !title && !caption) continue;
-                out[src] = {
-                  alt: alt.trim().slice(0, 500),
-                  title: title.trim().slice(0, 500),
-                  caption: caption.trim().slice(0, 1000),
+                let caption = figure ? clean(figure.querySelector('figcaption')?.innerText, 1000) : '';
+                let source = caption ? 'figcaption' : '';
+                const link = el.closest('a[href]');
+                const card = link || el.closest('article, li, [class*="card"], [class*="teaser"]');
+                const cardText = card ? clean(card.innerText, 300) : '';
+                if (!caption && cardText && cardText !== alt) { caption = cardText; source = 'card_text'; }
+                const context = {
+                  caption_source: source || null,
+                  link: link ? abs(link.getAttribute('href')) : null,
+                  shown_px: el.clientWidth && el.clientHeight ? [el.clientWidth, el.clientHeight] : null,
+                  natural_px: el.naturalWidth ? [el.naturalWidth, el.naturalHeight] : null,
+                  srcset_variants: urls.size > 1 ? urls.size : null,
+                  loading: el.getAttribute('loading') || null,
                 };
+                if (!alt && !title && !caption && !context.link) continue;
+                for (const u of urls) out[u] = {alt, title, caption, context};
               }
               return out;
             }"""
@@ -2575,7 +2599,7 @@ def _capture_page(
 
     dom_meta = collect_dom_image_meta(page)
     if dom_meta:
-        updated = store.apply_dom_meta(dom_meta)
+        updated = store.apply_dom_meta(dom_meta, page_url=page.url)
         print(f"[*] Подписей (alt/title/caption) записано в БД: {updated}")
 
     print("[*] Ищу максимальные варианты (srcset / без resize-параметров) …")

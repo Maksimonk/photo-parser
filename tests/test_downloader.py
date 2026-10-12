@@ -271,3 +271,19 @@ def test_video_mode_on_a_real_page(site, chromium, db, mode):
     path = os.path.join(config.data_dir(), rows[0]["path"])
     assert os.path.getsize(path) == rows[0]["file_size"] > 10_000
     assert rows[0]["path"].startswith(os.path.join("collector", "videos", rows[0]["sha256"][:2]))
+
+
+def test_job_taken_after_stop_goes_back_to_queue(site, db):
+    """Поток взял задание, а загрузчик тем временем остановили (клиент закрыт):
+    задание возвращается в очередь, а не падает «'NoneType' has no attribute 'stream'»."""
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner="test:stop", workers=1)
+    dl.enqueue([(site.url("/img/dl-ok.jpg"), "img")], page_url=site.url("/page.html"), run_id=None)
+    row = repo.claim("test:stop")
+    assert row is not None
+    dl._stop.set()  # поток уже держит задание, клиента нет (stop() его закрыл)
+    dl._process(row)
+    after = _status(repo, site.url("/img/dl-ok.jpg"))
+    assert after["status"] == "pending" and after["last_error"] is None

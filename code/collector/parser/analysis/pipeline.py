@@ -470,7 +470,7 @@ class Pipeline:
         return None
 
     def _upsert_legacy(self, image_id: Optional[int], **fields: Any) -> None:
-        """Старая таблица image_analysis: дашборд считает её строки."""
+        """Сводка по картинке (image_analysis): дашборд считает её строки."""
         if image_id is None:
             return
         stamp = clock.stamp()
@@ -706,10 +706,13 @@ class Pipeline:
                     job.sha256,
                 ),
             )
+            # без лиц людей нет; с лицами — посчитает этап качества (годные лица)
+            people = {} if faces else {"has_person": 0, "person_count": 0}
             self._upsert_legacy(
                 row["image_id"],
                 has_face=1 if relevant else 0,
                 face_count=len(faces),
+                **people,
                 metadata_json=json.dumps(
                     {
                         "sha256": job.sha256,
@@ -964,12 +967,16 @@ class Pipeline:
                         (reason, int(face["face_id"])),
                     )
             if row["image_id"] is not None:
+                # люди на снимке — годные лица (ложные срабатывания, мелкие и т. п. не в счёт)
+                people = sum(1 for _, _, reason in results if reason is None)
                 self.db.execute(
-                    "UPDATE image_analysis SET quality_score = ?, blur_score = ?, updated_at = ? "
-                    "WHERE image_id = ?",
+                    "UPDATE image_analysis SET quality_score = ?, blur_score = ?, has_person = ?, "
+                    "person_count = ?, updated_at = ? WHERE image_id = ?",
                     (
                         image_score,
                         max(q.sharpness for _, q, _ in results),
+                        1 if people else 0,
+                        people,
                         clock.stamp(),
                         row["image_id"],
                     ),
@@ -1210,6 +1217,7 @@ def run_analysis(
     profile: Optional[str] = None,
     reanalyze: bool = False,
     download_models: bool = False,
+    reuse_models: bool = False,
     batch: Optional[int] = None,
     max_attempts: Optional[int] = None,
     collector_db: Optional[str] = None,
@@ -1268,14 +1276,14 @@ def run_analysis(
             wanted = lambda task: zoo.select(prof, task=task, enable=cfg.enable_models,  # noqa: E731
                                              disable=cfg.disable_models)
             if STAGE_DETECT in stage_list or STAGE_VIDEO in stage_list:
-                loaded = zoo.load(wanted("detect"), log=log)
+                loaded = zoo.load(wanted("detect"), log=log, reuse=reuse_models)
                 extra_detectors = list(loaded.instances.values())
             if STAGE_EMBED in stage_list or STAGE_CLUSTER in stage_list:
-                loaded = zoo.load(wanted("embed"), log=log)
+                loaded = zoo.load(wanted("embed"), log=log, reuse=reuse_models)
                 extra_embedders = sorted(loaded.instances.values(),
                                          key=lambda e: e.name != cfg.cluster_embedder)
             if STAGE_ATTRIBUTES in stage_list:
-                attr_models = zoo.load(wanted("attributes"), log=log).instances
+                attr_models = zoo.load(wanted("attributes"), log=log, reuse=reuse_models).instances
             note(f"профиль {prof}: детекторы {[d.name for d in extra_detectors] or '—'}, "
                  f"эмбеддеры {[e.name for e in extra_embedders] or '—'}, "
                  f"атрибуты {sorted(attr_models) or '—'}")
@@ -1381,6 +1389,19 @@ def run_analysis(
                 calibrated = run_if_due(db, cfg, log=log, now=now())
                 if calibrated and calibrated.get("calibrated"):
                     summary["auto_calibrate"] = {k: calibrated[k] for k in ("rule_version", "calibrated")}
+            # подставленные модели (тесты) — без папок; настоящий анализ — всегда
+            if cfg.photos_folders and use_zoo and (STAGE_QUALITY in stage_list or STAGE_DETECT in stage_list):
+                # папки для человека: все фото, каждое лицо, фото с рамками (только новое)
+                from . import folders
+                from .config import photos_dir
+
+                try:
+                    summary["folders"] = folders.sync(
+                        db, data_dir=dataset_root, collector_path=collector_path, out_dir=photos_dir(),
+                        crop=folders.CropSettings.from_config(cfg), log=log)
+                    log(f"[+] папки {photos_dir()}: {summary['folders']}")
+                except Exception as exc:  # noqa: BLE001 — папки не роняют анализ
+                    note(f"папки фото не обновлены: {type(exc).__name__}: {exc}")
             summary["jobs"] = queue.counts()
             row = db.query_one("SELECT COUNT(*) AS n FROM persons WHERE n_faces > 0")
             summary["persons"] = int(row["n"]) if row else 0

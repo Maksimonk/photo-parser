@@ -86,6 +86,16 @@ def _parse(text: str) -> RobotFileParser:
     return parser
 
 
+class RobotsReason(str):
+    """Причина запрета; ``temporary`` — robots.txt не скачался (повторить позже), а не запрет."""
+
+    def __new__(cls, text: str, *, temporary: bool = False, retry_in: Optional[float] = None):
+        obj = super().__new__(cls, text)
+        obj.temporary = temporary
+        obj.retry_in = retry_in
+        return obj
+
+
 class RobotsPolicy:
     """Решение «можно ли» по URL; кэш в памяти и в ``sites``."""
 
@@ -120,6 +130,12 @@ class RobotsPolicy:
             return stored
         fetch = self._fetch or globals()["http_fetch"]
         status, text = fetch(f"{origin}/robots.txt")
+        if status == 0:
+            from . import netguard
+
+            if netguard.enabled() and not netguard.guard().online([url], force=True):
+                # нет интернета — не «robots.txt недоступен»: ничего не кэшируем, ждём связь
+                raise netguard.NetworkDown("robots.txt: нет связи")
         if 200 <= status < 300:
             rules = RobotsRules(status, _parse(text), now)
         elif 400 <= status < 500:
@@ -168,7 +184,9 @@ class RobotsPolicy:
         if rules is None or rules.allows(url):
             return None
         if rules.unreachable:
-            return f"robots.txt недоступен (HTTP {rules.status or 'нет связи'}) — по RFC 9309 не открываем"
+            return RobotsReason(
+                f"robots.txt недоступен (HTTP {rules.status or 'нет связи'}) — по RFC 9309 пока не открываем",
+                temporary=True, retry_in=UNREACHABLE_RETRY_SECONDS)
         return "запрещено robots.txt"
 
     def crawl_delay(self, url: str) -> Optional[float]:

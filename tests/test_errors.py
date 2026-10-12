@@ -20,8 +20,8 @@ def _insert_analysis(image_id: int) -> None:
         now = utcnow()
         db.execute(
             "INSERT INTO image_analysis "
-            "(image_id, keep_status, created_at, updated_at) "
-            "VALUES (?, 'unknown', ?, ?)",
+            "(image_id, has_face, created_at, updated_at) "
+            "VALUES (?, 1, ?, ?)",
             (image_id, now, now),
         )
     finally:

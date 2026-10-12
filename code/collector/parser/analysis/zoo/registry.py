@@ -164,20 +164,34 @@ class Loaded:
     skipped: dict[str, str]  # имя → причина
 
 
-def load(names: Iterable[str], *, log: Callable[[str], None] = print) -> Loaded:
-    """Создать модели; без весов/библиотеки — пропустить с причиной."""
-    from ..config import apply_cache_env
+# загруженные модели для повторных проходов одного процесса (фоновый анализ: CLIP и
+# остальные — гигабайты и секунды загрузки на каждый проход)
+_LOADED: dict[tuple[str, str, str], Any] = {}
+
+
+def load(names: Iterable[str], *, log: Callable[[str], None] = print, reuse: bool = False) -> Loaded:
+    """Создать модели; без весов/библиотеки — пропустить с причиной.
+
+    ``reuse`` — вернуть уже загруженные в этом процессе (те же папки весов и кэша).
+    """
+    from ..config import apply_cache_env, cache_dir
 
     apply_cache_env(offline=True)
     instances: dict[str, Any] = {}
     skipped: dict[str, str] = {}
     for name in names:
+        key = (name, models.models_dir(), cache_dir())
+        if reuse and key in _LOADED:
+            instances[name] = _LOADED[key]
+            continue
         lacking = missing_weights(name)
         if lacking:
             skipped[name] = f"нет весов {', '.join(lacking)}: python -m scraper models download"
             continue
         try:
             instances[name] = ZOO[name].factory()
+            if reuse:
+                _LOADED[key] = instances[name]
         except ImportError as exc:
             skipped[name] = f"нет библиотеки ({exc.name or exc}): см. requirements-analysis*.txt"
         except Exception as exc:  # noqa: BLE001 — одна модель не роняет анализ

@@ -26,6 +26,10 @@ def _isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_DASHBOARD", "0")
     # фоновая автокалибровка сайта в тестах не нужна (проверяется явно в test_autocal)
     monkeypatch.setenv("PHOTO_PARSER_AUTOCALIBRATE", "0")
+    # фоновый анализ при сборе в тестах не запускается (проверяется в test_analysis_background)
+    monkeypatch.setenv("PHOTO_PARSER_BACKGROUND_ANALYSIS", "0")
+    # сторож сети в тестах не стучится наружу (свои тесты — в test_netguard с подменой)
+    monkeypatch.setenv("PHOTO_PARSER_NETGUARD", "0")
 
 
 def _skip_or_fail(reason: str) -> None:

@@ -266,3 +266,22 @@ def test_captcha_on_open_waits_for_the_human_and_continues(site, chromium, db, m
     monkeypatch.setattr(browser, "handle_if_captcha", human_solves)
     store, _, _, _ = _capture(site, db, "/px_robot.html", captcha_assist=True)
     assert calls and len(saved_paths(store)) >= 3
+
+
+def test_captions_and_alt_reach_the_saved_variant(site, chromium, db):
+    """alt/подпись доходят до сохранённого крупного варианта srcset; без <figcaption>
+    подпись — текст карточки-ссылки, источник записан в metadata_json."""
+    import json
+
+    _capture(site, db, "/lazy.html")
+    rows = db_rows(ImageRepository(db))
+    assert rows["/img/srcset-w.jpg?w=1600&h=1200"]["alt_text"] == "srcset w"
+    assert rows["/img/picture.webp?w=1200&h=800"]["alt_text"] == "picture"
+    _capture(site, db, "/card.html")
+    rows = db_rows(ImageRepository(db))
+    card = rows["/img/card-news-01.jpg?w=2048"]
+    assert card["caption"] == "Финал Лиги чемпионов"
+    page = json.loads(card["metadata_json"])["page"]
+    assert page["caption_source"] == "card_text" and page["link"].endswith("/news/final.html")
+    fig = rows["/img/figure-01.jpg"]
+    assert fig["caption"] == "Стадион перед матчем" and fig["alt_text"] == "Стадион"

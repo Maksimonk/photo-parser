@@ -9,12 +9,18 @@ _COLLECTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "code", "c
 if _COLLECTOR not in sys.path:
     sys.path.insert(0, _COLLECTOR)
 
+if __name__ == "__main__" and ({"--upgrade", "--upgrade-finish"} & set(sys.argv[1:])):
+    # обновление — до проверки зависимостей: оно их и ставит (модуль только на stdlib)
+    from parser.upgrade import main as _upgrade  # noqa: E402
+
+    sys.exit(_upgrade(sys.argv[1:]))
+
 from depcheck import ensure_dependencies  # noqa: E402
 
 # не тот python (venv не активирован) — подсказка вместо ModuleNotFoundError посреди прогона
 ensure_dependencies(os.path.dirname(os.path.abspath(__file__)))
 
-from importlib.util import module_from_spec, spec_from_file_location
+from importlib.util import module_from_spec, spec_from_file_location  # noqa: E402
 
 _spec = spec_from_file_location(
     "collector_main", os.path.join(_COLLECTOR, "main.py")

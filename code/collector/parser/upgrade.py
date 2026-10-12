@@ -1,0 +1,536 @@
+"""Полное обновление одной командой: ``python main.py --upgrade``.
+
+Шаги (каждый — отметка в журнале ``database/upgrade.log`` и в итоговой таблице):
+
+1. **Проверки:** запущено из виртуального окружения проекта (глобально ничего не
+   ставится), git на месте, в отслеживаемых файлах нет ваших правок, сбор и анализ
+   сейчас не идут (их базы нельзя мигрировать на ходу), хватает места под копию.
+2. **Резервная копия:** ``database/backups/upgrade-<UTC>/`` — обе базы через SQLite
+   backup API (согласованный снимок даже с WAL) с проверкой ``quick_check``, настройки,
+   очередь, запреты; ``manifest.json`` с коммитом и sha256 файлов. Хранится 10 последних.
+3. **Код:** ``git pull --ff-only`` (история не переписывается; расхождение с сервером —
+   остановка с объяснением). Показывается, какие коммиты пришли.
+4. **Библиотеки:** ``pip install -r`` тех групп, что установлены (база; analysis —
+   если есть OpenCV; analysis-full — если есть torch): ставится недостающее и то, чего
+   требуют новые минимальные версии; ``--latest`` — обновить всё до последних
+   допустимых. Затем ``pip check``.
+5. **Браузер:** ``playwright install chromium`` — версия браузера под версию Playwright.
+6. Дальше — **новым кодом** в свежем процессе (``--upgrade-finish``):
+   **миграции** обеих баз, **модели** анализа профиля (сверка sha256 скачанных,
+   докачка недостающих и битых), **проверка** импорта модулей.
+
+Повторный запуск безопасен (каждый шаг идемпотентен). Откат — в конце печатается
+готовая инструкция: ``git checkout <старый коммит>`` и восстановление баз из копии.
+Модуль на верхнем уровне импортирует только стандартную библиотеку: запускается,
+даже если зависимости проекта сломаны или устарели.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Optional, Sequence
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+KEEP_BACKUPS = 10
+CONFIG_FILES = ("settings.json", "analysis_settings.json", "queue.txt")
+CONFIG_DIRS = ("block",)
+
+EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
+
+
+@dataclass
+class Step:
+    name: str
+    status: str = "pending"  # ok | warn | fail | skip
+    detail: str = ""
+    seconds: float = 0.0
+
+
+@dataclass
+class Report:
+    """Печать в терминал и в журнал; итоговая таблица шагов."""
+
+    log_path: Optional[str] = None
+    steps: list[Step] = field(default_factory=list)
+    out: Callable[[str], None] = print
+
+    def line(self, text: str) -> None:
+        self.out(text)
+        if self.log_path:
+            try:
+                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+                with open(self.log_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"{_dt.datetime.now(_dt.timezone.utc):%Y-%m-%d %H:%M:%S}Z {text}\n")
+            except OSError:
+                pass
+
+    def run(self, name: str, fn: Callable[[], tuple[str, str]]) -> Step:
+        step = Step(name)
+        self.steps.append(step)
+        self.line(f"\n== {name}")
+        started = time.monotonic()
+        try:
+            step.status, step.detail = fn()
+        except UpgradeRefused as exc:
+            step.status, step.detail = "fail", str(exc)
+            raise
+        except Exception as exc:  # noqa: BLE001 — шаг упал: в таблицу, дальше решает вызывающий
+            step.status, step.detail = "fail", f"{type(exc).__name__}: {exc}"
+        step.seconds = time.monotonic() - started
+        mark = {"ok": "✓", "warn": "!", "fail": "✗", "skip": "–"}.get(step.status, "?")
+        self.line(f"   [{mark}] {step.detail}")
+        return step
+
+    def summary(self) -> int:
+        self.line("\n== Итог")
+        for s in self.steps:
+            mark = {"ok": "✓", "warn": "!", "fail": "✗", "skip": "–"}.get(s.status, "?")
+            self.line(f"   [{mark}] {s.name:<26} {s.seconds:6.1f} с  {s.detail}")
+        failed = [s for s in self.steps if s.status == "fail"]
+        return EXIT_FAILED if failed else EXIT_OK
+
+
+class UpgradeRefused(RuntimeError):
+    """Обновлять сейчас нельзя (проверка не прошла) — ничего не менялось."""
+
+
+# --- вспомогательное ---------------------------------------------------------------
+
+
+def _run(cmd: Sequence[str], *, cwd: str, report: Report, check: bool = True,
+         timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    report.line(f"   $ {' '.join(cmd)}")
+    proc = subprocess.run(list(cmd), cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    for stream in (proc.stdout, proc.stderr):
+        for text in (stream or "").splitlines()[-40:]:
+            if text.strip():
+                report.line(f"     {text}")
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"команда завершилась с кодом {proc.returncode}: {' '.join(cmd[:4])}…")
+    return proc
+
+
+def _git(args: Sequence[str], root: str) -> str:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def in_venv() -> bool:
+    return sys.prefix != getattr(sys, "base_prefix", sys.prefix) or bool(os.environ.get("VIRTUAL_ENV"))
+
+
+def _paths():
+    from . import config
+
+    return config
+
+
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# --- шаги стадии 1 (старый код: до git pull) -------------------------------------
+
+
+def preflight(root: str, *, pull: bool, deps: bool) -> tuple[str, str]:
+    """Можно ли обновляться. Иначе ``UpgradeRefused`` — ничего не тронуто."""
+    cfg = _paths()
+    from .locks import is_locked
+
+    problems = []
+    if deps and not in_venv():
+        problems.append("запущено не из виртуального окружения: библиотеки поставились бы глобально. "
+                        "Активируйте его (source photo_parser/bin/activate) или добавьте --skip-deps")
+    busy = []
+    for label, path in (("сбор", cfg.collector_lock_path()),
+                        ("анализ", os.path.join(os.path.dirname(os.path.abspath(cfg.analysis_db_path())),
+                                                "analysis.lock")),
+                        ("фоновый анализ", os.path.join(os.path.dirname(os.path.abspath(cfg.analysis_db_path())),
+                                                        "analysis.follow.lock"))):
+        if is_locked(path):
+            busy.append(label)
+    if busy:
+        problems.append(f"сейчас идёт: {', '.join(busy)} — дождитесь окончания или остановите (Ctrl+C), "
+                        "базы нельзя мигрировать на ходу")
+    if pull:
+        if shutil.which("git") is None:
+            problems.append("нет git (или добавьте --skip-pull)")
+        else:
+            try:
+                _git(["rev-parse", "--is-inside-work-tree"], root)
+            except (subprocess.CalledProcessError, OSError):
+                problems.append(f"{root} — не git-репозиторий (или --skip-pull)")
+            else:
+                dirty = _git(["status", "--porcelain", "--untracked-files=no"], root)
+                if dirty:
+                    files = ", ".join(line[3:] for line in dirty.splitlines()[:5])
+                    problems.append(f"в файлах проекта есть ваши правки ({files}…): git pull их бы не "
+                                    "принял. Сохраните их (git stash / git commit) или добавьте --skip-pull")
+                branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], root)
+                if branch == "HEAD":
+                    problems.append("git не на ветке (detached HEAD): git switch main или --skip-pull")
+    db_bytes = sum(os.path.getsize(p) for p in (cfg.db_path(), cfg.analysis_db_path()) if os.path.isfile(p))
+    free = shutil.disk_usage(cfg.database_dir() if os.path.isdir(cfg.database_dir()) else root).free
+    if free < db_bytes * 1.2 + 200 * 1024 * 1024:
+        problems.append(f"мало места: свободно {free >> 20} МБ, под копию баз нужно ≈ {db_bytes * 1.2 / 2**20:.0f} МБ")
+    if problems:
+        raise UpgradeRefused("; ".join(problems))
+    return "ok", "окружение, git, блокировки, место — в порядке"
+
+
+def backup(root: str, *, stamp: Optional[str] = None, keep: int = KEEP_BACKUPS) -> tuple[str, str, str]:
+    """Снимок баз и настроек. Вернуть (статус, текст, каталог копии)."""
+    cfg = _paths()
+    stamp = stamp or _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = os.path.join(cfg.database_dir(), "backups", f"upgrade-{stamp}")
+    os.makedirs(dest, exist_ok=True)
+    files: dict[str, str] = {}
+    for path in (cfg.db_path(), cfg.analysis_db_path()):
+        if not os.path.isfile(path):
+            continue
+        target = os.path.join(dest, os.path.basename(path))
+        src = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+        dst = sqlite3.connect(target)
+        try:
+            src.backup(dst)  # согласованный снимок, WAL учитывается
+            verdict = dst.execute("PRAGMA quick_check").fetchone()[0]
+        finally:
+            dst.close()
+            src.close()
+        if verdict != "ok":
+            raise RuntimeError(f"копия {os.path.basename(path)} не прошла quick_check: {verdict}")
+        files[os.path.basename(path)] = _file_sha256(target)
+    for name in CONFIG_FILES:
+        path = os.path.join(cfg.database_dir(), name)
+        if os.path.isfile(path):
+            shutil.copy2(path, os.path.join(dest, name))
+            files[name] = _file_sha256(path)
+    for name in CONFIG_DIRS:
+        path = os.path.join(cfg.database_dir(), name)
+        if os.path.isdir(path):
+            shutil.copytree(path, os.path.join(dest, name), dirs_exist_ok=True)
+            files[name + "/"] = "dir"
+    commit = ""
+    try:
+        commit = _git(["rev-parse", "HEAD"], root)
+    except (subprocess.CalledProcessError, OSError):
+        pass
+    with open(os.path.join(dest, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump({"created_utc": stamp, "git_commit": commit, "python": sys.version.split()[0],
+                   "files": files}, fh, ensure_ascii=False, indent=2)
+    pruned = prune_backups(os.path.dirname(dest), keep)
+    size = sum(os.path.getsize(os.path.join(b, n)) for b, _d, ns in os.walk(dest) for n in ns)
+    text = f"{dest} ({size / 2**20:.1f} МБ, файлов {len(files)})" + (f"; старых копий удалено {pruned}" if pruned else "")
+    return "ok", text, dest
+
+
+def prune_backups(directory: str, keep: int) -> int:
+    """Оставить ``keep`` последних копий обновлений (только каталоги upgrade-*)."""
+    names = sorted(n for n in os.listdir(directory) if n.startswith("upgrade-")
+                   and os.path.isdir(os.path.join(directory, n)))
+    removed = 0
+    for name in names[:-keep] if keep > 0 else []:
+        shutil.rmtree(os.path.join(directory, name), ignore_errors=True)
+        removed += 1
+    return removed
+
+
+def pull(root: str, report: Report) -> tuple[str, str, str, str]:
+    """git pull --ff-only. Вернуть (статус, текст, старый коммит, новый коммит)."""
+    old = _git(["rev-parse", "HEAD"], root)
+    branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], root)
+    proc = _run(["git", "pull", "--ff-only"], cwd=root, report=report, check=False, timeout=300)
+    if proc.returncode != 0:
+        raise RuntimeError("git pull --ff-only не прошёл: локальная ветка разошлась с сервером или нет сети. "
+                           "История не переписывается — разберитесь вручную (git status, git log)")
+    new = _git(["rev-parse", "HEAD"], root)
+    if new == old:
+        return "ok", f"{branch}: уже последняя версия ({old[:8]})", old, new
+    log = _git(["log", "--oneline", f"{old}..{new}"], root).splitlines()
+    for text in log[:30]:
+        report.line(f"     + {text}")
+    return "ok", f"{branch}: {old[:8]} → {new[:8]}, коммитов {len(log)}", old, new
+
+
+def requirement_files(root: str, *, groups: Optional[Sequence[str]] = None) -> list[str]:
+    """Какие группы ставить: что уже установлено (или явно запрошено)."""
+    chosen = list(groups or [])
+    if not groups:
+        chosen = ["base"]
+        if importlib.util.find_spec("cv2") is not None:
+            chosen.append("analysis")
+        if importlib.util.find_spec("torch") is not None:
+            chosen.append("analysis-full")
+    names = {"base": "requirements.txt", "analysis": "requirements-analysis.txt",
+             "analysis-full": "requirements-analysis-full.txt", "dev": "requirements-dev.txt"}
+    return [os.path.join(root, names[g]) for g in chosen if os.path.isfile(os.path.join(root, names[g]))]
+
+
+def install_libraries(root: str, report: Report, *, latest: bool = False,
+                      groups: Optional[Sequence[str]] = None) -> tuple[str, str]:
+    files = requirement_files(root, groups=groups)
+    cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
+    cmd += ["--upgrade"] if latest else ["--upgrade-strategy", "only-if-needed"]
+    for path in files:
+        cmd += ["-r", path]
+    _run(cmd, cwd=root, report=report, timeout=3600)
+    check = _run([sys.executable, "-m", "pip", "check"], cwd=root, report=report, check=False)
+    groups_text = ", ".join(os.path.basename(f) for f in files)
+    if check.returncode != 0:
+        return "warn", f"{groups_text}: установлено, но pip check нашёл конфликты (см. журнал)"
+    return "ok", f"{groups_text}: " + ("обновлено до последних допустимых" if latest else "всё нужное на месте")
+
+
+BROWSER_ATTEMPTS = 3
+BROWSER_TIMEOUT_MS = 600_000  # у Playwright по умолчанию 30 с на соединение — мало для медленной сети
+
+
+def install_browser(root: str, report: Report, *, attempts: int = BROWSER_ATTEMPTS,
+                    pause: float = 10.0) -> tuple[str, str]:
+    """Chromium под текущую версию Playwright; обрыв/таймаут — повтор (докачка с нуля)."""
+    if importlib.util.find_spec("playwright") is None:
+        return "fail", "нет пакета playwright"
+    env = dict(os.environ)
+    env.setdefault("PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT", str(BROWSER_TIMEOUT_MS))
+    cmd = [sys.executable, "-m", "playwright", "install", "chromium"]
+    for attempt in range(1, attempts + 1):
+        report.line(f"   $ {' '.join(cmd)}" + (f"   (попытка {attempt}/{attempts})" if attempt > 1 else ""))
+        proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=3600)
+        noise = ("    at ", "|")
+        for text in ((proc.stdout or "") + (proc.stderr or "")).splitlines()[-30:]:
+            if text.strip() and not text.lstrip().startswith(noise):
+                report.line(f"     {text}")
+        if proc.returncode == 0:
+            return "ok", "Chromium для текущей версии Playwright на месте"
+        if attempt < attempts:
+            time.sleep(pause * attempt)
+    return "fail", ("Chromium не скачался (сеть/CDN Playwright не ответил). Сбор без него не запустится: "
+                    "повторите позже python main.py --upgrade (уже сделанное не повторится) или "
+                    "python -m playwright install chromium")
+
+
+# --- стадия 2 (новый код после pull) ----------------------------------------------
+
+
+def migrate(report: Report) -> tuple[str, str]:
+    cfg = _paths()
+    from .analysis_db import initialize_analysis_database
+    from .db import initialize_database
+
+    applied: list[str] = []
+    targets = (("сбор", initialize_database, cfg.db_path()),
+               ("анализ", initialize_analysis_database, cfg.analysis_db_path()))
+    # «было» — до открытия любой: база сбора при открытии догоняет и схему анализа
+    before = {path: _migration_names(path) for _label, _opener, path in targets}
+    for label, opener, path in targets:
+        db = opener(path)
+        try:
+            verdict = db.query_one("PRAGMA quick_check")
+            ok = verdict is not None and list(dict(verdict).values())[0] == "ok"
+        finally:
+            db.close()
+        if not ok:
+            raise RuntimeError(f"база «{label}» после миграций не прошла quick_check — восстановите из копии")
+        new = [n for n in _migration_names(path) if n not in before[path]]
+        applied += [f"{label}: {n}" for n in new]
+    for text in applied:
+        report.line(f"     + {text}")
+    return "ok", (f"применено миграций: {len(applied)}" if applied else "схемы обеих баз уже последние")
+
+
+def _migration_names(path: str) -> list[str]:
+    if not os.path.isfile(path):
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            return [r[0] for r in conn.execute("SELECT name FROM schema_migrations ORDER BY version")]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+
+
+def update_models(report: Report) -> tuple[str, str]:
+    """Веса профиля анализа: сверка sha256 скачанных, докачка недостающих и битых."""
+    if importlib.util.find_spec("cv2") is None:
+        return "skip", "анализ не установлен (нет OpenCV) — модели не нужны"
+    from .analysis import models
+    from .analysis.config import load_config
+    from .analysis.zoo import registry as zoo
+
+    cfg = load_config(warn=report.line)
+    names = zoo.select(cfg.profile, enable=cfg.enable_models, disable=cfg.disable_models)
+    weights = sorted({w for n in names for w in zoo.ZOO[n].weights})
+    fetched, broken, failed = [], [], []
+    for name in weights:
+        spec = models.get_spec(name)
+        if spec.library:
+            if models.is_available(name):
+                continue
+            needs_torch = importlib.util.find_spec("torch") is None
+            if needs_torch:
+                report.line(f"     – {name}: нужен requirements-analysis-full (torch) — пропущено")
+                continue
+        elif models.is_available(name) and models.verify_model(name):
+            continue
+        elif os.path.isfile(models.model_path(name)):
+            broken.append(name)
+        try:
+            models.download_model(name, force=name in broken, log=report.line)
+            fetched.append(name)
+        except models.ModelError as exc:
+            failed.append(f"{name}: {exc}")
+    text = f"профиль {cfg.profile}: весов {len(weights)}, скачано {len(fetched)}"
+    if broken:
+        text += f", заменено битых {len(broken)} ({', '.join(broken)})"
+    if failed:
+        for line in failed:
+            report.line(f"     ✗ {line}")
+        return "warn", text + f", не скачалось {len(failed)} (анализ пропустит их модели)"
+    return "ok", text + ("" if fetched else " — все на месте, sha256 сходится")
+
+
+def self_check(report: Report) -> tuple[str, str]:
+    failed = []
+    for module in ("parser.browser", "parser.cli", "parser.dashboard.server"):
+        try:
+            importlib.import_module(module)
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"{module}: {type(exc).__name__}: {exc}")
+    if importlib.util.find_spec("cv2") is not None:
+        try:
+            importlib.import_module("parser.analysis.pipeline")
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"parser.analysis.pipeline: {type(exc).__name__}: {exc}")
+    for text in failed:
+        report.line(f"     ✗ {text}")
+    if failed:
+        return "fail", f"не импортируется: {len(failed)}"
+    return "ok", "модули сбора, сайта и анализа импортируются"
+
+
+# --- точки входа --------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="python main.py --upgrade",
+                                 description="Полное обновление: копия баз → git pull → библиотеки → "
+                                             "браузер → миграции → модели → проверка.")
+    ap.add_argument("--upgrade", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--upgrade-finish", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--upgrade-log", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--upgrade-backup", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--upgrade-from", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--upgrade-step", action="append", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--skip-pull", action="store_true", help="не обновлять код (git pull)")
+    ap.add_argument("--skip-deps", action="store_true", help="не ставить библиотеки")
+    ap.add_argument("--skip-browser", action="store_true", help="не ставить Chromium для Playwright")
+    ap.add_argument("--skip-models", action="store_true", help="не проверять и не качать модели анализа")
+    ap.add_argument("--latest", action="store_true",
+                    help="обновить библиотеки до последних допустимых версий (по умолчанию — только нужное)")
+    ap.add_argument("--with", dest="groups", action="append", default=None,
+                    choices=("base", "analysis", "analysis-full", "dev"),
+                    help="какие группы библиотек ставить (по умолчанию — уже установленные)")
+    return ap
+
+
+def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str = PROJECT_ROOT) -> int:
+    args = build_parser().parse_args([a for a in argv if a != "--"])
+    cfg = _paths()
+    report = Report(log_path=args.upgrade_log or os.path.join(cfg.database_dir(), "upgrade.log"), out=out)
+    if args.upgrade_finish:
+        return finish(args, report)
+    report.line(f"photo-parser: обновление · {_dt.datetime.now():%Y-%m-%d %H:%M} · python {sys.version.split()[0]}"
+                f" · {sys.prefix}")
+    try:
+        report.run("1. Проверки", lambda: preflight(root, pull=not args.skip_pull, deps=not args.skip_deps))
+    except UpgradeRefused as exc:
+        report.line(f"\n[!] Обновление не начато — ничего не изменено. {exc}")
+        report.summary()
+        return EXIT_REFUSED
+    holder: dict[str, str] = {}
+
+    def do_backup() -> tuple[str, str]:
+        status, text, dest = backup(root)
+        holder["backup"] = dest
+        return status, text
+
+    if report.run("2. Резервная копия", do_backup).status == "fail":
+        report.line("\n[!] Без копии дальше не идём.")
+        return report.summary()
+    old_commit = ""
+    if args.skip_pull:
+        report.steps.append(Step("3. Код (git pull)", "skip", "--skip-pull"))
+    else:
+        def do_pull() -> tuple[str, str]:
+            status, text, old, _new = pull(root, report)
+            holder["old"] = old
+            return status, text
+
+        if report.run("3. Код (git pull)", do_pull).status == "fail":
+            report.line("\n[!] Код не обновился — библиотеки и миграции не трогаю.")
+            return report.summary()
+        old_commit = holder.get("old", "")
+    if args.skip_deps:
+        report.steps.append(Step("4. Библиотеки", "skip", "--skip-deps"))
+    elif report.run("4. Библиотеки", lambda: install_libraries(
+            root, report, latest=args.latest, groups=args.groups)).status == "fail":
+        report.line("\n[!] Библиотеки не поставились — миграции не запускаю (новый код мог бы не запуститься).")
+        return report.summary()
+    if args.skip_browser:
+        report.steps.append(Step("5. Браузер", "skip", "--skip-browser"))
+    else:
+        report.run("5. Браузер", lambda: install_browser(root, report))
+    # дальше — новым кодом: этот процесс держит в памяти старый
+    cmd = [sys.executable, os.path.join(root, "main.py"), "--upgrade-finish", "--upgrade-log", report.log_path or "",
+           "--upgrade-backup", holder.get("backup", ""), "--upgrade-from", old_commit]
+    if args.skip_models:
+        cmd.append("--skip-models")
+    for step in report.steps:
+        cmd += ["--upgrade-step", f"{step.status}|{step.seconds:.1f}|{step.name}|{step.detail}"]
+    report.line("\n== Дальше — новым кодом (отдельный процесс)")
+    sys.stdout.flush()  # иначе вывод первой стадии окажется после второй
+    sys.stderr.flush()
+    return subprocess.call(cmd, cwd=root)
+
+
+def finish(args: argparse.Namespace, report: Report) -> int:
+    for raw in getattr(args, "upgrade_step", None) or []:
+        status, seconds, name, detail = raw.split("|", 3)
+        report.steps.append(Step(name, status, detail, float(seconds)))
+    report.run("6. Миграции баз", lambda: migrate(report))
+    if args.skip_models:
+        report.steps.append(Step("7. Модели анализа", "skip", "--skip-models"))
+    else:
+        report.run("7. Модели анализа", lambda: update_models(report))
+    report.run("8. Проверка", lambda: self_check(report))
+    code = report.summary()
+    if args.upgrade_backup:
+        report.line(f"\nКопия до обновления: {args.upgrade_backup}")
+    if code != EXIT_OK:
+        report.line("Откат, если нужно (сначала остановите сбор и анализ):")
+        if args.upgrade_from:
+            report.line(f"   git checkout {args.upgrade_from[:12]}   # вернуть код")
+        if args.upgrade_backup:
+            cfg = _paths()
+            db_dir = cfg.database_dir()
+            report.line(f"   rm -f '{db_dir}'/*.sqlite-wal '{db_dir}'/*.sqlite-shm   # журналы WAL новой схемы")
+            report.line(f"   cp '{args.upgrade_backup}'/*.sqlite '{db_dir}/'   # вернуть базы")
+    else:
+        report.line("Готово. Журнал: " + (report.log_path or ""))
+    return code

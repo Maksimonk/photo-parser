@@ -143,6 +143,8 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
         args.captcha_timeout = ns.captcha_timeout
     if getattr(ns, "video_mode", None):
         args.video_mode = ns.video_mode
+    if getattr(ns, "analysis_mode", None):
+        args.analysis_mode = ns.analysis_mode
     args.resume = True
     args.queue_only = False
     args.url = ns.urls[0] if len(ns.urls) == 1 else ("очередь" if not ns.urls else "несколько URL")
@@ -210,6 +212,10 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     except LockBusy as busy:
         print(f"[!] Сбор этого датасета уже идёт: pid={busy.holder.get('pid')}")
         return collector_main.EXIT_BUSY
+    if (getattr(ns, "analysis_mode", None) or "background") == "background":
+        from .analysis_background import start_background_analysis
+
+        start_background_analysis()
     common: list[str] = ["--depth", str(args.crawl_depth), "--max-pages", str(args.max_pages)]
     if ns.db:
         common = ["--db", ns.db, *common]
@@ -427,7 +433,7 @@ def _register_analysis(sub) -> None:
                   "pip install -r requirements-analysis.txt")
             return EXIT_PROBLEMS
 
-        for name in ("analyze", "export", "models"):
+        for name in ("analyze", "export", "models", "photos", "reanalyze"):
             p = sub.add_parser(name, help="анализ лиц (нужен requirements-analysis.txt)")
             p.set_defaults(func=unavailable)
         return
@@ -454,6 +460,9 @@ def build_parser() -> argparse.ArgumentParser:
                            help="после первой страницы ждать Enter: войти, cookie, капча")
         p.add_argument("--video", dest="video_mode", choices=("ignore", "frames"), default=None,
                        help="видео: ignore (по умолчанию) | frames — кадры с лицами в анализ")
+        p.add_argument("--analysis", dest="analysis_mode", choices=("background", "manual"), default=None,
+                       help="анализ лиц: background (по умолчанию) — фоновым процессом параллельно "
+                            "со сбором | manual — только командой analyze")
 
     run = sub.add_parser("run", help="собрать / продолжить очередь")
     run.add_argument("urls", nargs="*", help="стартовые URL (без них — продолжить очередь)")

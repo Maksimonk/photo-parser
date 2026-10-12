@@ -169,6 +169,13 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         group="browser", default="ignore",
     ),
     SettingSpec(
+        "analysis_mode", "analysis_mode", "str",
+        "Анализ лиц: background — отдельным фоновым процессом параллельно со сбором (по "
+        "умолчанию): сам досчитывает новые фото, сбор не ждёт, журнал — "
+        "database/analysis.log; manual — только командой analyze / пунктом меню.",
+        group="browser", default="background",
+    ),
+    SettingSpec(
         "captcha_assist", "captcha_assist", "bool",
         "Если страница похожа на капчу: в headed — пауза в том же окне, "
         "пока капча не исчезнет или не нажмёте Enter; в headless — отдельное "
@@ -348,6 +355,7 @@ class RunSettings:
     captcha_assist: Optional[bool] = None
     captcha_timeout: Optional[int] = None
     video_mode: Optional[str] = None
+    analysis_mode: Optional[str] = None
     humanize: Optional[bool] = None
     scroll: Optional[bool] = None
     reveal_tabs: Optional[bool] = None
@@ -420,6 +428,8 @@ class RunSettings:
             args.captcha_assist = self.captcha_assist
         if self.video_mode in ("ignore", "frames"):
             args.video_mode = self.video_mode
+        if self.analysis_mode in ("background", "manual"):
+            args.analysis_mode = self.analysis_mode
         if self.captcha_timeout is not None:
             args.captcha_timeout = self.captcha_timeout
         if self.humanize is not None:

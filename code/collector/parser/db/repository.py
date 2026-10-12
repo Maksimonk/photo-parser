@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Any, Iterable, Iterator, Optional, Sequence
 
@@ -40,6 +41,11 @@ _KEEP_IF_WEAK_SQL = (
     "AND excluded.download_status IN ('failed','skipped','pending','downloading') "
     "THEN images.{column} ELSE excluded.{column} END"
 )
+
+
+def _loose_key(key: str) -> str:
+    """Ключ URL без параметров: варианты одной картинки разных размеров (CDN ?w=…)."""
+    return (key or "").split("?", 1)[0]
 
 
 class ImageRepository:
@@ -101,6 +107,11 @@ class ImageRepository:
                 )
             elif column == "download_status":
                 assignments.append(f"download_status={_KEEP_STATUS_SQL}")
+            elif column == "metadata_json":
+                # дописать (EXIF файла), не затирая контекст страницы из прошлых проходов
+                assignments.append(
+                    "metadata_json=json_patch(COALESCE(images.metadata_json, '{}'), excluded.metadata_json)"
+                )
             elif column in ("error", "http_status"):
                 # не затираем пустым error у уже скачанной строки
                 assignments.append(f"{column}={_KEEP_IF_WEAK_SQL.format(column=column)}")
@@ -433,36 +444,67 @@ class ImageRepository:
                     yield ids[0], ids[1:]
             last = groups[-1]["phash"]
 
-    def update_dom_meta(self, meta_by_url: dict[str, dict[str, Any]]) -> int:
-        """Дописать alt/title/caption со страницы к уже сохранённым строкам.
+    def update_dom_meta(self, meta_by_url: dict[str, dict[str, Any]],
+                        page_url: Optional[str] = None) -> int:
+        """Дописать alt/title/caption и контекст со страницы к уже сохранённым строкам.
 
         DOM разбирается после скролла, когда картинки давно скачаны, поэтому
-        подписи приходят отдельным апдейтом по нормализованному URL.
+        подписи приходят отдельным апдейтом. Сохраняется обычно самый крупный
+        вариант (``?imwidth=2048``), а на странице показан другой (``?imwidth=640``):
+        сначала точный ключ URL, затем — тот же хост и путь без параметров среди
+        картинок этой страницы, если такая строка одна.
         """
         if not meta_by_url:
             return 0
         touched = 0
         now = utcnow()
+        loose: dict[str, list[str]] = {}
+        if page_url:
+            for row in self.db.query_all(
+                "SELECT source_url_key FROM images WHERE page_url = ?", (urls.stored_http_url(page_url),)
+            ):
+                loose.setdefault(_loose_key(row["source_url_key"]), []).append(row["source_url_key"])
+        done: set[str] = set()
         with self.db.transaction():
             for url, meta in meta_by_url.items():
-                alt = meta.get("alt") or None
-                title = meta.get("title") or None
-                caption = meta.get("caption") or None
-                if not (alt or title or caption):
-                    continue
-                cursor = self.db.execute(
-                    """
-                    UPDATE images
-                       SET alt_text = COALESCE(alt_text, ?),
-                           title = COALESCE(title, ?),
-                           caption = COALESCE(caption, ?),
-                           updated_at = ?
-                     WHERE source_url_key = ?
-                    """,
-                    (alt, title, caption, now, urls.url_key(url)),
-                )
-                touched += cursor.rowcount or 0
+                key = urls.url_key(url)
+                targets = [key]
+                if loose:
+                    same = loose.get(_loose_key(key), [])
+                    if key not in same and len(same) == 1:
+                        targets = [key, same[0]]
+                for target in targets:
+                    if target in done:
+                        continue
+                    cursor = self._apply_dom_meta(target, meta, now)
+                    if cursor:
+                        done.add(target)
+                        touched += cursor
+                        break
         return touched
+
+    def _apply_dom_meta(self, key: str, meta: dict[str, Any], now: str) -> int:
+        alt = meta.get("alt") or None
+        title = meta.get("title") or None
+        caption = meta.get("caption") or None
+        context = {k: v for k, v in (meta.get("context") or {}).items() if v not in (None, "", [])}
+        if not (alt or title or caption or context):
+            return 0
+        cursor = self.db.execute(
+            """
+            UPDATE images
+               SET alt_text = COALESCE(alt_text, ?),
+                   title = COALESCE(title, ?),
+                   caption = COALESCE(caption, ?),
+                   metadata_json = CASE WHEN ? IS NULL THEN metadata_json
+                       ELSE json_patch(COALESCE(metadata_json, '{}'), ?) END,
+                   updated_at = ?
+             WHERE source_url_key = ?
+            """,
+            (alt, title, caption, *([json.dumps({"page": context}, ensure_ascii=False)] * 2 if context else [None, None]),
+             now, key),
+        )
+        return cursor.rowcount or 0
 
     def mark_files_deleted(self, paths: Iterable[str]) -> int:
         """Файлы убраны с диска — записи остаются, статус меняется на deleted."""
@@ -1826,6 +1868,14 @@ class DownloadRepository:
             (owner,),
         )
         return cursor.rowcount or 0
+
+    def release_download(self, download_id: int) -> None:
+        """Одно задание — обратно в очередь без вердикта; попытка не засчитывается."""
+        self.db.execute(
+            "UPDATE downloads SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, "
+            "attempts = MAX(attempts - 1, 0) WHERE download_id = ? AND status = 'in_progress'",
+            (download_id,),
+        )
 
     def _finish(self, download_id: int, status: str, **fields: Any) -> None:
         sets = ["status = ?", "lease_owner = NULL", "lease_expires_at = NULL", "updated_at = ?"]

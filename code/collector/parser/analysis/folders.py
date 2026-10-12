@@ -1,0 +1,394 @@
+"""Папки для человека: все фото, каждое лицо отдельно, фото с рамками.
+
+``data/photos/`` (``PHOTO_PARSER_PHOTOS_DIR``):
+
+* ``raw/<домен>/<номер>_<подпись>.<ext>`` — все скачанные фото, по одному файлу на
+  содержимое, с понятными именами (служебное хранилище ``collector/raw_all`` — по
+  хэшам). На APFS файл — клон (места не занимает, правка копии оригинал не меняет),
+  иначе обычная копия;
+* ``faces/<домен>/<номер>_<подпись>_face<N>.jpg`` — каждое лицо отдельным снимком: на
+  командном фото 10 лиц — 10 файлов. Кроп «как на документы» (``face_crop_mode = id``):
+  лицо занимает не больше ``face_crop_face_height`` высоты кадра (по умолчанию 60 %),
+  кадр ``face_crop_aspect`` (3:4), над лицом запас под волосы. Лицо и так больше порога
+  (исходник уже обрезан по лицу) — берётся фото целиком, а лицо уходит в «Нужна
+  проверка» (``face_fills_frame``); не хватает только ширины — кадр по ширине исходника.
+  ``tight`` — только лицо с полем ``face_crop_margin`` (за краем — ``face_crop_padding``);
+* ``annotated/<домен>/<номер>_<подпись>.jpg`` — фото с лицами: рамка и номер каждого
+  лица, уверенность детектора в процентах; зелёная — годное лицо, оранжевая —
+  отбраковано (причина подписана).
+
+Ложные срабатывания (``low_confidence``) в ``faces`` не попадают, на ``annotated``
+видны оранжевыми. Папки — производные: пересобираются (``--rebuild``) или
+досчитываются при каждом анализе; удаляются только файлы, записанные сюда же
+(список — ``.manifest.json``). Исходные фото и базы не меняются.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import unicodedata
+from typing import Any, Callable, Optional
+from urllib.parse import unquote
+
+import cv2
+import numpy as np
+
+from ..db.connection import Database
+from .config import AnalysisConfig
+
+FOLDERS = ("raw", "faces", "annotated")
+FALSE_FACES = frozenset({"low_confidence"})
+_UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+_SPACES = re.compile(r"\s+")
+
+
+@dataclasses.dataclass(frozen=True)
+class CropSettings:
+    mode: str = "id"  # id | tight
+    face_height: float = 0.6  # доля высоты кадра под лицо (id)
+    aspect: float = 0.75  # ширина / высота кадра (id): 3:4, как фото на документы
+    top_share: float = 0.55  # доля свободной высоты над лицом (волосы выше рамки детектора)
+    margin: float = 0.25  # поле вокруг лица в режиме tight
+    padding: str = "replicate"  # replicate | white
+
+    @classmethod
+    def from_config(cls, cfg: AnalysisConfig) -> "CropSettings":
+        return cls(mode=cfg.face_crop_mode, face_height=cfg.face_crop_face_height,
+                   aspect=cfg.face_crop_aspect, margin=cfg.face_crop_margin,
+                   padding=cfg.face_crop_padding)
+
+    def key(self) -> str:
+        return hashlib.sha256(json.dumps(dataclasses.asdict(self), sort_keys=True).encode()).hexdigest()[:12]
+
+
+def crop_box(x: float, y: float, w: float, h: float, s: CropSettings) -> tuple[int, int, int, int]:
+    """Рамка кропа (может выходить за кадр): (x0, y0, x1, y1)."""
+    if s.mode == "tight":
+        side = int(round(max(w, h) * (1 + 2 * s.margin)))
+        x0 = int(round(x + w / 2 - side / 2))
+        y0 = int(round(y + h / 2 - side / 2))
+        return x0, y0, x0 + side, y0 + side
+    height = int(round(h / max(0.05, min(1.0, s.face_height))))
+    # ширина — по пропорции кадра; только очень широкое лицо (профиль, шапка) раздвигает
+    # кадр, чтобы лицо не упиралось в края (не больше 85 % ширины)
+    width = int(round(max(height * s.aspect, w / 0.85)))
+    x0 = int(round(x + w / 2 - width / 2))
+    y0 = int(round(y - s.top_share * (height - h)))
+    return x0, y0, x0 + width, y0 + height
+
+
+def fit_box(box: tuple[int, int, int, int], img_w: int, img_h: int) -> tuple[int, int, int, int]:
+    """Сдвинуть рамку внутрь кадра, если помещается (доля лица не меняется)."""
+    x0, y0, x1, y1 = box
+    bw, bh = x1 - x0, y1 - y0
+    if bw <= img_w:
+        x0 = min(max(0, x0), img_w - bw)
+    if bh <= img_h:
+        y0 = min(max(0, y0), img_h - bh)
+    return x0, y0, x0 + bw, y0 + bh
+
+
+def cut(bgr: np.ndarray, box: tuple[int, int, int, int], padding: str = "replicate") -> np.ndarray:
+    """Вырезать рамку; часть за краем кадра — дорисовать (а не сжать лицо)."""
+    h, w = bgr.shape[:2]
+    x0, y0, x1, y1 = box
+    pad = (max(0, -y0), max(0, y1 - h), max(0, -x0), max(0, x1 - w))
+    inner = bgr[max(0, y0):min(h, y1), max(0, x0):min(w, x1)]
+    if not any(pad):
+        return inner.copy()
+    if padding == "white":
+        return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_REPLICATE)
+
+
+FACE_CROP_CHECK = "face_crop"  # проверка в review_flags: лицо не уложить в долю кадра
+
+
+def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings) -> tuple[np.ndarray, Optional[float]]:
+    """Кроп лица. Вернуть (снимок, доля высоты лица) — доля не None, если лицо не уложить
+    в ``face_height`` (исходник уже обрезан по лицу): тогда снимок — фото целиком.
+
+    id: рамка выше кадра — порог не выполнить, берётся всё фото (решение владельца: лицо
+    уже вырезано, дорисовывать не нужно) и лицо уходит в «Нужна проверка»; не хватает
+    только ширины — кадр обрезается по ширине исходника (порог соблюдён). tight — поле
+    за краем дорисовывается (``padding``).
+    """
+    img_h, img_w = bgr.shape[:2]
+    box = crop_box(face["x"], face["y"], face["w"], face["h"], s)
+    if s.mode == "tight":
+        return cut(bgr, fit_box(box, img_w, img_h), s.padding), None
+    x0, y0, x1, y1 = box
+    if y1 - y0 > img_h:
+        return bgr.copy(), float(face["h"]) / max(1, img_h)
+    if x1 - x0 > img_w:
+        x0, x1 = 0, img_w
+    x0, y0, x1, y1 = fit_box((x0, y0, x1, y1), img_w, img_h)
+    return bgr[y0:y1, x0:x1].copy(), None
+
+
+def annotate(bgr: np.ndarray, faces: list[dict[str, Any]]) -> np.ndarray:
+    """Рамки лиц: номер, уверенность детектора %, причина отказа (оранжевые)."""
+    out = bgr.copy()
+    h, w = out.shape[:2]
+    thick = max(2, round(max(h, w) / 400))
+    scale = max(0.5, max(h, w) / 1400)
+    for n, f in enumerate(faces, 1):
+        x0, y0 = int(f["x"]), int(f["y"])
+        x1, y1 = int(f["x"] + f["w"]), int(f["y"] + f["h"])
+        ok = f["reject_reason"] is None
+        color = (60, 200, 60) if ok else (0, 140, 255)
+        cv2.rectangle(out, (x0, y0), (x1, y1), color, thick)
+        label = f"#{n} {round(100 * float(f['det_score'] or 0))}%"
+        if not ok:
+            label += f" {f['reject_reason']}"
+        (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, max(1, thick // 2))
+        ty = y0 - 4 if y0 - th - base - 4 > 0 else y1 + th + 4
+        cv2.rectangle(out, (x0, ty - th - base), (x0 + tw + 4, ty + base // 2), color, -1)
+        cv2.putText(out, label, (x0 + 2, ty - base // 2), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0),
+                    max(1, thick // 2), cv2.LINE_AA)
+    return out
+
+
+def slug(text: Optional[str], limit: int = 60) -> str:
+    """Подпись → кусок имени файла (кириллица сохраняется, запрещённое — «_»)."""
+    text = unicodedata.normalize("NFC", text or "")
+    text = _SPACES.sub("_", _UNSAFE.sub(" ", text)).strip("._ ")
+    return text[:limit].rstrip("._ ")
+
+
+def _name_part(row: dict[str, Any]) -> str:
+    for key in ("alt_text", "caption", "title"):
+        part = slug(row.get(key))
+        if part:
+            return part
+    url = (row.get("source_url") or "").split("?", 1)[0].rstrip("/")
+    name = unquote(os.path.splitext(os.path.basename(url))[0])
+    return slug(name) or (row.get("sha256") or "")[:12]
+
+
+def clone_or_copy(src: str, dst: str) -> None:
+    """Копия файла: на APFS (macOS) — клон без занятого места; иначе обычная копия."""
+    tmp = f"{dst}.tmp-{os.getpid()}"
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            if libc.clonefile(os.fsencode(src), os.fsencode(tmp), 0) == 0:
+                os.replace(tmp, dst)
+                return
+        except (OSError, AttributeError):
+            pass
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _write_jpeg(path: str, image: np.ndarray, quality: int = 92) -> None:
+    ok, buf = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise ValueError("не удалось закодировать JPEG")
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "wb") as fh:
+        fh.write(buf.tobytes())
+    os.replace(tmp, path)
+
+
+class _Manifest:
+    """Что эта программа записала в папку: только эти файлы она может заменить/удалить."""
+
+    def __init__(self, root: str):
+        self.path = os.path.join(root, ".manifest.json")
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            data = {}
+        self.files: dict[str, str] = data.get("files", {})  # путь → подпись источника
+        self.params: str = data.get("params", "")
+
+    def save(self, params: str) -> None:
+        tmp = f"{self.path}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"params": params, "files": self.files}, fh, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+
+def _collector_rows(collector_path: str) -> dict[str, dict[str, Any]]:
+    """sha256 → первая строка коллектора с этим содержимым (имя, домен, подписи)."""
+    from .source import CollectorUnavailableError, open_collector_readonly
+
+    try:
+        conn = open_collector_readonly(collector_path)
+    except CollectorUnavailableError:
+        return {}
+    try:
+        rows = conn.execute(
+            "SELECT image_id, sha256, path, domain, source_url, alt_text, caption, title FROM images "
+            "WHERE sha256 IS NOT NULL AND path IS NOT NULL AND download_status = 'downloaded' "
+            "ORDER BY image_id").fetchall()
+    finally:
+        conn.close()
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        out.setdefault(r["sha256"], dict(r))
+    return out
+
+
+def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, crop: CropSettings,
+         rebuild: bool = False, log: Callable[[str], None] = print) -> dict[str, int]:
+    """Досчитать три папки; ``rebuild`` — переписать всё своё заново."""
+    collector = _collector_rows(collector_path)
+    stats = {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "whole_photo": 0}
+    os.makedirs(out_dir, exist_ok=True)
+
+    # --- raw: все скачанные фото, по одному файлу на содержимое ---------------------
+    raw_root = os.path.join(out_dir, "raw")
+    man = _Manifest(raw_root)
+    wanted: dict[str, str] = {}
+    for sha, row in collector.items():
+        ext = os.path.splitext(row["path"])[1].lower() or ".jpg"
+        rel = os.path.join(slug(row["domain"]) or "_", f"{row['image_id']:06d}_{_name_part(row)}{ext}")
+        wanted[rel] = sha
+        dst = os.path.join(raw_root, rel)
+        if not rebuild and man.files.get(rel) == sha and os.path.isfile(dst):
+            continue
+        src = os.path.join(data_dir, row["path"])
+        if not os.path.isfile(src):
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            clone_or_copy(src, dst)
+        except OSError as exc:
+            stats["errors"] += 1
+            log(f"[!] photos/raw: {rel}: {exc}")
+            continue
+        man.files[rel] = sha
+        stats["raw"] += 1
+    stats["removed"] += _drop_stale(raw_root, man, wanted)
+    man.save("raw-v1")
+
+    # --- лица и рамки: по картинкам анализа -----------------------------------------
+    faces_by_sha: dict[str, list[dict[str, Any]]] = {}
+    for r in adb.query_all(
+            "SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, a.path, "
+            "a.source_kind, a.video_sha256, a.frame_ms FROM faces f "
+            "JOIN analysis_images a ON a.sha256 = f.sha256 ORDER BY f.sha256, f.x, f.face_id"):
+        faces_by_sha.setdefault(r["sha256"], []).append(dict(r))
+    face_root, ann_root = os.path.join(out_dir, "faces"), os.path.join(out_dir, "annotated")
+    face_man, ann_man = _Manifest(face_root), _Manifest(ann_root)
+    crop_key = crop.key()
+    redo_faces = rebuild or face_man.params != crop_key
+    want_faces: dict[str, str] = {}
+    want_ann: dict[str, str] = {}
+    too_big: dict[int, Optional[float]] = {}  # лицо → доля высоты, если в порог не уложить
+    for sha, faces in faces_by_sha.items():
+        row = collector.get(sha)
+        if row is not None:
+            base = os.path.join(slug(row["domain"]) or "_", f"{row['image_id']:06d}_{_name_part(row)}")
+        elif faces[0]["source_kind"] == "video_frame":
+            base = os.path.join("video", f"{(faces[0]['video_sha256'] or sha)[:12]}_{int(faces[0]['frame_ms'] or 0):08d}ms")
+        else:
+            base = os.path.join("_", sha[:12])
+        sig_ann = json.dumps([(f["face_id"], round(f["x"]), round(f["y"]), round(f["w"]), round(f["h"]),
+                               f["reject_reason"]) for f in faces])
+        good = [(n, f) for n, f in enumerate(faces, 1) if f["reject_reason"] not in FALSE_FACES]
+        ann_rel = f"{base}.jpg"
+        want_ann[ann_rel] = sig_ann
+        face_rels = {f"{base}_face{n}.jpg": f"{f['face_id']}:{crop_key}" for n, f in good}
+        want_faces.update(face_rels)
+        need_ann = rebuild or ann_man.files.get(ann_rel) != sig_ann or not os.path.isfile(os.path.join(ann_root, ann_rel))
+        need_faces = [rel for rel, sig in face_rels.items()
+                      if redo_faces or face_man.files.get(rel) != sig or not os.path.isfile(os.path.join(face_root, rel))]
+        if not need_ann and not need_faces:
+            continue
+        bgr = cv2.imread(os.path.join(data_dir, faces[0]["path"] or ""), cv2.IMREAD_COLOR)
+        if bgr is None:
+            stats["errors"] += 1
+            continue
+        if need_ann:
+            dst = os.path.join(ann_root, ann_rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            _write_jpeg(dst, annotate(bgr, faces))
+            ann_man.files[ann_rel] = sig_ann
+            stats["annotated"] += 1
+        by_rel = {f"{base}_face{n}.jpg": f for n, f in good}
+        for rel in need_faces:
+            dst = os.path.join(face_root, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            image, share = face_crop(bgr, by_rel[rel], crop)
+            _write_jpeg(dst, image)
+            face_man.files[rel] = face_rels[rel]
+            stats["faces"] += 1
+            too_big[int(by_rel[rel]["face_id"])] = share
+    stats["whole_photo"] = _sync_crop_flags(adb, too_big, crop)
+    stats["removed"] += _drop_stale(face_root, face_man, want_faces)
+    stats["removed"] += _drop_stale(ann_root, ann_man, want_ann)
+    face_man.save(crop_key)
+    ann_man.save("annotated-v1")
+    return stats
+
+
+def _sync_crop_flags(adb: Database, shares: dict[int, Optional[float]], crop: CropSettings) -> int:
+    """Лица, которые не уложить в порог (взято фото целиком), — в «Нужна проверка».
+
+    Пересобранные лица, которые теперь укладываются (другой порог), — флаг закрывается.
+    """
+    import time
+
+    from .ensemble import FlagSpec
+    from .multimodel import sync_flags
+
+    flagged = 0
+    now = time.time()
+    with adb.transaction():
+        for face_id, share in shares.items():
+            flags = []
+            if share is not None:
+                flagged += 1
+                flags.append(FlagSpec(
+                    "face_fills_frame", 0.5,
+                    f"лицо занимает {round(100 * share)} % высоты исходника — больше порога "
+                    f"{round(100 * crop.face_height)} %: в папку лиц взято фото целиком; проверьте снимок"))
+            sync_flags(adb, face_id=face_id, check=FACE_CROP_CHECK, flags=flags,
+                       details={"face_share": share, "limit": crop.face_height}, now=now)
+    return flagged
+
+
+def _drop_stale(root: str, man: _Manifest, wanted: dict[str, Any]) -> int:
+    """Свои файлы, которых больше нет в выборке (лицо удалено, переименование)."""
+    removed = 0
+    for rel in [r for r in man.files if r not in wanted]:
+        try:
+            os.remove(os.path.join(root, rel))
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        del man.files[rel]
+    return removed
+
+
+def run(cfg: AnalysisConfig, *, rebuild: bool = False, analysis_path: Optional[str] = None,
+        collector_path: Optional[str] = None, data_dir: Optional[str] = None,
+        out_dir: Optional[str] = None, log: Callable[[str], None] = print) -> dict[str, int]:
+    """Точка входа для CLI и конца анализа."""
+    from .. import config as base_config
+    from ..analysis_db import initialize_analysis_database
+    from .config import photos_dir
+
+    adb = initialize_analysis_database(analysis_path or base_config.analysis_db_path())
+    try:
+        return sync(adb, data_dir=data_dir or base_config.data_dir(),
+                    collector_path=collector_path or base_config.db_path(),
+                    out_dir=out_dir or photos_dir(), crop=CropSettings.from_config(cfg),
+                    rebuild=rebuild, log=log)
+    finally:
+        adb.close()
+

@@ -1,0 +1,99 @@
+"""Анализ лиц — отдельным фоновым процессом, параллельно со сбором (по умолчанию).
+
+Сбор (``main.py``, ``python -m scraper run``) после захвата своей блокировки
+запускает ``python -m scraper analyze --follow`` отдельным процессом:
+
+* сбор его не ждёт и не замедляется: у анализа пониженный приоритет (``nice``) и
+  половина ядер;
+* анализ проходит по новым фото, ждёт ``FOLLOW_INTERVAL`` секунд и проходит снова,
+  пока идёт сбор; после конца сбора — последний проход и выход;
+* Ctrl+C в окне сбора анализ не прерывает (отдельная сессия процесса); прерванный
+  анализ безопасно продолжается следующим запуском;
+* журнал — ``database/analysis.log``; второй фоновый анализ не запускается.
+
+Выключить: настройка ``analysis_mode = manual`` (меню → Настройки) или флаг
+``--analysis manual``; тогда анализ — только командой ``analyze`` / пунктом меню.
+Модуль лёгкий: без OpenCV/torch (их грузит сам процесс анализа).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+import sys
+from typing import Callable, Optional
+
+from . import config
+from .activity import log as activity_log
+from .locks import is_locked, locked_holder_pid
+
+FOLLOW_INTERVAL = 20.0  # секунд между проходами, пока идёт сбор
+_REQUIRED = ("cv2", "numpy", "onnxruntime")
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def analysis_log_path() -> str:
+    return os.path.join(config.database_dir(), "analysis.log")
+
+
+def follow_lock_path() -> str:
+    """Замок «следящего» анализа: держится всё время его жизни, а не одного прохода."""
+    return os.path.join(os.path.dirname(os.path.abspath(config.analysis_db_path())), "analysis.follow.lock")
+
+
+def missing_dependency() -> Optional[str]:
+    for module in _REQUIRED:
+        if importlib.util.find_spec(module) is None:
+            return module
+    return None
+
+
+def configured_mode() -> str:
+    try:
+        from .settings import load_settings
+
+        mode = load_settings().analysis_mode
+    except Exception:  # noqa: BLE001 — битые настройки не мешают сбору
+        mode = None
+    return mode if mode in ("background", "manual") else "background"
+
+
+def start_background_analysis(*, mode: Optional[str] = None,
+                              log: Callable[[str], None] = print) -> Optional[int]:
+    """Запустить фоновый анализ, если нужно и можно. Вернуть pid или None."""
+    if os.environ.get("PHOTO_PARSER_BACKGROUND_ANALYSIS", "1") == "0":
+        return None
+    if (mode or configured_mode()) != "background":
+        return None
+    missing = missing_dependency()
+    if missing:
+        log(f"[*] Анализ лиц в фоне не запущен: нет модуля {missing} "
+            "(pip install -r requirements-analysis.txt)")
+        return None
+    pid = locked_holder_pid(follow_lock_path())
+    if pid or is_locked(follow_lock_path()):
+        log(f"[*] Анализ лиц уже идёт в фоне (pid {pid or '?'}), журнал: {analysis_log_path()}")
+        return None
+    os.makedirs(config.database_dir(), exist_ok=True)
+    env = dict(os.environ, PHOTO_PARSER_DASHBOARD="0", PYTHONUNBUFFERED="1")
+    try:
+        log_fh = open(analysis_log_path(), "a", encoding="utf-8")
+    except OSError as exc:
+        log(f"[!] Анализ лиц в фоне не запущен: журнал {analysis_log_path()}: {exc}")
+        return None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "scraper", "analyze", "--follow"],
+            cwd=_PROJECT_ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+            start_new_session=True,  # Ctrl+C в окне сбора анализ не прерывает
+        )
+    except OSError as exc:
+        log(f"[!] Анализ лиц в фоне не запущен: {exc}")
+        return None
+    finally:
+        log_fh.close()
+    log(f"[*] Анализ лиц идёт отдельным процессом (pid {proc.pid}) — сбор его не ждёт; "
+        f"журнал: {analysis_log_path()}")
+    activity_log("analysis_background", analysis_log_path(), f"pid={proc.pid}", level="info")
+    return proc.pid

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import threading
 import uuid
@@ -186,6 +187,9 @@ def _is_fatal(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and exc.errno in _FATAL_ERRNOS
 
 
+DOM_META_CACHE = 20_000  # подписей в памяти (последние страницы)
+
+
 class ImageStore:
     def __init__(
         self,
@@ -208,6 +212,11 @@ class ImageStore:
         self.page_title: Optional[str] = None
         os.makedirs(self.all_dir, exist_ok=True)
         self.known_sha: "OrderedDict[str, _Original]" = OrderedDict()
+        # подписи со страниц (alt/title/подпись/контекст) по ключу URL и по ключу без
+        # параметров: крупный вариант из srcset часто докачивается позже разбора DOM —
+        # подпись прикрепляется в момент сохранения (None — несколько картинок, не угадать)
+        self._dom_meta: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self._dom_meta_loose: "OrderedDict[str, Optional[dict[str, Any]]]" = OrderedDict()
         self.saved: list[CapturedImage] = []
         self.skipped_duplicates = 0
         self.skipped_empty = 0
@@ -309,6 +318,7 @@ class ImageStore:
                 digest=digest,
                 frame_url=frame_url,
                 phash=verdict.phash,
+                exif=info.exif,
             )
             activity_log(
                 "image_duplicate",
@@ -367,6 +377,7 @@ class ImageStore:
                 http_status=status,
                 etag=etag,
                 last_modified=last_modified,
+                **self._meta_fields(url, info.exif),
             ),
             item,
             file_row=dict(
@@ -487,12 +498,54 @@ class ImageStore:
         if self.images is not None and page_url:
             self.images.fill_page_title_for_url(page_url, title)
 
-    def apply_dom_meta(self, meta_by_url: dict[str, dict[str, Any]]) -> int:
-        """Дописать alt/title/caption, собранные из DOM, к записям в БД."""
-        if self.images is None or not meta_by_url:
+    def apply_dom_meta(self, meta_by_url: dict[str, dict[str, Any]],
+                       page_url: Optional[str] = None) -> int:
+        """Дописать alt/title/caption и контекст, собранные из DOM, к записям в БД.
+
+        Уже сохранённым строкам — сразу; ещё не скачанным вариантам — при сохранении.
+        """
+        if not meta_by_url:
+            return 0
+        with self._lock:
+            # варианты одной <img> приходят с одинаковой подписью; разные картинки с тем же
+            # путём (CDN ?id=…) — с разными: тогда по пути без параметров не угадываем
+            by_loose: dict[str, dict[str, dict[str, Any]]] = {}
+            for url, meta in meta_by_url.items():
+                key = urls.url_key(urls.stored_http_url(url))
+                if not key:
+                    continue
+                self._dom_meta[key] = meta
+                self._dom_meta.move_to_end(key)
+                sig = json.dumps(meta, sort_keys=True, ensure_ascii=False)
+                by_loose.setdefault(key.split("?", 1)[0], {})[sig] = meta
+            for loose, variants in by_loose.items():
+                self._dom_meta_loose[loose] = next(iter(variants.values())) if len(variants) == 1 else None
+                self._dom_meta_loose.move_to_end(loose)
+            for cache in (self._dom_meta, self._dom_meta_loose):
+                while len(cache) > DOM_META_CACHE:
+                    cache.popitem(last=False)
+        if self.images is None:
             return 0
         self.flush()
-        return self.images.update_dom_meta(meta_by_url)
+        return self.images.update_dom_meta(meta_by_url, page_url=page_url)
+
+    def _meta_fields(self, url: str, exif: Optional[dict[str, Any]]) -> dict[str, Any]:
+        """Поля ImageRecord из запомненных подписей страницы и EXIF файла."""
+        key = urls.url_key(urls.stored_http_url(url))
+        with self._lock:
+            meta = self._dom_meta.get(key) or self._dom_meta_loose.get(key.split("?", 1)[0])
+        metadata: dict[str, Any] = {}
+        if exif:
+            metadata["exif"] = exif
+        fields: dict[str, Any] = {}
+        if meta:
+            fields = {"alt_text": meta.get("alt") or None, "title": meta.get("title") or None,
+                      "caption": meta.get("caption") or None}
+            context = {k: v for k, v in (meta.get("context") or {}).items() if v not in (None, "", [])}
+            if context:
+                metadata["page"] = context
+        fields["metadata"] = metadata
+        return fields
 
     # --- буферизация записи в БД --------------------------------------------
 
@@ -560,6 +613,7 @@ class ImageStore:
         digest: str,
         frame_url: Optional[str],
         phash: Optional[str],
+        exif: Optional[dict[str, Any]] = None,
     ) -> None:
         if self.images is None:
             return
@@ -584,6 +638,7 @@ class ImageStore:
             sha256=digest,
             phash=phash,
             phash_algo=imageinfo.PHASH_ALGO if phash else None,
+            **self._meta_fields(url, exif),
             frame_url=frame_url,
             # своей копии файла нет: path ведёт на оригинал, downloaded_at пуст
             download_status=DOWNLOAD_DUPLICATE,

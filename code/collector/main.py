@@ -130,6 +130,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Задать/сменить пароль для --clean-all (хеш в .env)",
     )
     ap.add_argument(
+        "--upgrade",
+        action="store_true",
+        help="Полное обновление одной командой: копия баз → git pull → библиотеки → браузер → "
+             "миграции → модели → проверка (python main.py --upgrade --help — параметры)",
+    )
+    ap.add_argument(
         "--clean-all",
         action="store_true",
         help="Удалить обе SQLite, журналы и raw_all после ввода пароля из .env",
@@ -359,6 +365,14 @@ def build_parser() -> argparse.ArgumentParser:
              "на фото и так до 30 с, 90 с без единой загрузки — выход)",
     )
     ap.add_argument(
+        "--analysis",
+        dest="analysis_mode",
+        choices=("background", "manual"),
+        default="background",
+        help="Анализ лиц: background (по умолчанию) — отдельный фоновый процесс параллельно со "
+             "сбором; manual — только командой analyze",
+    )
+    ap.add_argument(
         "--video",
         dest="video_mode",
         choices=("ignore", "frames"),
@@ -373,9 +387,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     from parser.db import SchemaHistoryMismatch, SchemaTooNew
 
+    if {"--upgrade", "--upgrade-finish"} & set(sys.argv[1:]):
+        from parser.upgrade import main as upgrade_main
+
+        return upgrade_main(sys.argv[1:])
     try:
         return _main()
-    except (SchemaHistoryMismatch, SchemaTooNew) as exc:
+    except SchemaTooNew as exc:
+        print(f"[!] {exc}\n    Код старее базы — обновите программу: python main.py --upgrade")
+        return 1
+    except SchemaHistoryMismatch as exc:
         print(f"[!] {exc}")
         return 1
 
@@ -651,6 +672,11 @@ def _run_capture_with_lock(args, images, runs, links) -> int:
         )
         activity_log("collector_busy", config.collector_lock_path(), str(holder), level="warn")
         return EXIT_BUSY
+    if slot is None and getattr(args, "analysis_mode", "background") == "background":
+        # анализ — своим процессом: сбор его не ждёт, он досчитывает новые фото сам
+        from parser.analysis_background import start_background_analysis
+
+        start_background_analysis()
     try:
         with graceful_signals():
             return _run_capture_locked(args, images, runs, links)

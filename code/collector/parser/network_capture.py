@@ -32,7 +32,7 @@ class NetworkImageCapture:
         page.on("response", lambda response: self._on_response(response))
         page.on("request", self._on_request)
         page.on("requestfinished", self._on_request_done)
-        page.on("requestfailed", self._on_request_done)
+        page.on("requestfailed", self._on_request_failed)
 
     @staticmethod
     def _is_image_request(request) -> bool:
@@ -47,6 +47,17 @@ class NetworkImageCapture:
         if self._is_image_request(request):
             with self._lock:
                 self._inflight[id(request)] = time.monotonic()
+
+    def _on_request_failed(self, request) -> None:
+        self._on_request_done(request)
+        try:
+            failure = request.failure or ""
+        except Exception:  # noqa: BLE001
+            failure = ""
+        from . import netguard
+
+        if failure and netguard.is_network_error(failure) and "err_aborted" not in failure.lower():
+            netguard.note_network_failure()
 
     def _on_request_done(self, request) -> None:
         with self._lock:

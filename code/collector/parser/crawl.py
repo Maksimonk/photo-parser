@@ -15,6 +15,8 @@ from .db import DEFAULT_MAX_ATTEMPTS, BlockedAttemptRepository, LinkRepository
 from .db.repository import backoff_delay
 from .errors import report
 from .filters import IMAGE_EXT
+from . import netguard
+from .netguard import NetworkDown
 from .outcomes import BrowserCrashed, CrawlInterrupted, HttpErrorPage, PageOutcome
 from .stopkey import pause_keys
 
@@ -394,6 +396,13 @@ def crawl_site(
                 activity_log("reparse_yes", url, "status=parsed", level="ok")
         if robots is not None:
             reason = robots(url)
+            if reason and getattr(reason, "temporary", False) and depth != 0:
+                # robots.txt не скачался (сайт не ответил): не навсегда «robots», а повтор
+                links.mark_failed(url, error=reason, retry_in=getattr(reason, "retry_in", None),
+                                  max_attempts=max_attempts)
+                stats.outcomes["failed"] += 1
+                print(f"[*] {url}: {reason} — повторю позже")
+                return
             if reason:
                 if depth == 0:
                     print(f"[!] {url}: {reason} — открываю, потому что URL задан явно")
@@ -456,8 +465,15 @@ def crawl_site(
             )
             stats.links_stored += stored
 
+        failures_before = netguard.network_failures()
         try:
             raw_hrefs = visit(url, depth, is_first, record_hrefs=record_hrefs)
+            if netguard.network_failures() > failures_before and netguard.enabled() \
+                    and not netguard.guard().online([url], force=True):
+                # связь пропала посреди страницы: собранное сохранено, но страница —
+                # не «готово»: вернётся в очередь без попытки (обработчик CrawlInterrupted
+                # ниже) и откроется заново
+                raise NetworkDown("связь пропала во время разбора страницы")
             record_hrefs(raw_hrefs)
             final_url = getattr(raw_hrefs, "final_url", None)
             # parsed — только после полного успеха (фото + ссылки).
@@ -475,6 +491,10 @@ def crawl_site(
             links.release(url, keep_attempt=False)
             raise
         except Exception as exc:
+            if netguard.guard().offline_now(exc, [url]):
+                # не страница сломалась — пропал интернет: без попытки, ждём связь
+                links.release(url, keep_attempt=False)
+                raise NetworkDown(f"{type(exc).__name__}: {exc}"[:300]) from exc
             stats.visit_errors += 1
             links.mark_failed(
                 url, error=f"{type(exc).__name__}: {exc}"[:500], max_attempts=max_attempts
@@ -515,6 +535,11 @@ def crawl_site(
             try:
                 process(url, depth, is_first)
                 return
+            except NetworkDown as down:
+                print(f"[!] {url}: {down}")
+                if netguard.guard().wait_until_online([url], should_stop=stop) is None:
+                    raise  # остановили во время ожидания: страница уже в очереди
+                continue  # та же страница, попытка не засчитана
             except BrowserCrashed as exc:
                 crashes += 1
                 if on_browser_crash is None or crashes > MAX_CRASH_RETRIES_PER_PAGE:

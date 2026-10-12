@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import sys
@@ -72,6 +73,9 @@ def register(subparsers: Any) -> None:
     )
     analyze.add_argument("--profile", choices=("fast", "balanced", "max"), default=None,
                          help="набор моделей (по умолчанию из настроек: max)")
+    analyze.add_argument("--follow", action="store_true",
+                         help="следить за сбором: проходить по новым фото, пока он идёт, затем "
+                              "последний проход и выход (так сбор запускает фоновый анализ)")
     analyze.set_defaults(func=cmd_analyze, reanalyze=False, model=None)
 
     reanalyze = subparsers.add_parser(
@@ -98,6 +102,32 @@ def register(subparsers: Any) -> None:
     )
     export.add_argument("--out", default=None, metavar="DIR", help="каталог выгрузки")
     export.set_defaults(func=cmd_export)
+
+    photos = subparsers.add_parser(
+        "photos",
+        help="папки для человека: все фото, каждое лицо отдельно, фото с рамками → data/photos",
+        description=(
+            "raw/ — все скачанные фото с понятными именами; faces/ — каждое лицо отдельным "
+            "снимком (кроп как на документы: лицо не больше --face-height высоты кадра); "
+            "annotated/ — фото с рамками лиц и уверенностью в процентах. Досчитывается только "
+            "новое; при смене параметров кропа лица пересобираются. Исходники не меняются."
+        ),
+    )
+    photos.add_argument("--out", default=None, metavar="DIR", help="куда (по умолчанию data/photos)")
+    photos.add_argument("--rebuild", action="store_true", help="переписать все свои файлы заново")
+    photos.add_argument("--mode", choices=("id", "tight"), default=None,
+                        help="id — как фото на документы (по умолчанию), tight — только лицо с полем")
+    photos.add_argument("--face-height", type=float, default=None, metavar="0.6",
+                        help="id: лицо — не больше этой доли высоты кадра (0.6 = 60 %%)")
+    photos.add_argument("--aspect", type=float, default=None, metavar="0.75",
+                        help="id: ширина/высота кадра (0.75 = 3:4, 1 = квадрат)")
+    photos.add_argument("--margin", type=float, default=None, metavar="0.25", help="tight: поле вокруг лица")
+    photos.add_argument("--padding", choices=("replicate", "white"), default=None,
+                        help="tight: чем дорисовать поле за краем исходника (в режиме id не "
+                             "дорисовывается: лицо больше порога — фото целиком и «Нужна проверка»)")
+    photos.add_argument("--save", action="store_true",
+                        help="запомнить параметры кропа в analysis_settings.json (и для фонового анализа)")
+    photos.set_defaults(func=cmd_photos)
 
     compare = subparsers.add_parser(
         "compare-models",
@@ -160,6 +190,8 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
         human(f"{_MISSING_DEPS} ({exc})")
         return 1
     collector_db, analysis_db = db_paths(args)
+    if getattr(args, "follow", False):
+        return _follow(args, run_analysis, AnalysisLockedError, collector_db, analysis_db, human)
     try:
         summary = run_analysis(
             stages=(args.stage,),
@@ -189,6 +221,57 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
     return 0
 
 
+def _background_priority() -> None:
+    """Фоновый анализ уступает сбору: nice и половина ядер под вычисления."""
+    try:
+        os.nice(10)
+    except (AttributeError, OSError):
+        pass
+    half = str(max(1, (os.cpu_count() or 2) // 2))
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        os.environ.setdefault(var, half)
+
+
+def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_error: type,
+            collector_db: Optional[str], analysis_db: Optional[str], out: Callable[[str], None]) -> int:
+    """Проходы по новым фото, пока идёт сбор; после его конца — последний проход."""
+    import time
+
+    from .. import config as base_config
+    from ..analysis_background import FOLLOW_INTERVAL, follow_lock_path
+    from ..locks import LockBusy, ProcessLock, is_locked
+
+    try:
+        lock = ProcessLock(follow_lock_path(), purpose="analysis follow").acquire()
+    except LockBusy as busy:
+        out(f"[*] фоновый анализ уже идёт (pid {busy.holder.get('pid')})")
+        return 0
+    _background_priority()
+    collector_lock = base_config.collector_lock_path()
+    stamp = lambda: time.strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+    try:
+        out(f"[*] {stamp()} фоновый анализ: старт (pid {os.getpid()})")
+        while True:
+            collector_running = is_locked(collector_lock)
+            try:
+                summary = run_analysis(stages=("all",), profile=getattr(args, "profile", None),
+                                       collector_db=collector_db, analysis_db=analysis_db,
+                                       reuse_models=True, log=out)
+                out(f"[+] {stamp()} проход: персон {summary.get('persons', 0)}, задания {summary.get('jobs', {})}")
+            except locked_error:
+                out(f"[*] {stamp()} идёт ручной analyze — подожду")
+                collector_running = True
+            if not collector_running:
+                break
+            deadline = time.monotonic() + FOLLOW_INTERVAL
+            while time.monotonic() < deadline and is_locked(collector_lock):
+                time.sleep(1.0)
+        out(f"[+] {stamp()} фоновый анализ: сбор закончен, новые фото разобраны — выход")
+        return 0
+    finally:
+        lock.release()
+
+
 def cmd_export(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
     try:
         from .export import export_best
@@ -208,6 +291,37 @@ def cmd_export(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
     if result.get("error"):
         out(f"[!] export: {result['error']}")
         return 1
+    return 0
+
+
+def cmd_photos(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    try:
+        from . import folders
+    except ImportError as exc:
+        out(f"{_MISSING_DEPS} ({exc})")
+        return 1
+    from .config import load_config, save_settings
+
+    overrides = {k: v for k, v in {
+        "face_crop_mode": args.mode, "face_crop_face_height": args.face_height,
+        "face_crop_aspect": args.aspect, "face_crop_margin": args.margin,
+        "face_crop_padding": args.padding}.items() if v is not None}
+    if args.face_height is not None and not 0.1 <= args.face_height <= 1.0:
+        out("[!] --face-height: доля от 0.1 до 1 (0.6 = 60 %)")
+        return 2
+    cfg = dataclasses.replace(load_config(warn=out), **overrides)
+    if args.save and overrides:
+        out(f"[*] параметры кропа сохранены: {save_settings(overrides)}")
+    collector_db, analysis_db = db_paths(args)
+    result = folders.run(cfg, rebuild=args.rebuild, analysis_path=analysis_db, collector_path=collector_db,
+                         out_dir=args.out, log=out)
+    from .config import photos_dir
+
+    out(f"[+] {args.out or photos_dir()}: новых исходников {result['raw']}, лиц {result['faces']}, "
+        f"фото с рамками {result['annotated']}; убрано устаревших {result['removed']}"
+        + (f"; лиц больше порога — фото целиком, в «Нужна проверка»: {result['whole_photo']}"
+           if result.get("whole_photo") else "")
+        + (f"; ошибок {result['errors']}" if result["errors"] else ""))
     return 0
 
 
