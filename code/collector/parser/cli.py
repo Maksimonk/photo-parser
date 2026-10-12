@@ -266,6 +266,26 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     return max(bad) if bad else 0
 
 
+def cmd_serve(ns: argparse.Namespace) -> int:
+    """Дашборд (127.0.0.1) с разделом «Разметка»; работает, пока не нажмут Ctrl+C."""
+    import time as _time
+
+    from .dashboard.server import start_dashboard
+
+    handle = start_dashboard(db_path=ns.db or None, port=getattr(ns, "port", None))
+    print(f"[+] Дашборд: {handle.url}", flush=True)
+    print(f"[+] Разметка: {handle.url.rstrip('/')}/review")
+    print("[*] Ctrl+C — остановить", flush=True)
+    try:
+        while handle.alive:
+            _time.sleep(1)
+    except KeyboardInterrupt:
+        print()
+    finally:
+        handle.stop()
+    return EXIT_OK
+
+
 def cmd_status(ns: argparse.Namespace) -> int:
     from .maintenance import status
 
@@ -472,6 +492,10 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--max-attempts", type=int, default=None)
     resume.add_argument("--workers", type=int, default=1)
     resume.set_defaults(func=cmd_run, urls=[], force=False)
+
+    serve = sub.add_parser("serve", help="дашборд и раздел «Разметка» в браузере (до Ctrl+C)")
+    serve.add_argument("--port", type=int, default=None, help="порт (по умолчанию первый свободный)")
+    serve.set_defaults(func=cmd_serve)
 
     st = sub.add_parser("status", help="очередь, прогоны, паузы доменов")
     st.add_argument("--json", action="store_true")
