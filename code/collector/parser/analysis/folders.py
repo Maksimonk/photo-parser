@@ -44,7 +44,7 @@ from .config import AnalysisConfig
 
 FOLDERS = ("raw", "faces", "annotated")
 FALSE_FACES = frozenset({"low_confidence"})
-CROP_CODE_VERSION = 3  # 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
+CROP_CODE_VERSION = 4  # 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _SPACES = re.compile(r"\s+")
 
@@ -71,7 +71,7 @@ class CropSettings:
 
 
 # рамка детектора — брови…подбородок; голова целиком (лоб, волосы, уши) — с запасом
-HEAD_PAD = {"top": 0.40, "side": 0.20, "bottom": 0.12}
+HEAD_PAD = {"top": 0.50, "side": 0.50, "bottom": 0.50}  # доля высоты/ширины рамки детектора
 
 
 def head_box(x: float, y: float, w: float, h: float, img_w: Optional[int] = None,
@@ -128,7 +128,7 @@ def cut(bgr: np.ndarray, box: tuple[int, int, int, int], padding: str = "replica
     return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_REPLICATE)
 
 
-ANNOTATE_VERSION = "annotated-v3-head"
+ANNOTATE_VERSION = "annotated-v4-head50"
 FACE_CROP_CHECK = "face_crop"  # проверка в review_flags: лицо не уложить в долю кадра
 
 
