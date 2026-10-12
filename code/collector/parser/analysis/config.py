@@ -87,6 +87,10 @@ class AnalysisConfig:
     # средний косинус лица ко всем лицам персоны (средняя связь, как в
     # --recluster); 0.363 — порог OpenCV для пары лиц SFace, берём строже (ANALYSIS.md)
     cluster_threshold: float = 0.40
+    # у других моделей своя шкала косинуса: тот же порог дробил людей (профиль fast
+    # с ArcFace: 29 персон вместо 24 на Википедии). Значения — как у проверки «тот же»
+    cluster_thresholds: dict[str, float] = field(
+        default_factory=lambda: {"arcface": 0.30, "facenet": 0.50})
     # больше — жадная перекластеризация вместо O(n²) памяти (5000 лиц ≈ 100 МБ)
     recluster_max_faces: int = 5000
 
@@ -129,6 +133,12 @@ class AnalysisConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
+
+    def threshold_for(self, embedder: Optional[str]) -> float:
+        """Порог кластеризации для модели-эмбеддера (SFace — ``cluster_threshold``)."""
+        if embedder and embedder != "sface" and embedder in self.cluster_thresholds:
+            return float(self.cluster_thresholds[embedder])
+        return float(self.cluster_threshold)
 
     def normalized_weights(self) -> dict[str, float]:
         """Веса с отброшенными неизвестными ключами и отрицательными значениями."""

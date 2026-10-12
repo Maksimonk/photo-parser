@@ -83,7 +83,10 @@ def consensus(per_model: dict[str, list[Detection]]) -> list[ConsensusFace]:
             landmarks = landmarks.astype(np.float32)
         elif any(d.landmarks is not None for d in dets):
             landmarks = next(d.landmarks for d in dets if d.landmarks is not None)
-        score = float(np.average([d.score for d in dets], weights=weights)) * len(dets) / max(1, n_models)
+        # пропуск одним детектором — флаг, а не обвал уверенности: BlazeFace (ближний
+        # план) дальние лица не видит по построению, и штраф ×2/3 ронял их в low_confidence
+        found_share = len(dets) / max(1, n_models)
+        score = float(np.average([d.score for d in dets], weights=weights)) * (0.85 + 0.15 * found_share)
         flags: list[FlagSpec] = []
         missing = [m for m in per_model if m not in group]
         if missing and max(d.score for d in dets) >= CONFIDENT_DET:

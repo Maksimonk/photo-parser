@@ -1061,7 +1061,7 @@ class Pipeline:
             face_ids,
             np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32),
             index,
-            self.cfg.cluster_threshold,
+            self.cfg.threshold_for(self.embedder.name if self.embedder else None),
         )
         now = self.now()
         applied: list[tuple[Optional[int], int, np.ndarray]] = []
@@ -1149,7 +1149,7 @@ class Pipeline:
     def recluster(self) -> dict[str, Any]:
         result = clustering.recluster_all(
             self.db,
-            self.cfg.cluster_threshold,
+            self.cfg.threshold_for(self.embedder.name if self.embedder else None),
             max_faces=self.cfg.recluster_max_faces,
             now=self.now(),
         )
