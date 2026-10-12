@@ -73,6 +73,8 @@ class NetworkImageCapture:
             return len(self._inflight)
 
     def _on_response(self, response) -> None:
+        if getattr(self, "paused", False):
+            return  # браузер ушёл на чужую страницу (stay.py) — её картинки не засчитываем
         try:
             url = response.url
             if url in self.seen_urls:

@@ -21,6 +21,7 @@ from .humanize.input_guard import INPUT_SHIELD_JS, mark_shielded, own_input, use
 from .humanize.input_guard import click as guarded_click
 from .humanize.pointer import CURSOR_OVERLAY_JS
 from .humanize.timing import scale_ms
+from .stay import StayOnPage
 from .network_capture import NetworkImageCapture
 from .storage import ImageStore
 from .stopkey import pause_keys
@@ -311,8 +312,11 @@ def adaptive_scroll(
     on_hrefs=None,
     humanize: Optional[Humanize] = None,
     confirm_extend: Optional[ConfirmExtend] = None,
+    stay: Optional[StayOnPage] = None,
 ) -> tuple[int, bool]:
     """Крутим ленту, пока приходят новые картинки или растёт страница.
+
+    ``stay`` — сторож «не уходить со страницы»: документ сменился — стоп сразу.
 
     Останавливаемся, когда idle_rounds подряд ничего нового не появилось
     (лента закончилась) либо сработал лимит по числу прокруток/времени/картинок.
@@ -464,11 +468,15 @@ def adaptive_scroll(
             page.evaluate("window.scrollBy(0, Math.max(600, window.innerHeight * 0.9))")
             page.wait_for_timeout(pause_ms)
         scrolls += 1
+        clicks_ok = stay is None or stay.interactions_allowed
         # карусель в кадре — прокликать сейчас, иначе слайды так и не запросят фото
-        if reveal_carousels:
+        if reveal_carousels and clicks_ok:
             advance_carousels(
                 page, store, in_viewport_only=True, humanize=humanize
             )
+        if stay is not None and stay.should_stop():
+            print("[*] Стоп прокрутки: страница сменилась (клик увёл на другую) — возвращаюсь")
+            break
 
         count = len(store.saved)
         seen = page_images()
@@ -488,7 +496,10 @@ def adaptive_scroll(
         elif at_bottom:
             more = click_load_more(
                 page, store, on_hrefs=on_hrefs, humanize=humanize, max_clicks=1
-            )
+            ) if clicks_ok else 0
+            if stay is not None and stay.should_stop():
+                print("[*] Стоп прокрутки: страница сменилась (клик увёл на другую) — возвращаюсь")
+                break
             if more:
                 idle = 0
                 last_height = max(last_height, page_scroll_height(page))
@@ -2542,9 +2553,15 @@ def _capture_page(
         try_dismiss_auth(page)
         _safe_emit_hrefs(page, on_hrefs)
 
+    # дальше — «помогающие» клики: страницу не покидаем (ссылки не открываются, а
+    # если документ всё же сменился — возврат; см. stay.py)
+    stay = StayOnPage(page, url, capture=capture, on_hrefs=on_hrefs)
+    stay.install()
+
     if reveal_tabs:
         advance_social_slides(page, store)
         reveal_hidden_panels(page, store=store, humanize=motion)
+        stay.check()
         _safe_emit_hrefs(page, on_hrefs)
 
     if settle_ms > 0:
@@ -2552,8 +2569,9 @@ def _capture_page(
         page.wait_for_timeout(settle_ms)
         grab_title()
         try_dismiss_auth(page)
-        if reveal_tabs:
+        if reveal_tabs and stay.interactions_allowed:
             advance_carousels(page, store, humanize=motion)
+            stay.check()
         _safe_emit_hrefs(page, on_hrefs)
 
     if scroll:
@@ -2569,25 +2587,33 @@ def _capture_page(
                 on_hrefs=on_hrefs,
                 humanize=motion,
                 confirm_extend=confirm_extend,
+                stay=stay,
             )
+            if stay.check():
+                continue  # вернулись на страницу — следующий проход прокрутки
             # слайдеры часто ниже первого экрана и оживают только после скролла
-            if reveal_tabs:
+            if reveal_tabs and stay.interactions_allowed:
                 advance_carousels(page, store, humanize=motion)
-            click_load_more(page, store, on_hrefs=on_hrefs, humanize=motion)
+            if stay.interactions_allowed:
+                click_load_more(page, store, on_hrefs=on_hrefs, humanize=motion)
+            stay.check()
             wait_until_quiet(page, capture, quiet_ms=quiet_ms)
             _safe_emit_hrefs(page, on_hrefs)
             if limited:
                 break
     else:
-        if reveal_tabs:
+        if reveal_tabs and stay.interactions_allowed:
             advance_carousels(page, store)
-        click_load_more(page, store, on_hrefs=on_hrefs, humanize=motion)
+        if stay.interactions_allowed:
+            click_load_more(page, store, on_hrefs=on_hrefs, humanize=motion)
+        stay.check()
         _safe_emit_hrefs(page, on_hrefs)
 
     if wait_ms > 0:
         print(f"[*] Пауза {wait_ms} ms …")
         page.wait_for_timeout(wait_ms)
     wait_until_quiet(page, capture, quiet_ms=quiet_ms)
+    stay.check()
     _safe_emit_hrefs(page, on_hrefs)
     print(f"[*] После загрузки страницы собрано: {len(store.saved)}")
     activity_log(

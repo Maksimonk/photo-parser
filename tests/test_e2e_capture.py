@@ -285,3 +285,33 @@ def test_captions_and_alt_reach_the_saved_variant(site, chromium, db):
     assert page["caption_source"] == "card_text" and page["link"].endswith("/news/final.html")
     fig = rows["/img/figure-01.jpg"]
     assert fig["caption"] == "Стадион перед матчем" and fig["alt_text"] == "Стадион"
+
+
+def test_helper_clicks_never_leave_the_page(site, chromium, db):
+    """«Показать ещё» на втором нажатии уводит скриптом: страховка возвращает на страницу,
+    картинки чужой страницы не собираются, после двух возвратов клики выключаются."""
+    store, images, _capture_obj, hrefs = _capture(site, db, "/nav_trap.html")
+    got = saved_paths(store)
+    assert {"/img/trap-0-1.jpg", "/img/trap-1-1.jpg"} <= got
+    assert not any(p.startswith(("/img/lazy-", "/img/srcset-", "/img/picture")) for p in got), got
+    rows = db_rows(images)
+    assert all(r["page_url"].endswith("/nav_trap.html") for r in rows.values())
+
+
+def test_link_clicks_are_blocked_and_remembered(site, chromium):
+    from playwright.sync_api import sync_playwright
+
+    from parser.stay import StayOnPage
+
+    found = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(site.url("/nav_trap.html"))
+        stay = StayOnPage(page, page.url, on_hrefs=found.extend, log=lambda _m: None)
+        stay.install()
+        page.click("#trap-link")
+        page.wait_for_timeout(300)
+        assert page.url.endswith("/nav_trap.html")  # не ушли
+        assert stay.check() is False and found and found[0].endswith("/load_more.html")
+        browser.close()
