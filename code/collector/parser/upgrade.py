@@ -7,7 +7,7 @@
    сейчас не идут (их базы нельзя мигрировать на ходу), хватает места под копию.
 2. **Резервная копия:** ``database/backups/code-<время коммита>_<хэш>__saved-<время копии>Z/`` — обе базы через SQLite
    backup API (согласованный снимок даже с WAL) с проверкой ``quick_check``, настройки,
-   очередь, запреты; ``manifest.json`` с коммитом и sha256 файлов. Хранится 10 последних.
+   очередь, запреты; ``manifest.json`` с коммитом и sha256 файлов. Хранятся все копии (удаляет только человек).
 3. **Код:** ``git pull --ff-only`` (история не переписывается; расхождение с сервером —
    остановка с объяснением). Показывается, какие коммиты пришли.
 4. **Библиотеки:** ``pip install -r`` тех групп, что установлены (база; analysis —
@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-KEEP_BACKUPS = 10
+KEEP_BACKUPS = 0  # 0 — хранить все копии (решение владельца); >0 — сколько последних оставить
 CONFIG_FILES = ("settings.json", "analysis_settings.json", "queue.txt")
 CONFIG_DIRS = ("block",)
 

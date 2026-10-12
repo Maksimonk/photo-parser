@@ -90,7 +90,9 @@ def test_backup_is_consistent_and_rotated(repos):
     assert manifest["git_commit"] == git(user, "rev-parse", "HEAD")
     assert "settings.json" in manifest["files"] and os.path.isfile(os.path.join(dest, "block", "domains.txt"))
     for i in range(12):
-        upgrade.backup(str(user), stamp=f"20261013T0000{i:02d}Z", keep=10)
+        upgrade.backup(str(user), stamp=f"20261013T0000{i:02d}Z")
+    assert len(os.listdir(os.path.dirname(dest))) == 13  # по умолчанию хранятся все
+    upgrade.prune_backups(os.path.dirname(dest), 10)
     kept = sorted(os.listdir(os.path.dirname(dest)))
     assert len(kept) == 10 and max(kept, key=upgrade._saved_key).endswith("saved-2026-10-13_00-00-11Z")
 
