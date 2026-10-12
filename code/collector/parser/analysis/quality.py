@@ -61,9 +61,12 @@ REJECT_SEVERITY = (
 # эти лица не участвуют в кластеризации: по ним личность не определить надёжно
 # (или это вообще не лицо/не фото). blurry и extreme_pose участвуют — человек
 # узнаваем, — но лучшим кадром становятся только в крайнем случае.
+# человек убрал лицо, которое сам добавил (строка остаётся для истории)
+REASON_MANUAL_REMOVED = "manual_removed"
+
 CLUSTER_EXCLUDED = frozenset(
     {REASON_DUPLICATE, REASON_NOT_PHOTO, REASON_LOW_CONFIDENCE, REASON_TOO_SMALL,
-     REASON_SOURCE_DELETED}
+     REASON_SOURCE_DELETED, REASON_MANUAL_REMOVED}
 )
 
 

@@ -92,6 +92,49 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
                   description="сырой выход модели качества (норма MagFace, qs CR-FIQA)"),
 )}
 
+# подписи для человека (сайт «Разметка»): в базе значения остаются английскими
+ATTRIBUTE_LABELS: dict[str, str] = {
+    "gender": "пол", "age_group": "возрастная группа", "age_estimate": "возраст", "glasses": "очки",
+    "headwear": "головной убор", "face_mask": "маска", "facial_hair": "борода и усы",
+    "tattoo_visible": "татуировка", "piercing_visible": "пирсинг", "heavy_makeup_or_filter": "макияж/фильтр",
+    "eyes": "глаза", "mouth": "рот", "expression": "выражение", "gaze_at_camera": "взгляд в камеру",
+    "head_pose": "поворот головы", "yaw": "поворот (yaw)", "pitch": "наклон (pitch)", "roll": "крен (roll)",
+    "hair_over_eyes": "волосы на глазах", "face_visibility": "видимость лица", "visible_pct": "видно лица, %",
+    "lighting": "свет", "background": "фон", "image_type": "тип кадра", "color_mode": "цвет снимка",
+    "face_quality": "качество лица", "multiple_faces": "несколько лиц", "relevance": "пригодность",
+}
+_YES_NO = {"yes": "да", "no": "нет"}
+VALUE_LABELS: dict[str, dict[str, str]] = {
+    "gender": {"male": "мужской", "female": "женский"},
+    "age_group": {g: g.replace("-", "–") + " лет" for g in ("0-12", "13-17", "18-25", "26-35", "36-50", "51-65", "65+")},
+    "glasses": {"none": "нет", "eyeglasses": "очки", "sunglasses": "солнцезащитные"},
+    "headwear": {"none": "нет", "hat": "шляпа", "cap": "кепка", "hood": "капюшон", "headscarf": "платок",
+                 "helmet": "шлем", "other": "другое"},
+    "face_mask": {"none": "нет", "medical_mask": "медицинская маска", "other_covering": "другое закрытие"},
+    "facial_hair": {"none": "нет", "stubble": "щетина", "mustache": "усы", "beard": "борода"},
+    "tattoo_visible": _YES_NO, "piercing_visible": _YES_NO, "heavy_makeup_or_filter": _YES_NO,
+    "gaze_at_camera": _YES_NO, "hair_over_eyes": _YES_NO, "multiple_faces": _YES_NO,
+    "eyes": {"open": "открыты", "closed": "закрыты"},
+    "mouth": {"closed": "закрыт", "open": "открыт"},
+    "expression": {"neutral": "нейтральное", "smile": "улыбка", "other": "другое"},
+    "head_pose": {"frontal": "анфас", "slight_turn": "лёгкий поворот", "strong_turn": "сильный поворот",
+                  "profile": "профиль"},
+    "face_visibility": {"full": "полностью", "mostly": "почти полностью", "partial": "частично", "low": "мало"},
+    "lighting": {"even": "ровный", "uneven": "неровный", "too_dark": "темно", "overexposed": "пересвет"},
+    "background": {"plain": "однотонный", "busy": "пёстрый"},
+    "image_type": {"photo": "фото", "drawing": "рисунок", "screenshot": "скриншот", "render": "3D/рендер"},
+    "color_mode": {"color": "цветное", "black_and_white": "чёрно-белое", "toned": "тонированное (сепия)"},
+    "relevance": {"relevant": "годится", "irrelevant": "не годится"},
+}
+UNABLE_LABEL = "не определить"
+
+
+def value_labels(attribute: str) -> dict[str, str]:
+    labels = dict(VALUE_LABELS.get(attribute, {}))
+    labels[UNABLE] = UNABLE_LABEL
+    return labels
+
+
 # горячие клавиши режима проверки: цифра → значение (порядок values)
 def hotkeys(attribute: str) -> dict[str, str]:
     spec = ATTRIBUTES[attribute]

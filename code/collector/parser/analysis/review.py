@@ -500,3 +500,123 @@ def model_stats(db: Database) -> dict[str, Any]:
     rules = db.query_one("SELECT rule_version, created_at FROM ensemble_rules ORDER BY created_at DESC LIMIT 1")
     return {"agreement": agreement, "flags": flags, "model_accuracy": accuracy,
             "ensemble_accuracy": ens_acc, "rule_version": dict(rules) if rules else None}
+
+
+# --- фото целиком и лица, добавленные вручную -------------------------------------------
+
+MANUAL_DETECTOR = "manual"
+_IMAGE_FILTERS = {
+    "all": "1 = 1",
+    "no_face": "a.reject_reason = 'no_face'",
+    "with_faces": "EXISTS (SELECT 1 FROM faces f WHERE f.sha256 = a.sha256 AND "
+                  "COALESCE(f.reject_reason, '') != 'manual_removed')",
+    "manual": "EXISTS (SELECT 1 FROM manual_faces m WHERE m.sha256 = a.sha256 AND m.removed_at IS NULL)",
+}
+# служебные отказы картинки (дубль, мелкая, нет файла) — в выборку «Фото» не идут
+_IMAGE_USABLE = "(a.status != 'rejected' OR a.reject_reason = 'no_face')"
+
+
+def list_images(db: Database, *, kind: str = "all", after: Optional[int] = None, limit: int = 60,
+                collector_path: Optional[str] = None) -> dict[str, Any]:
+    """Картинки для вкладки «Фото» (в т.ч. где модели лиц не нашли). Keyset по image_id."""
+    where = [_IMAGE_USABLE, _IMAGE_FILTERS.get(kind, "1 = 1"), "a.image_id IS NOT NULL"]
+    params: list[Any] = []
+    if after is not None:
+        where.append("a.image_id > ?")
+        params.append(int(after))
+    rows = [dict(r) for r in db.query_all(
+        f"""SELECT a.sha256, a.image_id, a.width, a.height, a.status, a.reject_reason,
+                   (SELECT COUNT(*) FROM faces f WHERE f.sha256 = a.sha256
+                     AND COALESCE(f.reject_reason, '') != 'manual_removed') AS faces,
+                   (SELECT COUNT(*) FROM manual_faces m WHERE m.sha256 = a.sha256
+                     AND m.removed_at IS NULL) AS manual
+              FROM analysis_images a WHERE {' AND '.join(where)}
+             ORDER BY a.image_id LIMIT ?""", (*params, int(limit)))]
+    counts = {k: int(db.query_one(f"SELECT COUNT(*) AS n FROM analysis_images a WHERE {_IMAGE_USABLE} "
+                                  f"AND a.image_id IS NOT NULL AND {cond}")["n"])
+              for k, cond in _IMAGE_FILTERS.items()}
+    return {"items": rows, "next": rows[-1]["image_id"] if len(rows) == limit else None, "counts": counts}
+
+
+def image_detail(db: Database, sha256: str) -> Optional[dict[str, Any]]:
+    row = db.query_one("SELECT sha256, image_id, path, width, height, status, reject_reason "
+                       "FROM analysis_images WHERE sha256 = ?", (sha256,))
+    if row is None:
+        return None
+    out = dict(row)
+    out["faces"] = [dict(r) for r in db.query_all(
+        "SELECT f.face_id, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, f.detector, "
+        "(m.face_id IS NOT NULL AND m.removed_at IS NULL) AS manual FROM faces f "
+        "LEFT JOIN manual_faces m ON m.face_id = f.face_id "
+        "WHERE f.sha256 = ? AND COALESCE(f.reject_reason, '') != 'manual_removed' ORDER BY f.x",
+        (sha256,))]
+    return out
+
+
+def add_manual_face(db: Database, sha256: str, box: dict[str, float], *, reviewer: str, now: float,
+                    labels: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Лицо, которое модели не нашли: рамку рисует человек, теги — его ручные метки.
+
+    Картинка «без лиц» становится обычной; атрибуты, качество и личность досчитает
+    анализ (точки лица ищутся внутри нарисованной рамки).
+    """
+    from .jobs import STAGE_ATTRIBUTES, STAGE_EMBED, STAGE_QUALITY, JobQueue
+
+    image = db.query_one("SELECT sha256, image_id, width, height, status, reject_reason FROM analysis_images "
+                         "WHERE sha256 = ?", (sha256,))
+    if image is None:
+        raise KeyError(f"нет картинки {sha256}")
+    x, y, w, h = (float(box[k]) for k in ("x", "y", "w", "h"))
+    if w < 8 or h < 8:
+        raise ValueError("рамка слишком маленькая: нужно хотя бы 8×8 пикселей")
+    if image["width"] and image["height"]:
+        x0, y0 = max(0.0, x), max(0.0, y)
+        x1, y1 = min(float(image["width"]), x + w), min(float(image["height"]), y + h)
+        x, y, w, h = x0, y0, x1 - x0, y1 - y0
+        if w < 8 or h < 8:
+            raise ValueError("рамка вне картинки")
+    for attr in labels or {}:
+        spec = ATTRIBUTES.get(attr)
+        if spec is None or spec.kind == "per_model":
+            raise ValueError(f"неизвестный атрибут {attr!r}")
+    queue = JobQueue(db)
+    with db.transaction():
+        cur = db.execute(
+            "INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, detector, detector_version, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1.0, ?, 'manual-v1', ?)",
+            (sha256, image["image_id"], x, y, w, h, MANUAL_DETECTOR, now))
+        face_id = int(cur.lastrowid)
+        db.execute("INSERT INTO manual_faces (face_id, sha256, reviewer, created_at) VALUES (?, ?, ?, ?)",
+                   (face_id, sha256, reviewer, now))
+        db.execute("INSERT INTO face_detections (sha256, face_id, model_name, model_version, x, y, w, h, score, "
+                   "computed_at) VALUES (?, ?, 'manual', 'manual-v1', ?, ?, ?, ?, 1.0, ?)",
+                   (sha256, face_id, x, y, w, h, now))
+        if image["status"] == "rejected" and image["reject_reason"] == "no_face":
+            db.execute("UPDATE analysis_images SET status = 'done', reject_reason = NULL, "
+                       "face_count = COALESCE(face_count, 0) + 1 WHERE sha256 = ?", (sha256,))
+        else:
+            db.execute("UPDATE analysis_images SET face_count = COALESCE(face_count, 0) + 1 WHERE sha256 = ?",
+                       (sha256,))
+        for stage in (STAGE_ATTRIBUTES, STAGE_QUALITY, STAGE_EMBED):
+            queue.requeue_one(sha256, stage)
+    for attr, value in (labels or {}).items():
+        if value not in (None, ""):
+            set_label(db, face_id, attr, str(value), reviewer=reviewer, now=now, note="manual_face")
+    return {"face_id": face_id, "sha256": sha256, "box": {"x": x, "y": y, "w": w, "h": h}}
+
+
+def remove_manual_face(db: Database, face_id: int, *, reviewer: str, now: float) -> None:
+    """Убрать лицо, добавленное вручную (ошибся рамкой). Строки остаются для истории."""
+    row = db.query_one("SELECT face_id FROM manual_faces WHERE face_id = ? AND removed_at IS NULL", (face_id,))
+    if row is None:
+        raise ValueError("убрать можно только лицо, добавленное вручную")
+    with db.transaction():
+        db.execute("UPDATE manual_faces SET removed_at = ?, removed_by = ? WHERE face_id = ?",
+                   (now, reviewer, face_id))
+        db.execute("UPDATE faces SET reject_reason = 'manual_removed' WHERE face_id = ?", (face_id,))
+        db.execute("UPDATE persons SET n_faces = MAX(0, n_faces - 1) WHERE person_id = "
+                   "(SELECT person_id FROM face_person WHERE face_id = ?)", (face_id,))
+        db.execute("DELETE FROM face_person WHERE face_id = ?", (face_id,))
+        db.execute("UPDATE review_flags SET status = 'dismissed', resolved_at = ?, resolved_by = ? "
+                   "WHERE face_id = ? AND status = 'open'", (now, f"manual:{reviewer}", face_id))
+

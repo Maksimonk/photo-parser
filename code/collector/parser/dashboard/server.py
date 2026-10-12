@@ -1017,6 +1017,28 @@ def _make_handler(ctx: _DashboardContext):
                     return
                 self._send(200, found[0], found[1])
                 return
+            if path.startswith("/person/") and path.endswith(".jpg"):
+                from . import review_api
+
+                try:
+                    face_id = review_api.person_face_id(int(path[len("/person/"):-len(".jpg")]), ctx)
+                except ValueError:
+                    face_id = None
+                body = review_api.face_thumbnail(face_id, ctx) if face_id is not None else None
+                if body is None:
+                    self._send_error(404, "not found")
+                    return
+                self._send(200, "image/jpeg", body)
+                return
+            if path.startswith("/thumb/") and path.endswith(".jpg"):
+                from . import review_api
+
+                body = review_api.image_thumbnail(path[len("/thumb/"):-len(".jpg")], ctx)
+                if body is None:
+                    self._send_error(404, "not found")
+                    return
+                self._send(200, "image/jpeg", body)
+                return
             if path.startswith("/face/") and path.endswith(".jpg"):
                 from . import review_api
 

@@ -819,6 +819,46 @@ class Pipeline:
 
     # --- attributes: несколько моделей → ансамбль → флаги ---------------------------------
 
+    def _manual_landmarks(self, sha256: str, bgr: np.ndarray) -> None:
+        """Лицо, нарисованное человеком: найти 5 точек детектором внутри его рамки.
+
+        Рамка остаётся человеческой; точки нужны выравниванию (эмбеддинги, качество,
+        часть атрибутов). Не нашлись — модели, которым нужны точки, ответят «нет точек».
+        """
+        rows = self.db.query_all(
+            "SELECT face_id, x, y, w, h FROM faces WHERE sha256 = ? AND detector = 'manual' "
+            "AND landmarks_json IS NULL AND reject_reason IS NULL", (sha256,))
+        if not rows or self.detector is None:
+            return
+        img_h, img_w = bgr.shape[:2]
+        found: list[tuple[str, int]] = []
+        for r in rows:
+            x, y, w, h = float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"])
+            x0, y0 = int(max(0, x - w * 0.6)), int(max(0, y - h * 0.6))
+            x1, y1 = int(min(img_w, x + w * 1.6)), int(min(img_h, y + h * 1.6))
+            crop = bgr[y0:y1, x0:x1]
+            if crop.size == 0:
+                continue
+            k = max(1.0, 320.0 / max(1, min(crop.shape[:2])))
+            scaled = cv2.resize(crop, None, fx=k, fy=k) if k > 1 else crop
+            try:
+                dets = self.detector.detect(scaled)
+            except Exception:  # noqa: BLE001 — не нашли точки — не беда
+                continue
+            best = None
+            for d in dets:
+                cx, cy = x0 + (d.x + d.w / 2) / k, y0 + (d.y + d.h / 2) / k
+                if d.landmarks is not None and x <= cx <= x + w and y <= cy <= y + h:
+                    if best is None or d.score > best.score:
+                        best = d
+            if best is not None:
+                points = [[x0 + float(px) / k, y0 + float(py) / k] for px, py in best.landmarks]
+                found.append((json.dumps(points), int(r["face_id"])))
+        if found:
+            with self.db.transaction():
+                for points, face_id in found:
+                    self.db.execute("UPDATE faces SET landmarks_json = ? WHERE face_id = ?", (points, face_id))
+
     def _attributes(self, job: Job, stats: StageStats) -> None:
         row = self._image_row(job.sha256)
         faces = self._faces(job.sha256)
@@ -832,6 +872,8 @@ class Pipeline:
             if image is None:
                 return
             bgr = to_bgr(image)
+            self._manual_landmarks(job.sha256, bgr)
+            faces = self._faces(job.sha256)  # точки ручных лиц могли появиться
             now = self.now()
             rules = self.rules or multimodel.load_rules(self.db)
             contexts = [(int(f["face_id"]), FaceContext(bgr, _detection_from_row(f), face_count=len(faces)))

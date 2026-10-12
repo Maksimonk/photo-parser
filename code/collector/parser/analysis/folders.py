@@ -43,7 +43,7 @@ from ..db.connection import Database
 from .config import AnalysisConfig
 
 FOLDERS = ("raw", "faces", "annotated")
-FALSE_FACES = frozenset({"low_confidence"})
+FALSE_FACES = frozenset({"low_confidence", "manual_removed"})
 CROP_CODE_VERSION = 4  # 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _SPACES = re.compile(r"\s+")

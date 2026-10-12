@@ -591,6 +591,22 @@ def _schema_cleanup(db: Database) -> None:
         db.execute("DROP TABLE IF EXISTS manual_dup_representative")
 
 
+# --- 008: лица, добавленные человеком (модели их не нашли) -------------------------------
+# Само лицо — обычная строка faces (detector = 'manual'), здесь — кто и когда добавил/убрал.
+_MANUAL_FACES_SCHEMA = (
+    """
+    CREATE TABLE manual_faces (
+        face_id     INTEGER PRIMARY KEY,
+        sha256      TEXT    NOT NULL,
+        reviewer    TEXT,
+        created_at  REAL    NOT NULL,
+        removed_at  REAL,
+        removed_by  TEXT
+    )
+    """,
+    "CREATE INDEX idx_manual_faces_sha ON manual_faces(sha256)",
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -616,6 +632,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(5, "005_video_frames", _VIDEO_SCHEMA),
     Migration(6, "006_numeric_labels", _NUMERIC_LABELS_SCHEMA),
     Migration(7, "007_schema_cleanup", run=_schema_cleanup),
+    Migration(8, "008_manual_faces", _MANUAL_FACES_SCHEMA),
 )
 
 

@@ -60,7 +60,7 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
     if not path.startswith("/api/review/"):
         return None
     from ..analysis import face_dups, review
-    from ..analysis.taxonomy import ATTRIBUTES, hotkeys
+    from ..analysis.taxonomy import ATTRIBUTE_LABELS, ATTRIBUTES, hotkeys, value_labels
 
     db = _db(ctx.analysis_path)
     if db is None:
@@ -69,7 +69,8 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
         route = path[len("/api/review/"):]
         if route == "summary":
             attrs = [
-                {"name": n, "kind": s.kind, "values": list(s.allowed()), "hotkeys": hotkeys(n)
+                {"name": n, "label": ATTRIBUTE_LABELS.get(n, n), "value_labels": value_labels(n),
+                 "kind": s.kind, "values": list(s.allowed()), "hotkeys": hotkeys(n)
                  if s.kind == "categorical" else {}, "critical": s.critical, "description": s.description,
                  "value_range": list(s.value_range) if s.value_range else None,
                  "progress": review.progress(db, n)}
@@ -133,6 +134,14 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                 after=after, limit=min(50, int(_one(query, "limit", 12))))
         if route == "models":
             return 200, review.model_stats(db)
+        if route == "images":
+            after = _one(query, "after")
+            return 200, review.list_images(db, kind=_one(query, "kind", "all"),
+                                           after=int(after) if after else None,
+                                           limit=min(200, int(_one(query, "limit", 60))))
+        if route.startswith("image/"):
+            found = review.image_detail(db, route[len("image/"):])
+            return (200, found) if found else (404, {"error": "нет такой картинки"})
         return 404, {"error": "нет такого раздела"}
     except (ValueError, KeyError) as exc:
         return 400, {"error": str(exc)}
@@ -223,6 +232,12 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
             pid = review.move_faces(db, [int(x) for x in body["face_ids"]],
                                     int(target) if target is not None else None, reviewer=who, now=now)
             return 200, {"person_id": pid}
+        if route == "face/add":
+            return 200, review.add_manual_face(db, str(body["sha256"]), body["box"], reviewer=who, now=now,
+                                               labels=body.get("labels") or {})
+        if route == "face/remove":
+            review.remove_manual_face(db, int(body["face_id"]), reviewer=who, now=now)
+            return 200, {"ok": True}
         if route == "person/merge":
             return 200, {"person_id": review.merge_persons(db, int(body["keep"]), int(body["other"]),
                                                            reviewer=who, now=now)}
@@ -267,6 +282,56 @@ def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
     crop.thumbnail((THUMB_SIZE, THUMB_SIZE))
     out = BytesIO()
     crop.save(out, format="JPEG", quality=88)
+    data = out.getvalue()
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = f"{cached}.tmp-{os.getpid()}"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, cached)
+    except OSError:
+        pass
+    return data
+
+
+def person_face_id(person_id: int, ctx: Any) -> Optional[int]:
+    """Лицо, которым показывать человека: выбранное вручную, иначе лучшее, иначе любое."""
+    db = _db(ctx.analysis_path)
+    if db is None:
+        return None
+    try:
+        row = db.query_one(
+            "SELECT COALESCE((SELECT face_id FROM manual_best_face WHERE person_id = ? AND superseded_by IS NULL), "
+            "(SELECT face_id FROM face_person WHERE person_id = ? ORDER BY is_best DESC, face_id LIMIT 1)) AS f",
+            (person_id, person_id))
+    finally:
+        db.close()
+    return int(row["f"]) if row and row["f"] is not None else None
+
+
+def image_thumbnail(sha256: str, ctx: Any) -> Optional[bytes]:
+    """Миниатюра картинки целиком (JPEG ≤ 320 px) для вкладки «Фото», кэш на диске."""
+    if not sha256.isalnum():
+        return None
+    cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), "thumbs", "images")
+    cached = os.path.join(cache_dir, f"{sha256}.jpg")
+    if os.path.isfile(cached):
+        with open(cached, "rb") as fh:
+            return fh.read()
+    found = original_image(sha256, ctx)
+    if found is None:
+        return None
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        image = Image.open(BytesIO(found[1])).convert("RGB")
+    except Exception:  # noqa: BLE001 — битый файл
+        return None
+    image.thumbnail((320, 320))
+    out = BytesIO()
+    image.save(out, format="JPEG", quality=85)
     data = out.getvalue()
     try:
         os.makedirs(cache_dir, exist_ok=True)
