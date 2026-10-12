@@ -107,6 +107,7 @@ def cut(bgr: np.ndarray, box: tuple[int, int, int, int], padding: str = "replica
     return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_REPLICATE)
 
 
+ANNOTATE_VERSION = "annotated-v2-thin"
 FACE_CROP_CHECK = "face_crop"  # проверка в review_flags: лицо не уложить в долю кадра
 
 
@@ -132,26 +133,70 @@ def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings) -> tuple[n
     return bgr[y0:y1, x0:x1].copy(), None
 
 
+# короткие подписи причин отказа (полные — в базе и в разделе «Разметка»)
+_SHORT_REASON = {"blurry": "blur", "extreme_pose": "pose", "low_confidence": "low", "too_small": "small",
+                 "not_photo": "not photo", "duplicate": "dup", "low_quality": "quality"}
+
+
+def _overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    return w * h if w > 0 and h > 0 else 0
+
+
 def annotate(bgr: np.ndarray, faces: list[dict[str, Any]]) -> np.ndarray:
-    """Рамки лиц: номер, уверенность детектора %, причина отказа (оранжевые)."""
+    """Тонкие рамки лиц и короткие подписи «#номер уверенность%» на полупрозрачной подложке.
+
+    Подпись ставится туда, где она не перекрывает другие подписи и чужие рамки: над
+    рамкой, под ней, справа, слева или внутри; если свободного места нет — где
+    перекрытие меньше. Зелёная — годное лицо, оранжевая — отбраковано (причина коротко).
+    """
     out = bgr.copy()
     h, w = out.shape[:2]
-    thick = max(2, round(max(h, w) / 400))
-    scale = max(0.5, max(h, w) / 1400)
-    for n, f in enumerate(faces, 1):
-        x0, y0 = int(f["x"]), int(f["y"])
-        x1, y1 = int(f["x"] + f["w"]), int(f["y"] + f["h"])
+    side = max(h, w)
+    thick = max(1, round(side / 1600))
+    scale = max(0.35, min(0.9, side / 2600))
+    text_thick = 1
+    pad = max(2, round(scale * 4))
+    boxes = [(int(f["x"]), int(f["y"]), int(f["x"] + f["w"]), int(f["y"] + f["h"])) for f in faces]
+    for f, box in zip(faces, boxes, strict=True):
+        color = (60, 200, 60) if f["reject_reason"] is None else (0, 150, 255)
+        cv2.rectangle(out, box[:2], box[2:], color, thick, cv2.LINE_AA)
+    placed: list[tuple[int, int, int, int]] = []
+    overlay = out.copy()
+    labels = []
+    for n, (f, box) in enumerate(zip(faces, boxes, strict=True), 1):
         ok = f["reject_reason"] is None
-        color = (60, 200, 60) if ok else (0, 140, 255)
-        cv2.rectangle(out, (x0, y0), (x1, y1), color, thick)
+        color = (60, 200, 60) if ok else (0, 150, 255)
         label = f"#{n} {round(100 * float(f['det_score'] or 0))}%"
         if not ok:
-            label += f" {f['reject_reason']}"
-        (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, max(1, thick // 2))
-        ty = y0 - 4 if y0 - th - base - 4 > 0 else y1 + th + 4
-        cv2.rectangle(out, (x0, ty - th - base), (x0 + tw + 4, ty + base // 2), color, -1)
-        cv2.putText(out, label, (x0 + 2, ty - base // 2), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0),
-                    max(1, thick // 2), cv2.LINE_AA)
+            label += f" {_SHORT_REASON.get(f['reject_reason'], f['reject_reason'])}"
+        (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, text_thick)
+        lw, lh = tw + 2 * pad, th + base + 2 * pad
+        x0, y0, x1, y1 = box
+        candidates = [(x0, y0 - lh - thick), (x0, y1 + thick), (x1 + thick, y0), (x0 - lw - thick, y0),
+                      (x0 + thick, y0 + thick)]
+        others = [b for b in boxes if b != box]
+        best, best_cost = None, None
+        for cx, cy in candidates:
+            rect = (cx, cy, cx + lw, cy + lh)
+            if rect[0] < 0 or rect[1] < 0 or rect[2] > w or rect[3] > h:
+                continue
+            cost = sum(_overlap(rect, r) for r in placed) * 4 + sum(_overlap(rect, b) for b in others)
+            if best_cost is None or cost < best_cost:
+                best, best_cost = rect, cost
+                if cost == 0:
+                    break
+        if best is None:  # картинка меньше подписи — прижать к краю
+            cx, cy = min(max(0, x0), max(0, w - lw)), min(max(0, y0 - lh), max(0, h - lh))
+            best = (cx, cy, cx + lw, cy + lh)
+        placed.append(best)
+        cv2.rectangle(overlay, best[:2], best[2:], color, -1)
+        labels.append((label, best, base))
+    out = cv2.addWeighted(overlay, 0.75, out, 0.25, 0)  # подложка полупрозрачная
+    for label, rect, base in labels:
+        cv2.putText(out, label, (rect[0] + pad, rect[3] - pad - base), cv2.FONT_HERSHEY_SIMPLEX, scale,
+                    (20, 20, 20), text_thick, cv2.LINE_AA)
     return out
 
 
@@ -284,6 +329,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     face_man, ann_man = _Manifest(face_root), _Manifest(ann_root)
     crop_key = crop.key()
     redo_faces = rebuild or face_man.params != crop_key
+    redo_ann = rebuild or ann_man.params != ANNOTATE_VERSION  # сменился вид рамок — перерисовать
     want_faces: dict[str, str] = {}
     want_ann: dict[str, str] = {}
     too_big: dict[int, Optional[float]] = {}  # лицо → доля высоты, если в порог не уложить
@@ -302,7 +348,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         want_ann[ann_rel] = sig_ann
         face_rels = {f"{base}_face{n}.jpg": f"{f['face_id']}:{crop_key}" for n, f in good}
         want_faces.update(face_rels)
-        need_ann = rebuild or ann_man.files.get(ann_rel) != sig_ann or not os.path.isfile(os.path.join(ann_root, ann_rel))
+        need_ann = redo_ann or ann_man.files.get(ann_rel) != sig_ann or not os.path.isfile(os.path.join(ann_root, ann_rel))
         need_faces = [rel for rel, sig in face_rels.items()
                       if redo_faces or face_man.files.get(rel) != sig or not os.path.isfile(os.path.join(face_root, rel))]
         if not need_ann and not need_faces:
@@ -330,7 +376,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     stats["removed"] += _drop_stale(face_root, face_man, want_faces)
     stats["removed"] += _drop_stale(ann_root, ann_man, want_ann)
     face_man.save(crop_key)
-    ann_man.save("annotated-v1")
+    ann_man.save(ANNOTATE_VERSION)
     return stats
 
 
