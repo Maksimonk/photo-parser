@@ -23,6 +23,8 @@ class NetworkImageCapture:
         # «Тишина» страницы считается по ним, а не по store.saved: туда же пишет
         # фоновый загрузчик, и его работа не значит, что страница ещё грузится.
         self.responses = 0
+        # видео-ответы страницы (video_mode=frames качает их целиком отдельно)
+        self.video_urls: set[str] = set()
         self._inflight: dict[int, float] = {}
         self._lock = threading.Lock()
 
@@ -72,6 +74,9 @@ class NetworkImageCapture:
                 return
             headers = response.headers or {}
             content_type = headers.get("content-type", "")
+            if content_type.lower().startswith("video/"):
+                self.video_urls.add(url)
+                return
             if not is_image(url, content_type):
                 return
             self.responses += 1

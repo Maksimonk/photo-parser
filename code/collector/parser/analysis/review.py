@@ -302,9 +302,11 @@ def resolve_identity_flag(db: Database, flag_id: int, same: bool, *, reviewer: s
 
 
 def face_detail(db: Database, face_id: int) -> Optional[dict[str, Any]]:
-    face = db.query_one("SELECT f.*, fp.person_id, fp.is_best, q.total AS quality FROM faces f "
+    face = db.query_one("SELECT f.*, fp.person_id, fp.is_best, q.total AS quality, "
+                        "a.source_kind, a.video_sha256, a.frame_ms FROM faces f "
                         "LEFT JOIN face_person fp ON fp.face_id = f.face_id "
-                        "LEFT JOIN face_quality q ON q.face_id = f.face_id WHERE f.face_id = ?",
+                        "LEFT JOIN face_quality q ON q.face_id = f.face_id "
+                        "LEFT JOIN analysis_images a ON a.sha256 = f.sha256 WHERE f.face_id = ?",
                         (face_id,))
     if face is None:
         return None

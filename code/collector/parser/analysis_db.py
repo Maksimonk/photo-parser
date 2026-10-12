@@ -481,6 +481,29 @@ _FACE_GROUPS_SCHEMA = (
     """,
 )
 
+# --- 005: видео — кадры с лицами становятся картинками анализа -------------------------
+_VIDEO_SCHEMA = (
+    """
+    CREATE TABLE analysis_videos (
+        sha256        TEXT PRIMARY KEY,
+        video_id      INTEGER,
+        path          TEXT,
+        status        TEXT NOT NULL DEFAULT 'pending'
+                      CHECK (status IN ('pending', 'done', 'failed', 'skipped')),
+        duration_s    REAL,
+        frames_seen   INTEGER,
+        frames_kept   INTEGER,
+        error         TEXT,
+        processed_at  REAL
+    )
+    """,
+    # происхождение картинки анализа: image — из коллектора, video_frame — кадр видео
+    "ALTER TABLE analysis_images ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'image'",
+    "ALTER TABLE analysis_images ADD COLUMN video_sha256 TEXT",
+    "ALTER TABLE analysis_images ADD COLUMN frame_ms INTEGER",
+    "CREATE INDEX idx_aimages_video ON analysis_images(video_sha256) WHERE video_sha256 IS NOT NULL",
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -503,6 +526,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(2, "002_ensemble_review", _ENSEMBLE_SCHEMA),
     Migration(3, "003_face_duplicates", _FACE_DUPS_SCHEMA),
     Migration(4, "004_face_dup_groups", _FACE_GROUPS_SCHEMA),
+    Migration(5, "005_video_frames", _VIDEO_SCHEMA),
 )
 
 

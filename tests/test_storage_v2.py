@@ -194,13 +194,13 @@ def test_two_stores_same_content_one_file(dataset, images):
 # --- миграция на новую схему ---------------------------------------------------
 
 
-def _make_v1_database(path: str, data_dir: str) -> str:
+def _make_v1_database(path: str, data_dir: str, old: int = 1) -> str:
     """База на базовой схеме v1 с картинкой, файлом и ссылкой в работе."""
     import hashlib
 
     db = Database(path)
     try:
-        apply_migrations(db, upto=1)
+        apply_migrations(db, upto=old)
         body = make_png(30, 30, color=(70, 80, 90))
         digest = hashlib.sha256(body).hexdigest()
         rel = os.path.join("collector", "raw_all", digest[:2], digest[2:4], f"{digest}.png")
@@ -230,12 +230,13 @@ def _make_v1_database(path: str, data_dir: str) -> str:
 
 def test_new_migration_backs_up_and_keeps_data(dataset, future_schema):
     path = config.db_path()
-    rel = _make_v1_database(path, config.data_dir())
+    old, new = future_schema
+    rel = _make_v1_database(path, config.data_dir(), old)
     db = initialize_database()
     try:
         backups = os.listdir(os.path.join(os.path.dirname(path), "backups"))
-        assert len(backups) == 1 and ".v1." in backups[0]
-        assert db.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 2
+        assert len(backups) == 1 and f".v{old}." in backups[0]
+        assert db.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == new
         assert db.query_one("SELECT status FROM links WHERE link_id = 1")["status"] == "parsing"
         assert db.query_one("SELECT path FROM images WHERE image_id = 1")["path"] == rel
         assert db.query_one("SELECT COUNT(*) AS n FROM image_files")["n"] == 1

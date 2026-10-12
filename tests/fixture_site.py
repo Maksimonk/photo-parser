@@ -217,6 +217,15 @@ class _Handler(BaseHTTPRequestHandler):
             body = b"User-agent: *\nDisallow: /private/\nCrawl-delay: 1\n"
             self._send(200, {"Content-Type": "text/plain"}, body, head=head)
             return
+        if path == "/video/clip.mp4":
+            self._send(200, {"Content-Type": "video/mp4"}, fixture_video(), head=head)
+            return
+        if path == "/video_page.html":
+            body = (b"<!doctype html><html><head><meta property='og:video' content='/video/clip.mp4'>"
+                    b"</head><body><h1>video</h1><video controls width='320' src='/video/clip.mp4'></video>"
+                    b"<img src='/img/video-page-poster.jpg' width='200'></body></html>")
+            self._send(200, {"Content-Type": "text/html; charset=utf-8"}, body, head=head)
+            return
         if path == "/px_robot.html":
             # заглушка антибота PerimeterX (как у Bloomberg): капча со статусом 403
             body = (b"<!doctype html><html><head><title>Example - Are you a robot?</title></head>"
@@ -416,3 +425,28 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+_VIDEO_CACHE: dict[str, bytes] = {}
+
+
+def fixture_video() -> bytes:
+    """mp4 3 с при 10 к/с: 1 с портрет NASA, 1 с пустая сцена, 1 с отражённый портрет."""
+    if "clip" not in _VIDEO_CACHE:
+        import tempfile
+
+        import cv2
+        import numpy as np
+
+        face = cv2.imread(os.path.join(os.path.dirname(__file__), "fixtures", "faces", "astronaut.jpg"))
+        h, w = face.shape[:2]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "clip.mp4")
+            writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 10, (w, h))
+            for i in range(30):
+                frame = face if i < 10 else (np.full_like(face, 128) if i < 20 else cv2.flip(face, 1))
+                writer.write(frame)
+            writer.release()
+            with open(path, "rb") as fh:
+                _VIDEO_CACHE["clip"] = fh.read()
+    return _VIDEO_CACHE["clip"]

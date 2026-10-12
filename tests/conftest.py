@@ -127,21 +127,21 @@ def make_png(width: int = 8, height: int = 6, color=(200, 30, 30)) -> bytes:
 
 @pytest.fixture
 def future_schema(monkeypatch):
-    """Код «знает» ещё одну миграцию 002 (новая колонка runs.test_col).
+    """Код «знает» ещё одну миграцию (новая колонка runs.test_col) сверх настоящих.
 
-    Старых цепочек больше нет, поэтому переход «старая база → новая схема»
-    (бэкап, сохранность строк, dry-run, отказ read-only команд) проверяется так:
-    база создаётся на v1 (``apply_migrations(db, upto=1)``), код видит v2.
+    Переход «старая база → новая схема» (бэкап, сохранность строк, dry-run, отказ
+    read-only команд) проверяется так: база создаётся на ``old`` (``upto=old``),
+    код видит ``old + 1``. Возвращает (old, new).
     """
-    from parser import cli, maintenance
-    from parser import db as db_pkg
     from parser.db import migrations
+    from parser import db as db_pkg
+    from parser import maintenance
 
+    old = migrations.LATEST_VERSION
     extra = migrations.Migration(
-        2, "002_test_column", ("ALTER TABLE runs ADD COLUMN test_col TEXT",)
+        old + 1, f"{old + 1:03d}_test_column", ("ALTER TABLE runs ADD COLUMN test_col TEXT",)
     )
     monkeypatch.setattr(migrations, "MIGRATIONS", (*migrations.MIGRATIONS, extra))
     for module in (migrations, db_pkg, maintenance):
-        monkeypatch.setattr(module, "LATEST_VERSION", 2)
-    assert cli  # cli берёт LATEST_VERSION из migrations при вызове
-    return 2
+        monkeypatch.setattr(module, "LATEST_VERSION", old + 1)
+    return old, old + 1

@@ -162,6 +162,13 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         group="browser", default="false",
     ),
     SettingSpec(
+        "video_mode", "video_mode", "str",
+        "Видео: ignore — пропускать (по умолчанию); frames — качать прямые файлы "
+        "(mp4/webm), анализ вынет кадры с лицами и дальше обработает их как фото, "
+        "дубли кадров соберутся в группы. Потоковое видео (YouTube, HLS) не качается.",
+        group="browser", default="ignore",
+    ),
+    SettingSpec(
         "captcha_assist", "captcha_assist", "bool",
         "Если страница похожа на капчу: в headed — пауза в том же окне, "
         "пока капча не исчезнет или не нажмёте Enter; в headless — отдельное "
@@ -340,6 +347,7 @@ class RunSettings:
     pause_after_load: Optional[bool] = None
     captcha_assist: Optional[bool] = None
     captcha_timeout: Optional[int] = None
+    video_mode: Optional[str] = None
     humanize: Optional[bool] = None
     scroll: Optional[bool] = None
     reveal_tabs: Optional[bool] = None
@@ -410,6 +418,8 @@ class RunSettings:
             args.pause_after_load = self.pause_after_load
         if self.captcha_assist is not None:
             args.captcha_assist = self.captcha_assist
+        if self.video_mode in ("ignore", "frames"):
+            args.video_mode = self.video_mode
         if self.captcha_timeout is not None:
             args.captcha_timeout = self.captcha_timeout
         if self.humanize is not None:

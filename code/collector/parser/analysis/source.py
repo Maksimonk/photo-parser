@@ -126,3 +126,14 @@ def current_paths(conn: sqlite3.Connection, sha256s: Iterable[str]) -> dict[str,
         ):
             result.setdefault(str(row["sha256"]), str(row["path"]))
     return result
+
+
+def iter_videos(conn: sqlite3.Connection) -> Iterator[tuple[str, int, str]]:
+    """Скачанные видео коллектора (режим video_mode=frames): (sha256, video_id, path)."""
+    has = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'videos'").fetchone()
+    if not has:
+        return
+    for row in conn.execute(
+        "SELECT sha256, MIN(video_id) AS video_id, path FROM videos GROUP BY sha256 ORDER BY video_id"
+    ):
+        yield row[0], int(row[1]), row[2]

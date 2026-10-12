@@ -358,6 +358,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Потолок ожидания докачки в конце прогона (0 — нет: ждём, пока есть движение; "
              "на фото и так до 30 с, 90 с без единой загрузки — выход)",
     )
+    ap.add_argument(
+        "--video",
+        dest="video_mode",
+        choices=("ignore", "frames"),
+        default="ignore",
+        help="Видео: ignore (по умолчанию) — пропускать; frames — качать прямые файлы, "
+             "анализ вынет кадры с лицами (дальше как обычные фото)",
+    )
     ap.set_defaults(captcha_assist=True, humanize=True, log_known_links=False, respect_robots=True)
     return ap
 
@@ -785,6 +793,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
         headed=args.headed,
         humanize=getattr(args, "humanize", True) is not False,
         downloader=downloader,
+        video_mode=getattr(args, "video_mode", None) or "ignore",
     )
 
     def install_popups(page) -> None:

@@ -243,3 +243,31 @@ def test_known_urls_are_not_fetched_again(site, db):
         dl.stop()
     fresh = site.url("/img/never-seen.jpg")
     assert repo.known([ok, tiny, fresh]) == {ok, tiny}
+
+
+@pytest.mark.parametrize("mode", ["ignore", "frames"])
+def test_video_mode_on_a_real_page(site, chromium, db, mode):
+    """video_mode=ignore (по умолчанию) — видео не трогаем; frames — прямой файл
+    скачан фоновым загрузчиком и лежит по содержимому с записью в videos."""
+    import os
+
+    from e2e_support import capture_once
+    from parser import config
+
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner="t:video", workers=2).start()
+    try:
+        capture_once(site.url("/video_page.html"), store, downloader=dl, video_mode=mode)
+        assert dl.drain(timeout=60)
+    finally:
+        dl.stop()
+    rows = db.query_all("SELECT * FROM videos")
+    if mode == "ignore":
+        assert rows == []
+        return
+    assert len(rows) == 1 and rows[0]["source_url"].endswith("/video/clip.mp4")
+    path = os.path.join(config.data_dir(), rows[0]["path"])
+    assert os.path.getsize(path) == rows[0]["file_size"] > 10_000
+    assert rows[0]["path"].startswith(os.path.join("collector", "videos", rows[0]["sha256"][:2]))

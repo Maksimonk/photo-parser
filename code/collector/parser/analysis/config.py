@@ -110,6 +110,12 @@ class AnalysisConfig:
     # сам, решение source=auto, откат одной кнопкой
     face_dup_auto_remove: bool = False
 
+    # --- видео (кадры с лицами → картинки анализа) -------------------------------
+    video_frame_interval: float = 1.0  # секунд между проверяемыми кадрами
+    video_max_frames: int = 300  # сохранённых кадров с лицами на видео, не больше
+    video_min_face_score: float = 0.7  # уверенность детектора, ниже — кадр без лица
+    video_jpeg_quality: int = 92
+
     # --- очередь ---------------------------------------------------------
     batch_size: int = 32
     max_attempts: int = 5

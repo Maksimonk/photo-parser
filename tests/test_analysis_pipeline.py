@@ -501,7 +501,7 @@ def test_collector_is_read_only_and_never_migrated(env, tmp_path, future_schema)
     path = str(tmp_path / "old-collector.sqlite")
     old = Database(path)
     try:
-        apply_migrations(old, upto=1)  # код знает v2 (future_schema)
+        apply_migrations(old, upto=future_schema[0])  # код знает на одну больше
         image = photo_like(320, 240, 70)
         env.world.add((320, 240), [FakeFace(GOOD_BOX, 0)])
         stored = store_image(ImageRepository(old), "old", png_bytes(image))
@@ -515,7 +515,7 @@ def test_collector_is_read_only_and_never_migrated(env, tmp_path, future_schema)
         version = check.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
     finally:
         check.close()
-    assert version == 1
+    assert version == future_schema[0]
     conn = open_collector_readonly(path)
     try:
         with pytest.raises(sqlite3.OperationalError):

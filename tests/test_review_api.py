@@ -59,3 +59,19 @@ def test_write_requires_header_and_valid_values(ctx):
 def test_unknown_routes_are_not_ours(ctx):
     assert review_api.handle_get("/api/images", {}, ctx) is None
     assert review_api.handle_get("/api/review/nope", {}, ctx)[0] == 404
+
+
+def test_original_is_served_by_sha_and_only_inside_dataset(ctx, tmp_path):
+    import hashlib
+
+    sha_ok, sha_out = hashlib.sha256(b"a").hexdigest(), hashlib.sha256(b"b").hexdigest()
+    (tmp_path / "frames").mkdir()
+    (tmp_path / "frames" / "f.jpg").write_bytes(b"jpegbytes")
+    db = initialize_analysis_database(ctx.analysis_path)
+    with db.transaction():
+        db.execute("INSERT INTO analysis_images (sha256, path, status) VALUES (?, 'frames/f.jpg', 'done')", (sha_ok,))
+        db.execute("INSERT INTO analysis_images (sha256, path, status) VALUES (?, '../../etc/passwd', 'done')", (sha_out,))
+    db.close()
+    assert review_api.original_image(sha_ok, ctx) == ("image/jpeg", b"jpegbytes")
+    assert review_api.original_image(sha_out, ctx) is None  # путь вне датасета
+    assert review_api.original_image("../x", ctx) is None

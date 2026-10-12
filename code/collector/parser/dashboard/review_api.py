@@ -276,3 +276,27 @@ def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
     except OSError:
         pass
     return data
+
+
+def original_image(sha256: str, ctx: Any) -> Optional[tuple[str, bytes]]:
+    """Исходник картинки анализа по sha256 (фото из коллектора или кадр видео)."""
+    import mimetypes
+    import re
+
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256 or ""):
+        return None
+    db = _db(ctx.analysis_path)
+    if db is None:
+        return None
+    try:
+        row = db.query_one("SELECT path FROM analysis_images WHERE sha256 = ?", (sha256,))
+    finally:
+        db.close()
+    if row is None or not row["path"]:
+        return None
+    root = os.path.realpath(ctx.data_dir)
+    path = os.path.realpath(os.path.join(root, row["path"]))
+    if not path.startswith(root + os.sep) or not os.path.isfile(path):
+        return None  # путь вне датасета — не отдаём
+    with open(path, "rb") as fh:
+        return mimetypes.guess_type(path)[0] or "application/octet-stream", fh.read()

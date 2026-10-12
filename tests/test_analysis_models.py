@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 
 import pytest
 
@@ -199,3 +200,46 @@ def test_balanced_zoo_ensemble_on_real_models(variants, zoo_models):
     # все варианты — один человек; ни одна модель-эмбеддер не возражает
     identity = rows("SELECT * FROM review_flags WHERE attribute_or_check = 'identity' AND status = 'open'")
     assert identity == [], identity
+
+
+def test_video_frames_with_faces_become_images_and_one_person(dataset, zoo_models, tmp_path, monkeypatch):
+    """Видео: кадры с лицом (портрет и отражённый портрет) — картинки анализа, пустая
+    сцена отброшена; все кадры — один человек, одна группа дублей; повторная
+    синхронизация кадры не «зачищает» (их нет в коллекторе по построению)."""
+    sys.path.insert(0, os.path.dirname(__file__))
+    from fixture_site import fixture_video
+
+    from parser.analysis import face_groups
+    from parser.videos import store_video
+
+    monkeypatch.setenv("PHOTO_PARSER_ANALYSIS_SETTINGS", str(tmp_path / "no-settings.json"))
+    db = initialize_database()
+    try:
+        store_video(db, body=fixture_video(), url="https://example.com/clip.mp4",
+                    page_url="https://example.com/v", content_type="video/mp4", run_id=1)
+    finally:
+        db.close()
+    cfg = AnalysisConfig(video_frame_interval=0.5, profile="balanced")
+    summary = run_analysis(cfg, log=lambda _m: None)
+    assert summary["sync"]["new_videos"] == 1
+    video = rows("SELECT * FROM analysis_videos")[0]
+    assert video["status"] == "done" and video["frames_seen"] == 6
+    frames = rows("SELECT * FROM analysis_images WHERE source_kind = 'video_frame' ORDER BY frame_ms")
+    # 0 и 500 мс — портрет (второй — повтор первого, отброшен), 1000/1500 — пустая сцена,
+    # 2000 и 2500 — отражённый портрет (второй — повтор)
+    assert [f["frame_ms"] for f in frames] == [0, 2000]
+    assert all(f["status"] != "rejected" for f in frames)
+    faces = rows("SELECT f.face_id, fp.person_id FROM faces f JOIN face_person fp USING (face_id) "
+                 "JOIN analysis_images a ON a.sha256 = f.sha256 WHERE a.source_kind = 'video_frame'")
+    assert len(faces) == 2 and len({f["person_id"] for f in faces}) == 1
+    adb = initialize_analysis_database()
+    try:
+        # портрет и его отражение CLIP считает тем же снимком — группа «уверенная»
+        groups = face_groups.list_groups(adb, section="manual")["items"] + \
+            face_groups.list_groups(adb, section="confident")["items"]
+        assert len(groups) == 1 and groups[0]["size"] == 2
+    finally:
+        adb.close()
+    again = run_analysis(cfg, stages=("prefilter",), log=lambda _m: None)
+    assert again["sync"]["source_deleted"] == 0
+    assert rows("SELECT COUNT(*) AS n FROM analysis_images WHERE reject_reason = 'source_deleted'")[0]["n"] == 0

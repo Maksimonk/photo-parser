@@ -2179,6 +2179,26 @@ def upgrade_candidates(urls: list[str]) -> list[str]:
     return out
 
 
+def _enqueue_videos(page, capture: NetworkImageCapture, downloader, page_url: str,
+                    run_id: Optional[int]) -> int:
+    """Режим video_mode=frames: прямые файлы видео страницы — в фоновую очередь."""
+    from .videos import VIDEO_CANDIDATES_JS
+
+    try:
+        found = set(page.evaluate(VIDEO_CANDIDATES_JS) or [])
+    except Exception:  # noqa: BLE001
+        found = set()
+    found |= {u for u in getattr(capture, "video_urls", set()) if not u.startswith(("blob:", "data:"))}
+    found = {u for u in found if not u.lower().split("?", 1)[0].endswith((".m3u8", ".mpd"))}
+    if not found:
+        return 0
+    added = downloader.enqueue([(u, "video") for u in sorted(found)], page_url=page_url, run_id=run_id)
+    print(f"[*] Видео на странице: {len(found)}, в очередь загрузок новых: {added} "
+          "(кадры с лицами вынет анализ)")
+    activity_log("video_queued", page_url, f"found={len(found)} added={added}")
+    return added
+
+
 # Догрузка кандидатов самим браузером в текущей вкладке: new Image() с пулом.
 # Сеть браузера (его TLS, HTTP/2, cookies) — защиты вроде Akamai, которые «вешают»
 # не-браузерные клиенты, её пропускают. Тело ловит NetworkImageCapture.
@@ -2393,6 +2413,7 @@ def _capture_page(
     on_page: Optional[Callable] = None,
     confirm_extend: Optional[ConfirmExtend] = None,
     downloader=None,
+    video_mode: str = "ignore",
 ):
     print(f"[*] Открываю: {url}")
     activity_log("page_open", url)
@@ -2593,6 +2614,8 @@ def _capture_page(
         added = downloader.enqueue(pairs, page_url=url, run_id=store.run_no, cookies=cookies)
         if pairs:
             print(f"[*] Фоновому загрузчику: {added} новых из {len(pairs)} не докачанных браузером")
+        if video_mode == "frames":
+            _enqueue_videos(page, capture, downloader, url, store.run_no)
         if added:
             activity_log("hires_queued", url, f"added={added} candidates={len(pairs)}")
     else:

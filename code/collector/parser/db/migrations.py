@@ -274,9 +274,31 @@ _001_INITIAL = (
     _IMAGE_FILES, _DOWNLOADS, _SITES, _OCCURRENCES, *_INDEXES,
 )
 
+# Видео (режим video_mode=frames): файл по содержимому collector/videos/ab/cd/<sha256>.<ext>.
+# Кадры с лицами вынимает анализ (стадия video) — здесь только сам файл.
+_002_VIDEOS = (
+    """
+    CREATE TABLE videos (
+        video_id        INTEGER PRIMARY KEY,
+        source_url      TEXT    NOT NULL,
+        source_url_key  TEXT    NOT NULL UNIQUE,
+        page_url        TEXT,
+        domain          TEXT,
+        sha256          TEXT    NOT NULL,
+        path            TEXT    NOT NULL,
+        file_size       INTEGER,
+        content_type    TEXT,
+        run_id          INTEGER,
+        created_at      REAL    NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_videos_sha ON videos(sha256)",
+)
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
+    Migration(2, "002_videos", _002_VIDEOS),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

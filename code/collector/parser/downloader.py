@@ -42,6 +42,9 @@ GUESS_KINDS = frozenset({SPECULATIVE, "href-original"})
 GUESS_MISS_LIMIT = 5
 # на одно фото целиком (соединение + тело); раньше — готово, место следующему
 PER_ITEM_SECONDS = 30.0
+VIDEO_KIND = "video"
+VIDEO_MAX_BYTES = 500 * 1024 * 1024
+VIDEO_SECONDS = 300.0
 # сетевых отказов подряд (таймаут, обрыв) без единой загрузки — домен «вешает»
 # не-браузерные клиенты: в этом прогоне его больше не трогаем, потоки — другим
 DEAD_DOMAIN_FAILURES = 3
@@ -94,6 +97,9 @@ class HttpDownloader:
         self._net_ok: set[str] = set()
         self.dead_domains: set[str] = set()
         self.per_item_seconds = PER_ITEM_SECONDS
+        # видео (video_mode=frames): свой потолок размера и времени на файл
+        self.video_max_bytes = VIDEO_MAX_BYTES
+        self.video_seconds = VIDEO_SECONDS
         # домен → промахи догадок; домены, где догадка хоть раз подтвердилась
         self._guess_misses: dict[str, int] = {}
         self._guess_hits: set[str] = set()
@@ -346,7 +352,14 @@ class HttpDownloader:
                         return
                     content_type = resp.headers.get("content-type", "")
                     final_url = str(resp.url)
-                    if is_video(final_url, content_type) or not is_image(final_url, content_type):
+                    is_video_job = row["kind"] == VIDEO_KIND
+                    if is_video_job:
+                        from .videos import looks_like_video
+
+                        wrong = not looks_like_video(final_url, content_type)
+                    else:
+                        wrong = is_video(final_url, content_type) or not is_image(final_url, content_type)
+                    if wrong:
                         self.repo.mark_skipped(row["download_id"], http_status=status,
                                                error=f"not an image: {content_type[:60]}")
                         self._count("skipped")
@@ -354,21 +367,23 @@ class HttpDownloader:
                         ok = True
                         return
                     declared = int(resp.headers.get("content-length") or 0)
-                    if self.max_bytes and declared > self.max_bytes:
+                    cap = self.video_max_bytes if is_video_job else self.max_bytes
+                    if cap and declared > cap:
                         self.repo.mark_skipped(row["download_id"], http_status=status,
                                                error=f"too_large: {declared} bytes")
                         self._count("skipped")
                         ok = True
                         return
                     body = bytearray()
-                    deadline = time.monotonic() + self.per_item_seconds
+                    limit_s = self.video_seconds if is_video_job else self.per_item_seconds
+                    deadline = time.monotonic() + limit_s
                     for chunk in resp.iter_bytes():
                         if time.monotonic() > deadline:
-                            raise httpx.ReadTimeout(f"дольше {self.per_item_seconds:.0f} с на фото")
+                            raise httpx.ReadTimeout(f"дольше {limit_s:.0f} с на файл")
                         body.extend(chunk)
-                        if self.max_bytes and len(body) > self.max_bytes:
+                        if cap and len(body) > cap:
                             self.repo.mark_skipped(row["download_id"], http_status=status,
-                                                   error=f"too_large: >{self.max_bytes} bytes")
+                                                   error=f"too_large: >{cap} bytes")
                             self._count("skipped")
                             ok = True
                             return
@@ -388,7 +403,10 @@ class HttpDownloader:
             except httpx.HTTPError as exc:
                 self._failed(row, None, f"{type(exc).__name__}: {exc}"[:300], throttled=False)
                 return
-            self._store(row, bytes(body), content_type, status, etag, last_modified, speculative)
+            if is_video_job:
+                self._store_video(row, bytes(body), content_type, status)
+            else:
+                self._store(row, bytes(body), content_type, status, etag, last_modified, speculative)
             ok = True
         finally:
             self.throttle.release(domain, ok=ok, throttled=throttled)
@@ -412,6 +430,16 @@ class HttpDownloader:
             print(f"[!] {domain}: {n} отказа подряд, ни одного фото — загрузчику не отвечает; "
                   "его фото остаются в очереди до следующего прогона", flush=True)
             activity_log("download_domain_dead", domain, f"failures={n}", level="warn")
+
+    def _store_video(self, row, body: bytes, content_type: str, status: int) -> None:
+        from .videos import store_video
+
+        _, sha = store_video(self.repo.db, body=body, url=row["source_url"], page_url=row["page_url"],
+                             content_type=content_type, run_id=row["run_id"])
+        self.repo.mark_done(row["download_id"], http_status=status, image_id=None, sha256=sha)
+        self._count("done")
+        self._count("bytes", len(body))
+        activity_log("video_ok", row["source_url"], f"bytes={len(body)} sha={sha[:12]}", level="ok")
 
     def _store(self, row, body: bytes, content_type: str, status: int,
                etag: Optional[str], last_modified: Optional[str], speculative: bool) -> None:

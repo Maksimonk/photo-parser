@@ -519,7 +519,8 @@ async function openFace(faceId) {
     <div style="display:flex;justify-content:space-between"><b>Лицо ${d.face_id}</b>
       <span>${d.person_id ? `<button class="btn" id="openPerson">Человек ${d.person_id} →</button>` : ""} <button class="btn" id="closeModal">Закрыть (Esc)</button></span></div>
     ${d.excluded ? '<div class="bad">Лицо убрано решением по дублям (не выгружается)</div>' : ""}
-    <div class="detail"><div><div class="imgwrap" id="imgwrap"><img id="orig" src="/photo/${d.image_id}"></div>
+    ${d.video_sha256 ? `<div class="muted">кадр видео ${esc(d.video_sha256.slice(0, 12))}… на ${(d.frame_ms / 1000).toFixed(1)} с</div>` : ""}
+    <div class="detail"><div><div class="imgwrap" id="imgwrap"><img id="orig" src="/orig/${d.sha256}"></div>
       <div class="muted">рамки: ${boxes.map((b) => `<span style="color:${b.color}">${esc(b.model_name)} ${fmt(b.score)}</span>`).join(" · ") || "консенсус"}</div>
       <div>качество: ${fmt(d.quality)} · ${d.reject_reason ? `<span class="bad">${esc(d.reject_reason)}</span>` : "без отказа"}</div>
       ${d.flags.length ? `<div><b>Флаги</b><br>${d.flags.map((f) => `${esc(f.attribute_or_check)} · ${esc(f.reason)} · ${esc(f.status)}`).join("<br>")}</div>` : ""}</div>

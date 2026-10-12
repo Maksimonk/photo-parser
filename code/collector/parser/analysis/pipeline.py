@@ -15,6 +15,7 @@ sync ставит задания через ``ON CONFLICT DO NOTHING``, этап
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import time
@@ -41,6 +42,7 @@ from .embedders import FaceEmbedder, create_embedder, from_blob, to_blob
 from . import multimodel
 from .zoo.base import FaceContext
 from .jobs import (
+    STAGE_VIDEO,
     STAGE_ATTRIBUTES,
     SKIP_DUPLICATE,
     SKIP_NO_MODEL,
@@ -66,11 +68,13 @@ from .quality import (
     quality_reject_reason,
     weights_json,
 )
-from .source import CollectorUnavailableError, iter_work_units, open_collector_readonly
+from .source import CollectorUnavailableError, iter_videos, iter_work_units, open_collector_readonly
 
 STAGE_BEST = "best"
-ALL_STAGES = (STAGE_PREFILTER, STAGE_DETECT, STAGE_ATTRIBUTES, STAGE_QUALITY, STAGE_EMBED,
-              STAGE_CLUSTER, STAGE_BEST)
+ALL_STAGES = (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_ATTRIBUTES, STAGE_QUALITY,
+              STAGE_EMBED, STAGE_CLUSTER, STAGE_BEST)
+FRAMES_DIRNAME = os.path.join("analysis", "video_frames")  # от корня датасета
+SOURCE_VIDEO_FRAME = "video_frame"
 
 # «тот же человек» по модели: средний косинус к лицам персоны (ниже — «другой»).
 # SFace — порог OpenCV; ArcFace/FaceNet — типичные пороги верификации (ANALYSIS.md).
@@ -217,12 +221,21 @@ class Pipeline:
             if chunk:
                 a, j, r = self._sync_chunk(chunk)
                 added_images, added_jobs, revived = added_images + a, added_jobs + j, revived + r
+            videos = 0
+            with self.db.transaction():
+                for sha, video_id, path in iter_videos(conn):
+                    self.db.execute(
+                        "INSERT INTO analysis_videos (sha256, video_id, path) VALUES (?, ?, ?) "
+                        "ON CONFLICT(sha256) DO UPDATE SET path = excluded.path",
+                        (sha, video_id, path))
+                    if self.queue.enqueue(sha, STAGE_VIDEO):
+                        videos += 1
             complete = True
         finally:
             conn.close()
         deleted = self._sweep_deleted() if complete else 0
         return {"units": units, "new_images": added_images, "new_jobs": added_jobs,
-                "revived": revived, "source_deleted": deleted}
+                "revived": revived, "source_deleted": deleted, "new_videos": videos}
 
     def _sync_chunk(self, units: Sequence[Any]) -> tuple[int, int, int]:
         added_images = added_jobs = revived = 0
@@ -287,6 +300,7 @@ class Pipeline:
             """
             SELECT sha256 FROM analysis_images
              WHERE (reject_reason IS NULL OR reject_reason != ?)
+               AND source_kind != 'video_frame'  -- кадров видео в коллекторе нет по построению
                AND sha256 NOT IN (SELECT sha256 FROM temp.sync_seen)
             """,
             (REASON_SOURCE_DELETED,),
@@ -363,6 +377,7 @@ class Pipeline:
 
     def run_stage(self, stage: str, limit: Optional[int] = None) -> StageStats:
         handlers: dict[str, Callable[[Job, StageStats], None]] = {
+            STAGE_VIDEO: self._video,
             STAGE_PREFILTER: self._prefilter,
             STAGE_DETECT: self._detect,
             STAGE_ATTRIBUTES: self._attributes,
@@ -372,7 +387,7 @@ class Pipeline:
         }
         handler = handlers[stage]
         stats = StageStats()
-        if stage == STAGE_DETECT and self.detector is None:
+        if stage in (STAGE_DETECT, STAGE_VIDEO) and self.detector is None:
             # задания остаются pending: появится модель — продолжим с того же места
             stats.note = self.detector_message or "детектор недоступен"
             return stats
@@ -504,7 +519,10 @@ class Pipeline:
             return
         phash = dhash_image(image)
         area = width * height
-        index = self._dup_index
+        # кадры видео не склеиваются как почти-дубли: соседние кадры похожи, а лучший
+        # (глаза открыты, анфас) выбирается среди лиц человека в группе дублей
+        is_frame = row["source_kind"] == SOURCE_VIDEO_FRAME
+        index = None if is_frame else self._dup_index
         matches = index.query(phash, exclude=job.sha256) if index is not None and phash else []
         decision = decide(job.sha256, area, matches)
         now = self.now()
@@ -709,6 +727,91 @@ class Pipeline:
             stats.rejected[REASON_NO_FACE] += 1
         for _, reason in faces:
             stats.faces[reason or "ok"] += 1
+
+    # --- video: кадры с лицами → картинки анализа ---------------------------------------------
+
+    def _video(self, job: Job, stats: StageStats) -> None:
+        """Прочитать видео, проверить кадр каждые ``video_frame_interval`` с; кадры с
+        лицом — JPEG в ``analysis/video_frames`` и в очередь как обычные картинки."""
+        row = self.db.query_one("SELECT * FROM analysis_videos WHERE sha256 = ?", (job.sha256,))
+        now = self.now()
+        if row is None or not row["path"] or not os.path.isfile(os.path.join(self.data_dir, row["path"])):
+            with self.db.transaction():
+                self.db.execute("UPDATE analysis_videos SET status = 'failed', error = 'missing_file', "
+                                "processed_at = ? WHERE sha256 = ?", (now, job.sha256))
+                self.queue.complete(job)
+            stats.done += 1
+            stats.rejected[REASON_MISSING_FILE] += 1
+            return
+        capture = cv2.VideoCapture(os.path.join(self.data_dir, row["path"]))
+        if not capture.isOpened():
+            with self.db.transaction():
+                self.db.execute("UPDATE analysis_videos SET status = 'failed', error = 'cannot_decode', "
+                                "processed_at = ? WHERE sha256 = ?", (now, job.sha256))
+                self.queue.complete(job)
+            stats.done += 1
+            stats.rejected["video_decode_error"] += 1
+            return
+        fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
+        total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        step = max(1, int(round(fps * max(0.04, self.cfg.video_frame_interval))))
+        frames_dir = os.path.join(FRAMES_DIRNAME, job.sha256[:2], job.sha256)
+        kept: list[tuple[str, str, int, int, int]] = []
+        seen = index = 0
+        last_hash: Optional[str] = None
+        try:
+            while len(kept) < self.cfg.video_max_frames:
+                if total and index >= total:
+                    break
+                capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+                ok, frame = capture.read()
+                if not ok or frame is None:
+                    break
+                seen += 1
+                ms = int(round(index * 1000.0 / fps))
+                index += step
+                found = detect_scaled(self.detector, frame, self.cfg.detect_max_side)
+                if not any(d.score >= self.cfg.video_min_face_score for d in found):
+                    continue
+                from PIL import Image as _Image
+
+                rgb = _Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                frame_hash = dhash_image(rgb)
+                if last_hash and frame_hash and _hamming(frame_hash, last_hash) <= 2:
+                    continue  # практически неподвижный кадр — повтор предыдущего
+                last_hash = frame_hash
+                ok, encoded = cv2.imencode(".jpg", frame,
+                                           [int(cv2.IMWRITE_JPEG_QUALITY), self.cfg.video_jpeg_quality])
+                if not ok:
+                    continue
+                body = encoded.tobytes()
+                sha = hashlib.sha256(body).hexdigest()
+                rel = os.path.join(frames_dir, f"{ms:09d}.jpg")
+                target = os.path.join(self.data_dir, rel)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                tmp = f"{target}.tmp-{os.getpid()}"
+                with open(tmp, "wb") as fh:
+                    fh.write(body)
+                os.replace(tmp, target)
+                kept.append((sha, rel, frame.shape[1], frame.shape[0], ms))
+        finally:
+            capture.release()
+        with self.db.transaction():
+            for sha, rel, width, height, ms in kept:
+                self.db.execute(
+                    "INSERT INTO analysis_images (sha256, path, width, height, status, source_kind, "
+                    "video_sha256, frame_ms) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?) "
+                    "ON CONFLICT(sha256) DO NOTHING",
+                    (sha, rel, width, height, SOURCE_VIDEO_FRAME, job.sha256, ms))
+                self.queue.enqueue(sha, STAGE_PREFILTER)
+            self.db.execute(
+                "UPDATE analysis_videos SET status = 'done', duration_s = ?, frames_seen = ?, "
+                "frames_kept = ?, error = NULL, processed_at = ? WHERE sha256 = ?",
+                (total / fps if total else None, seen, len(kept), now, job.sha256))
+            self.queue.complete(job)
+        stats.done += 1
+        stats.faces["video_frames_kept"] += len(kept)
+        stats.faces["video_frames_seen"] += seen
 
     # --- attributes: несколько моделей → ансамбль → флаги ---------------------------------
 
@@ -1057,6 +1160,13 @@ class Pipeline:
         return clustering.update_best_shots(self.db, self.now())
 
 
+def _hamming(a: str, b: str) -> int:
+    try:
+        return bin(int(a, 16) ^ int(b, 16)).count("1")
+    except ValueError:
+        return 64
+
+
 def normalize_stages(stages: Iterable[str]) -> list[str]:
     """«all» → все этапы; иначе — указанные, в каноническом порядке."""
     wanted = {s.strip().lower() for s in stages if s and s.strip()}
@@ -1139,7 +1249,7 @@ def run_analysis(
                             models.download_model(weight, log=log)
             wanted = lambda task: zoo.select(prof, task=task, enable=cfg.enable_models,  # noqa: E731
                                              disable=cfg.disable_models)
-            if STAGE_DETECT in stage_list:
+            if STAGE_DETECT in stage_list or STAGE_VIDEO in stage_list:
                 loaded = zoo.load(wanted("detect"), log=log)
                 extra_detectors = list(loaded.instances.values())
             if STAGE_EMBED in stage_list or STAGE_CLUSTER in stage_list:
@@ -1155,7 +1265,7 @@ def run_analysis(
                 active_detector = extra_detectors[0]
             if extra_embedders:
                 active_embedder = extra_embedders[0]
-        if active_detector is None and STAGE_DETECT in stage_list:
+        if active_detector is None and (STAGE_DETECT in stage_list or STAGE_VIDEO in stage_list):
             choice = create_detector(detector_choice, cfg, download=download_models, log=log)
             active_detector, detector_message = choice.detector, choice.message
             note(detector_message)
@@ -1202,7 +1312,7 @@ def run_analysis(
                 attribute_models=attr_models,
                 force_models=force_models,
             )
-            if any(st in stage_list for st in (STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
+            if any(st in stage_list for st in (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
                                                  STAGE_EMBED)) and not os.path.isdir(dataset_root):
                 raise DataDirMissing(
                     f"нет каталога датасета {os.path.abspath(dataset_root)}: проверьте "

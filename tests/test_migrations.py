@@ -233,15 +233,16 @@ def test_new_migration_is_applied_on_top_of_baseline(dataset, future_schema):
     from parser import config
     from parser.db import initialize_database
 
+    old, new = future_schema
     path = config.db_path()
     db = Database(path)
     try:
-        apply_migrations(db, upto=1)
+        apply_migrations(db, upto=old)
     finally:
         db.close()
     db = initialize_database(path)
     try:
-        assert current_version(db) == 2
+        assert current_version(db) == new
         assert "test_col" in column_names(db, "runs")
     finally:
         db.close()

@@ -141,6 +141,8 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
     args.pause_after_load = bool(getattr(ns, "pause_after_load", False)) and not is_worker
     if getattr(ns, "captcha_timeout", None) is not None:
         args.captcha_timeout = ns.captcha_timeout
+    if getattr(ns, "video_mode", None):
+        args.video_mode = ns.video_mode
     args.resume = True
     args.queue_only = False
     args.url = ns.urls[0] if len(ns.urls) == 1 else ("очередь" if not ns.urls else "несколько URL")
@@ -221,6 +223,8 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         common += ["--max-attempts", str(ns.max_attempts)]
     if ns.captcha_timeout is not None:
         common += ["--captcha-timeout", str(ns.captcha_timeout)]
+    if getattr(ns, "video_mode", None):
+        common += ["--video", ns.video_mode]
     # один профиль Chrome нельзя открыть двумя процессами — воркерам одноразовые
     common.append("--no-profile")
     procs: list[subprocess.Popen] = []
@@ -428,6 +432,8 @@ def build_parser() -> argparse.ArgumentParser:
         if pause:
             p.add_argument("--pause-after-load", action="store_true",
                            help="после первой страницы ждать Enter: войти, cookie, капча")
+        p.add_argument("--video", dest="video_mode", choices=("ignore", "frames"), default=None,
+                       help="видео: ignore (по умолчанию) | frames — кадры с лицами в анализ")
 
     run = sub.add_parser("run", help="собрать / продолжить очередь")
     run.add_argument("urls", nargs="*", help="стартовые URL (без них — продолжить очередь)")

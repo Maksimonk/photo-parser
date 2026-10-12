@@ -992,6 +992,15 @@ def _make_handler(ctx: _DashboardContext):
             if path in ("/review", "/review.html"):
                 self._send_static("review.html", "text/html; charset=utf-8")
                 return
+            if path.startswith("/orig/"):
+                from . import review_api
+
+                found = review_api.original_image(path[len("/orig/"):], ctx)
+                if found is None:
+                    self._send_error(404, "not found")
+                    return
+                self._send(200, found[0], found[1])
+                return
             if path.startswith("/face/") and path.endswith(".jpg"):
                 from . import review_api
 
