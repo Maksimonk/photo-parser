@@ -5,7 +5,7 @@
 1. **Проверки:** запущено из виртуального окружения проекта (глобально ничего не
    ставится), git на месте, в отслеживаемых файлах нет ваших правок, сбор и анализ
    сейчас не идут (их базы нельзя мигрировать на ходу), хватает места под копию.
-2. **Резервная копия:** ``database/backups/upgrade-<UTC>/`` — обе базы через SQLite
+2. **Резервная копия:** ``database/backups/code-<время коммита>_<хэш>__saved-<время копии>Z/`` — обе базы через SQLite
    backup API (согласованный снимок даже с WAL) с проверкой ``quick_check``, настройки,
    очередь, запреты; ``manifest.json`` с коммитом и sha256 файлов. Хранится 10 последних.
 3. **Код:** ``git pull --ff-only`` (история не переписывается; расхождение с сервером —
@@ -196,7 +196,7 @@ def backup(root: str, *, stamp: Optional[str] = None, keep: int = KEEP_BACKUPS) 
     """Снимок баз и настроек. Вернуть (статус, текст, каталог копии)."""
     cfg = _paths()
     stamp = stamp or _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    dest = os.path.join(cfg.database_dir(), "backups", f"upgrade-{stamp}")
+    dest = os.path.join(cfg.database_dir(), "backups", backup_name(root, stamp))
     ensure_not_tracked(os.path.dirname(dest), root)
     os.makedirs(dest, exist_ok=True)
     files: dict[str, str] = {}
@@ -225,18 +225,41 @@ def backup(root: str, *, stamp: Optional[str] = None, keep: int = KEEP_BACKUPS) 
         if os.path.isdir(path):
             shutil.copytree(path, os.path.join(dest, name), dirs_exist_ok=True)
             files[name + "/"] = "dir"
-    commit = ""
-    try:
-        commit = _git(["rev-parse", "HEAD"], root)
-    except (subprocess.CalledProcessError, OSError):
-        pass
+    commit, commit_time = _commit_info(root)
     with open(os.path.join(dest, "manifest.json"), "w", encoding="utf-8") as fh:
-        json.dump({"created_utc": stamp, "git_commit": commit, "python": sys.version.split()[0],
+        json.dump({"created_utc": stamp, "git_commit": commit, "git_commit_time_utc": commit_time, "python": sys.version.split()[0],
                    "files": files}, fh, ensure_ascii=False, indent=2)
     pruned = prune_backups(os.path.dirname(dest), keep)
     size = sum(os.path.getsize(os.path.join(b, n)) for b, _d, ns in os.walk(dest) for n in ns)
     text = f"{dest} ({size / 2**20:.1f} МБ, файлов {len(files)})" + (f"; старых копий удалено {pruned}" if pruned else "")
     return "ok", text, dest
+
+
+def _commit_info(root: str) -> tuple[str, str]:
+    """Коммит, на котором работала база, и его время (UTC, ГГГГ-ММ-ДД_ЧЧ-ММ-СС)."""
+    try:
+        commit = _git(["rev-parse", "HEAD"], root)
+        stamp = _git(["show", "-s", "--format=%ct", "HEAD"], root)
+        when = _dt.datetime.fromtimestamp(int(stamp), _dt.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
+        return commit, when
+    except (subprocess.CalledProcessError, OSError, ValueError):
+        return "", ""
+
+
+def backup_name(root: str, stamp: str) -> str:
+    """code-<время коммита>_<хэш>__saved-<время копии>Z: видно, с какой версией кода
+    работала база; время копии — чтобы копии одного коммита не совпали."""
+    commit, when = _commit_info(root)
+    try:
+        saved = _dt.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%d_%H-%M-%S")
+    except ValueError:
+        saved = stamp
+    code = f"code-{when}_{commit[:7]}" if commit else "code-unknown"
+    return f"{code}__saved-{saved}Z"
+
+
+def _saved_key(name: str) -> str:
+    return name.split("__saved-", 1)[1] if "__saved-" in name else name
 
 
 def ensure_not_tracked(path: str, root: str) -> None:
@@ -253,9 +276,10 @@ def ensure_not_tracked(path: str, root: str) -> None:
 
 
 def prune_backups(directory: str, keep: int) -> int:
-    """Оставить ``keep`` последних копий обновлений (только каталоги upgrade-*)."""
-    names = sorted(n for n in os.listdir(directory) if n.startswith("upgrade-")
-                   and os.path.isdir(os.path.join(directory, n)))
+    """Оставить ``keep`` последних копий обновлений (только свои каталоги)."""
+    # свои копии: новые code-…__saved-…, старые upgrade-…; порядок — по времени копии
+    names = sorted((n for n in os.listdir(directory) if (n.startswith("upgrade-") or "__saved-" in n)
+                    and os.path.isdir(os.path.join(directory, n))), key=_saved_key)
     removed = 0
     for name in names[:-keep] if keep > 0 else []:
         shutil.rmtree(os.path.join(directory, name), ignore_errors=True)

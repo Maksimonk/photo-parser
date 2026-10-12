@@ -80,7 +80,9 @@ def test_backup_is_consistent_and_rotated(repos):
     open(os.path.join(config.database_dir(), "block", "domains.txt"), "w").close()
     status, text, dest = upgrade.backup(str(user), stamp="20261012T000000Z")
     conn.close()
-    assert status == "ok" and dest.endswith("upgrade-20261012T000000Z")
+    commit = git(user, "rev-parse", "HEAD")
+    name = os.path.basename(dest)
+    assert status == "ok" and name.startswith("code-20") and f"_{commit[:7]}__saved-2026-10-12_00-00-00Z" in name
     copy = sqlite3.connect(os.path.join(dest, "database.sqlite"))
     assert copy.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 5  # с данными из WAL
     copy.close()
@@ -90,7 +92,7 @@ def test_backup_is_consistent_and_rotated(repos):
     for i in range(12):
         upgrade.backup(str(user), stamp=f"20261013T0000{i:02d}Z", keep=10)
     kept = sorted(os.listdir(os.path.dirname(dest)))
-    assert len(kept) == 10 and kept[-1] == "upgrade-20261013T000011Z"
+    assert len(kept) == 10 and max(kept, key=upgrade._saved_key).endswith("saved-2026-10-13_00-00-11Z")
 
 
 def test_pull_fast_forward_and_divergence(repos):
