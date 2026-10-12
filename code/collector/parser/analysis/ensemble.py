@@ -13,7 +13,9 @@
 * согласие ниже ``min_agreement`` — ``low_agreement``;
 * модель одна, атрибут влияет на «паспортность»/релевантность, а её уверенность
   ниже порога — ``single_model_low_conf``;
-* у чисел разброс моделей больше допуска — ``numeric_spread``.
+* у чисел разброс моделей больше допуска — ``numeric_spread``; при трёх мнениях и
+  больше итог — взвешенная медиана, а разброс считается без одного самого далёкого
+  (одиночный выброс против согласного большинства флага не даёт).
 
 Модуль без БД и без моделей — чистые функции (тесты в test_ensemble.py).
 """
@@ -185,16 +187,44 @@ def combine_numeric(attribute: str, votes: Sequence[ModelVote],
     values = [abs(v.prediction.value_num) if spec.magnitude else v.prediction.value_num for v in valid]
     weights = [rules.weight(attribute, v.model) * max(0.05, v.prediction.confidence) for v in valid]
     wsum = sum(weights) or 1.0
-    result.value_num = sum(w * x for w, x in zip(weights, values, strict=True)) / wsum
-    result.confidence = sum(weights) / max(1.0, len(valid))
-    spread = max(values) - min(values)
+    if len(valid) >= 3:
+        # три мнения и больше — взвешенная медиана: одна модель-выброс (genderage
+        # «старит» старые фото на 20+ лет) не тянет итог за собой
+        result.value_num = weighted_median(values, weights)
+    else:
+        result.value_num = sum(w * x for w, x in zip(weights, values, strict=True)) / wsum
+    result.confidence = min(1.0, sum(weights) / max(1.0, len(valid)))
     tol = spec.tolerance
+    # разброс — по «ядру»: при трёх и более мнениях без самого далёкого от итога.
+    # Один несогласный против согласного большинства — не повод звать человека
+    # (иначе флаг стоял на 31 лице из 32: живая проверка, DECISIONS D-024)
+    core = list(zip(valid, values, strict=True))
+    outlier = None
+    if len(core) >= 3:
+        outlier = max(core, key=lambda vx: abs(vx[1] - result.value_num))
+        core = [vx for vx in core if vx is not outlier]
+    core_values = [x for _, x in core]
+    spread = max(core_values) - min(core_values)
     result.agreement = 1.0 if not tol else max(0.0, 1.0 - spread / (2 * tol))
-    if tol and len(valid) >= 2 and spread > tol:
+    if tol and len(core) >= 2 and spread > tol:
         parts = "; ".join(f"{v.model}: {x:.1f}" for v, x in zip(valid, values, strict=True))
         result.flags.append(FlagSpec("numeric_spread", round(min(1.0, 0.5 + (spread - tol) / (2 * tol)), 3),
                                      f"разброс {spread:.1f} > допуска {tol:g} ({parts})"))
     return result
+
+
+def weighted_median(values: Sequence[float], weights: Sequence[float]) -> float:
+    """Взвешенная медиана; на ровной половине — среднее двух соседних значений."""
+    pairs = sorted(zip(values, weights, strict=True))
+    total = sum(w for _, w in pairs)
+    acc = 0.0
+    for i, (x, w) in enumerate(pairs):
+        acc += w
+        if acc > total / 2 + 1e-12:
+            return float(x)
+        if abs(acc - total / 2) <= 1e-12:
+            return float((x + pairs[i + 1][0]) / 2)
+    return float(pairs[-1][0])
 
 
 def combine(attribute: str, votes: Sequence[ModelVote],

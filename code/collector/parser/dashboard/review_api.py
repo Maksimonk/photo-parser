@@ -71,7 +71,8 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             attrs = [
                 {"name": n, "kind": s.kind, "values": list(s.allowed()), "hotkeys": hotkeys(n)
                  if s.kind == "categorical" else {}, "critical": s.critical, "description": s.description,
-                 "progress": review.progress(db, n) if s.kind == "categorical" else None}
+                 "value_range": list(s.value_range) if s.value_range else None,
+                 "progress": review.progress(db, n)}
                 for n, s in ATTRIBUTES.items() if s.kind != "per_model"
             ]
             from ..analysis import face_groups
@@ -79,10 +80,10 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, {"open_flags": review.open_flag_count(db), "pairs": face_dups.counts(db),
                          "groups": {**face_groups.counts(db),
                                     "merge": len(face_groups.merge_candidates(db, limit=1000)["items"])},
-                         "attributes": attrs}
+                         "attributes": attrs, "calibration": review.calibration_status(db)}
         if route == "faces":
             filters = {k: _one(query, k) for k in (
-                "value", "source", "verified", "conf_min", "conf_max", "agree_min", "agree_max",
+                "value", "value_min", "value_max", "source", "verified", "conf_min", "conf_max", "agree_min", "agree_max",
                 "quality_min", "quality_max", "flags", "person", "best_only", "rejected", "excluded",
                 "domain", "source_kind", "date_from", "date_to")}
             data = review.list_faces(

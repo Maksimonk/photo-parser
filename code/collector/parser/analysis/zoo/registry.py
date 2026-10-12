@@ -3,8 +3,8 @@
 Профили скорости (``analysis_settings.json``: ``profile``):
 
 * ``fast`` — по одной лёгкой модели на задачу;
-* ``balanced`` (по умолчанию) — по две на ключевые задачи;
-* ``max`` — все доступные.
+* ``balanced`` — по две-три на ключевые задачи;
+* ``max`` (по умолчанию) — все доступные.
 
 ``enable`` / ``disable`` в настройках добавляют/убирают модели поверх профиля.
 Модель, у которой нет весов или библиотеки, пропускается с сообщением —
@@ -82,10 +82,19 @@ def _attr(cls_name: str, *args: str):
 
 def _attr_path(cls_name: str, weight: str, *, named: bool = False):
     def build():
-        from . import attributes
+        from . import attributes, fiqa
 
-        cls = getattr(attributes, cls_name)
+        cls = getattr(attributes, cls_name, None) or getattr(fiqa, cls_name)
         return cls(weight, _path(weight)) if named else cls(_path(weight))
+
+    return build
+
+
+def _fiqa(name: str):
+    def build():
+        from .fiqa import CrFiqa
+
+        return CrFiqa(name, _path(name))
 
     return build
 
@@ -114,6 +123,14 @@ ZOO: dict[str, ZooEntry] = {e.name: e for e in (
              _attr_path("FaceParsing", "parsing_r18", named=True)),
     ZooEntry("parsing_r34", "attributes", MAX, ("parsing_r34",),
              _attr_path("FaceParsing", "parsing_r34", named=True)),
+    ZooEntry("fairface", "attributes", BAL, ("fairface",), _attr_path("FairFace", "fairface"),
+             "нужен requirements-analysis-full; веса исследовательские"),
+    ZooEntry("magface", "attributes", BAL, ("magface",), _attr_path("MagFaceQuality", "magface"),
+             "оценка качества OFIQ (ISO/IEC 29794-5)"),
+    ZooEntry("crfiqa_s", "attributes", MAX, ("crfiqa_s",), _fiqa("crfiqa_s"),
+             "нужен requirements-analysis-full; веса CC BY-NC"),
+    ZooEntry("crfiqa_l", "attributes", MAX, ("crfiqa_l",), _fiqa("crfiqa_l"),
+             "нужен requirements-analysis-full; веса CC BY-NC"),
     ZooEntry("clip_b32", "attributes", BAL, ("clip_b32",),
              _attr("ClipZeroShot", "clip_b32", "ViT-B-32", "openai"), "нужен requirements-analysis-full"),
     ZooEntry("clip_b16", "attributes", MAX + ("balanced",), ("clip_b16",),

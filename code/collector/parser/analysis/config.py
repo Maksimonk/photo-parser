@@ -39,6 +39,9 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "eyes_open": 0.05,
     "occlusion": 0.10,
     "centering": 0.10,
+    # обученная оценка качества (MagFace/CR-FIQA, ансамбль face_quality 0–100):
+    # учитывается, только когда модели качества посчитали лицо
+    "fiqa": 0.30,
 }
 
 
@@ -95,9 +98,9 @@ class AnalysisConfig:
     recluster_max_faces: int = 5000
 
     # --- зоопарк моделей ----------------------------------------------------
-    # fast — по одной лёгкой модели на задачу; balanced — по две на ключевые;
-    # max — все доступные (zoo/registry.py). enable/disable — поправки поверх.
-    profile: str = "balanced"
+    # fast — по одной лёгкой модели на задачу; balanced — по две-три на ключевые;
+    # max (по умолчанию) — все доступные (zoo/registry.py). enable/disable — поправки поверх.
+    profile: str = "max"
     enable_models: list[str] = field(default_factory=list)
     disable_models: list[str] = field(default_factory=list)
     # кластеризация — этой моделью (порог cluster_threshold откалиброван под SFace);
@@ -113,6 +116,10 @@ class AnalysisConfig:
     # True — уверенные (тот же снимок, все модели «тот же человек») худший скрывается
     # сам, решение source=auto, откат одной кнопкой
     face_dup_auto_remove: bool = False
+
+    # --- автокалибровка ансамбля по ручным меткам (analysis/autocal.py) --------------
+    auto_calibrate: bool = True  # False — только командой calibrate
+    auto_calibrate_every: int = 50  # новых ручных меток с прошлой калибровки
 
     # --- видео (кадры с лицами → картинки анализа) -------------------------------
     video_frame_interval: float = 1.0  # секунд между проверяемыми кадрами

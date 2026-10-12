@@ -504,6 +504,39 @@ _VIDEO_SCHEMA = (
     "CREATE INDEX idx_aimages_video ON analysis_images(video_sha256) WHERE video_sha256 IS NOT NULL",
 )
 
+# --- 006: ручные числа (возраст, качество) и учёт калибровок ---------------------------
+# Ручная метка числового атрибута хранится текстом ("34"); в effective_attributes её
+# значение попадает и в value_num. Ансамбль числового атрибута всегда value = NULL.
+_NUMERIC_LABELS_SCHEMA = (
+    "DROP VIEW effective_attributes",
+    """
+    CREATE VIEW effective_attributes AS
+    SELECT e.face_id, e.attribute,
+           CASE WHEN m.value IS NOT NULL THEN m.value ELSE e.value END AS value,
+           CASE WHEN m.value IS NOT NULL AND e.value IS NULL
+                THEN (CASE WHEN m.value = 'unable_to_identify' THEN NULL ELSE CAST(m.value AS REAL) END)
+                ELSE e.value_num END AS value_num,
+           CASE WHEN m.value IS NOT NULL THEN 'manual' ELSE 'model' END AS source,
+           CASE WHEN m.value IS NOT NULL THEN 1.0 ELSE e.confidence END AS confidence,
+           CASE WHEN m.value IS NOT NULL THEN 1 ELSE 0 END AS manually_verified,
+           e.value AS model_value, e.confidence AS model_confidence,
+           e.agreement_score, e.n_models, e.rule_version,
+           m.reviewer, m.created_at AS labeled_at
+      FROM face_attribute_ensemble e
+      LEFT JOIN manual_labels m
+        ON m.face_id = e.face_id AND m.attribute = e.attribute AND m.superseded_by IS NULL
+    UNION ALL
+    SELECT m.face_id, m.attribute, m.value, NULL, 'manual', 1.0, 1, NULL, NULL, NULL, NULL, NULL,
+           m.reviewer, m.created_at
+      FROM manual_labels m
+     WHERE m.superseded_by IS NULL AND m.value IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM face_attribute_ensemble e
+                        WHERE e.face_id = m.face_id AND e.attribute = m.attribute)
+    """,
+    # сколько ручных меток было на момент калибровки — автокалибровка ждёт новых
+    "ALTER TABLE ensemble_rules ADD COLUMN labels_at INTEGER",
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -527,6 +560,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(3, "003_face_duplicates", _FACE_DUPS_SCHEMA),
     Migration(4, "004_face_dup_groups", _FACE_GROUPS_SCHEMA),
     Migration(5, "005_video_frames", _VIDEO_SCHEMA),
+    Migration(6, "006_numeric_labels", _NUMERIC_LABELS_SCHEMA),
 )
 
 

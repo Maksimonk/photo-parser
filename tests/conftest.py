@@ -24,6 +24,8 @@ def _isolated_paths(tmp_path, monkeypatch):
     # вежливая пауза между страницами одного домена в тестах не нужна
     monkeypatch.setenv("PHOTO_PARSER_MIN_DOMAIN_DELAY", "0")
     monkeypatch.setenv("PHOTO_PARSER_DASHBOARD", "0")
+    # фоновая автокалибровка сайта в тестах не нужна (проверяется явно в test_autocal)
+    monkeypatch.setenv("PHOTO_PARSER_AUTOCALIBRATE", "0")
 
 
 def _skip_or_fail(reason: str) -> None:

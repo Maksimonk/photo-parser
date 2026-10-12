@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -126,6 +127,95 @@ class InsightGenderAge:
             Prediction.numeric("age_estimate", age, 0.7),
             Prediction.categorical("age_group", age_group_scores(age)),
         ]
+
+
+class FairFace:
+    """FairFace ResNet34 (Kärkkäinen & Joo, 2021): пол и возраст (9 корзин).
+
+    Независимое от InsightFace мнение: другой датасет (FairFace, сбалансирован по
+    возрасту/полу) и другая архитектура. Предобработка — как у авторов: кроп,
+    выровненный по глазам так же, как dlib ``get_face_chip(padding=0.25)``, 224×224,
+    нормализация ImageNet, RGB. Выход сети — 18 чисел; первые 7 (раса) анализ
+    не использует и не хранит: такой атрибут не нужен и в таксономии его нет.
+    Веса — pickle PyTorch: грузятся только ``weights_only=True`` (без исполнения кода).
+    """
+
+    name = "fairface"
+    version = "res34_fair_align_multi_7_20190809/dlibchip-pad0.25"
+    attributes = ("gender", "age_estimate", "age_group")
+    # корзины возраста FairFace: [от, до) лет и середина для матожидания
+    AGE_BINS = ((0, 3), (3, 10), (10, 20), (20, 30), (30, 40), (40, 50), (50, 60), (60, 70), (70, 90))
+
+    def __init__(self, model_path: str):
+        import torch
+        import torchvision
+
+        state = torch.load(model_path, map_location="cpu", weights_only=True)
+        state = {k.removeprefix("module."): v for k, v in state.items()}
+        net = torchvision.models.resnet34(weights=None)
+        net.fc = torch.nn.Linear(net.fc.in_features, 18)
+        net.load_state_dict(state, strict=True)
+        net.eval()
+        self._torch = torch
+        self._net = net
+        self._mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        self._std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+    # центры глаз 5-точечного шаблона dlib (углы глаз, усреднённые) в долях кадра при
+    # padding=0: у dlib глаза на 31 % высоты чипа, у шаблона ArcFace — на 46 %. С кропом
+    # ArcFace сеть «видела» не то лицо (живая проверка: женщина 40 лет → «мужчина 70+»)
+    _DLIB_EYES = np.array([[0.22733, 0.22140], [0.75281, 0.22123]], dtype=np.float32)
+    PADDING = 0.25
+
+    def _chip(self, ctx: FaceContext) -> Optional[np.ndarray]:
+        lm = ctx.detection.landmarks
+        if lm is not None:
+            src = np.asarray(lm, dtype=np.float32).reshape(-1, 2)[:2]
+            dst = (self._DLIB_EYES + self.PADDING) / (1 + 2 * self.PADDING) * 224
+            if np.all(np.isfinite(src)) and float(np.linalg.norm(src[1] - src[0])) > 2:
+                matrix, _ = cv2.estimateAffinePartial2D(src, dst)
+                if matrix is not None:
+                    return cv2.warpAffine(ctx.bgr, matrix, (224, 224), borderMode=cv2.BORDER_REPLICATE)
+        crop, _ = ctx.crop(margin=0.1, square=True)
+        if crop.size == 0 or min(crop.shape[:2]) < 16:
+            return None
+        return cv2.resize(crop, (224, 224))
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        chip = self._chip(ctx)
+        if chip is None:
+            return [Prediction(a, null_reason="face_too_small") for a in self.attributes]
+        rgb = cv2.cvtColor(chip, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        x = ((rgb - self._mean) / self._std).transpose(2, 0, 1)[None]
+        with self._torch.no_grad():
+            out = self._net(self._torch.from_numpy(np.ascontiguousarray(x))).numpy()[0].astype(np.float64)
+        gender = _softmax(out[7:9])
+        age = _softmax(out[9:18])
+        estimate = sum(p * (lo + hi) / 2.0 for p, (lo, hi) in zip(age, self.AGE_BINS, strict=True))
+        return [
+            Prediction.categorical("gender", {"male": float(gender[0]), "female": float(gender[1])}),
+            Prediction.numeric("age_estimate", estimate, float(age.max())),
+            Prediction.categorical("age_group", rebin_age(age, self.AGE_BINS)),
+        ]
+
+
+def _softmax(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - x.max())
+    return e / e.sum()
+
+
+# границы групп таксономии: [от, до) лет
+_AGE_GROUP_SPANS = ((0, 13), (13, 18), (18, 26), (26, 36), (36, 51), (51, 66), (66, 110))
+
+
+def rebin_age(probs, bins) -> dict[str, float]:
+    """Вероятности по чужим корзинам возраста → по группам таксономии (доля пересечения)."""
+    out = dict.fromkeys(AGE_GROUPS, 0.0)
+    for p, (lo, hi) in zip(probs, bins, strict=True):
+        for group, (glo, ghi) in zip(AGE_GROUPS, _AGE_GROUP_SPANS, strict=True):
+            overlap = max(0.0, min(hi, ghi) - max(lo, glo))
+            out[group] += float(p) * overlap / (hi - lo)
+    return out
 
 
 class InsightLandmark3D:
@@ -422,12 +512,14 @@ class ClipZeroShot:
 
         apply_cache_env(offline=True)
         self.name = name
-        self.version = f"{arch}/{pretrained}/open_clip-{open_clip.__version__}/none2step"
+        self.prompts = prompts or load_prompts()
+        # хэш подсказок в версии: правка clip_prompts.json → reanalyze пересчитает CLIP
+        digest = hashlib.sha256(json.dumps(self.prompts, sort_keys=True).encode()).hexdigest()[:8]
+        self.version = f"{arch}/{pretrained}/open_clip-{open_clip.__version__}/none2step/p{digest}"
         self._torch = torch
         self._model, _, self._preprocess = open_clip.create_model_and_transforms(arch, pretrained=pretrained)
         self._model.eval()
         tokenizer = open_clip.get_tokenizer(arch)
-        self.prompts = prompts or load_prompts()
         self.attributes = tuple(self.prompts)
         self._text: dict[str, tuple[list[str], np.ndarray]] = {}
         with torch.no_grad():
@@ -502,11 +594,11 @@ class ClipZeroShot:
 
 
 class CvHeuristics:
-    """Свет, фон, тип изображения, несколько лиц — классика OpenCV, без обучения."""
+    """Свет, фон, тип изображения, цвет, несколько лиц — классика OpenCV, без обучения."""
 
     name = "cv"
-    version = "cv-heuristics-v1"
-    attributes = ("lighting", "background", "image_type", "multiple_faces")
+    version = "cv-heuristics-v2-color"
+    attributes = ("lighting", "background", "image_type", "color_mode", "multiple_faces")
 
     def predict(self, ctx: FaceContext) -> list[Prediction]:
         out = []
@@ -528,6 +620,7 @@ class CvHeuristics:
                 "even": p_even, "uneven": p_uneven, "too_dark": p_dark, "overexposed": p_over}))
         out.append(self._background(ctx))
         out.append(self._image_type(ctx))
+        out.append(color_mode(ctx.bgr))
         out.append(Prediction.categorical("multiple_faces", {
             "yes": 1.0 if ctx.face_count > 1 else 0.0, "no": 0.0 if ctx.face_count > 1 else 1.0}))
         return out
@@ -558,3 +651,47 @@ class CvHeuristics:
         p_drawing = sigmoid((float(flat) - 0.55) / 0.06)
         # различает только фото/рисунок: screenshot/render решают модели CLIP
         return Prediction.categorical("image_type", {"photo": 1 - p_drawing, "drawing": p_drawing})
+
+
+def color_mode(bgr: np.ndarray) -> Prediction:
+    """Цветное / чёрно-белое / тонированное (сепия, циан) — по цветности всего кадра.
+
+    Чёрно-белое: почти нет цветности (95-й перцентиль хромы в Lab < ~6, шум JPEG
+    ниже). Тонированное: цветность есть, но один оттенок на весь кадр (длина
+    среднего вектора оттенка близка к 1) и она слабая. Цветной портрет крупным
+    планом тоже «оранжевый» (кожа), поэтому тонированным считается только
+    слабая хрома с очень узким оттенком; спорное решают модели CLIP.
+    """
+    if bgr is None or bgr.size == 0 or bgr.ndim != 3:
+        return Prediction("color_mode", null_reason="no_image")
+    h, w = bgr.shape[:2]
+    k = 256.0 / max(h, w)
+    small = cv2.resize(bgr, (max(1, int(w * k)), max(1, int(h * k))), interpolation=cv2.INTER_AREA) \
+        if k < 1 else bgr
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
+    light, a, b = lab[..., 0], lab[..., 1] - 128.0, lab[..., 2] - 128.0
+    # в почти чёрном и почти белом хрома ненадёжна
+    valid = (light > 20) & (light < 245)
+    if int(valid.sum()) < 100:
+        valid = np.ones_like(light, dtype=bool)
+    a, b = a[valid], b[valid]
+    chroma = np.hypot(a, b)
+    p95 = float(np.percentile(chroma, 95))
+    colored = chroma > 6.0
+    if int(colored.sum()) >= 50:
+        wts = chroma[colored]
+        angle = np.arctan2(b[colored], a[colored])
+        spread = float(np.hypot((wts * np.cos(angle)).sum(), (wts * np.sin(angle)).sum()) / wts.sum())
+    else:
+        spread = 1.0
+    # почти без цвета; или цветных пикселей единицы и они бледные (рисунок на тонированной бумаге)
+    frac = float(colored.mean())
+    p_mono = max(sigmoid((6.0 - p95) / 1.5), sigmoid((0.15 - frac) / 0.03) * sigmoid((12.0 - p95) / 2.0))
+    # пороги — по живой проверке (Википедия): сепия-рисунок p95 23, R 0.995; цветная
+    # живопись в золотой раме p95 37, R 0.96; цветные фото p95 > 45
+    p_toned = sigmoid((spread - 0.95) / 0.02) * sigmoid((28.0 - p95) / 3.0)
+    return Prediction.categorical("color_mode", {
+        "black_and_white": p_mono,
+        "toned": (1 - p_mono) * p_toned,
+        "color": (1 - p_mono) * (1 - p_toned),
+    })

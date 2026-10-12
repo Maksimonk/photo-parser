@@ -216,7 +216,9 @@ def test_analyze_command_without_models(dataset, tmp_path, monkeypatch, capsys):
     from parser.db import initialize_database
 
     initialize_database().close()
-    assert main(["analyze", "--json"]) == 0
+    # профиль fast: без моделей из кэша библиотек (CLIP, FaceNet) — их импорт запомнил бы
+    # путь кэша huggingface на весь процесс тестов
+    assert main(["analyze", "--json", "--profile", "fast"]) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["detector"] is None and summary["embedder"] is None
     assert "models download yunet" in summary["stages"]["detect"]["note"]

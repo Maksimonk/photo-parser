@@ -25,12 +25,48 @@ ARCFACE_TEMPLATE = np.array(
 )
 
 
-def align_crop(bgr: np.ndarray, landmarks: np.ndarray, size: int = 112) -> Optional[np.ndarray]:
-    """Выравнивание по 5 точкам подобием на шаблон ArcFace, масштабированный под ``size``."""
+def similarity_lstsq(src: np.ndarray, dst: np.ndarray) -> Optional[np.ndarray]:
+    """Подобие (поворот, масштаб, сдвиг) по всем точкам методом наименьших квадратов.
+
+    Umeyama (1991) — как ``skimage.transform.SimilarityTransform``, которым выравнивает
+    InsightFace. В отличие от ``cv2.estimateAffinePartial2D(LMEDS)`` результат не
+    зависит от случайного выбора пары точек: почти одинаковые точки дают почти
+    одинаковый кроп (с LMEDS MagFace давал одному лицу 46 и 29).
+    """
+    src = np.asarray(src, dtype=np.float64).reshape(-1, 2)
+    dst = np.asarray(dst, dtype=np.float64).reshape(-1, 2)
+    if src.shape != dst.shape or len(src) < 2 or not np.all(np.isfinite(src)):
+        return None
+    mu_s, mu_d = src.mean(axis=0), dst.mean(axis=0)
+    s0, d0 = src - mu_s, dst - mu_d
+    var_s = (s0 ** 2).sum() / len(src)
+    if var_s <= 1e-12:
+        return None
+    cov = d0.T @ s0 / len(src)
+    u, sig, vt = np.linalg.svd(cov)
+    sign = np.ones(2)
+    if np.linalg.det(u) * np.linalg.det(vt) < 0:
+        sign[-1] = -1
+    rot = u @ np.diag(sign) @ vt
+    scale = float((sig * sign).sum() / var_s)
+    matrix = np.zeros((2, 3), dtype=np.float64)
+    matrix[:, :2] = scale * rot
+    matrix[:, 2] = mu_d - scale * rot @ mu_s
+    return matrix
+
+
+def align_crop(bgr: np.ndarray, landmarks: np.ndarray, size: int = 112,
+               padding: float = 0.0) -> Optional[np.ndarray]:
+    """Выравнивание по 5 точкам подобием на шаблон ArcFace, масштабированный под ``size``.
+
+    ``padding`` — поле вокруг шаблона (доля его размера с каждой стороны), как у
+    dlib ``get_face_chip(padding=…)``.
+    """
     points = np.asarray(landmarks, dtype=np.float32).reshape(-1, 2)
     if points.shape != (5, 2) or not np.all(np.isfinite(points)):
         return None
-    template = ARCFACE_TEMPLATE * (size / 112.0)
+    base = size / (1.0 + 2.0 * padding)
+    template = ARCFACE_TEMPLATE * (base / 112.0) + padding * base
     matrix, _ = cv2.estimateAffinePartial2D(points, template, method=cv2.LMEDS)
     if matrix is None:
         return None

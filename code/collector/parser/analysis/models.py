@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 import urllib.request
@@ -40,7 +41,24 @@ class ModelSpec:
     # веса, которые хранит сама библиотека (open_clip / facenet-pytorch) в ./.cache
     library: str = ""  # "" | open_clip | facenet
     library_args: tuple[str, ...] = ()
+    # запасные адреса того же файла (sha256 тот же — подмена не пройдёт)
+    mirrors: tuple[str, ...] = ()
+    # pickle PyTorch: после сверки sha256 файл ещё и открывается torch.load(weights_only=True) —
+    # только тензоры, без исполнения кода; иначе отбрасывается
+    torch_pickle: bool = False
 
+
+def _drive(file_id: str) -> str:
+    """Прямая загрузка файла Google Drive (без страницы «не удалось проверить на вирусы»)."""
+    return f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+
+
+FAIRFACE_SHA = "37f2e74c0e7da196f8edd7dae0c88cffdbef7923beebebcc27381f0ad0fdb2c1"
+CRFIQA_S_SHA, CRFIQA_S_SIZE = "b9f457a6f00e0363a0cfb47ba4075e866d29e4e03c7989afe84faa61054dc8d4", 174_679_421
+CRFIQA_L_SHA, CRFIQA_L_SIZE = "5fca24736e4f8df5fbfc0f31ca533fbcca5eb119e2bad8fff751fe72c4c4d0fd", 261_219_071
+OFIQ_SHA = "8ceb6cec30c95056044e9191bbf8aa26e3e29a639b40a7636a60e13063987f36"
+MAGFACE_MEMBER = "models/unified_quality_score/magface_iresnet50_norm.onnx"
+MAGFACE_SHA, MAGFACE_SIZE = "bc03f082a59ccb3189c6c9aec429f376523fe6586e207c401ab8d1694888babb", 174_394_035
 
 _BUFFALO_L = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
 _BUFFALO_L_SHA = "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f"
@@ -155,6 +173,63 @@ REGISTRY: dict[str, ModelSpec] = {
         description="CLIP ViT-B/16 (LAION-2B) — второе независимое мнение zero-shot",
         library="open_clip", library_args=("ViT-B-16", "laion2b_s34b_b88k"),
     ),
+    # FairFace: папка моделей в README dchen236/FairFace больше не открывается (404);
+    # файл — по ссылке из README авторов датасета (joojs/fairface) на Google Drive.
+    # sha256 авторы не публикуют: закреплён по первой загрузке и совпал с независимой
+    # копией на Hugging Face (зеркало ниже)
+    "fairface": ModelSpec(
+        name="fairface",
+        url=_drive("11y0Wi3YQf21a_VcspUV4FwqzhMcfaVAB"),
+        mirrors=("https://huggingface.co/anning01/fairface/resolve/main/res34_fair_align_multi_7_20190809.pt",),
+        sha256=FAIRFACE_SHA,
+        filename="fairface/res34_fair_align_multi_7_20190809.pt",
+        size=85_283_042,
+        description="FairFace ResNet34: пол и возраст (датасет, сбалансированный по возрасту и полу)",
+        task="attributes",
+        license="CC BY 4.0 (датасет FairFace); веса — исследовательские, лицензия не указана",
+        non_commercial=True,
+        torch_pickle=True,
+    ),
+    # CR-FIQA (fdbtrs/CR-FIQA): Google Drive авторов, sha256 закреплён по первой загрузке
+    "crfiqa_s": ModelSpec(
+        name="crfiqa_s",
+        url=_drive("1tC1mdlqcqGARLD-hGJYCEHayTo4zezbf"),
+        sha256=CRFIQA_S_SHA,
+        filename="cr-fiqa/32572backbone.pth",
+        size=CRFIQA_S_SIZE,
+        description="CR-FIQA(S) iResNet50 (CASIA-WebFace): обученная оценка качества лица",
+        task="quality",
+        license="CC BY-NC 4.0 (Fraunhofer IGD) — некоммерческое",
+        non_commercial=True,
+        torch_pickle=True,
+    ),
+    "crfiqa_l": ModelSpec(
+        name="crfiqa_l",
+        url=_drive("1shjrP033GY3ihMqKIDIy_H8JiLqfto9k"),
+        sha256=CRFIQA_L_SHA,
+        filename="cr-fiqa/181952backbone.pth",
+        size=CRFIQA_L_SIZE,
+        description="CR-FIQA(L) iResNet100 (MS1MV2): обученная оценка качества лица",
+        task="quality",
+        license="CC BY-NC 4.0 (Fraunhofer IGD) — некоммерческое",
+        non_commercial=True,
+        torch_pickle=True,
+    ),
+    # MagFace из архива моделей OFIQ (эталон ISO/IEC 29794-5) — с портала ISO; архив
+    # (422 МБ, после извлечения удаляется) и член сверяются по sha256. Копия архива у
+    # eu-LISA собрана позже и побайтно другая — зеркалом не годится
+    "magface": ModelSpec(
+        name="magface",
+        url="https://standards.iso.org/iso-iec/29794/-5/ed-1/en/OFIQ-MODELS.zip",
+        archive_sha256=OFIQ_SHA,
+        member=MAGFACE_MEMBER,
+        sha256=MAGFACE_SHA,
+        filename="ofiq/magface_iresnet50_norm.onnx",
+        size=MAGFACE_SIZE,
+        description="MagFace iResNet50 из OFIQ: единая оценка качества лица (ISO/IEC 29794-5)",
+        task="quality",
+        license="MIT (OFIQ, BSI) + Apache-2.0 (MagFace)",
+    ),
     "facenet": ModelSpec(
         name="facenet", url="https://github.com/timesler/facenet-pytorch/releases",
         sha256="", filename="", size=0, task="embed",
@@ -244,9 +319,12 @@ def download_hint(name: str) -> str:
     return f"python -m scraper models download {name}"
 
 
-def _default_fetch(url: str, timeout: float) -> IO[bytes]:
+def _default_fetch(url: str, timeout: float, offset: int = 0) -> IO[bytes]:
     # urllib сам берёт HTTPS_PROXY/HTTP_PROXY из окружения
-    request = urllib.request.Request(url, headers={"User-Agent": "photo-parser-analysis"})
+    headers = {"User-Agent": "photo-parser-analysis"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    request = urllib.request.Request(url, headers=headers)
     return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310 — URL из реестра
 
 
@@ -276,68 +354,99 @@ def download_model(
     if not force and os.path.isfile(target) and file_sha256(target) == spec.sha256:
         log(f"[=] модель {spec.name} уже на месте: {target}")
         return target
-    _remove_stale_parts(target)
-    part = f"{target}.part-{os.getpid()}"
-    digest = hashlib.sha256()
-    size = 0
-    log(f"[*] скачиваю {spec.name}: {spec.url}")
-    try:
-        with (fetch or _default_fetch)(spec.url, timeout) as response, open(part, "wb") as out:
-            while True:
-                chunk = response.read(_CHUNK)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                out.write(chunk)
-                size += len(chunk)
-            out.flush()
-            os.fsync(out.fileno())
-        actual = digest.hexdigest()
-        if actual != spec.sha256:
-            raise ModelError(
-                f"sha256 не совпал для {spec.name}: ожидали {spec.sha256}, "
-                f"получили {actual} ({size} байт) — файл отброшен"
-            )
-        os.replace(part, target)
-        _fsync_dir(target_dir)
-    except ModelError:
-        _remove_quietly(part)
-        raise
-    except Exception as exc:  # noqa: BLE001 — сеть/диск: понятное сообщение вместо трейса
-        _remove_quietly(part)
-        raise ModelError(f"не удалось скачать {spec.name}: {type(exc).__name__}: {exc}") from exc
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    size = _fetch_any(spec, (spec.url, *spec.mirrors), spec.sha256, target, timeout=timeout,
+                      fetch=fetch, label=spec.name, log=log)
+    _fsync_dir(os.path.dirname(target))
     log(f"[+] модель {spec.name}: {target} ({size} байт, sha256 ok)")
     return target
 
 
+def _fetch_any(spec: ModelSpec, urls: tuple[str, ...], sha256: str, target: str, *, timeout: float,
+               fetch: Optional[Callable[[str, float], IO[bytes]]], label: str,
+               log: Callable[[str], None]) -> int:
+    """Основной адрес, потом зеркала: первый, чей файл совпал по sha256 (и прошёл проверку)."""
+    errors = []
+    for url in urls:
+        try:
+            size = _fetch_verified(url, sha256, target, timeout=timeout, fetch=fetch, label=label, log=log)
+        except ModelError as exc:
+            errors.append(str(exc))
+            log(f"[!] {exc}")
+            continue
+        if spec.torch_pickle:
+            _check_torch_pickle(target, label)
+        return size
+    raise ModelError("; ".join(errors) or f"нет адреса для {label}")
+
+
+def _check_torch_pickle(path: str, label: str) -> None:
+    """Pickle PyTorch открывается только как набор тензоров; иначе файл удаляется."""
+    try:
+        import torch
+    except ImportError:
+        return  # без torch модель всё равно не загрузится; проверка — при загрузке
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(state, dict) or not all(hasattr(v, "shape") for v in state.values()):
+            raise ValueError("внутри не словарь тензоров")
+    except Exception as exc:  # noqa: BLE001
+        _remove_quietly(path)
+        raise ModelError(f"{label}: файл не открывается как веса (weights_only): {exc} — удалён") from exc
+
+
 def _fetch_verified(url: str, sha256: str, target: str, *, timeout: float,
                     fetch: Optional[Callable[[str, float], IO[bytes]]], label: str,
-                    log: Callable[[str], None]) -> int:
-    """Скачать ``url`` в ``target`` через ``.part`` со сверкой sha256. Вернуть размер."""
+                    log: Callable[[str], None], attempts: int = 6) -> int:
+    """Скачать ``url`` в ``target`` через ``.part`` со сверкой sha256. Вернуть размер.
+
+    Оборванная загрузка докачивается с места обрыва (HTTP Range), если сервер
+    умеет; sha256 считается по всему файлу. Пустой ``sha256`` (новая модель, хэш
+    ещё не закреплён) — ошибка: файл не сохраняется, полученный хэш печатается.
+    """
     _remove_stale_parts(target)
     part = f"{target}.part-{os.getpid()}"
     digest = hashlib.sha256()
     size = 0
     log(f"[*] скачиваю {label}: {url}")
     try:
-        with (fetch or _default_fetch)(url, timeout) as response, open(part, "wb") as out:
-            while True:
-                chunk = response.read(_CHUNK)
-                if not chunk:
+        with open(part, "wb") as out:
+            for attempt in range(attempts):
+                try:
+                    if fetch is not None:
+                        response = fetch(url, timeout)
+                    else:
+                        response = _default_fetch(url, timeout, offset=size)
+                        if size and getattr(response, "status", 200) != 206:
+                            # сервер не докачивает — заново с нуля
+                            out.seek(0)
+                            out.truncate()
+                            digest, size = hashlib.sha256(), 0
+                    with response:
+                        while True:
+                            chunk = response.read(_CHUNK)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                            out.write(chunk)
+                            size += len(chunk)
                     break
-                digest.update(chunk)
-                out.write(chunk)
-                size += len(chunk)
+                except OSError as exc:
+                    if fetch is not None or attempt == attempts - 1:
+                        raise
+                    log(f"[!] {label}: обрыв на {size} байтах ({type(exc).__name__}), докачиваю")
             out.flush()
             os.fsync(out.fileno())
         actual = digest.hexdigest()
         if actual != sha256:
-            raise ModelError(f"sha256 не совпал для {label}: ожидали {sha256}, получили {actual}")
+            raise ModelError(
+                f"sha256 не совпал для {label}: ожидали {sha256 or '(не закреплён)'}, "
+                f"получили {actual} ({size} байт) — файл отброшен")
         os.replace(part, target)
     except ModelError:
         _remove_quietly(part)
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 — сеть/диск: понятное сообщение вместо трейса
         _remove_quietly(part)
         raise ModelError(f"не удалось скачать {label}: {type(exc).__name__}: {exc}") from exc
     return size
@@ -357,8 +466,9 @@ def _download_member(spec: ModelSpec, target_dir: str, *, timeout: float, force:
     os.makedirs(downloads, exist_ok=True)
     archive = os.path.join(downloads, os.path.basename(spec.url))
     if not (os.path.isfile(archive) and file_sha256(archive) == spec.archive_sha256):
-        _fetch_verified(spec.url, spec.archive_sha256, archive, timeout=max(timeout, 600.0),
-                        fetch=fetch, label=os.path.basename(spec.url), log=log)
+        _fetch_any(dataclasses.replace(spec, torch_pickle=False), (spec.url, *spec.mirrors),
+                   spec.archive_sha256, archive, timeout=max(timeout, 600.0), fetch=fetch,
+                   label=os.path.basename(spec.url), log=log)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     part = f"{target}.part-{os.getpid()}"
     digest = hashlib.sha256()

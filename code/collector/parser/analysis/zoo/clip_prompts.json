@@ -138,6 +138,14 @@
       "render": ["a 3D render of a person", "a computer-generated image of a character"]
     }
   },
+  "color_mode": {
+    "scope": "image",
+    "classes": {
+      "color": ["a color photograph", "a full color photo", "a photo in natural colors"],
+      "black_and_white": ["a black and white photograph", "a monochrome grayscale photo", "an old black and white picture"],
+      "toned": ["a sepia toned photograph", "an old brownish sepia photo", "a monochrome photo with a color tint"]
+    }
+  },
   "relevance": {
     "scope": "image",
     "classes": {

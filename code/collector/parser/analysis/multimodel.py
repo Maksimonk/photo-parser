@@ -47,6 +47,11 @@ class ConsensusFace:
     flags: list[FlagSpec]
 
 
+# у BlazeFace нет углов рта: они достроены от центра рта (zoo/faces.py) — в среднее точек
+# такие идут, только если точных (YuNet, SCRFD) нет; иначе сдвигают кроп для моделей
+APPROX_LANDMARKS = frozenset({"mp_detector"})
+
+
 def consensus(per_model: dict[str, list[Detection]]) -> list[ConsensusFace]:
     """Сопоставить рамки детекторов по IoU и усреднить с весом уверенности.
 
@@ -75,7 +80,10 @@ def consensus(per_model: dict[str, list[Detection]]) -> list[ConsensusFace]:
         weights = weights / weights.sum()
         box = np.array([[d.x, d.y, d.w, d.h] for d in dets]) * weights[:, None]
         x, y, w, h = (float(v) for v in box.sum(axis=0))
-        full = [(d, max(1e-3, d.score)) for d in dets if d.has_full_landmarks()]
+        full = [(d, max(1e-3, d.score)) for m, d in group.items()
+                if d.has_full_landmarks() and m not in APPROX_LANDMARKS]
+        if not full:
+            full = [(d, max(1e-3, d.score)) for d in dets if d.has_full_landmarks()]
         landmarks = None
         if full:
             total = sum(s for _, s in full)
@@ -179,6 +187,22 @@ def has_predictions(db: Database, face_id: int, model: str, version: str) -> boo
         (face_id, model, version),
     )
     return row is not None
+
+
+def images_missing_models(db: Database, versions: dict[str, str]) -> list[str]:
+    """Картинки, у лиц которых нет ответа какой-то модели этой версии (модель новая/обновлена).
+
+    Только картинки, где этап атрибутов уже прошёл: остальные и так в очереди.
+    """
+    shas: set[str] = set()
+    for model, version in versions.items():
+        rows = db.query_all(
+            "SELECT DISTINCT f.sha256 FROM faces f "
+            "JOIN analysis_jobs j ON j.sha256 = f.sha256 AND j.stage = 'attributes' AND j.status = 'done' "
+            "WHERE NOT EXISTS (SELECT 1 FROM face_attribute_predictions p WHERE p.face_id = f.face_id "
+            "AND p.model_name = ? AND p.model_version = ?)", (model, version))
+        shas.update(r["sha256"] for r in rows)
+    return sorted(shas)
 
 
 def store_predictions(db: Database, face_id: int, model: str, version: str,

@@ -13,6 +13,7 @@
 * ``critical`` — влияет на «паспортность»/релевантность: одиночная модель ниже
   порога поднимает флаг ручной проверки;
 * ``tolerance`` — для чисел: разброс моделей больше — флаг;
+* ``value_range`` — для чисел: какие значения можно ввести вручную;
 * ``magnitude`` — сравнивать модули (yaw/pitch: знаки между моделями не
   выверены на повёрнутых лицах — см. DECISIONS D-016).
 """
@@ -36,6 +37,7 @@ class AttributeSpec:
     magnitude: bool = False
     description: str = ""
     has_unable: bool = True
+    value_range: Optional[tuple[float, float]] = None  # допустимый диапазон ручного числа
 
     def allowed(self) -> tuple[str, ...]:
         return (*self.values, UNABLE) if self.has_unable else self.values
@@ -52,7 +54,8 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
          description="видимый пол по изображению"),
     _cat("age_group", ("0-12", "13-17", "18-25", "26-35", "36-50", "51-65", "65+"),
          threshold=0.45, description="возрастная группа"),
-    AttributeSpec("age_estimate", "numeric", tolerance=10.0, description="возраст, лет"),
+    AttributeSpec("age_estimate", "numeric", tolerance=10.0, description="возраст, лет",
+                  value_range=(0.0, 110.0)),
     _cat("glasses", ("none", "eyeglasses", "sunglasses"), threshold=0.6, critical=True),
     _cat("headwear", ("none", "hat", "cap", "hood", "headscarf", "helmet", "other"),
          threshold=0.55, critical=True),
@@ -76,11 +79,17 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     _cat("lighting", ("even", "uneven", "too_dark", "overexposed"), threshold=0.5, critical=True),
     _cat("background", ("plain", "busy"), threshold=0.6),
     _cat("image_type", ("photo", "drawing", "screenshot", "render"), threshold=0.6, critical=True),
+    _cat("color_mode", ("color", "black_and_white", "toned"), threshold=0.6,
+         description="цветное, чёрно-белое или тонированное (сепия) фото"),
+    AttributeSpec("face_quality", "numeric", tolerance=20.0, value_range=(0.0, 100.0),
+                  description="качество лица для распознавания, 0–100 (шкала OFIQ)"),
     _cat("multiple_faces", ("yes", "no"), threshold=0.5, has_unable=False),
     _cat("relevance", ("relevant", "irrelevant"), threshold=0.6, critical=True,
          description="пригодность снимка для датасета"),
     AttributeSpec("eye_openness", "per_model", description="открытость глаз, своя шкала у модели"),
     AttributeSpec("mouth_openness", "per_model", description="открытость рта, своя шкала у модели"),
+    AttributeSpec("face_quality_native", "per_model",
+                  description="сырой выход модели качества (норма MagFace, qs CR-FIQA)"),
 )}
 
 # горячие клавиши режима проверки: цифра → значение (порядок values)
@@ -93,7 +102,8 @@ def hotkeys(attribute: str) -> dict[str, str]:
 class EnsembleRules:
     """Правила сведения (версия правил хранится с каждой строкой ансамбля)."""
 
-    version: str = "default-v1"
+    # смена логики сведения в коде — новая версия: analyze сам пересчитает старые строки
+    version: str = "default-v2-median"
     model_weights: dict[str, float] = field(default_factory=dict)  # model → вес (по умолчанию 1)
     attribute_weights: dict[str, dict[str, float]] = field(default_factory=dict)  # attr → model → вес
     thresholds: dict[str, float] = field(default_factory=dict)  # attr → порог (поверх таксономии)

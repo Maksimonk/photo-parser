@@ -103,6 +103,7 @@ def start_dashboard(
         )
         thread.start()
         _write_lock(pid=os.getpid(), port=bound, db_path=db_path)
+        _start_autocalibrate(analysis_path)
         handle = DashboardHandle(
             url=f"http://{HOST}:{bound}/",
             port=bound,
@@ -114,6 +115,21 @@ def start_dashboard(
         _handle = handle
         atexit.register(stop_dashboard)
         return handle
+
+
+_autocal = None
+
+
+def _start_autocalibrate(analysis_path: str) -> None:
+    """Фоновая автокалибровка ансамбля по ручным меткам (analysis/autocal.py)."""
+    global _autocal
+    if _autocal is not None or os.environ.get("PHOTO_PARSER_AUTOCALIBRATE", "1") == "0":
+        return
+    try:
+        from ..analysis.autocal import AutoCalibrator
+    except ImportError:  # анализ не установлен — сайт работает и без него
+        return
+    _autocal = AutoCalibrator(analysis_path).start()
 
 
 def stop_dashboard(handle: Optional[DashboardHandle] = None) -> None:

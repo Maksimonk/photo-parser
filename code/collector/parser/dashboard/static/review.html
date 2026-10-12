@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Разметка · photo-parser</title>
   <style>
+[hidden] { display: none !important; }
     :root {
       --bg: #ececec; --paper: #fff; --line: #c8c8c8; --ink: #222; --muted: #666;
       --link: #0b57d0; --ok: #0b7a2b; --bad: #b42318; --warn: #8a5a00; --focus: #0b57d0;
@@ -93,7 +94,8 @@
   <section class="panel active" id="verify">
     <div class="bar">
       <label>Атрибут <select id="vAttr"></select></label>
-      <label>Значение <select id="vValue"><option value="">все</option></select></label>
+      <label id="vValueBox">Значение <select id="vValue"><option value="">все</option></select></label>
+      <label id="vNumBox" hidden>Значение <input type="number" id="vNumMin" placeholder="от" style="width:64px">–<input type="number" id="vNumMax" placeholder="до" style="width:64px"></label>
       <label>Источник <select id="vSource"><option value="">все</option><option value="model">модели</option><option value="manual">вручную</option></select></label>
       <label>Проверено <select id="vVerified"><option value="">все</option><option value="0">нет</option><option value="1">да</option></select></label>
       <label>Уверенность <input type="number" id="vConfMin" step="0.05" min="0" max="1" placeholder="от">–<input type="number" id="vConfMax" step="0.05" min="0" max="1" placeholder="до"></label>
@@ -101,7 +103,7 @@
       <label><input type="checkbox" id="vFlags"> с флагами</label>
       <label><input type="checkbox" id="vBest"> только лучшие кадры</label>
       <label title="отбракованные: ложные лица, слишком мелкие, не фото"><input type="checkbox" id="vAccepted" checked> только годные лица</label>
-      <label>Сортировка <select id="vSort"><option value="confidence">уверенность ↑</option><option value="severity">флаги ↓</option><option value="quality">качество ↓</option><option value="date">новые</option></select></label>
+      <label>Сортировка <select id="vSort"><option value="confidence">уверенность ↑</option><option value="severity">флаги ↓</option><option value="quality">качество ↓</option><option value="date">новые</option><option value="value">значение ↑</option></select></label>
       <span class="progress" id="vProgress"></span>
     </div>
     <div class="bar hint" id="vKeys"></div>
@@ -203,19 +205,29 @@ async function loadSummary() {
 }
 
 // --- проверка атрибутов -------------------------------------------------------------------
-const V = {items: [], next: null, focus: 0, marked: new Set(), prefetched: null, attr: null};
+const V = {items: [], next: null, focus: 0, marked: new Set(), prefetched: null, attr: null, typed: ""};
 function attrSpec(name) { return SUMMARY.attributes.find((a) => a.name === name); }
 function fillAttrSelect() {
   const sel = $("#vAttr"); sel.innerHTML = "";
-  SUMMARY.attributes.filter((a) => a.kind === "categorical").forEach((a) => {
+  // числа — только те, что имеет смысл вводить руками (возраст, качество): у них задан диапазон
+  SUMMARY.attributes.filter((a) => a.kind === "categorical" || (a.kind === "numeric" && a.value_range)).forEach((a) => {
     const p = a.progress ? ` (${a.progress.verified}/${a.progress.total})` : "";
-    sel.insertAdjacentHTML("beforeend", `<option value="${esc(a.name)}">${esc(a.name)}${p}</option>`);
+    const num = a.kind === "numeric" ? " · число" : "";
+    sel.insertAdjacentHTML("beforeend", `<option value="${esc(a.name)}">${esc(a.name)}${num}${p}</option>`);
   });
   const st = readState(); sel.value = st.attr || "glasses";
   ["vValue", "vSource", "vVerified", "vSort"].forEach((id) => st[id] && ($("#" + id).value = st[id]));
 }
+function isNumeric(name) { const a = attrSpec(name); return !!a && a.kind === "numeric"; }
 function fillValueSelect() {
   const spec = attrSpec($("#vAttr").value); const sel = $("#vValue"); const keep = readState().vValue || "";
+  const numeric = spec.kind === "numeric";
+  $("#vValueBox").hidden = numeric; $("#vNumBox").hidden = !numeric; V.typed = "";
+  if (numeric) {
+    const r = spec.value_range ? ` (${spec.value_range[0]}–${spec.value_range[1]})` : "";
+    $("#vKeys").innerHTML = `<b>${esc(spec.description || spec.name)}</b>${esc(r)}: наберите число и <kbd>Enter</kbd> — своё значение · <kbd>Backspace</kbd> — стереть цифру · <kbd>Space</kbd>/<kbd>Y</kbd> — подтвердить значение моделей · <kbd>U</kbd> не определить · <kbd>X</kbd> нерелевантно · <kbd>Z</kbd> отменить · <kbd>←→↑↓</kbd>/<kbd>J</kbd><kbd>K</kbd> перемещение · <kbd>Shift</kbd>+<kbd>Enter</kbd> карточка`;
+    return;
+  }
   sel.innerHTML = '<option value="">все</option>' + spec.values.map((v) => `<option>${esc(v)}</option>`).join("");
   sel.value = keep;
   const keys = Object.entries(spec.hotkeys).map(([k, v]) => `<kbd>${k}</kbd> ${esc(v)}`).join(" · ");
@@ -223,7 +235,7 @@ function fillValueSelect() {
 }
 function facesQuery(after) {
   const q = new URLSearchParams({attribute: $("#vAttr").value, sort: $("#vSort").value, limit: 60});
-  const map = {value: "#vValue", source: "#vSource", verified: "#vVerified", conf_min: "#vConfMin",
+  const map = {value: "#vValue", value_min: "#vNumMin", value_max: "#vNumMax", source: "#vSource", verified: "#vVerified", conf_min: "#vConfMin",
                conf_max: "#vConfMax", agree_max: "#vAgreeMax"};
   for (const [k, sel] of Object.entries(map)) if ($(sel).value !== "") q.set(k, $(sel).value);
   if ($("#vFlags").checked) q.set("flags", "1");
@@ -248,6 +260,8 @@ async function loadFaces(reset) {
 function tileHTML(it, i) {
   const verified = it.manual_value !== null && it.manual_value !== undefined;
   const conf = verified ? "✓" : fmt(it.confidence);
+  if (i === V.focus && V.typed) return `<div class="tile focus" data-i="${i}"><img loading="lazy" src="/face/${it.face_id}.jpg" alt="">
+    <div class="val"><span>✎ ${esc(V.typed)}▌</span><span>Enter</span></div></div>`;
   return `<div class="tile ${i === V.focus ? "focus" : ""} ${V.marked.has(it.face_id) ? "marked" : ""} ${verified ? "verified" : ""}" data-i="${i}">
     <img loading="lazy" src="/face/${it.face_id}.jpg" alt="">
     ${it.open_flags ? `<span class="flag">⚑ ${it.open_flags}</span>` : ""}
@@ -280,8 +294,9 @@ async function labelFocused(value, attr) {
   if (V.focus < V.items.length - 1) { V.focus++; renderGrid(); scrollFocus(); }
 }
 async function confirmFocused() {
-  const it = V.items[V.focus]; if (!it || it.value === null) return;
-  await labelFocused(it.value);
+  const it = V.items[V.focus]; if (!it || it.value === null || it.value === undefined) return;
+  // число подтверждается округлённым: возраст — до года
+  await labelFocused(isNumeric(V.attr) && it.manual_value == null ? String(Math.round(+it.value)) : it.value);
 }
 async function undoLast() {
   const last = undoStack.pop(); if (!last) { toast("Отменять нечего"); return; }
@@ -296,7 +311,7 @@ $("#vConfirmPage").addEventListener("click", async () => {
   catch (e) { toast(e.message, true); }
 });
 $("#vNext").addEventListener("click", () => V.next ? loadFaces(false) : toast("Это последняя страница"));
-["vAttr", "vValue", "vSource", "vVerified", "vSort", "vConfMin", "vConfMax", "vAgreeMax", "vFlags", "vBest", "vAccepted"].forEach((id) =>
+["vAttr", "vValue", "vNumMin", "vNumMax", "vSource", "vVerified", "vSort", "vConfMin", "vConfMax", "vAgreeMax", "vFlags", "vBest", "vAccepted"].forEach((id) =>
   $("#" + id).addEventListener("change", () => { if (id === "vAttr") { writeState({vValue: ""}); fillValueSelect(); } loadFaces(true); }));
 
 // --- нужна проверка --------------------------------------------------------------------------
@@ -338,6 +353,7 @@ function renderFlags() {
     const ens = f.ensemble ? `ансамбль: <b>${esc(f.ensemble.value ?? fmt(f.ensemble.value_num, 1))}</b> (уверенность ${fmt(f.ensemble.confidence)}, согласие ${fmt(f.ensemble.agreement_score)})` : "";
     let buttons = "";
     if (f.attribute_or_check === "identity") buttons = `<button class="btn" data-act="same">Тот же человек</button><button class="btn" data-act="diff">Разные люди</button>`;
+    else if (spec && spec.kind === "numeric") buttons = `<input type="text" inputmode="decimal" class="numval" placeholder="своё число" style="width:110px"> <button class="btn" data-act="num">Сохранить</button> <button class="btn" data-act="val" data-v="unable_to_identify"><kbd>U</kbd> не определить</button>`;
     else if (spec && spec.kind === "categorical") buttons = spec.values.map((v, k) => `<button class="btn" data-act="val" data-v="${esc(v)}">${k < 9 && v !== "unable_to_identify" ? `<kbd>${k + 1}</kbd> ` : ""}${esc(v)}</button>`).join("");
     buttons += `<button class="btn" data-act="dismiss"><kbd>D</kbd> закрыть без метки</button>`;
     return `<div class="card ${i === F.focus ? "focus" : ""}" data-i="${i}"><div class="faces">${faces}</div><div>
@@ -347,7 +363,9 @@ function renderFlags() {
   }).join("");
   list.querySelectorAll("img[data-face]").forEach((img) => img.addEventListener("click", () => openFace(+img.dataset.face)));
   list.querySelectorAll(".card").forEach((card) => card.querySelectorAll("button").forEach((b) =>
-    b.addEventListener("click", () => { F.focus = +card.dataset.i; flagAction(b.dataset.act, b.dataset.v); })));
+    b.addEventListener("click", () => { F.focus = +card.dataset.i;
+      if (b.dataset.act === "num") flagAction("val", card.querySelector(".numval").value.trim());
+      else flagAction(b.dataset.act, b.dataset.v); })));
 }
 async function flagAction(act, value) {
   const f = F.items[F.focus]; if (!f) return;
@@ -356,7 +374,7 @@ async function flagAction(act, value) {
     else if (act === "same" || act === "diff") await post("flag/identity", {flag_id: f.id, same: act === "same"});
     else if (act === "val") { await post("label", {face_id: f.face_id, attribute: f.attribute_or_check, value});
                               undoStack.push({face_id: f.face_id, attribute: f.attribute_or_check}); }
-    else if (act === "ens" && f.ensemble && f.ensemble.value) await post("label", {face_id: f.face_id, attribute: f.attribute_or_check, value: f.ensemble.value});
+    else if (act === "ens" && f.ensemble && (f.ensemble.value || f.ensemble.value_num !== null)) await post("label", {face_id: f.face_id, attribute: f.attribute_or_check, value: f.ensemble.value ?? String(Math.round(f.ensemble.value_num))});
     F.items.splice(F.focus, 1); F.focus = Math.min(F.focus, F.items.length - 1);
     $("#flagsBadge").textContent = Math.max(0, +$("#flagsBadge").textContent - 1);
     renderFlags(); if (F.items.length < 5 && F.next) loadFlags(false);
@@ -495,7 +513,13 @@ async function loadModels() {
   const s = await getJSON("/api/review/models");
   const table = (rows, cols) => rows.length ? `<table><tr>${cols.map((c) => `<th>${esc(c[1])}</th>`).join("")}</tr>` +
     rows.map((r) => `<tr>${cols.map((c) => `<td>${typeof r[c[0]] === "number" ? fmt(r[c[0]]) : esc(r[c[0]])}</td>`).join("")}</tr>`).join("") + "</table>" : '<span class="muted">пока нет данных</span>';
+  const c = SUMMARY.calibration || {};
+  const calib = c.rule_version
+    ? `последняя: <b>${esc(c.rule_version)}</b> (${c.source === "auto" ? "автоматически" : "командой calibrate"}, ${new Date(c.at * 1000).toLocaleString()}); новых ручных меток с тех пор: ${c.new_labels}`
+    : `ещё не было; ручных меток: ${c.labels ?? 0}`;
   $("#mBody").innerHTML = `
+    <div class="card" style="display:block"><b>Калибровка ансамбля по вашим меткам</b><br>${calib}<br>
+      <span class="hint">Запускается сама: каждые 50 новых меток (когда у атрибута их ≥ 50), после анализа и в паузе разметки (2 мин без меток). Ваши метки она не меняет.</span></div>
     <div class="card" style="display:block"><b>Согласие моделей по атрибутам</b> ${s.rule_version ? `· правила ${esc(s.rule_version.rule_version)}` : "· правила по умолчанию"}<br>
       ${table(s.agreement, [["attribute", "атрибут"], ["faces", "лиц"], ["mean_agreement", "среднее согласие"], ["unable", "не определить"]])}</div>
     <div class="card" style="display:block"><b>Флаги по причинам</b><br>${table(s.flags, [["reason", "причина"], ["status", "статус"], ["n", "сколько"]])}</div>
@@ -510,7 +534,8 @@ async function openFace(faceId) {
   const rows = Object.entries(d.attributes).sort().map(([name, a]) => {
     const models = (a.models || []).map((m) => `${esc(m.model)}: ${esc(m.value ?? (m.value_num !== null ? fmt(m.value_num, 1) : (m.null_reason || "—")))} ${m.confidence !== null ? fmt(m.confidence) : ""}`).join("<br>");
     const ens = a.ensemble ? `${esc(a.ensemble.value ?? fmt(a.ensemble.value_num, 1))} <span class="muted">${fmt(a.ensemble.confidence)} / согл. ${fmt(a.ensemble.agreement)}</span>` : "—";
-    const control = a.kind === "categorical" ? `<select data-attr="${esc(name)}"><option value="">—</option>${(a.values || []).map((v) => `<option ${a.manual === v ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>` : "";
+    const control = a.kind === "categorical" ? `<select data-attr="${esc(name)}"><option value="">—</option>${(a.values || []).map((v) => `<option ${a.manual === v ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>`
+      : a.kind === "numeric" ? `<input type="text" inputmode="decimal" data-attr="${esc(name)}" value="${esc(a.manual ?? "")}" placeholder="число или пусто" style="width:110px">` : "";
     const hist = (a.history || []).map((h) => `${new Date(h.created_at * 1000).toLocaleString()} ${esc(h.reviewer || "")}: ${esc(h.value ?? "снято")}`).join("<br>");
     return `<tr><td><b>${esc(name)}</b></td><td>${models}</td><td>${ens}</td><td>${control}${hist ? `<div class="muted">${hist}</div>` : ""}</td></tr>`;
   }).join("");
@@ -535,7 +560,7 @@ async function openFace(faceId) {
   });
   $("#closeModal").addEventListener("click", closeModal);
   if ($("#openPerson")) $("#openPerson").addEventListener("click", () => openPerson(d.person_id));
-  $("#modalBox").querySelectorAll("select[data-attr]").forEach((sel) => sel.addEventListener("change", async () => {
+  $("#modalBox").querySelectorAll("select[data-attr], input[data-attr]").forEach((sel) => sel.addEventListener("change", async () => {
     try { await post("label", {face_id: d.face_id, attribute: sel.dataset.attr, value: sel.value || null});
           undoStack.push({face_id: d.face_id, attribute: sel.dataset.attr}); toast("Сохранено"); openFace(faceId); }
     catch (e) { toast(e.message, true); }
@@ -574,16 +599,23 @@ $("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") clos
 // --- клавиатура ----------------------------------------------------------------------------------
 document.addEventListener("keydown", (e) => {
   if (e.target.matches("input, select, textarea")) return;
-  if (e.key === "Escape") { closeModal(); return; }
+  if (e.key === "Escape") { if (V.typed) { V.typed = ""; renderGrid(); } closeModal(); return; }
   if ($("#modal").classList.contains("open")) return;
   const k = e.key.toLowerCase();
   if (k === "z") { e.preventDefault(); activeTab === "dups" ? pairAction("undo") : undoLast(); return; }
   if (activeTab === "verify") {
     const cols = Math.max(1, Math.round($("#vGrid").clientWidth / 158));
     const moves = {arrowright: 1, l: 1, arrowleft: -1, h: -1, arrowdown: cols, j: 1, arrowup: -cols, k: -1};
-    if (k in moves) { e.preventDefault(); V.focus = Math.max(0, Math.min(V.items.length - 1, V.focus + moves[k])); renderGrid(); scrollFocus(); return; }
-    if (k === " " || k === "y") { e.preventDefault(); confirmFocused(); return; }
-    if (k === "u") { labelFocused("unable_to_identify"); return; }
+    if (k in moves) { e.preventDefault(); V.typed = ""; V.focus = Math.max(0, Math.min(V.items.length - 1, V.focus + moves[k])); renderGrid(); scrollFocus(); return; }
+    if (isNumeric(V.attr)) {
+      if (/^[0-9]$/.test(e.key) || (e.key === "." && V.typed && !V.typed.includes("."))) {
+        e.preventDefault(); V.typed = (V.typed + e.key).slice(0, 5); renderGrid(); return; }
+      if (k === "backspace" && V.typed) { e.preventDefault(); V.typed = V.typed.slice(0, -1); renderGrid(); return; }
+      if (k === "enter" && V.typed && !e.shiftKey) { e.preventDefault(); const v = V.typed; V.typed = ""; labelFocused(v); return; }
+      if (k === "enter" && V.items[V.focus]) { openFace(V.items[V.focus].face_id); return; }
+    }
+    if (k === " " || k === "y") { e.preventDefault(); V.typed = ""; confirmFocused(); return; }
+    if (k === "u") { V.typed = ""; labelFocused("unable_to_identify"); return; }
     if (k === "x") { labelFocused("irrelevant", "relevance"); return; }
     if (k === "enter" && V.items[V.focus]) { openFace(V.items[V.focus].face_id); return; }
     const hot = attrSpec(V.attr || $("#vAttr").value)?.hotkeys || {};

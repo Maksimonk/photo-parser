@@ -18,12 +18,18 @@ from typing import Any, Optional
 from ..db.connection import Database
 from .taxonomy import ATTRIBUTES, UNABLE
 
+# действующее число: ручная метка (текст "34"), иначе ансамбль; нет — в конец
+_MANUAL_NUM = "(CASE WHEN m.value = 'unable_to_identify' THEN NULL ELSE CAST(m.value AS REAL) END)"
+_NUM = f"COALESCE({_MANUAL_NUM}, e.value_num, 1e9)"
+
 # фильтры выборки лиц: имя параметра → (SQL, сколько параметров)
 SORTS = {
     "confidence": ("COALESCE(e.confidence, 1.0) ASC, f.face_id ASC", "COALESCE(e.confidence, 1.0)", "asc"),
     "quality": ("COALESCE(q.total, -1) DESC, f.face_id ASC", "COALESCE(q.total, -1)", "desc"),
     "severity": ("COALESCE(fl.max_sev, 0) DESC, f.face_id ASC", "COALESCE(fl.max_sev, 0)", "desc"),
     "date": ("f.face_id DESC", None, "id_desc"),
+    # для чисел (возраст, качество): по действующему значению, ручное — главнее
+    "value": (f"{_NUM} ASC, f.face_id ASC", _NUM, "asc"),
 }
 
 
@@ -47,10 +53,15 @@ def list_faces(db: Database, *, attribute: str, filters: Optional[dict[str, Any]
     joined = _attach(db, collector_path)
     where = ["1 = 1"]
     params: list[Any] = [attribute, attribute]
+    numeric = ATTRIBUTES[attribute].kind == "numeric"
     value = f.get("value")
-    if value:
+    if value and not numeric:
         where.append("COALESCE(m.value, e.value) = ?")
         params.append(value)
+    for key, op in (("value_min", ">="), ("value_max", "<")):
+        if numeric and f.get(key) not in (None, ""):
+            where.append(f"COALESCE({_MANUAL_NUM}, e.value_num) {op} ?")
+            params.append(float(f[key]))
     if f.get("source") == "manual":
         where.append("m.value IS NOT NULL")
     elif f.get("source") == "model":
@@ -108,7 +119,7 @@ def list_faces(db: Database, *, attribute: str, filters: Optional[dict[str, Any]
                {domain_col}
                e.value AS model_value, e.value_num, e.confidence, e.agreement_score, e.n_models,
                m.value AS manual_value, m.reviewer, m.id AS manual_id,
-               COALESCE(m.value, e.value) AS value,
+               COALESCE(m.value, e.value) AS value, {_NUM} AS sort_num,
                fp.person_id, fp.is_best, q.total AS quality,
                COALESCE(fl.n_open, 0) AS open_flags, COALESCE(fl.max_sev, 0) AS max_severity,
                (f.face_id IN (SELECT face_id FROM excluded_faces)) AS excluded
@@ -137,14 +148,29 @@ def list_faces(db: Database, *, attribute: str, filters: Optional[dict[str, Any]
         else:
             k = {"confidence": last["confidence"] if last["confidence"] is not None else 1.0,
                  "quality": last["quality"] if last["quality"] is not None else -1,
-                 "severity": last["max_severity"] or 0}[sort]
+                 "severity": last["max_severity"] or 0,
+                 "value": last["sort_num"]}[sort]
             cursor = [k, last["face_id"]]
+    if numeric:
+        for it in items:
+            if it["manual_value"] is None and it["value_num"] is not None:
+                it["value"] = f"{it['value_num']:.0f}"
     return {"attribute": attribute, "items": items, "next": cursor,
             "values": list(ATTRIBUTES[attribute].allowed()), "progress": progress(db, attribute)}
 
 
+NUMERIC_BUCKET = 10  # ширина корзины в сводке чисел: возраст по десятилетиям, качество по 10
+
+
 def facets(db: Database, attribute: str) -> dict[str, int]:
-    """Сколько лиц с каждым действующим значением атрибута."""
+    """Сколько лиц с каждым действующим значением атрибута (числа — по корзинам)."""
+    if ATTRIBUTES[attribute].kind == "numeric":
+        rows = db.query_all(
+            "SELECT CAST(value_num / ? AS INTEGER) AS b, COUNT(*) AS n FROM effective_attributes "
+            "WHERE attribute = ? AND value_num IS NOT NULL GROUP BY b ORDER BY b",
+            (NUMERIC_BUCKET, attribute))
+        return {f"{int(r['b']) * NUMERIC_BUCKET}–{int(r['b']) * NUMERIC_BUCKET + NUMERIC_BUCKET - 1}": int(r["n"])
+                for r in rows}
     rows = db.query_all(
         "SELECT value, COUNT(*) AS n FROM effective_attributes WHERE attribute = ? GROUP BY value",
         (attribute,))
@@ -158,6 +184,19 @@ def progress(db: Database, attribute: str) -> dict[str, int]:
         "SELECT COUNT(DISTINCT face_id) AS n FROM manual_labels WHERE attribute = ? "
         "AND superseded_by IS NULL AND value IS NOT NULL", (attribute,))
     return {"verified": int(done["n"]) if done else 0, "total": int(total["n"]) if total else 0}
+
+
+def calibration_status(db: Database) -> dict[str, Any]:
+    """Последняя калибровка ансамбля и сколько меток добавилось с тех пор."""
+    row = db.query_one("SELECT rule_version, source, created_at, labels_at FROM ensemble_rules "
+                       "ORDER BY created_at DESC LIMIT 1")
+    labels = db.query_one("SELECT COUNT(*) AS n FROM manual_labels WHERE superseded_by IS NULL "
+                          "AND value IS NOT NULL")
+    n = int(labels["n"]) if labels else 0
+    if row is None:
+        return {"rule_version": None, "labels": n, "new_labels": n}
+    return {"rule_version": row["rule_version"], "source": row["source"], "at": row["created_at"],
+            "labels": n, "new_labels": n - int(row["labels_at"] or 0)}
 
 
 # --- ручные метки ----------------------------------------------------------------------
@@ -177,6 +216,10 @@ def set_label(db: Database, face_id: int, attribute: str, value: Optional[str], 
         raise ValueError(f"неизвестный атрибут {attribute!r}")
     if value is not None and value not in spec.allowed() and spec.kind == "categorical":
         raise ValueError(f"{attribute}: значение {value!r} не из {', '.join(spec.allowed())}")
+    if value is not None and value != UNABLE and spec.kind == "numeric":
+        value = _numeric_label(spec, value)
+    if spec.kind == "per_model":
+        raise ValueError(f"{attribute}: у каждой модели своя шкала — ручная метка не предусмотрена")
     previous = _current(db, face_id, attribute)
     with db.transaction():
         cursor = db.execute(
@@ -193,16 +236,37 @@ def set_label(db: Database, face_id: int, attribute: str, value: Optional[str], 
     return {"face_id": face_id, "attribute": attribute, "value": value, "label_id": new_id}
 
 
+def _numeric_label(spec, value: Any) -> str:
+    """Ручное число → текст метки ("34", "34.5"); вне ``value_range`` — ошибка."""
+    try:
+        number = float(str(value).replace(",", "."))
+    except ValueError as exc:
+        raise ValueError(f"{spec.name}: нужно число, получено {value!r}") from exc
+    lo, hi = spec.value_range or (float("-inf"), float("inf"))
+    if not (lo <= number <= hi) or number != number:
+        raise ValueError(f"{spec.name}: {number:g} вне диапазона {lo:g}–{hi:g}")
+    return f"{number:g}"
+
+
 def confirm(db: Database, face_ids: list[int], attribute: str, *, reviewer: str, now: float) -> int:
-    """«Подтвердить» — ручная метка с тем же значением, что сейчас действует."""
+    """«Подтвердить» — ручная метка с тем же значением, что сейчас действует.
+
+    У чисел подтверждается округлённое значение ансамбля (возраст — до года).
+    """
     n = 0
+    numeric = ATTRIBUTES[attribute].kind == "numeric" if attribute in ATTRIBUTES else False
     for face_id in face_ids:
         row = db.query_one(
-            "SELECT value FROM effective_attributes WHERE face_id = ? AND attribute = ?",
+            "SELECT value, value_num FROM effective_attributes WHERE face_id = ? AND attribute = ?",
             (face_id, attribute))
-        if row is None or row["value"] is None:
+        if row is None:
             continue
-        set_label(db, face_id, attribute, row["value"], reviewer=reviewer, now=now, note="confirm")
+        value = row["value"]
+        if numeric and value is None and row["value_num"] is not None:
+            value = f"{round(row['value_num']):d}"
+        if value is None:
+            continue
+        set_label(db, face_id, attribute, value, reviewer=reviewer, now=now, note="confirm")
         n += 1
     return n
 

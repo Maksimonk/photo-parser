@@ -61,6 +61,30 @@ def test_numeric_spread_and_magnitude():
     assert abs(r.value_num - 31.5) < 0.01 and not r.flags
 
 
+def test_numeric_single_outlier_does_not_call_a_human():
+    """genderage «старит» старое фото: трое согласны, один против — медиана, без флага."""
+    votes = [vote("genderage", "age_estimate", num=58.0), vote("fairface", "age_estimate", num=33.0),
+             vote("clip_b32", "age_estimate", num=29.0), vote("clip_b16", "age_estimate", num=30.0)]
+    r = combine("age_estimate", votes)
+    assert 29.0 <= r.value_num <= 33.0 and not r.flags
+    # а настоящий спор (двое на двое) — флаг
+    votes = [vote("a", "age_estimate", num=60.0), vote("b", "age_estimate", num=58.0),
+             vote("c", "age_estimate", num=29.0), vote("d", "age_estimate", num=30.0)]
+    assert [f.reason for f in combine("age_estimate", votes).flags] == ["numeric_spread"]
+    # три мнения, все разные — флаг
+    votes = [vote("a", "face_quality", num=10.0), vote("b", "face_quality", num=45.0),
+             vote("c", "face_quality", num=80.0)]
+    assert combine("face_quality", votes).flags
+
+
+def test_weighted_median():
+    from parser.analysis.ensemble import weighted_median
+
+    assert weighted_median([1, 2, 3], [1, 1, 1]) == 2
+    assert weighted_median([1, 2, 3, 4], [1, 1, 1, 1]) == 2.5
+    assert weighted_median([1, 10], [3, 1]) == 1
+
+
 def test_weights_from_rules_change_the_winner():
     votes = [vote("a", "gender", {"male": .7, "female": .3}), vote("b", "gender", {"female": .72, "male": .28})]
     assert combine("gender", votes, EnsembleRules(model_weights={"a": 3.0})).value in ("male", UNABLE)

@@ -201,14 +201,67 @@ def render_markdown(report: dict[str, Any], *, generated: Optional[str] = None) 
     return "\n".join(lines) + "\n"
 
 
-def calibrate(db: Database, *, min_labels: int = MIN_LABELS, now: Optional[float] = None) -> dict[str, Any]:
-    """Веса и пороги по ручным меткам → новая версия правил; ансамбль пересчитан."""
+RECOMPUTE_BATCH = 500  # лиц на транзакцию: сайт и анализ не ждут весь пересчёт
+
+
+def _numeric_labels(db: Database, attr: str) -> dict[int, float]:
+    out = {}
+    for r in db.query_all("SELECT face_id, value FROM manual_labels WHERE attribute = ? "
+                          "AND superseded_by IS NULL AND value IS NOT NULL AND value != ?", (attr, UNABLE)):
+        try:
+            out[int(r["face_id"])] = float(r["value"])
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _numeric_weights(db: Database, attr: str, preds: dict, min_labels: int) -> tuple[int, dict[str, float]]:
+    """Числа (возраст, качество): вес модели по средней ошибке против ручных меток.
+
+    Ошибка в половину допуска атрибута — вес 1; вдвое меньше — 2; равна допуску — 0.5.
+    """
+    labels = _numeric_labels(db, attr)
+    spec = ATTRIBUTES[attr]
+    errors: dict[str, list[float]] = defaultdict(list)
+    for face, truth in labels.items():
+        for m, p in preds.get((face, attr), {}).items():
+            if p["value_num"] is not None:
+                errors[m].append(abs(float(p["value_num"]) - truth))
+    weights = {}
+    tol = spec.tolerance or 10.0
+    for m, errs in errors.items():
+        if len(errs) >= max(1, min_labels // 2):
+            mae = sum(errs) / len(errs)
+            weights[m] = round(min(2.0, max(0.05, tol / (2 * max(mae, 1e-6)))), 3)
+    return len(labels), weights
+
+
+def calibrate(db: Database, *, min_labels: int = MIN_LABELS, now: Optional[float] = None,
+              source: str = "calibrate") -> dict[str, Any]:
+    """Веса и пороги по ручным меткам → новая версия правил; ансамбль пересчитан.
+
+    ``source`` — ``calibrate`` (команда) или ``auto`` (автокалибровка); пишется в
+    ``ensemble_rules`` вместе с числом меток на момент калибровки.
+    """
     now = now or time.time()
     report = compare_models(db)
     base = multimodel.load_rules(db)
     rules = EnsembleRules.from_dict(base.to_dict())
     calibrated, skipped = {}, {}
+    preds = None
     for attr, e in report["attributes"].items():
+        if e["kind"] == "numeric":
+            if preds is None:
+                preds = _latest_predictions(db)
+            n, weights = _numeric_weights(db, attr, preds, min_labels)
+            if n < min_labels:
+                if n:
+                    skipped[attr] = f"меток {n} < {min_labels}: правила по умолчанию"
+                continue
+            if weights:
+                rules.attribute_weights[attr] = weights
+                calibrated[attr] = {"labels": n, "weights": weights, "threshold": None}
+            continue
         acc = e.get("accuracy") or {}
         n = acc.get("labels", 0)
         if e["kind"] != "categorical":
@@ -230,13 +283,43 @@ def calibrate(db: Database, *, min_labels: int = MIN_LABELS, now: Optional[float
     if not calibrated:
         return {"calibrated": {}, "skipped": skipped, "rule_version": base.version,
                 "message": f"нет атрибутов с ≥ {min_labels} ручными метками — правила не менялись"}
-    rules.version = f"calibrated-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}"
-    faces = [int(r["face_id"]) for r in db.query_all(
-        "SELECT DISTINCT face_id FROM face_attribute_predictions")]
+    prefix = "auto" if source == "auto" else "calibrated"
+    rules.version = f"{prefix}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}"
+    labels_now = db.query_one("SELECT COUNT(*) AS n FROM manual_labels WHERE superseded_by IS NULL "
+                              "AND value IS NOT NULL")
     with db.transaction():
-        db.execute("INSERT INTO ensemble_rules (rule_version, rules_json, source, created_at) "
-                   "VALUES (?, ?, 'calibrate', ?)", (rules.version, json.dumps(rules.to_dict()), now))
-        for face_id in faces:
-            multimodel.recompute_ensemble(db, face_id, rules, now)
+        db.execute("INSERT OR REPLACE INTO ensemble_rules (rule_version, rules_json, source, created_at, "
+                   "labels_at) VALUES (?, ?, ?, ?, ?)",
+                   (rules.version, json.dumps(rules.to_dict()), source, now,
+                    int(labels_now["n"]) if labels_now else 0))
+    recomputed = finish_recompute(db, rules=rules, now=now)
     return {"calibrated": calibrated, "skipped": skipped, "rule_version": rules.version,
-            "faces_recomputed": len(faces)}
+            "faces_recomputed": recomputed, "source": source}
+
+
+def finish_recompute(db: Database, *, rules: Optional[EnsembleRules] = None,
+                     now: Optional[float] = None) -> int:
+    """Пересчитать ансамбль лиц, посчитанных не по последней версии правил.
+
+    Версия меняется после калибровки и при смене логики сведения в коде
+    (``EnsembleRules.version``). Порциями по ``RECOMPUTE_BATCH`` лиц: обрыв посреди —
+    следующий вызов доделает.
+    """
+    if rules is None:
+        # без сохранённых правил — правила по умолчанию текущей версии кода
+        rules = multimodel.load_rules(db)
+    now = now or time.time()
+    total = 0
+    while True:
+        faces = [int(r["face_id"]) for r in db.query_all(
+            "SELECT DISTINCT face_id FROM face_attribute_ensemble WHERE rule_version != ? LIMIT ?",
+            (rules.version, RECOMPUTE_BATCH))]
+        if not faces:
+            return total
+        with db.transaction():
+            for face_id in faces:
+                multimodel.recompute_ensemble(db, face_id, rules, now)
+                # атрибуты без ответов моделей (устаревшие строки) — пометить версией, чтобы не крутиться
+                db.execute("UPDATE face_attribute_ensemble SET rule_version = ? WHERE face_id = ?",
+                           (rules.version, face_id))
+        total += len(faces)

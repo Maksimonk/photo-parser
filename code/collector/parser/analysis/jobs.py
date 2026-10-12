@@ -306,6 +306,26 @@ class JobQueue:
         )
         return cursor.rowcount or 0
 
+    def requeue(self, sha256s: Iterable[str], stage: str) -> int:
+        """Эти картинки — снова в очередь этапа (новая модель появилась в профиле)."""
+        n = 0
+        with self.db.transaction():
+            for sha256 in sha256s:
+                n += int(self.requeue_one(sha256, stage))
+        return n
+
+    def requeue_one(self, sha256: str, stage: str) -> bool:
+        """Поставить снова (завершённое — в pending); без своей транзакции."""
+        now = self.now()
+        cursor = self.db.execute(
+            "INSERT INTO analysis_jobs (sha256, stage, status, attempts, created_at, updated_at) "
+            "VALUES (?, ?, 'pending', 0, ?, ?) ON CONFLICT(sha256, stage) DO UPDATE SET "
+            "status = 'pending', attempts = 0, next_retry_at = NULL, last_error = NULL, "
+            "lease_owner = NULL, lease_expires_at = NULL, updated_at = excluded.updated_at "
+            "WHERE analysis_jobs.status IN ('done', 'skipped', 'failed')",
+            (sha256, stage, now, now))
+        return (cursor.rowcount or 0) > 0
+
     def requeue_skipped(self, stage: str, prefix: str = SKIP_NO_MODEL) -> int:
         """Пропущенные из-за отсутствия модели — снова в pending (модель появилась).
 

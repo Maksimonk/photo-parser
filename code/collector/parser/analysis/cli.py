@@ -71,7 +71,7 @@ def register(subparsers: Any) -> None:
         "--json", action="store_true", help="сводку — JSON в stdout (журнал — в stderr)"
     )
     analyze.add_argument("--profile", choices=("fast", "balanced", "max"), default=None,
-                         help="набор моделей (по умолчанию из настроек: balanced)")
+                         help="набор моделей (по умолчанию из настроек: max)")
     analyze.set_defaults(func=cmd_analyze, reanalyze=False, model=None)
 
     reanalyze = subparsers.add_parser(

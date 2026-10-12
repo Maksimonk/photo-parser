@@ -66,6 +66,7 @@ from .quality import (
     looks_not_photo,
     most_severe,
     quality_reject_reason,
+    weighted_total,
     weights_json,
 )
 from .source import CollectorUnavailableError, iter_videos, iter_work_units, open_collector_readonly
@@ -860,7 +861,11 @@ class Pipeline:
                                                      version, vector, now)
                 for face_id, _ in contexts:
                     multimodel.recompute_ensemble(self.db, face_id, rules, now)
-                self.queue.enqueue(job.sha256, STAGE_QUALITY)
+                if results:
+                    # новые ответы (в т.ч. моделей качества) — качество и лучший снимок пересчитать
+                    self.queue.requeue_one(job.sha256, STAGE_QUALITY)
+                else:
+                    self.queue.enqueue(job.sha256, STAGE_QUALITY)
                 self.queue.complete(job)
         else:
             with self.db.transaction():
@@ -876,6 +881,15 @@ class Pipeline:
             "SELECT * FROM faces WHERE sha256 = ? ORDER BY face_id", (sha256,)
         )
 
+    def _model_quality(self, face_ids: list[int]) -> dict[int, float]:
+        """Ансамбль обученных оценок качества (face_quality 0–100) → 0..1 по лицам."""
+        if not face_ids:
+            return {}
+        rows = self.db.query_all(
+            f"SELECT face_id, value_num FROM face_attribute_ensemble WHERE attribute = 'face_quality' "
+            f"AND value_num IS NOT NULL AND face_id IN ({','.join('?' * len(face_ids))})", face_ids)
+        return {int(r["face_id"]): min(1.0, max(0.0, float(r["value_num"]) / 100.0)) for r in rows}
+
     def _quality(self, job: Job, stats: StageStats) -> None:
         row = self._image_row(job.sha256)
         faces = self._faces(job.sha256)
@@ -888,10 +902,14 @@ class Pipeline:
             return
         bgr = to_bgr(image)
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        fiqa = self._model_quality([int(f["face_id"]) for f in faces])
         results = []
         for face in faces:
             det = _detection_from_row(face)
             quality = assess_face(bgr, det, self.cfg, gray=gray)
+            if int(face["face_id"]) in fiqa:
+                components = {**quality.components(), "fiqa": fiqa[int(face["face_id"])]}
+                quality.total = weighted_total(components, self.cfg.normalized_weights())
             reason = most_severe(face["reject_reason"], quality_reject_reason(quality, det, self.cfg))
             results.append((face, quality, reason))
         now = self.now()
@@ -1290,6 +1308,13 @@ def run_analysis(
                 released = queue.release_orphaned_leases()
                 if released:
                     note(f"осиротевших заданий после прошлого запуска: {released}")
+            if STAGE_ATTRIBUTES in stage_list and attr_models and not reanalyze:
+                # в профиль добавили модель (или обновили её версию) — досчитать её на старых
+                # картинках; уже посчитанные модели пропускаются по версии
+                missing = multimodel.images_missing_models(
+                    db, {name: m.version for name, m in attr_models.items()})
+                if missing:
+                    note(f"новые/обновлённые модели атрибутов: досчитать на {queue.requeue(missing, STAGE_ATTRIBUTES)} картинках")
             if reanalyze:
                 # пересчитать этап заново; ответы моделей — новой строкой (версия модели),
                 # ручные метки и решения не трогаются никогда
@@ -1350,6 +1375,12 @@ def run_analysis(
             if STAGE_BEST in stage_list or recluster:
                 summary["best"] = pipeline.best()
                 log(f"[+] best: {summary['best']}")
+            if STAGE_ATTRIBUTES in stage_list:
+                from .autocal import run_if_due
+
+                calibrated = run_if_due(db, cfg, log=log, now=now())
+                if calibrated and calibrated.get("calibrated"):
+                    summary["auto_calibrate"] = {k: calibrated[k] for k in ("rule_version", "calibrated")}
             summary["jobs"] = queue.counts()
             row = db.query_one("SELECT COUNT(*) AS n FROM persons WHERE n_faces > 0")
             summary["persons"] = int(row["n"]) if row else 0
