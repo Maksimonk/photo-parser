@@ -24,9 +24,20 @@ DEFAULT_SELECTORS: tuple[str, ...] = (
     "#challenge-stage",
     ".smart-captcha",
     "[data-sitekey]",
+    # антибот-заглушки коммерческих защит (живая проверка: Bloomberg — PerimeterX, HTTP 403)
+    "#px-captcha",
+    "#px-captcha-wrapper",
+    "iframe[src*='captcha-delivery.com']",
+    "#sec-if-cpt-container",
+    "#distilIdentificationBlock",
+    "iframe[src*='arkoselabs']",
 )
 
 TITLE_MARKERS: tuple[str, ...] = (
+    "are you a robot",
+    "robot or human",
+    "pardon our interruption",
+    "access to this page has been denied",
     "just a moment",
     "attention required",
     "checking your browser",
@@ -48,6 +59,9 @@ BODY_MARKERS: tuple[str, ...] = (
     "выполните проверку",
     "unusual traffic",
     "подозрительная активность",
+    "press & hold",
+    "press and hold to confirm",
+    "please confirm you are a human",
 )
 
 
@@ -57,6 +71,11 @@ STRONG_SELECTORS: tuple[str, ...] = (
     "#cf-challenge-running",
     "#challenge-form",
     "#challenge-stage",
+    "#px-captcha",
+    "#px-captcha-wrapper",
+    "iframe[src*='captcha-delivery.com']",
+    "#sec-if-cpt-container",
+    "#distilIdentificationBlock",
 )
 # порог «на странице почти ничего нет, кроме капчи»
 THIN_TEXT_CHARS = 500
@@ -92,7 +111,8 @@ def captcha_reason(
     if selector_hits:
         return f"селектор {selector_hits[0]}"
     blob = " ".join(iframe_srcs).lower()
-    for marker in ("recaptcha", "hcaptcha", "turnstile", "challenges.cloudflare", "smartcaptcha"):
+    for marker in ("recaptcha", "hcaptcha", "turnstile", "challenges.cloudflare", "smartcaptcha",
+                   "captcha-delivery", "arkoselabs", "funcaptcha"):
         if marker in blob:
             return f"iframe {marker}"
     low_title = (title or "").lower()

@@ -217,6 +217,13 @@ class _Handler(BaseHTTPRequestHandler):
             body = b"User-agent: *\nDisallow: /private/\nCrawl-delay: 1\n"
             self._send(200, {"Content-Type": "text/plain"}, body, head=head)
             return
+        if path == "/px_robot.html":
+            # заглушка антибота PerimeterX (как у Bloomberg): капча со статусом 403
+            body = (b"<!doctype html><html><head><title>Example - Are you a robot?</title></head>"
+                    b"<body><h1>Please verify you are a human</h1><div id='px-captcha'></div>"
+                    b"<p>Press &amp; Hold to confirm</p></body></html>")
+            self._send(403, {"Content-Type": "text/html; charset=utf-8"}, body, head=head)
+            return
         if path.startswith("/slow/"):
             _, _, rest = path.partition("/slow/")
             ms, _, target = rest.partition("/")

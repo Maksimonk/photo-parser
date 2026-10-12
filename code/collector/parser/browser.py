@@ -2331,15 +2331,24 @@ def _run_capture_on_page(page, url: str, store: ImageStore, capture: NetworkImag
     return page
 
 
-def _check_document(page, response) -> None:
+def _check_document(page, response, *, captcha_assist: bool = False,
+                    captcha_timeout: Optional[int] = 300, headed: bool = True) -> None:
     """HTTP-статус документа и капча сразу после перехода.
 
     403/429/503 со страницей-заглушкой антибота — это капча, а не «нет страницы».
+    Есть окно и человек — сбор ждёт, пока он пройдёт капчу, и продолжает ту же
+    страницу (раньше капча при открытии сразу откладывала страницу).
     """
     status = getattr(response, "status", None) if response is not None else None
     if status is None or status < 400:
         return
     reason, blocking = page_captcha_verdict(page)
+    if reason and (blocking or status in (403, 429, 503)) and captcha_assist:
+        handle_if_captcha(page, enabled=True, timeout_seconds=captcha_timeout, headed=headed)
+        still, _ = page_captcha_verdict(page)
+        if not still:
+            print("[+] Капча пройдена — продолжаю эту страницу")
+            return
     try:
         final_url = page.url
     except Exception:  # noqa: BLE001
@@ -2414,7 +2423,8 @@ def _capture_page(
         raise
     if on_page is not None:
         on_page(page)
-    _check_document(page, response)
+    _check_document(page, response, captcha_assist=captcha_assist,
+                    captcha_timeout=captcha_timeout, headed=headed)
     print(f"[*] Загружено: {page.url}")
     activity_log("page_loaded", page.url, f"requested={url}", level="ok")
     if headed:

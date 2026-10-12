@@ -239,3 +239,30 @@ def test_carousel_with_only_pagination_bullets(site, chromium, db):
     got = saved_paths(store)
     assert {f"/img/bullet-slide-{i}.jpg" for i in range(1, 5)} <= got, got
     assert {f"/img/shadow-slide-{i}.jpg" for i in range(1, 4)} <= got, got
+
+
+def test_perimeterx_403_is_captcha_not_a_failed_page(site, chromium, db):
+    """Bloomberg: «Are you a robot?» + #px-captcha со статусом 403 — это капча
+    (страница отложится как captcha и домен встанет на паузу), а не обычный 403."""
+    from parser.outcomes import CaptchaBlocked
+
+    with pytest.raises(CaptchaBlocked) as info:
+        _capture(site, db, "/px_robot.html")
+    assert info.value.strong
+
+
+def test_captcha_on_open_waits_for_the_human_and_continues(site, chromium, db, monkeypatch):
+    """С окном и человеком: капча при открытии — ждём, человек прошёл — та же
+    страница собирается дальше (здесь «прохождение» = переход на настоящую страницу)."""
+    import parser.browser as browser
+
+    calls = []
+
+    def human_solves(page, **kwargs):
+        calls.append(kwargs)
+        page.goto(site.url("/static_gallery.html"))
+        return True
+
+    monkeypatch.setattr(browser, "handle_if_captcha", human_solves)
+    store, _, _, _ = _capture(site, db, "/px_robot.html", captcha_assist=True)
+    assert calls and len(saved_paths(store)) >= 3
