@@ -41,7 +41,7 @@ python -m scraper models list          # что скачано
 | `magface` | качество лица 0–100 | OFIQ 1.0 (ISO/IEC 29794-5), `magface_iresnet50_norm.onnx` | `bc03f082` | 174 МБ | MIT + Apache-2.0 | 27 |
 | `crfiqa_s` | качество лица | CR-FIQA(S) iResNet50, CASIA-WebFace (`32572backbone.pth`) | `b9f457a6` | 175 МБ | CC BY-NC 4.0 | 25 |
 | `crfiqa_l` | качество лица | CR-FIQA(L) iResNet100, MS1MV2 (`181952backbone.pth`) | `5fca2473` | 261 МБ | CC BY-NC 4.0 | 60 |
-| `clip_b32` | zero-shot атрибуты, эмбеддинг кадра | OpenAI CLIP ViT-B/32 (open_clip `openai`) | (кэш HF) | 0,6 ГБ | MIT | 114** |
+| `clip_b32` | zero-shot атрибуты, эмбеддинг кадра | OpenAI CLIP ViT-B/32, конфигурация `ViT-B-32-quickgelu` (как при обучении) | (кэш HF) | 0,6 ГБ | MIT | 114** |
 | `clip_b16` | zero-shot атрибуты | OpenCLIP ViT-B/16 LAION-2B `s34b_b88k` | (кэш HF) | 0,6 ГБ | MIT | 77** |
 | `geometric5`, `cv` | поза по 5 точкам; свет, фон, тип кадра | код проекта | — | — | — | <1 / 5 |
 

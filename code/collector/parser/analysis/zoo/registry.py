@@ -132,7 +132,8 @@ ZOO: dict[str, ZooEntry] = {e.name: e for e in (
     ZooEntry("crfiqa_l", "attributes", MAX, ("crfiqa_l",), _fiqa("crfiqa_l"),
              "нужен requirements-analysis-full; веса CC BY-NC"),
     ZooEntry("clip_b32", "attributes", BAL, ("clip_b32",),
-             _attr("ClipZeroShot", "clip_b32", "ViT-B-32", "openai"), "нужен requirements-analysis-full"),
+             # веса OpenAI обучены с QuickGELU: обычный ViT-B-32 давал чуть искажённые ответы
+             _attr("ClipZeroShot", "clip_b32", "ViT-B-32-quickgelu", "openai"), "нужен requirements-analysis-full"),
     ZooEntry("clip_b16", "attributes", MAX + ("balanced",), ("clip_b16",),
              _attr("ClipZeroShot", "clip_b16", "ViT-B-16", "laion2b_s34b_b88k"),
              "нужен requirements-analysis-full"),

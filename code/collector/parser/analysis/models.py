@@ -165,7 +165,7 @@ REGISTRY: dict[str, ModelSpec] = {
         name="clip_b32", url="hf://timm/vit_base_patch32_clip_224.openai", sha256="",
         filename="", size=0, task="clip", license="MIT (OpenAI CLIP)",
         description="CLIP ViT-B/32 (OpenAI) — zero-shot атрибуты, эмбеддинг картинки",
-        library="open_clip", library_args=("ViT-B-32", "openai"),
+        library="open_clip", library_args=("ViT-B-32-quickgelu", "openai"),
     ),
     "clip_b16": ModelSpec(
         name="clip_b16", url="hf://laion/CLIP-ViT-B-16-laion2B-s34B-b88K", sha256="",
