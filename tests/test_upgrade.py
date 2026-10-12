@@ -197,3 +197,14 @@ def test_browser_step_retries_with_long_timeout(monkeypatch, tmp_path):
         cmd, 1, "", "timeout"))[1])
     status, text = upgrade.install_browser(str(tmp_path), upgrade.Report(out=out.append), attempts=2, pause=0)
     assert status == "fail" and "повторите" in text and len(runs) == 2
+
+
+def test_backups_never_land_in_git(repos, monkeypatch):
+    """Папка данных внутри репозитория без .gitignore — копию не делаем (ушла бы в GitHub)."""
+    _server, _dev, user = repos
+    monkeypatch.setenv("PHOTO_PARSER_DATA_DIR", str(user / "mydata"))
+    with pytest.raises(upgrade.UpgradeRefused, match="gitignore"):
+        upgrade.backup(str(user))
+    (user / ".gitignore").write_text("backups/\n")
+    status, _text, dest = upgrade.backup(str(user))
+    assert status == "ok" and git(user, "status", "--porcelain", "--untracked-files=all") == "?? .gitignore"

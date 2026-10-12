@@ -197,6 +197,7 @@ def backup(root: str, *, stamp: Optional[str] = None, keep: int = KEEP_BACKUPS) 
     cfg = _paths()
     stamp = stamp or _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     dest = os.path.join(cfg.database_dir(), "backups", f"upgrade-{stamp}")
+    ensure_not_tracked(os.path.dirname(dest), root)
     os.makedirs(dest, exist_ok=True)
     files: dict[str, str] = {}
     for path in (cfg.db_path(), cfg.analysis_db_path()):
@@ -236,6 +237,19 @@ def backup(root: str, *, stamp: Optional[str] = None, keep: int = KEEP_BACKUPS) 
     size = sum(os.path.getsize(os.path.join(b, n)) for b, _d, ns in os.walk(dest) for n in ns)
     text = f"{dest} ({size / 2**20:.1f} МБ, файлов {len(files)})" + (f"; старых копий удалено {pruned}" if pruned else "")
     return "ok", text, dest
+
+
+def ensure_not_tracked(path: str, root: str) -> None:
+    """Копии — только локально: папка внутри репозитория обязана быть в .gitignore."""
+    real, repo = os.path.realpath(path), os.path.realpath(root)
+    if os.path.commonpath([real, repo]) != repo or not os.path.isdir(os.path.join(repo, ".git")) \
+            and not os.path.isfile(os.path.join(repo, ".git")):
+        return  # вне проекта (или проект не под git) — в GitHub не попадёт
+    probe = os.path.join(os.path.relpath(real, repo), "probe.sqlite")
+    ignored = subprocess.run(["git", "check-ignore", "-q", probe], cwd=repo).returncode == 0
+    if not ignored:
+        raise UpgradeRefused(f"папка копий {path} внутри репозитория и не исключена из git — "
+                             "копия могла бы уйти в GitHub; добавьте её в .gitignore")
 
 
 def prune_backups(directory: str, keep: int) -> int:

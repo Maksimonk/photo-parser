@@ -17,6 +17,9 @@ models/
 *.onnx
 export/
 *.sqlite
+# резервные копии баз (--upgrade, миграции) — только локально, где бы ни лежала папка данных
+backups/
+*.bak
 *.sqlite-wal
 *.sqlite-shm
 *.db
