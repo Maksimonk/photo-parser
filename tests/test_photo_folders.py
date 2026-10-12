@@ -122,3 +122,21 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     manifest = json.load(open(os.path.join(out, "faces", ".manifest.json"), encoding="utf-8"))
     assert "мой.jpg" not in str(manifest)
     adb.close()
+
+
+def test_false_faces_are_not_drawn(dataset, tmp_path):
+    """Детектор «увидел» лицо в технике (low_confidence) — фото с рамками не создаётся."""
+    db = initialize_database()
+    gadget = store_image(ImageRepository(db), "ipad", _png())
+    db.close()
+    adb = initialize_analysis_database(config.analysis_db_path())
+    adb.execute("INSERT INTO analysis_images (sha256, image_id, path, status) VALUES (?, ?, ?, 'done')",
+                (gadget.sha256, gadget.image_id, gadget.path))
+    adb.execute("INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, reject_reason, created_at) "
+                "VALUES (?, ?, 40, 10, 200, 200, 0.49, 'low_confidence', 0)", (gadget.sha256, gadget.image_id))
+    out = str(tmp_path / "photos")
+    stats = folders.sync(adb, data_dir=config.data_dir(), collector_path=config.db_path(), out_dir=out,
+                         crop=CropSettings(), log=lambda _m: None)
+    assert stats["annotated"] == 0 and stats["faces"] == 0
+    assert not os.path.isdir(os.path.join(out, "annotated", "example.com"))
+    adb.close()

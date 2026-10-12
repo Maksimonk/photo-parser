@@ -128,7 +128,7 @@ def cut(bgr: np.ndarray, box: tuple[int, int, int, int], padding: str = "replica
     return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_REPLICATE)
 
 
-ANNOTATE_VERSION = "annotated-v4-head50"
+ANNOTATE_VERSION = "annotated-v5-no-false"
 FACE_CROP_CHECK = "face_crop"  # проверка в review_flags: лицо не уложить в долю кадра
 
 
@@ -283,6 +283,7 @@ class _Manifest:
         self.params: str = data.get("params", "")
 
     def save(self, params: str) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = f"{self.path}.tmp-{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"params": params, "files": self.files}, fh, ensure_ascii=False)
@@ -366,14 +367,19 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
             base = os.path.join("video", f"{(faces[0]['video_sha256'] or sha)[:12]}_{int(faces[0]['frame_ms'] or 0):08d}ms")
         else:
             base = os.path.join("_", sha[:12])
+        # ложные срабатывания (низкая уверенность детектора на технике, узорах) — не лица:
+        # ни в faces/, ни рамкой на annotated/; номера — только настоящим лицам
+        real = [f for f in faces if f["reject_reason"] not in FALSE_FACES]
         sig_ann = json.dumps([(f["face_id"], round(f["x"]), round(f["y"]), round(f["w"]), round(f["h"]),
-                               f["reject_reason"]) for f in faces])
-        good = [(n, f) for n, f in enumerate(faces, 1) if f["reject_reason"] not in FALSE_FACES]
+                               f["reject_reason"]) for f in real])
+        good = list(enumerate(real, 1))
         ann_rel = f"{base}.jpg"
-        want_ann[ann_rel] = sig_ann
+        if real:
+            want_ann[ann_rel] = sig_ann  # без настоящих лиц фото с рамками не нужно (старое уберётся)
         face_rels = {f"{base}_face{n}.jpg": f"{f['face_id']}:{crop_key}" for n, f in good}
         want_faces.update(face_rels)
-        need_ann = redo_ann or ann_man.files.get(ann_rel) != sig_ann or not os.path.isfile(os.path.join(ann_root, ann_rel))
+        need_ann = bool(real) and (redo_ann or ann_man.files.get(ann_rel) != sig_ann
+                                   or not os.path.isfile(os.path.join(ann_root, ann_rel)))
         need_faces = [rel for rel, sig in face_rels.items()
                       if redo_faces or face_man.files.get(rel) != sig or not os.path.isfile(os.path.join(face_root, rel))]
         if not need_ann and not need_faces:
@@ -385,7 +391,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         if need_ann:
             dst = os.path.join(ann_root, ann_rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            _write_jpeg(dst, annotate(bgr, faces))
+            _write_jpeg(dst, annotate(bgr, real))
             ann_man.files[ann_rel] = sig_ann
             stats["annotated"] += 1
         by_rel = {f"{base}_face{n}.jpg": f for n, f in good}
