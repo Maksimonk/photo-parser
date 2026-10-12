@@ -74,7 +74,11 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                  "progress": review.progress(db, n) if s.kind == "categorical" else None}
                 for n, s in ATTRIBUTES.items() if s.kind != "per_model"
             ]
+            from ..analysis import face_groups
+
             return 200, {"open_flags": review.open_flag_count(db), "pairs": face_dups.counts(db),
+                         "groups": {**face_groups.counts(db),
+                                    "merge": len(face_groups.merge_candidates(db, limit=1000)["items"])},
                          "attributes": attrs}
         if route == "faces":
             filters = {k: _one(query, k) for k in (
@@ -112,6 +116,20 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             nxt = [items[-1]["similarity"], items[-1]["pair_id"]] if len(items) == int(
                 _one(query, "limit", 30)) else None
             return 200, {"items": items, "next": nxt, "counts": face_dups.counts(db)}
+        if route == "merge-candidates":
+            from ..analysis import face_groups
+
+            after = _after(query)
+            data = face_groups.merge_candidates(db, after=after, limit=min(50, int(_one(query, "limit", 20))))
+            data["counts"] = face_groups.counts(db)
+            return 200, data
+        if route == "groups":
+            from ..analysis import face_groups
+
+            after = _after(query)
+            return 200, face_groups.list_groups(
+                db, section=_one(query, "section", "manual"), min_size=int(_one(query, "min_size", 2)),
+                after=after, limit=min(50, int(_one(query, "limit", 12))))
         if route == "models":
             return 200, review.model_stats(db)
         return 404, {"error": "нет такого раздела"}
@@ -163,6 +181,39 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
                     face_dups.decide(db, int(pair_id), pair["suggestion"], reviewer=who, now=now)
                     done += 1
             return 200, {"decided": done}
+        if route.startswith("group"):
+            from ..analysis import face_groups
+
+            if route == "group":
+                return 200, face_groups.decide(db, int(body["group_key"]), keep=[int(x) for x in body["keep"]],
+                                               drop=[int(x) for x in body["drop"]], reviewer=who, now=now)
+            if route == "group/undo":
+                return 200, face_groups.undo(db, int(body["group_key"]), reviewer=who, now=now)
+            if route == "group/split":
+                n = face_groups.split_people(db, int(body["group_key"]), [int(x) for x in body["faces"]],
+                                             reviewer=who, now=now)
+                return 200, {"constraints": n}
+            if route == "group/merge-persons":
+                # «это один человек»: объединить персоны пары, пару пометить решённой
+                pair = db.query_one("SELECT * FROM face_pairs WHERE pair_id = ?", (int(body["pair_id"]),))
+                if pair is None:
+                    raise KeyError("нет пары")
+                keep, other = sorted((int(pair["person_a"]), int(pair["person_b"])))
+                review.merge_persons(db, keep, other, reviewer=who, now=now)
+                face_dups.decide(db, int(body["pair_id"]), "keep_both", reviewer=who, now=now)
+                face_groups.rebuild(db, now=now)
+                return 200, {"person_id": keep}
+            if route == "groups/accept":
+                done = 0
+                for key in body["group_keys"]:
+                    g = face_groups.group(db, int(key))
+                    if g is None:
+                        continue
+                    ids = [f["face_id"] for f in g["faces"]]
+                    face_groups.decide(db, int(key), keep=[g["suggested_keep"]],
+                                       drop=[i for i in ids if i != g["suggested_keep"]], reviewer=who, now=now)
+                    done += 1
+                return 200, {"decided": done}
         if route == "person/best":
             review.set_best_face(db, int(body["person_id"]), int(body["face_id"]), reviewer=who, now=now)
             return 200, {"ok": True}

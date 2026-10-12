@@ -72,3 +72,13 @@ def test_null_predictions_are_listed_but_not_counted():
              ModelVote("b", "v1", Prediction("eyes", null_reason="face_too_small"))]
     r = combine("eyes", votes)
     assert r.n_models == 1 and len(r.contributing) == 2 and r.value == "open"
+
+
+def test_lone_dissenter_ranks_below_even_split():
+    split = combine("eyes", [vote("a", "eyes", {"open": .95, "closed": .05}),
+                             vote("b", "eyes", {"closed": .95, "open": .05})])
+    lone = combine("eyes", [vote("a", "eyes", {"open": .95, "closed": .05}),
+                            vote("b", "eyes", {"open": .95, "closed": .05}),
+                            vote("c", "eyes", {"closed": .95, "open": .05})])
+    assert split.flags and lone.flags
+    assert lone.flags[0].severity < split.flags[0].severity

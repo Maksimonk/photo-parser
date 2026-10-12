@@ -145,6 +145,8 @@ def combine_categorical(attribute: str, votes: Sequence[ModelVote],
     if conflict:
         va, a_val, a_p, vb, b_val, b_p = conflict
         severity = min(1.0, 0.5 + (min(a_p, b_p) - rules.confident) / (1 - rules.confident) * 0.5)
+        # одиночное возражение против согласного большинства — ниже в очереди, чем спор 1:1
+        severity *= min(1.0, 1.34 - result.agreement)
         result.flags.append(FlagSpec(
             "models_disagree", round(severity, 3),
             f"{_fmt(va.model, a_val, a_p)}; {_fmt(vb.model, b_val, b_p)}"))

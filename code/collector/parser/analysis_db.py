@@ -435,6 +435,52 @@ _FACE_DUPS_SCHEMA = (
     """,
 )
 
+# --- 004: группы дублей (их бывает не 2, а 3, 10 — серия кадров) -----------------------
+# Группа — связная компонента пар-кандидатов; решения пишутся по каждому лицу.
+_FACE_GROUPS_SCHEMA = (
+    """
+    CREATE TABLE face_dup_groups (
+        group_key       INTEGER PRIMARY KEY,   -- наименьший face_id группы
+        face_ids_json   TEXT    NOT NULL,      -- по убыванию качества
+        size            INTEGER NOT NULL,
+        persons_json    TEXT,                  -- персоны внутри (больше одной — «один ли человек?»)
+        max_similarity  REAL,
+        min_similarity  REAL,
+        confident       INTEGER NOT NULL DEFAULT 0,  -- все связи: тот же снимок, модели согласны
+        suggested_keep  INTEGER,               -- лучшее по качеству
+        computed_at     REAL    NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_groups_queue ON face_dup_groups(confident, max_similarity)",
+    # keep | drop | undone (отмена — вернуть лицо в очередь); source manual | auto
+    """
+    CREATE TABLE face_dup_face_decisions (
+        id            INTEGER PRIMARY KEY,
+        face_id       INTEGER NOT NULL,
+        group_key     INTEGER,
+        decision      TEXT    NOT NULL CHECK (decision IN ('keep', 'drop', 'undone')),
+        source        TEXT    NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'auto')),
+        reviewer      TEXT,
+        created_at    REAL    NOT NULL,
+        superseded_by INTEGER
+    )
+    """,
+    "CREATE INDEX idx_fdfd_face ON face_dup_face_decisions(face_id) WHERE superseded_by IS NULL",
+    "CREATE INDEX idx_fdfd_group ON face_dup_face_decisions(group_key) WHERE superseded_by IS NULL",
+    "DROP VIEW excluded_faces",
+    """
+    CREATE VIEW excluded_faces AS
+    SELECT face_b AS face_id, decision, source, id AS decision_id FROM face_dup_decisions
+     WHERE superseded_by IS NULL AND decision IN ('keep_a', 'drop_both')
+    UNION
+    SELECT face_a, decision, source, id FROM face_dup_decisions
+     WHERE superseded_by IS NULL AND decision IN ('keep_b', 'drop_both')
+    UNION
+    SELECT face_id, decision, source, id FROM face_dup_face_decisions
+     WHERE superseded_by IS NULL AND decision = 'drop'
+    """,
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -456,6 +502,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     ),
     Migration(2, "002_ensemble_review", _ENSEMBLE_SCHEMA),
     Migration(3, "003_face_duplicates", _FACE_DUPS_SCHEMA),
+    Migration(4, "004_face_dup_groups", _FACE_GROUPS_SCHEMA),
 )
 
 

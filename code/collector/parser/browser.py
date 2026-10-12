@@ -2559,6 +2559,15 @@ def _capture_page(
     candidates = [u for u in upgrade_candidates(raw_candidates) if u not in capture.seen_urls]
     if downloader is not None:
         candidates = candidates[:MAX_QUEUED_CANDIDATES]
+        try:
+            # уже скачанное/отбракованное раньше (значки и логотипы оформления сайта
+            # повторяются на каждой странице) — ни браузер, ни фон заново не грузят
+            seen_before = downloader.repo.known(candidates)
+        except Exception:  # noqa: BLE001 — проверка не обязательна для сбора
+            seen_before = set()
+        if seen_before:
+            candidates = [u for u in candidates if u not in seen_before]
+            print(f"[*] Уже известны базе, не докачиваю: {len(seen_before)}")
         if candidates:
             # сначала сам браузер, в этой же вкладке и параллельно: его сеть пропускают
             # защиты, которые «вешают» не-браузерные клиенты; остаток — фоновому HTTP-пулу

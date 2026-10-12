@@ -295,6 +295,16 @@ class JobQueue:
             return 1
         return cursor.rowcount or 0
 
+    def requeue_stage(self, stage: str) -> int:
+        """Все завершённые задания этапа — снова в очередь (``reanalyze``)."""
+        cursor = self.db.execute(
+            "UPDATE analysis_jobs SET status = 'pending', attempts = 0, next_retry_at = NULL, "
+            "last_error = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ? "
+            "WHERE stage = ? AND status IN ('done', 'skipped', 'failed')",
+            (self.now(), stage),
+        )
+        return cursor.rowcount or 0
+
     def requeue_skipped(self, stage: str, prefix: str = SKIP_NO_MODEL) -> int:
         """Пропущенные из-за отсутствия модели — снова в pending (модель появилась).
 

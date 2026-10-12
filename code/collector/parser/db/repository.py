@@ -1744,6 +1744,30 @@ class DownloadRepository:
                 added += cursor.rowcount or 0
         return added
 
+    def known(self, candidates: Sequence[str]) -> set[str]:
+        """Какие из адресов уже не нужно качать: картинка есть/дубль/отбракована
+        (мелкая, svg, трекер) или загрузчик закончил с ней окончательно.
+        Неудачные (failed) сюда не входят — их стоит попробовать снова."""
+        by_key: dict[str, str] = {}
+        for url in candidates:
+            key = urls.url_key(urls.stored_http_url(url))
+            if key:
+                by_key[key] = url
+        keys = list(by_key)
+        found: set[str] = set()
+        for start in range(0, len(keys), 500):
+            chunk = keys[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            for row in self.db.query_all(
+                f"SELECT source_url_key AS k FROM images WHERE source_url_key IN ({marks}) "
+                "AND download_status IN ('downloaded', 'duplicate', 'skipped', 'deleted') "
+                f"UNION SELECT source_url_key FROM downloads WHERE source_url_key IN ({marks}) "
+                "AND status IN ('done', 'gone', 'skipped', 'dead')",
+                (*chunk, *chunk),
+            ):
+                found.add(by_key[row["k"]])
+        return found
+
     def claim(self, owner: str, *, lease_seconds: float = 300.0,
               exclude_domains: Sequence[str] = ()) -> Optional[sqlite3.Row]:
         """Взять задание. ``exclude_domains`` — домены, к которым сейчас нельзя

@@ -68,7 +68,7 @@
     .imgwrap { position: relative; } .imgwrap img { width: 100%; display: block; }
     .imgwrap .box-overlay { position: absolute; border: 2px solid; pointer-events: none; }
     .imgwrap .box-overlay span { position: absolute; top: -16px; left: -2px; font-size: 10px; color: #fff; padding: 0 3px; }
-    .muted { color: var(--muted); } .ok { color: var(--ok); } .bad { color: var(--bad); }
+    .muted { color: var(--muted); } .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
     .empty { background: var(--paper); border: 1px solid var(--line); padding: 20px; color: var(--muted); }
     .toast { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); background: var(--ink);
              color: #fff; padding: 6px 14px; display: none; z-index: 20; }
@@ -100,6 +100,7 @@
       <label>Согласие ≤ <input type="number" id="vAgreeMax" step="0.05" min="0" max="1"></label>
       <label><input type="checkbox" id="vFlags"> с флагами</label>
       <label><input type="checkbox" id="vBest"> только лучшие кадры</label>
+      <label title="отбракованные: ложные лица, слишком мелкие, не фото"><input type="checkbox" id="vAccepted" checked> только годные лица</label>
       <label>Сортировка <select id="vSort"><option value="confidence">уверенность ↑</option><option value="severity">флаги ↓</option><option value="quality">качество ↓</option><option value="date">новые</option></select></label>
       <span class="progress" id="vProgress"></span>
     </div>
@@ -127,10 +128,9 @@
   <section class="panel" id="dups">
     <div class="groups" id="dSections"></div>
     <div class="bar">
-      <label>Вид <select id="dKind"><option value="">все</option><option value="near_identical">тот же снимок</option><option value="same_person">тот же человек</option><option value="maybe_same">может быть тот же (разные персоны)</option></select></label>
-      <label>Похожесть ≥ <input type="number" id="dSim" step="0.05" min="0" max="1"></label>
-      <span class="hint">Клавиши: <kbd>A</kbd> — оставить левое, <kbd>B</kbd> — правое, <kbd>K</kbd> — оба, <kbd>D</kbd> — убрать оба, <kbd>N</kbd> — разные люди, <kbd>Space</kbd> — принять предложение, <kbd>Z</kbd> — отменить</span>
-      <button class="btn primary" id="dAcceptPage">Принять предложения на странице</button>
+      <label>Размер группы ≥ <input type="number" id="dMin" min="2" value="2"></label>
+      <span class="hint">Клик по лицу — оставить/убрать · <kbd>Shift</kbd>+клик — отметить для «разные люди» · <kbd>J</kbd>/<kbd>K</kbd> — по группам · <kbd>Enter</kbd>/<kbd>Space</kbd> — применить · <kbd>A</kbd> — оставить все · <kbd>D</kbd> — убрать все · <kbd>Z</kbd> — отменить решение группы</span>
+      <button class="btn primary" id="dAcceptPage">Принять предложения на странице (оставить лучшее)</button>
     </div>
     <div class="cards" id="dList"></div>
     <div class="actions"><button class="btn" id="dNext">Ещё →</button></div>
@@ -198,7 +198,7 @@ async function loadSummary() {
   SUMMARY = await getJSON("/api/review/summary");
   if (SUMMARY.empty) { $("main").innerHTML = `<div class="empty">${esc(SUMMARY.message)}</div>`; return false; }
   $("#flagsBadge").textContent = SUMMARY.open_flags;
-  $("#dupsBadge").textContent = (SUMMARY.pairs.manual || 0) + (SUMMARY.pairs.confident || 0);
+  $("#dupsBadge").textContent = (SUMMARY.groups.manual || 0) + (SUMMARY.groups.confident || 0) + (SUMMARY.groups.merge || 0);
   return true;
 }
 
@@ -228,6 +228,7 @@ function facesQuery(after) {
   for (const [k, sel] of Object.entries(map)) if ($(sel).value !== "") q.set(k, $(sel).value);
   if ($("#vFlags").checked) q.set("flags", "1");
   if ($("#vBest").checked) q.set("best_only", "1");
+  if ($("#vAccepted").checked) q.set("rejected", "0");
   if (after) q.set("after", JSON.stringify(after));
   return "/api/review/faces?" + q.toString();
 }
@@ -295,7 +296,7 @@ $("#vConfirmPage").addEventListener("click", async () => {
   catch (e) { toast(e.message, true); }
 });
 $("#vNext").addEventListener("click", () => V.next ? loadFaces(false) : toast("Это последняя страница"));
-["vAttr", "vValue", "vSource", "vVerified", "vSort", "vConfMin", "vConfMax", "vAgreeMax", "vFlags", "vBest"].forEach((id) =>
+["vAttr", "vValue", "vSource", "vVerified", "vSort", "vConfMin", "vConfMax", "vAgreeMax", "vFlags", "vBest", "vAccepted"].forEach((id) =>
   $("#" + id).addEventListener("change", () => { if (id === "vAttr") { writeState({vValue: ""}); fillValueSelect(); } loadFaces(true); }));
 
 // --- нужна проверка --------------------------------------------------------------------------
@@ -364,77 +365,129 @@ async function flagAction(act, value) {
 ["fReason", "fSev", "fModel"].forEach((id) => $("#" + id).addEventListener("change", () => loadFlags(true)));
 $("#fNext").addEventListener("click", () => F.next ? loadFlags(false) : toast("Больше нет"));
 
-// --- дубли лиц ---------------------------------------------------------------------------------
-const D = {items: [], next: null, focus: 0, section: "manual"};
-const SECTION_NAMES = {manual: "Решить вручную", confident: "Уверенные — подтвердите", auto: "Скрыто автоматически (можно вернуть)", decided: "Уже решено"};
-const DECISION_NAMES = {keep_a: "оставить левое", keep_b: "оставить правое", keep_both: "оставить оба", drop_both: "убрать оба", not_same_person: "разные люди", undone: "в очереди"};
-function pairsQuery(after) {
-  const q = new URLSearchParams({section: D.section, limit: 30});
-  if ($("#dKind").value) q.set("kind", $("#dKind").value);
-  if ($("#dSim").value !== "") q.set("min_similarity", $("#dSim").value);
-  if (after) q.set("after", JSON.stringify(after));
-  return "/api/review/pairs?" + q;
-}
+// --- дубли лиц: группы (их бывает 3, 10 — серия кадров) ----------------------------------------
+const D = {items: [], next: null, focus: 0, section: "manual", plan: {}, split: {}};
+const SECTION_NAMES = {manual: "Решить вручную", confident: "Уверенные (тот же снимок) — подтвердите", merge: "Возможно один человек", auto: "Скрыто автоматически — можно вернуть", decided: "Уже решено"};
 async function loadPairs(reset) {
-  const data = await getJSON(pairsQuery(reset ? null : D.next));
+  const q = new URLSearchParams({section: D.section, limit: 12, min_size: $("#dMin").value || 2});
+  if (!reset && D.next) q.set("after", JSON.stringify(D.next));
+  const data = await getJSON((D.section === "merge" ? "/api/review/merge-candidates?" : "/api/review/groups?") + q);
+  if (D.section === "merge") {
+    D.items = reset ? data.items : D.items.concat(data.items); D.next = data.next; if (reset) D.focus = 0;
+    renderSections(data.counts); renderMerge(); return;
+  }
   D.items = reset ? data.items : D.items.concat(data.items); D.next = data.next; if (reset) D.focus = 0;
-  const c = data.counts;
-  $("#dupsBadge").textContent = (c.manual || 0) + (c.confident || 0);
+  D.items.forEach((g) => { if (!D.plan[g.group_key]) D.plan[g.group_key] = initialPlan(g); });
+  renderSections(data.counts);
+  renderPairs();
+}
+function renderSections(c) {
+  c = {...c, merge: SUMMARY && SUMMARY.groups ? SUMMARY.groups.merge : "…"};
+  $("#dupsBadge").textContent = (c.manual || 0) + (c.confident || 0) + (+c.merge || 0);
   $("#dSections").innerHTML = Object.entries(SECTION_NAMES).map(([k, n]) =>
-    `<button class="btn ${D.section === k ? "active" : ""}" data-s="${k}">${n} (${c[k] || 0})</button>`).join("") +
+    `<button class="btn ${D.section === k ? "active" : ""}" data-s="${k}">${n} (${c[k] ?? 0})</button>`).join("") +
     `<span class="hint">лиц убрано: ${c.excluded_faces || 0}</span>`;
   $("#dSections").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { D.section = b.dataset.s; loadPairs(true); }));
-  renderPairs();
+}
+function renderMerge() {
+  const list = $("#dList");
+  if (!D.items.length) { list.innerHTML = '<div class="empty">Похожих персон не осталось.</div>'; return; }
+  list.innerHTML = D.items.map((p, i) => {
+    const sims = JSON.parse(p.sims_json || "{}");
+    return `<div class="card ${i === D.focus ? "focus" : ""}" data-i="${i}">
+      <div class="faces"><img src="/face/${p.face_a}.jpg" data-face="${p.face_a}"><img src="/face/${p.face_b}.jpg" data-face="${p.face_b}"></div>
+      <div><div class="reason">человек ${esc(p.person_a)} и человек ${esc(p.person_b)} — похожи ${fmt(p.similarity)} ${p.models_agree ? '<span class="ok">все модели: тот же</span>' : '<span class="warn">модели не уверены</span>'}</div>
+      <table><tr>${Object.keys(sims).map((m) => `<th>${esc(m)}</th>`).join("")}</tr><tr>${Object.values(sims).map((v) => `<td>${fmt(v)}</td>`).join("")}</tr></table>
+      <div class="actions"><button class="btn primary" data-m="same">Это один человек — объединить</button>
+        <button class="btn" data-m="diff">Разные люди</button>
+        <button class="btn" data-m="pa">Человек ${esc(p.person_a)} →</button><button class="btn" data-m="pb">Человек ${esc(p.person_b)} →</button></div></div></div>`;
+  }).join("");
+  list.querySelectorAll("img[data-face]").forEach((img) => img.addEventListener("click", () => openFace(+img.dataset.face)));
+  list.querySelectorAll(".card").forEach((card) => card.querySelectorAll("button").forEach((b) => b.addEventListener("click", async () => {
+    const p = D.items[+card.dataset.i];
+    try {
+      if (b.dataset.m === "pa") return openPerson(p.person_a);
+      if (b.dataset.m === "pb") return openPerson(p.person_b);
+      if (b.dataset.m === "same") await post("group/merge-persons", {pair_id: p.pair_id});
+      else await post("pair", {pair_id: p.pair_id, decision: "not_same_person"});
+      await loadSummary(); await loadPairs(true);
+    } catch (e) { toast(e.message, true); }
+  })));
+}
+function initialPlan(g) {
+  // уже решено — как решено; иначе предложение: оставить лучшее, остальные убрать
+  const plan = {};
+  g.faces.forEach((f) => { plan[f.face_id] = f.decision ? f.decision === "keep" : f.face_id === g.suggested_keep; });
+  return plan;
 }
 function renderPairs() {
   const list = $("#dList");
   if (!D.items.length) { list.innerHTML = '<div class="empty">Здесь пусто.</div>'; return; }
-  list.innerHTML = D.items.map((p, i) => {
-    const sims = JSON.parse(p.sims_json || "{}");
-    const dropA = ["keep_b", "drop_both"].includes(p.decision), dropB = ["keep_a", "drop_both"].includes(p.decision);
-    const sugg = p.suggestion ? `предложение: <b>${esc(DECISION_NAMES[p.suggestion])}</b> (уверенность ${fmt(p.confidence)})` : "";
-    const decided = p.decision ? `<div>решение: <b>${esc(DECISION_NAMES[p.decision] || p.decision)}</b> · ${esc(p.decision_source)} · ${esc(p.reviewer || "")}</div>` : "";
-    const kindName = {near_identical: "тот же снимок", same_person: "тот же человек, разные снимки", maybe_same: "похожи, но разные персоны"}[p.kind] || p.kind;
-    return `<div class="card ${i === D.focus ? "focus" : ""}" data-i="${i}">
-      <div class="faces"><img src="/face/${p.face_a}.jpg" data-face="${p.face_a}" class="${dropA ? "drop" : (p.decision ? "keep" : "")}">
-                         <img src="/face/${p.face_b}.jpg" data-face="${p.face_b}" class="${dropB ? "drop" : (p.decision ? "keep" : "")}"></div>
-      <div><div class="reason">${esc(kindName)} · похожесть ${fmt(p.similarity)} ${p.models_agree ? '<span class="ok">все модели: тот же</span>' : '<span class="bad">модели расходятся</span>'}</div>
-      <table><tr><th></th><th>левое (лицо ${p.face_a})</th><th>правое (лицо ${p.face_b})</th></tr>
-        <tr><td>качество</td><td>${fmt(p.quality_a)}</td><td>${fmt(p.quality_b)}</td></tr>
-        <tr><td>человек</td><td>${esc(p.person_a)}</td><td>${esc(p.person_b)}</td></tr></table>
-      <table><tr>${Object.keys(sims).map((m) => `<th>${esc(m)}</th>`).join("")}<th>dHash</th><th>CLIP картинок</th></tr>
-        <tr>${Object.values(sims).map((v) => `<td>${fmt(v)}</td>`).join("")}<td>${fmt(p.phash_dist, 0)}</td><td>${fmt(p.clip_image_sim)}</td></tr></table>
-      <div class="muted">${sugg}</div>${decided}
+  list.innerHTML = D.items.map((g, i) => {
+    const plan = D.plan[g.group_key], split = D.split[g.group_key] || new Set();
+    const kept = g.faces.filter((f) => plan[f.face_id]).length;
+    const persons = g.persons.length > 1 ? `<span class="bad">в группе ${g.persons.length} разных персоны — проверьте, один ли это человек</span>` : "";
+    const edges = g.edges.slice(0, 6).map((e) => {
+      const sims = JSON.parse(e.sims_json || "{}");
+      return `<tr><td>${e.face_a}–${e.face_b}</td><td>${esc({near_identical: "тот же снимок", same_person: "тот же человек", maybe_same: "похожи"}[e.kind] || e.kind)}</td>${Object.entries(sims).map(([m, v]) => `<td>${esc(m)} ${fmt(v)}</td>`).join("")}<td>dHash ${fmt(e.phash_dist, 0)}</td><td>CLIP ${fmt(e.clip_image_sim)}</td></tr>`;
+    }).join("");
+    return `<div class="card ${i === D.focus ? "focus" : ""}" data-i="${i}" style="display:block">
+      <div><span class="reason">группа из ${g.size}</span> · похожесть ${fmt(g.min_similarity)}–${fmt(g.max_similarity)} ${g.confident ? '<span class="ok">уверенный дубль</span>' : ""} ${g.auto ? '<span class="warn">скрыто автоматически</span>' : ""} ${persons}</div>
+      <div class="grid" style="margin:8px 0">${g.faces.map((f) => `<div class="tile ${plan[f.face_id] ? "verified" : ""} ${split.has(f.face_id) ? "marked" : ""}" data-face="${f.face_id}">
+        <img src="/face/${f.face_id}.jpg"><div class="val"><span>${plan[f.face_id] ? "оставить" : "убрать"}${f.face_id === g.suggested_keep ? " ★" : ""}</span><span>${fmt(f.quality)}</span></div></div>`).join("")}</div>
+      <div class="muted">оставить: ${kept} из ${g.size} · ★ — лучшее по качеству · человек ${g.persons.map(esc).join(", ")}</div>
+      <table>${edges}</table>
       <div class="actions">
-        <button class="btn" data-d="keep_a"><kbd>A</kbd> оставить левое</button>
-        <button class="btn" data-d="keep_b"><kbd>B</kbd> оставить правое</button>
-        <button class="btn" data-d="keep_both"><kbd>K</kbd> оставить оба</button>
-        <button class="btn" data-d="drop_both"><kbd>D</kbd> убрать оба</button>
-        <button class="btn" data-d="not_same_person"><kbd>N</kbd> разные люди</button>
-        ${p.decision ? '<button class="btn" data-d="undo"><kbd>Z</kbd> отменить</button>' : ""}
-      </div></div></div>`;
+        <button class="btn primary" data-a="apply"><kbd>Enter</kbd> применить</button>
+        <button class="btn" data-a="all"><kbd>A</kbd> оставить все</button>
+        <button class="btn" data-a="none"><kbd>D</kbd> убрать все</button>
+        <button class="btn" data-a="split">Отмеченные (Shift+клик) — другой человек</button>
+        <button class="btn" data-a="card">Карточка лучшего</button>
+        ${g.faces.some((f) => f.decision) ? '<button class="btn" data-a="undo"><kbd>Z</kbd> отменить решение</button>' : ""}
+      </div></div>`;
   }).join("");
-  list.querySelectorAll("img[data-face]").forEach((img) => img.addEventListener("click", () => openFace(+img.dataset.face)));
-  list.querySelectorAll(".card").forEach((card) => card.querySelectorAll("button").forEach((b) =>
-    b.addEventListener("click", () => { D.focus = +card.dataset.i; pairAction(b.dataset.d); })));
+  list.querySelectorAll(".card").forEach((card) => {
+    const i = +card.dataset.i, g = D.items[i];
+    card.querySelectorAll(".tile").forEach((t) => t.addEventListener("click", (e) => {
+      const id = +t.dataset.face; D.focus = i;
+      if (e.shiftKey) { const s = D.split[g.group_key] || (D.split[g.group_key] = new Set()); s.has(id) ? s.delete(id) : s.add(id); }
+      else D.plan[g.group_key][id] = !D.plan[g.group_key][id];
+      renderPairs();
+    }));
+    card.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { D.focus = i; pairAction(b.dataset.a); }));
+  });
 }
-async function pairAction(decision) {
-  const p = D.items[D.focus]; if (!p) return;
+async function pairAction(action) {
+  const g = D.items[D.focus]; if (!g) return;
+  const plan = D.plan[g.group_key];
   try {
-    if (decision === "undo") await post("pair/undo", {pair_id: p.pair_id});
-    else await post("pair", {pair_id: p.pair_id, decision});
-    if (D.section === "manual" || D.section === "confident") { D.items.splice(D.focus, 1); D.focus = Math.min(D.focus, D.items.length - 1); renderPairs(); }
-    else await loadPairs(true);
-    if (D.items.length < 5 && D.next) loadPairs(false);
+    if (action === "card") { openFace(g.suggested_keep); return; }
+    if (action === "all") g.faces.forEach((f) => plan[f.face_id] = true);
+    if (action === "none") g.faces.forEach((f) => plan[f.face_id] = false);
+    if (action === "undo") { await post("group/undo", {group_key: g.group_key}); delete D.plan[g.group_key]; toast("Решение отменено"); await loadPairs(true); return; }
+    if (action === "split") {
+      const faces = [...(D.split[g.group_key] || [])];
+      if (!faces.length) { toast("Отметьте лица Shift+кликом"); return; }
+      await post("group/split", {group_key: g.group_key, faces}); delete D.split[g.group_key]; toast("Отделено"); await loadPairs(true); return;
+    }
+    if (["apply", "all", "none"].includes(action)) {
+      const keep = g.faces.filter((f) => plan[f.face_id]).map((f) => f.face_id);
+      const drop = g.faces.filter((f) => !plan[f.face_id]).map((f) => f.face_id);
+      await post("group", {group_key: g.group_key, keep, drop});
+      if (D.section === "manual" || D.section === "confident") { D.items.splice(D.focus, 1); D.focus = Math.min(D.focus, D.items.length - 1); renderPairs(); }
+      else await loadPairs(true);
+      await loadSummary(); renderSections(SUMMARY.groups);
+      if (D.items.length < 4 && D.next) loadPairs(false);
+    }
   } catch (e) { toast(e.message, true); }
 }
 $("#dAcceptPage").addEventListener("click", async () => {
-  const ids = D.items.filter((p) => p.suggestion && !p.decision).map((p) => p.pair_id);
-  if (!ids.length) return;
-  try { const r = await post("pairs/accept", {pair_ids: ids}); toast(`Принято: ${r.decided}`); loadPairs(true); }
+  const keys = D.items.map((g) => g.group_key);
+  if (!keys.length) return;
+  try { const r = await post("groups/accept", {group_keys: keys}); toast(`Принято групп: ${r.decided}`); loadPairs(true); }
   catch (e) { toast(e.message, true); }
 });
-["dKind", "dSim"].forEach((id) => $("#" + id).addEventListener("change", () => loadPairs(true)));
+$("#dMin").addEventListener("change", () => loadPairs(true));
 $("#dNext").addEventListener("click", () => D.next ? loadPairs(false) : toast("Больше нет"));
 
 // --- модели ------------------------------------------------------------------------------------
@@ -544,10 +597,9 @@ document.addEventListener("keydown", (e) => {
     if (spec && spec.hotkeys[e.key]) { flagAction("val", spec.hotkeys[e.key]); return; }
   } else if (activeTab === "dups") {
     if (k === "j" || k === "arrowdown") { e.preventDefault(); D.focus = Math.min(D.items.length - 1, D.focus + 1); renderPairs(); document.querySelector("#dList .focus")?.scrollIntoView({block: "nearest"}); return; }
-    if (k === "arrowup") { e.preventDefault(); D.focus = Math.max(0, D.focus - 1); renderPairs(); return; }
-    const map = {a: "keep_a", b: "keep_b", k: "keep_both", d: "drop_both", n: "not_same_person"};
-    if (map[k]) { pairAction(map[k]); return; }
-    if (k === " ") { e.preventDefault(); const p = D.items[D.focus]; if (p && p.suggestion) pairAction(p.suggestion); }
+    if (k === "k" || k === "arrowup") { e.preventDefault(); D.focus = Math.max(0, D.focus - 1); renderPairs(); document.querySelector("#dList .focus")?.scrollIntoView({block: "nearest"}); return; }
+    const map = {enter: "apply", " ": "apply", a: "all", d: "none"};
+    if (map[k]) { e.preventDefault(); pairAction(map[k]); }
   }
 });
 

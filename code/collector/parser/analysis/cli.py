@@ -70,7 +70,26 @@ def register(subparsers: Any) -> None:
     analyze.add_argument(
         "--json", action="store_true", help="сводку — JSON в stdout (журнал — в stderr)"
     )
-    analyze.set_defaults(func=cmd_analyze)
+    analyze.add_argument("--profile", choices=("fast", "balanced", "max"), default=None,
+                         help="набор моделей (по умолчанию из настроек: balanced)")
+    analyze.set_defaults(func=cmd_analyze, reanalyze=False, model=None)
+
+    reanalyze = subparsers.add_parser(
+        "reanalyze",
+        help="пересчитать этап заново (attributes | quality), ручные метки не трогаются",
+        description=(
+            "Вернуть задания этапа в очередь и пересчитать. --model — пересчитать ответы "
+            "только этой модели (даже если они уже есть). Ручные метки, решения по дублям "
+            "и ограничения по людям не меняются никогда."
+        ),
+    )
+    reanalyze.add_argument("--stage", choices=("attributes", "quality"), required=True)
+    reanalyze.add_argument("--model", action="append", default=None, help="имя модели (можно несколько)")
+    reanalyze.add_argument("--profile", choices=("fast", "balanced", "max"), default=None)
+    reanalyze.add_argument("--limit", type=int, default=None)
+    reanalyze.add_argument("--json", action="store_true")
+    reanalyze.set_defaults(func=cmd_analyze, reanalyze=True, recluster=False, download_models=False,
+                           detector="auto", batch=None, max_attempts=None)
 
     export = subparsers.add_parser(
         "export",
@@ -130,6 +149,9 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
         summary = run_analysis(
             stages=(args.stage,),
             limit=args.limit,
+            reanalyze=bool(getattr(args, "reanalyze", False)),
+            force_models=getattr(args, "model", None),
+            profile=getattr(args, "profile", None),
             detector_choice=args.detector,
             recluster=args.recluster,
             download_models=args.download_models,

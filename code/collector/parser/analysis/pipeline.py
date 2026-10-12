@@ -1080,6 +1080,7 @@ def run_analysis(
     attribute_models: Optional[dict[str, Any]] = None,
     force_models: Optional[Iterable[str]] = None,
     profile: Optional[str] = None,
+    reanalyze: bool = False,
     download_models: bool = False,
     batch: Optional[int] = None,
     max_attempts: Optional[int] = None,
@@ -1179,6 +1180,12 @@ def run_analysis(
                 released = queue.release_orphaned_leases()
                 if released:
                     note(f"осиротевших заданий после прошлого запуска: {released}")
+            if reanalyze:
+                # пересчитать этап заново; ответы моделей — новой строкой (версия модели),
+                # ручные метки и решения не трогаются никогда
+                for stage in stage_list:
+                    if stage in (STAGE_ATTRIBUTES, STAGE_QUALITY):
+                        note(f"reanalyze {stage}: в очередь снова {queue.requeue_stage(stage)} заданий")
             pipeline = Pipeline(
                 db,
                 cfg,
@@ -1227,6 +1234,9 @@ def run_analysis(
                                  near_identical_clip=cfg.face_dup_clip,
                                  auto_remove=cfg.face_dup_auto_remove),
                     now=now(), primary=cfg.cluster_embedder, log=log)
+                from .face_groups import rebuild as rebuild_groups
+
+                summary["face_groups"] = rebuild_groups(db, now=now(), auto_remove=cfg.face_dup_auto_remove)
             if STAGE_BEST in stage_list or recluster:
                 summary["best"] = pipeline.best()
                 log(f"[+] best: {summary['best']}")

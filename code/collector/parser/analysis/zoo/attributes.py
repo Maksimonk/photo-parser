@@ -405,7 +405,14 @@ def load_prompts(path: str = _PROMPTS_PATH) -> dict[str, dict]:
 
 
 class ClipZeroShot:
-    """CLIP: средний текстовый эмбеддинг подсказок класса → softmax по классам."""
+    """CLIP: средний текстовый эмбеддинг подсказок класса → softmax по классам.
+
+    Атрибуты с классом ``none`` (очки, головной убор, маска, борода) — в два шага:
+    сначала «none / что-то есть» (против среднего эмбеддинга всех остальных
+    классов), потом — какой именно. Иначе ``none`` в одном softmax соревнуется с
+    шестью видами головных уборов, их сумма почти всегда больше, и CLIP «видел»
+    головной убор на 45 из 49 лиц Википедии (живая проверка, DECISIONS D-017).
+    """
 
     def __init__(self, name: str, arch: str, pretrained: str, prompts: Optional[dict] = None):
         import open_clip
@@ -415,7 +422,7 @@ class ClipZeroShot:
 
         apply_cache_env(offline=True)
         self.name = name
-        self.version = f"{arch}/{pretrained}/open_clip-{open_clip.__version__}"
+        self.version = f"{arch}/{pretrained}/open_clip-{open_clip.__version__}/none2step"
         self._torch = torch
         self._model, _, self._preprocess = open_clip.create_model_and_transforms(arch, pretrained=pretrained)
         self._model.eval()
@@ -445,6 +452,22 @@ class ClipZeroShot:
         emb = emb / emb.norm(dim=-1, keepdim=True)
         return emb.numpy().reshape(-1)
 
+    def _none_two_step(self, classes: list[str], text: np.ndarray, emb: np.ndarray) -> dict[str, float]:
+        idx_none = classes.index("none")
+        others = [i for i in range(len(classes)) if i != idx_none]
+        any_vec = text[others].mean(axis=0)
+        any_vec = any_vec / (np.linalg.norm(any_vec) or 1.0)
+        two = self.logit_scale * np.array([text[idx_none] @ emb, any_vec @ emb])
+        e2 = np.exp(two - two.max())
+        p_none = float(e2[0] / e2.sum())
+        sub = self.logit_scale * (text[others] @ emb)
+        e = np.exp(sub - sub.max())
+        q = e / e.sum()
+        scores = {"none": p_none}
+        for i, p in zip(others, q, strict=True):
+            scores[classes[i]] = (1.0 - p_none) * float(p)
+        return scores
+
     def image_embedding(self, ctx: FaceContext) -> np.ndarray:
         key = f"clip:{self.name}:image"
         if key not in ctx._cache:
@@ -461,9 +484,12 @@ class ClipZeroShot:
         for attr, (classes, text) in self._text.items():
             emb = image_emb if self.prompts[attr].get("scope") == "image" else face_emb
             logits = self.logit_scale * (text @ emb)
-            e = np.exp(logits - logits.max())
-            probs = e / e.sum()
-            scores = dict(zip(classes, (float(p) for p in probs), strict=True))
+            if "none" in classes and len(classes) > 2:
+                scores = self._none_two_step(classes, text, emb)
+            else:
+                e = np.exp(logits - logits.max())
+                probs = e / e.sum()
+                scores = dict(zip(classes, (float(p) for p in probs), strict=True))
             out.append(Prediction.categorical(attr, scores))
             if attr == "age_group":
                 # второе числовое мнение о возрасте: матожидание по центрам групп

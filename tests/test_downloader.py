@@ -227,3 +227,19 @@ def test_dead_domain_does_not_block_other_domains(site, db):
     for url, _ in fast:
         assert _status(repo, url)["status"] == "done"
     assert D.DEAD_DOMAIN_FAILURES == 3
+
+
+def test_known_urls_are_not_fetched_again(site, db):
+    """Значки оформления сайта повторяются на каждой странице: второй раз не качаем."""
+    images = ImageRepository(db)
+    store = ImageStore(run_no=1, images=images, min_side=32)
+    repo = DownloadRepository(db)
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.0), owner="t:known", workers=2).start()
+    try:
+        ok, tiny = site.url("/img/known-ok.jpg"), site.url("/special/icon.png")
+        dl.enqueue([(ok, "img"), (tiny, "img")], page_url=site.url("/p"), run_id=1)
+        assert dl.drain(timeout=30)
+    finally:
+        dl.stop()
+    fresh = site.url("/img/never-seen.jpg")
+    assert repo.known([ok, tiny, fresh]) == {ok, tiny}

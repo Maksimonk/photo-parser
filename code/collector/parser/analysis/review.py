@@ -225,9 +225,12 @@ def undo_label(db: Database, face_id: int, attribute: str, *, reviewer: str, now
 
 def list_flags(db: Database, *, check: Optional[str] = None, reason: Optional[str] = None,
                min_severity: Optional[float] = None, model: Optional[str] = None,
-               status: str = "open", after: Optional[list] = None, limit: int = 40) -> dict[str, Any]:
+               status: str = "open", after: Optional[list] = None, limit: int = 40,
+               include_rejected: bool = False) -> dict[str, Any]:
     where = ["status = ?"]
     params: list[Any] = [status]
+    if not include_rejected:
+        where.append(_NOT_REJECTED)
     if check:
         where.append("attribute_or_check = ?")
         params.append(check)
@@ -254,7 +257,7 @@ def list_flags(db: Database, *, check: Optional[str] = None, reason: Optional[st
     nxt = [rows[-1]["severity"], rows[-1]["id"]] if len(rows) == limit else None
     groups = [dict(g) for g in db.query_all(
         "SELECT attribute_or_check, reason, COUNT(*) AS n, MAX(severity) AS max_severity "
-        "FROM review_flags WHERE status = 'open' GROUP BY 1, 2 ORDER BY max_severity DESC")]
+        f"FROM review_flags WHERE status = 'open' AND {_NOT_REJECTED} GROUP BY 1, 2 ORDER BY max_severity DESC")]
     return {"items": rows, "next": nxt, "groups": groups, "open": open_flag_count(db)}
 
 
@@ -264,8 +267,14 @@ def _ensemble_row(db: Database, face_id: int, attribute: str) -> Optional[dict]:
     return dict(row) if row else None
 
 
+# флаги отбракованных лиц (ложное срабатывание, мелкое, не фото) — по умолчанию не
+# показываются: такое лицо уже исключено, решать по нему нечего
+_NOT_REJECTED = ("(face_id IS NULL OR face_id NOT IN "
+                 "(SELECT face_id FROM faces WHERE reject_reason IS NOT NULL))")
+
+
 def open_flag_count(db: Database) -> int:
-    row = db.query_one("SELECT COUNT(*) AS n FROM review_flags WHERE status = 'open'")
+    row = db.query_one(f"SELECT COUNT(*) AS n FROM review_flags WHERE status = 'open' AND {_NOT_REJECTED}")
     return int(row["n"]) if row else 0
 
 
@@ -302,8 +311,12 @@ def face_detail(db: Database, face_id: int) -> Optional[dict[str, Any]]:
     out = dict(face)
     out.pop("embedding", None)
     attrs: dict[str, dict[str, Any]] = {}
-    for r in db.query_all("SELECT * FROM face_attribute_predictions WHERE face_id = ? ORDER BY model_name",
-                          (face_id,)):
+    # последняя версия каждой модели (старые версии — в БД, для истории и сравнения)
+    latest: dict[tuple[str, str], Any] = {}
+    for r in db.query_all("SELECT * FROM face_attribute_predictions WHERE face_id = ? "
+                          "ORDER BY computed_at", (face_id,)):
+        latest[(r["attribute"], r["model_name"])] = r
+    for r in sorted(latest.values(), key=lambda r: r["model_name"]):
         a = attrs.setdefault(r["attribute"], {"models": []})
         a["models"].append({"model": r["model_name"], "version": r["model_version"], "value": r["value"],
                             "value_num": r["value_num"], "confidence": r["confidence"],
