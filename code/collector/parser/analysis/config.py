@@ -123,9 +123,9 @@ class AnalysisConfig:
     face_crop_mode: str = "id"  # id — как фото на документы; tight — только лицо с полем
     face_crop_face_height: float = 0.6  # id: лицо — не больше этой доли высоты кадра
     face_crop_aspect: float = 0.75  # id: ширина / высота кадра (3:4)
-    face_crop_margin: float = 0.25  # tight: поле вокруг лица (доля его размера)
-    # tight: поле за краем исходника — replicate (края) | white. В режиме id не дорисовывается:
-    # лицо больше порога — фото целиком и флаг «Нужна проверка»
+    face_crop_tight_margin: float = 0.15  # tight: поле вокруг головы целиком (доля её размера)
+    # не используется (оба режима больше не дорисовывают края); оставлено, чтобы старые
+    # analysis_settings.json не давали предупреждений
     face_crop_padding: str = "replicate"
 
     # --- автокалибровка ансамбля по ручным меткам (analysis/autocal.py) --------------

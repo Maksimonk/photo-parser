@@ -121,10 +121,7 @@ def register(subparsers: Any) -> None:
                         help="id: лицо — не больше этой доли высоты кадра (0.6 = 60 %%)")
     photos.add_argument("--aspect", type=float, default=None, metavar="0.75",
                         help="id: ширина/высота кадра (0.75 = 3:4, 1 = квадрат)")
-    photos.add_argument("--margin", type=float, default=None, metavar="0.25", help="tight: поле вокруг лица")
-    photos.add_argument("--padding", choices=("replicate", "white"), default=None,
-                        help="tight: чем дорисовать поле за краем исходника (в режиме id не "
-                             "дорисовывается: лицо больше порога — фото целиком и «Нужна проверка»)")
+    photos.add_argument("--margin", type=float, default=None, metavar="0.25", help="tight: поле вокруг головы (доля её размера)")
     photos.add_argument("--save", action="store_true",
                         help="запомнить параметры кропа в analysis_settings.json (и для фонового анализа)")
     photos.set_defaults(func=cmd_photos)
@@ -304,8 +301,7 @@ def cmd_photos(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
 
     overrides = {k: v for k, v in {
         "face_crop_mode": args.mode, "face_crop_face_height": args.face_height,
-        "face_crop_aspect": args.aspect, "face_crop_margin": args.margin,
-        "face_crop_padding": args.padding}.items() if v is not None}
+        "face_crop_aspect": args.aspect, "face_crop_tight_margin": args.margin}.items() if v is not None}
     if args.face_height is not None and not 0.1 <= args.face_height <= 1.0:
         out("[!] --face-height: доля от 0.1 до 1 (0.6 = 60 %)")
         return 2

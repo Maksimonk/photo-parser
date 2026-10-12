@@ -12,7 +12,7 @@
   кадр ``face_crop_aspect`` (3:4), над лицом запас под волосы. Лицо и так больше порога
   (исходник уже обрезан по лицу) — берётся фото целиком, а лицо уходит в «Нужна
   проверка» (``face_fills_frame``); не хватает только ширины — кадр по ширине исходника.
-  ``tight`` — только лицо с полем ``face_crop_margin`` (за краем — ``face_crop_padding``);
+  ``tight`` — голова целиком с полем ``face_crop_tight_margin``, без дорисовки (у края фото кадр обрезается);
 * ``annotated/<домен>/<номер>_<подпись>.jpg`` — фото с лицами: рамка и номер каждого
   лица, уверенность детектора в процентах; зелёная — годное лицо, оранжевая —
   отбраковано (причина подписана).
@@ -44,6 +44,7 @@ from .config import AnalysisConfig
 
 FOLDERS = ("raw", "faces", "annotated")
 FALSE_FACES = frozenset({"low_confidence"})
+CROP_CODE_VERSION = 3  # 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _SPACES = re.compile(r"\s+")
 
@@ -54,25 +55,45 @@ class CropSettings:
     face_height: float = 0.6  # доля высоты кадра под лицо (id)
     aspect: float = 0.75  # ширина / высота кадра (id): 3:4, как фото на документы
     top_share: float = 0.55  # доля свободной высоты над лицом (волосы выше рамки детектора)
-    margin: float = 0.25  # поле вокруг лица в режиме tight
+    margin: float = 0.15  # tight: поле вокруг головы (доля её размера) — немного окружения
     padding: str = "replicate"  # replicate | white
 
     @classmethod
     def from_config(cls, cfg: AnalysisConfig) -> "CropSettings":
         return cls(mode=cfg.face_crop_mode, face_height=cfg.face_crop_face_height,
-                   aspect=cfg.face_crop_aspect, margin=cfg.face_crop_margin,
+                   aspect=cfg.face_crop_aspect, margin=cfg.face_crop_tight_margin,
                    padding=cfg.face_crop_padding)
 
     def key(self) -> str:
-        return hashlib.sha256(json.dumps(dataclasses.asdict(self), sort_keys=True).encode()).hexdigest()[:12]
+        # версия кода кропа в ключе: поменялась геометрия — лица пересобираются сами
+        data = {**dataclasses.asdict(self), "code": CROP_CODE_VERSION}
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
+
+
+# рамка детектора — брови…подбородок; голова целиком (лоб, волосы, уши) — с запасом
+HEAD_PAD = {"top": 0.40, "side": 0.20, "bottom": 0.12}
+
+
+def head_box(x: float, y: float, w: float, h: float, img_w: Optional[int] = None,
+             img_h: Optional[int] = None) -> tuple[int, int, int, int]:
+    """Рамка головы целиком (для показа и кропа tight); в пределах кадра, если он задан."""
+    x0 = x - w * HEAD_PAD["side"]
+    x1 = x + w * (1 + HEAD_PAD["side"])
+    y0 = y - h * HEAD_PAD["top"]
+    y1 = y + h * (1 + HEAD_PAD["bottom"])
+    if img_w is not None and img_h is not None:
+        x0, y0, x1, y1 = max(0.0, x0), max(0.0, y0), min(float(img_w), x1), min(float(img_h), y1)
+    return int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1))
 
 
 def crop_box(x: float, y: float, w: float, h: float, s: CropSettings) -> tuple[int, int, int, int]:
     """Рамка кропа (может выходить за кадр): (x0, y0, x1, y1)."""
     if s.mode == "tight":
-        side = int(round(max(w, h) * (1 + 2 * s.margin)))
-        x0 = int(round(x + w / 2 - side / 2))
-        y0 = int(round(y + h / 2 - side / 2))
+        # голова целиком плюс поле ``margin`` (немного окружения), квадрат
+        hx0, hy0, hx1, hy1 = head_box(x, y, w, h)
+        side = int(round(max(hx1 - hx0, hy1 - hy0) * (1 + 2 * s.margin)))
+        x0 = int(round((hx0 + hx1) / 2 - side / 2))
+        y0 = int(round((hy0 + hy1) / 2 - side / 2))
         return x0, y0, x0 + side, y0 + side
     height = int(round(h / max(0.05, min(1.0, s.face_height))))
     # ширина — по пропорции кадра; только очень широкое лицо (профиль, шапка) раздвигает
@@ -107,7 +128,7 @@ def cut(bgr: np.ndarray, box: tuple[int, int, int, int], padding: str = "replica
     return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_REPLICATE)
 
 
-ANNOTATE_VERSION = "annotated-v2-thin"
+ANNOTATE_VERSION = "annotated-v3-head"
 FACE_CROP_CHECK = "face_crop"  # проверка в review_flags: лицо не уложить в долю кадра
 
 
@@ -123,7 +144,11 @@ def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings) -> tuple[n
     img_h, img_w = bgr.shape[:2]
     box = crop_box(face["x"], face["y"], face["w"], face["h"], s)
     if s.mode == "tight":
-        return cut(bgr, fit_box(box, img_w, img_h), s.padding), None
+        # без дорисовки: кадр сдвигается внутрь фото, лишнее за краем обрезается —
+        # только настоящее окружение (полосы «продолжения краёв» выглядели плохо)
+        x0, y0, x1, y1 = fit_box(box, img_w, img_h)
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(img_w, x1), min(img_h, y1)
+        return bgr[y0:y1, x0:x1].copy(), None
     x0, y0, x1, y1 = box
     if y1 - y0 > img_h:
         return bgr.copy(), float(face["h"]) / max(1, img_h)
@@ -158,7 +183,7 @@ def annotate(bgr: np.ndarray, faces: list[dict[str, Any]]) -> np.ndarray:
     scale = max(0.35, min(0.9, side / 2600))
     text_thick = 1
     pad = max(2, round(scale * 4))
-    boxes = [(int(f["x"]), int(f["y"]), int(f["x"] + f["w"]), int(f["y"] + f["h"])) for f in faces]
+    boxes = [head_box(f["x"], f["y"], f["w"], f["h"], w, h) for f in faces]
     for f, box in zip(faces, boxes, strict=True):
         color = (60, 200, 60) if f["reject_reason"] is None else (0, 150, 255)
         cv2.rectangle(out, box[:2], box[2:], color, thick, cv2.LINE_AA)
