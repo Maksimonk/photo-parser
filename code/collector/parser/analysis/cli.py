@@ -99,6 +99,21 @@ def register(subparsers: Any) -> None:
     export.add_argument("--out", default=None, metavar="DIR", help="каталог выгрузки")
     export.set_defaults(func=cmd_export)
 
+    compare = subparsers.add_parser(
+        "compare-models",
+        help="согласие моделей по атрибутам и точность против ручных меток → MODEL_COMPARISON.md",
+    )
+    compare.add_argument("--out", default=None, metavar="FILE",
+                         help="куда записать отчёт (по умолчанию MODEL_COMPARISON.md в корне проекта)")
+    compare.set_defaults(func=cmd_compare)
+
+    calib = subparsers.add_parser(
+        "calibrate",
+        help="веса моделей и пороги по ручным меткам (≥ 50 на атрибут); ручные метки не меняются",
+    )
+    calib.add_argument("--min-labels", type=int, default=50, metavar="N")
+    calib.set_defaults(func=cmd_calibrate)
+
     models = subparsers.add_parser(
         "models",
         help="веса моделей: list | download [name]",
@@ -193,6 +208,46 @@ def cmd_export(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
     if result.get("error"):
         out(f"[!] export: {result['error']}")
         return 1
+    return 0
+
+
+def _analysis_db_for(args: argparse.Namespace):
+    from ..analysis_db import initialize_analysis_database
+
+    _, analysis = db_paths(args)
+    return initialize_analysis_database(analysis)
+
+
+def cmd_compare(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    from .calibration import compare_models, render_markdown
+    from .config import project_root
+
+    db = _analysis_db_for(args)
+    try:
+        report = compare_models(db)
+    finally:
+        db.close()
+    path = args.out or os.path.join(project_root(), "MODEL_COMPARISON.md")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(render_markdown(report))
+    out(f"[+] сравнение моделей: {path} (атрибутов {len(report['attributes'])}, "
+        f"ручных меток {report['labels']})")
+    return 0
+
+
+def cmd_calibrate(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    from .calibration import calibrate
+
+    db = _analysis_db_for(args)
+    try:
+        result = calibrate(db, min_labels=args.min_labels)
+    finally:
+        db.close()
+    for attr, info in result.get("calibrated", {}).items():
+        out(f"[+] {attr}: меток {info['labels']}, веса {info['weights']}, порог {info['threshold']}")
+    for attr, why in result.get("skipped", {}).items():
+        out(f"[*] {attr}: {why}")
+    out(f"[*] {result.get('message') or 'правила: ' + result['rule_version']}")
     return 0
 
 

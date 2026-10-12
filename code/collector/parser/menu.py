@@ -200,6 +200,9 @@ def run_analysis_menu() -> None:
         "  3) Выгрузить лучшие кадры в export/best/\n"
         "  4) Пересобрать группы людей с нуля и выгрузить\n"
         "  5) Модели: что скачано\n"
+        "  6) Сравнить модели → MODEL_COMPARISON.md\n"
+        "  7) Откалибровать ансамбль по моим ручным меткам (≥ 50 на атрибут)\n"
+        "  8) Открыть раздел «Разметка» (адрес в браузере)\n"
         "  0) Назад"
     )
     choice = _ask("Пункт", "1")
@@ -215,6 +218,17 @@ def run_analysis_menu() -> None:
             run("export")
     elif choice == "5":
         run("models", "list")
+    elif choice == "6":
+        run("compare-models")
+    elif choice == "7":
+        run("calibrate")
+    elif choice == "8":
+        from .dashboard import server as dashboard
+
+        handle = getattr(dashboard, "_handle", None)
+        url = (handle.url.rstrip("/") + "/review") if handle is not None and handle.alive else None
+        print(f"[*] Разметка: {url}" if url else
+              "[!] Дашборд не запущен: запустите main.py без --no-dashboard — адрес будет /review")
 
 
 def run_menu(
