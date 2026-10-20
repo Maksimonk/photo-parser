@@ -173,7 +173,9 @@ def _clip_vectors(db: Database, shas: set[str]) -> dict[tuple[str, str], np.ndar
 
 def _measure(fa: Any, fb: Any, va: np.ndarray, vb: np.ndarray, primary: str,
              per_model: dict[str, dict[int, np.ndarray]], clip: dict[tuple[str, str], np.ndarray],
-             s: PairSettings) -> dict[str, Any]:
+             s: PairSettings, *, same_shot_hint: bool = False) -> dict[str, Any]:
+    """Метрики пары. ``same_shot_hint`` — снимки уже признаны одним (кластер картинок
+    ``scraper dups``: dHash/CLIP/точная копия), даже если у самих картинок нет хэша."""
     ida, idb = int(fa["face_id"]), int(fb["face_id"])
     sims = {fa["embedder"] or primary: float(va @ vb)}
     for model, vecs in per_model.items():
@@ -185,7 +187,7 @@ def _measure(fa: Any, fb: Any, va: np.ndarray, vb: np.ndarray, primary: str,
     clip_sims = [float(clip[(fa["sha256"], m)] @ clip[(fb["sha256"], m)])
                  for (sha, m) in list(clip) if sha == fa["sha256"] and (fb["sha256"], m) in clip]
     clip_sim = max(clip_sims) if clip_sims else None
-    same_shot = (phash is not None and phash <= s.near_identical_phash) or (
+    same_shot = same_shot_hint or (phash is not None and phash <= s.near_identical_phash) or (
         clip_sim is not None and clip_sim >= s.near_identical_clip)
     same_person = fa["person_id"] == fb["person_id"]
     kind = "near_identical" if same_shot and (same_person or agree) else (

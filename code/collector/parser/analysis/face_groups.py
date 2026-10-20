@@ -49,6 +49,7 @@ def rebuild(db: Database, *, now: float, auto_remove: bool = False) -> dict[str,
     ):
         members.setdefault(int(r["person_id"]), []).append((int(r["face_id"]), r["total"]))
     pairs: dict[int, list[Any]] = {}
+    domains = _face_domains(db)
     for r in db.query_all("SELECT * FROM face_pairs WHERE kind != 'maybe_same' AND person_a = person_b"):
         pairs.setdefault(int(r["person_a"]), []).append(r)
     auto = groups = 0
@@ -65,18 +66,30 @@ def rebuild(db: Database, *, now: float, auto_remove: bool = False) -> dict[str,
                      {int(e["face_b"]) for e in edges if int(e["confident"])}
             confident = bool(edges) and all(int(e["confident"]) for e in edges) and linked >= set(faces)
             key = min(faces)
+            sites = sorted({d for f in faces for d in domains.get(f, ())})
             db.execute(
                 "INSERT INTO face_dup_groups (group_key, face_ids_json, size, persons_json, "
-                "max_similarity, min_similarity, confident, suggested_keep, computed_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "max_similarity, min_similarity, confident, suggested_keep, computed_at, "
+                "domains_json, cross_domain) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (key, json.dumps(faces), len(faces), json.dumps([person]), max(sims), min(sims),
-                 int(confident), faces[0], now),
+                 int(confident), faces[0], now, json.dumps(sites) if sites else None, int(len(sites) > 1)),
             )
             groups += 1
             if auto_remove and confident and not _has_decisions(db, faces):
                 _write(db, key, keep=[faces[0]], drop=faces[1:], source="auto", reviewer="pipeline", now=now)
                 auto += 1
     return {"groups": groups, "auto_removed_groups": auto}
+
+
+def _face_domains(db: Database) -> dict[int, list[str]]:
+    """Сайты снимка каждого лица (из ``scraper dups``: image_dup_clusters). Нет — пусто."""
+    out: dict[int, list[str]] = {}
+    for r in db.query_all(
+        "SELECT fp.face_id, c.own_domains_json FROM face_person fp JOIN faces f ON f.face_id = fp.face_id "
+        "JOIN image_dup_clusters c ON c.sha256 = f.sha256 WHERE c.own_domains_json IS NOT NULL"
+    ):
+        out[int(r["face_id"])] = json.loads(r["own_domains_json"] or "[]")
+    return out
 
 
 def merge_candidates(db: Database, *, after: Optional[list] = None, limit: int = 20) -> dict[str, Any]:
@@ -223,6 +236,7 @@ def _expand(db: Database, row: Any) -> dict[str, Any]:
     out["faces"] = [{**info.get(f, {"face_id": f}), "decision": state.get(f, {}).get("decision"),
                      "source": state.get(f, {}).get("source")} for f in faces]
     out["persons"] = json.loads(row["persons_json"] or "[]")
+    out["domains"] = json.loads(out.get("domains_json") or "[]")  # сайты снимков группы (scraper dups)
     out["edges"] = edges
     out["decided"] = all(f in state for f in faces)
     out["auto"] = any(s.get("source") == "auto" for s in state.values())
@@ -242,12 +256,19 @@ _SECTION_SQL = {
 
 
 def list_groups(db: Database, *, section: str = "manual", min_size: int = 2,
-                after: Optional[list] = None, limit: int = 20) -> dict[str, Any]:
-    """Группы раздела: keyset по (max_similarity ↓, group_key)."""
+                after: Optional[list] = None, limit: int = 20,
+                cross_domain: Optional[bool] = None) -> dict[str, Any]:
+    """Группы раздела: keyset по (max_similarity ↓, group_key).
+
+    ``cross_domain=True`` — только группы, чьи снимки найдены на нескольких сайтах.
+    """
     if section not in SECTIONS:
         raise ValueError(f"раздел: {', '.join(SECTIONS)}")
     where = [_SECTION_SQL[section], "g.size >= ?"]
     params: list[Any] = [int(min_size)]
+    if cross_domain is not None:
+        where.append("g.cross_domain = ?")
+        params.append(int(bool(cross_domain)))
     if after:
         where.append("(g.max_similarity < ? OR (g.max_similarity = ? AND g.group_key > ?))")
         params += [after[0], after[0], int(after[1])]
