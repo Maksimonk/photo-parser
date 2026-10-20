@@ -71,14 +71,19 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             attrs = [
                 {"name": n, "label": ATTRIBUTE_LABELS.get(n, n), "value_labels": value_labels(n),
                  "kind": s.kind, "values": list(s.allowed()), "hotkeys": hotkeys(n)
-                 if s.kind == "categorical" else {}, "critical": s.critical, "description": s.description,
+                 if s.kind == "categorical" else {},
+                 # чувствительные (оценка моделей): не в очереди, ручная метка — только в карточке
+                 "sensitive": bool(getattr(s, "sensitive", False)), "critical": s.critical, "description": s.description,
                  "value_range": list(s.value_range) if s.value_range else None,
                  "progress": review.progress(db, n)}
                 for n, s in ATTRIBUTES.items() if s.kind != "per_model"
             ]
             from ..analysis import face_groups
 
+            since = _one(query, "since")
             return 200, {"open_flags": review.open_flag_count(db), "pairs": face_dups.counts(db),
+                         "queue": review.queue_counts(db), "min_severity": review.REVIEW_MIN_SEVERITY,
+                         "today": review.reviewed_since(db, float(since)) if since else None,
                          "groups": {**face_groups.counts(db),
                                     "merge": len(face_groups.merge_candidates(db, limit=1000)["items"])},
                          "attributes": attrs, "calibration": review.calibration_status(db)}
@@ -100,8 +105,18 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                 min_severity=float(sev) if sev is not None else None, model=_one(query, "model"),
                 status=_one(query, "status", "open"), after=_after(query),
                 limit=min(200, int(_one(query, "limit", 40))))
+        if route == "queue":
+            return 200, review.list_face_queue(
+                db, min_severity=0.0 if _one(query, "minor") == "1" else None,
+                include_rejected=_one(query, "rejected") == "1", check=_one(query, "check"),
+                after=_after(query), limit=min(50, int(_one(query, "limit", 10))), collector_path=ctx.db_path)
+        if route.startswith("queue/face/"):
+            item = review.queue_face(db, int(route[len("queue/face/"):]),
+                                     min_severity=0.0 if _one(query, "minor") == "1" else None,
+                                     collector_path=ctx.db_path)
+            return (200, item) if item else (404, {"error": "нет лица"})
         if route.startswith("face/"):
-            detail = review.face_detail(db, int(route[5:]))
+            detail = review.face_detail(db, int(route[5:]), collector_path=ctx.db_path)
             return (200, detail) if detail else (404, {"error": "нет лица"})
         if route.startswith("person/"):
             return 200, review.person_detail(db, int(route[7:]))
@@ -140,7 +155,7 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                                            after=int(after) if after else None,
                                            limit=min(200, int(_one(query, "limit", 60))))
         if route.startswith("image/"):
-            found = review.image_detail(db, route[len("image/"):])
+            found = review.image_detail(db, route[len("image/"):], collector_path=ctx.db_path)
             return (200, found) if found else (404, {"error": "нет такой картинки"})
         return 404, {"error": "нет такого раздела"}
     except (ValueError, KeyError) as exc:
@@ -167,9 +182,20 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
             return 200, review.set_label(db, int(body["face_id"]), body["attribute"], body.get("value"),
                                          reviewer=who, now=now, note=body.get("note"))
         if route == "confirm":
-            n = review.confirm(db, [int(x) for x in body["face_ids"]], body["attribute"],
-                               reviewer=who, now=now)
-            return 200, {"confirmed": n}
+            # пачкой: ключ отмены — вся пачка одним Z
+            return 200, review.confirm_batch(db, [int(x) for x in body["face_ids"]], body["attribute"],
+                                             reviewer=who, now=now)
+        if route == "answer":
+            answers = body.get("answers") or []
+            if not isinstance(answers, list):
+                raise ValueError("answers — список ответов")
+            return 200, review.answer_face(db, int(body["face_id"]), answers, reviewer=who, now=now,
+                                           dismiss_rest=bool(body.get("dismiss_rest")))
+        if route == "answer/undo":
+            token = body.get("undo")
+            if not isinstance(token, dict):
+                raise ValueError("нужен ключ отмены undo")
+            return 200, review.undo_answers(db, token, reviewer=who, now=now)
         if route == "undo":
             return 200, review.undo_label(db, int(body["face_id"]), body["attribute"], reviewer=who, now=now)
         if route == "flag/dismiss":
@@ -213,8 +239,15 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
                 face_dups.decide(db, int(body["pair_id"]), "keep_both", reviewer=who, now=now)
                 face_groups.rebuild(db, now=now)
                 return 200, {"person_id": keep}
+            if route == "groups/undo":
+                # отмена пачки «принять предложения на странице» — одним Z
+                keys = [int(k) for k in body["group_keys"]]
+                for key in keys:
+                    face_groups.undo(db, key, reviewer=who, now=now)
+                return 200, {"undone": len(keys)}
             if route == "groups/accept":
                 done = 0
+                decided: list[int] = []
                 for key in body["group_keys"]:
                     g = face_groups.group(db, int(key))
                     if g is None:
@@ -223,7 +256,8 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
                     face_groups.decide(db, int(key), keep=[g["suggested_keep"]],
                                        drop=[i for i in ids if i != g["suggested_keep"]], reviewer=who, now=now)
                     done += 1
-                return 200, {"decided": done}
+                    decided.append(int(key))
+                return 200, {"decided": done, "group_keys": decided}
         if route == "person/best":
             review.set_best_face(db, int(body["person_id"]), int(body["face_id"]), reviewer=who, now=now)
             return 200, {"ok": True}

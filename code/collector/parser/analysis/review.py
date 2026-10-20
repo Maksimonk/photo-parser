@@ -253,22 +253,32 @@ def confirm(db: Database, face_ids: list[int], attribute: str, *, reviewer: str,
 
     У чисел подтверждается округлённое значение ансамбля (возраст — до года).
     """
-    n = 0
+    return confirm_batch(db, face_ids, attribute, reviewer=reviewer, now=now)["confirmed"]
+
+
+def confirm_batch(db: Database, face_ids: list[int], attribute: str, *, reviewer: str,
+                  now: float) -> dict[str, Any]:
+    """Как ``confirm``, но одной транзакцией и с ключом отмены всей пачки (``undo_answers``)."""
     numeric = ATTRIBUTES[attribute].kind == "numeric" if attribute in ATTRIBUTES else False
-    for face_id in face_ids:
-        row = db.query_one(
-            "SELECT value, value_num FROM effective_attributes WHERE face_id = ? AND attribute = ?",
-            (face_id, attribute))
-        if row is None:
-            continue
-        value = row["value"]
-        if numeric and value is None and row["value_num"] is not None:
-            value = f"{round(row['value_num']):d}"
-        if value is None:
-            continue
-        set_label(db, face_id, attribute, value, reviewer=reviewer, now=now, note="confirm")
-        n += 1
-    return n
+    ids = [int(x) for x in face_ids]
+    before = _open_flag_ids(db, ids)
+    labels: list[int] = []
+    with db.transaction():
+        for face_id in ids:
+            row = db.query_one(
+                "SELECT value, value_num FROM effective_attributes WHERE face_id = ? AND attribute = ?",
+                (face_id, attribute))
+            if row is None:
+                continue
+            value = row["value"]
+            if numeric and value is None and row["value_num"] is not None:
+                value = f"{round(row['value_num']):d}"
+            if value is None:
+                continue
+            labels.append(set_label(db, face_id, attribute, value, reviewer=reviewer, now=now,
+                                    note="confirm")["label_id"])
+    return {"confirmed": len(labels),
+            "undo": {"at": now, "labels": labels, "flags": _closed_now(db, before, now)}}
 
 
 def undo_label(db: Database, face_id: int, attribute: str, *, reviewer: str, now: float) -> dict[str, Any]:
@@ -362,10 +372,443 @@ def resolve_identity_flag(db: Database, flag_id: int, same: bool, *, reviewer: s
                    "WHERE id = ?", (now, f"manual:{reviewer}", flag_id))
 
 
+# --- очередь «Разметить»: по лицам, все вопросы лица сразу ------------------------------
+#
+# Флаг — это вопрос к человеку. Одно лицо раньше всплывало столько раз, сколько у него
+# флагов; теперь карточка — лицо, строки — его вопросы (несколько причин по одному
+# признаку — один вопрос). Ответы пишутся одной транзакцией и отменяются целиком:
+# ключ отмены — время записи и id созданных/закрытых строк (схема не меняется).
+
+try:  # этап 1 заводит общий порог важности; до слияния — свой
+    from .taxonomy import REVIEW_MIN_SEVERITY  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover — зависит от порядка слияния
+    try:
+        from .multimodel import REVIEW_MIN_SEVERITY  # type: ignore[attr-defined]
+    except ImportError:
+        # TODO: убрать, когда этап 1 (REVIEW_MIN_SEVERITY) будет в main — импортировать оттуда
+        REVIEW_MIN_SEVERITY = 0.6
+
+IDENTITY_CHECK = "identity"
+# подписи проверок, которых нет в таксономии (вопросы о самом лице)
+CHECK_LABELS = {"face_detection": "лицо найдено верно?", "face_crop": "кадр для папки лиц",
+                "identity": "тот же человек?"}
+# проверки самого лица (а не признака): «это лицо и рамка верная?» — да / нет
+FACE_CHECKS = ("face_detection", "face_crop")
+_EPS = 1e-6  # сравнение времени записи (REAL) при отмене
+
+# к какому лицу относится флаг: у пары «тот же ли человек» — к лицу, которое не лучший
+# кадр человека (сравниваем новое лицо с лучшим)
+_QFACE = ("CASE WHEN rf.face_id IS NOT NULL THEN rf.face_id "
+          "WHEN rf.face_pair_json IS NULL THEN NULL "
+          "WHEN json_extract(rf.face_pair_json, '$[0]') = "
+          "(SELECT p.best_face_id FROM persons p WHERE p.person_id = rf.person_id) "
+          "THEN json_extract(rf.face_pair_json, '$[1]') "
+          "ELSE json_extract(rf.face_pair_json, '$[0]') END")
+# один вопрос на признак лица; у пар — на каждую пару
+_QKEY = ("CASE WHEN rf.attribute_or_check = 'identity' THEN 'identity:' || rf.id "
+         "ELSE rf.attribute_or_check END")
+_ACCEPTED = "f.reject_reason IS NULL AND f.face_id NOT IN (SELECT face_id FROM excluded_faces)"
+
+
+def sensitive_attributes() -> tuple[str, ...]:
+    """Чувствительные признаки (оценка моделей): в очередь «Разметить» не попадают.
+
+    Флаг ``sensitive`` таксономии читается осторожно: в старой таксономии его нет.
+    """
+    return tuple(n for n, s in ATTRIBUTES.items() if getattr(s, "sensitive", False))
+
+
+def _not_sensitive(column: str) -> tuple[str, list[str]]:
+    names = sensitive_attributes()
+    if not names:
+        return "1 = 1", []
+    return f"{column} NOT IN ({','.join('?' * len(names))})", list(names)
+
+
+def _queue_where(min_severity: float, include_rejected: bool, check: Optional[str]) -> tuple[str, str, list]:
+    """(CTE с вопросами по лицам, условие на лицо, параметры)."""
+    hide, hidden = _not_sensitive("rf.attribute_or_check")
+    cte = f"""
+        WITH q AS (
+            SELECT {_QFACE} AS face_id, rf.severity, {_QKEY} AS qkey, rf.attribute_or_check AS chk
+              FROM review_flags rf WHERE rf.status = 'open' AND rf.severity >= ? AND {hide}
+        ), agg AS (
+            SELECT face_id, MAX(severity) AS max_sev, COUNT(DISTINCT qkey) AS n_q
+              FROM q WHERE face_id IS NOT NULL GROUP BY face_id
+        )"""
+    params: list[Any] = [float(min_severity), *hidden]
+    where = ["1 = 1"]
+    if not include_rejected:
+        where.append(_ACCEPTED)
+    if check:
+        where.append("EXISTS (SELECT 1 FROM q WHERE q.face_id = f.face_id AND q.chk = ?)")
+        params.append(check)
+    return cte, " AND ".join(where), params
+
+
+def queue_counts(db: Database, *, min_severity: Optional[float] = None, include_rejected: bool = False,
+                 check: Optional[str] = None) -> dict[str, int]:
+    """Сколько лиц ждут разметки и сколько у них вопросов."""
+    sev = REVIEW_MIN_SEVERITY if min_severity is None else min_severity
+    cte, where, params = _queue_where(sev, include_rejected, check)
+    row = db.query_one(f"{cte} SELECT COUNT(*) AS faces, COALESCE(SUM(agg.n_q), 0) AS questions "
+                       f"FROM agg JOIN faces f ON f.face_id = agg.face_id WHERE {where}", params)
+    return {"faces": int(row["faces"]) if row else 0, "questions": int(row["questions"]) if row else 0}
+
+
+def list_face_queue(db: Database, *, min_severity: Optional[float] = None, include_rejected: bool = False,
+                    check: Optional[str] = None, after: Optional[list] = None, limit: int = 10,
+                    collector_path: Optional[str] = None) -> dict[str, Any]:
+    """Лица с открытыми вопросами: сначала самые важные, потом где вопросов больше.
+
+    Keyset по (важность ↓, вопросов ↓, face_id ↑). ``min_severity`` по умолчанию —
+    ``REVIEW_MIN_SEVERITY``: мелкие вопросы видны только с фильтром (``0``).
+    """
+    sev = REVIEW_MIN_SEVERITY if min_severity is None else float(min_severity)
+    cte, where, params = _queue_where(sev, include_rejected, check)
+    if after:
+        where += (" AND (agg.max_sev < ? OR (agg.max_sev = ? AND (agg.n_q < ? OR "
+                  "(agg.n_q = ? AND f.face_id > ?))))")
+        params += [float(after[0]), float(after[0]), int(after[1]), int(after[1]), int(after[2])]
+    joined = _attach(db, collector_path)
+    src_cols = ("ci.domain AS domain, ci.page_url AS page_url, ci.page_title AS page_title, "
+                "ci.source_url AS source_url," if joined else
+                "NULL AS domain, NULL AS page_url, NULL AS page_title, NULL AS source_url,")
+    src_join = "LEFT JOIN col.images ci ON ci.image_id = f.image_id" if joined else ""
+    rows = db.query_all(
+        f"""{cte}
+        SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.reject_reason, f.detector,
+               {src_cols}
+               a.width AS image_width, a.height AS image_height, a.source_kind, a.frame_ms,
+               fp.person_id, q.total AS quality, agg.max_sev AS max_severity, agg.n_q AS n_questions,
+               (f.face_id IN (SELECT face_id FROM excluded_faces)) AS excluded
+          FROM agg JOIN faces f ON f.face_id = agg.face_id
+          LEFT JOIN analysis_images a ON a.sha256 = f.sha256
+          LEFT JOIN face_person fp ON fp.face_id = f.face_id
+          LEFT JOIN face_quality q ON q.face_id = f.face_id
+          {src_join}
+         WHERE {where}
+         ORDER BY agg.max_sev DESC, agg.n_q DESC, f.face_id ASC
+         LIMIT ?""", (*params, int(limit)))
+    items = []
+    for r in rows:
+        item = dict(r)
+        item["questions"] = face_questions(db, item["face_id"], min_severity=sev)
+        items.append(item)
+    nxt = None
+    if len(items) == limit:
+        last = items[-1]
+        nxt = [last["max_severity"], last["n_questions"], last["face_id"]]
+    return {"items": items, "next": nxt, "min_severity": sev,
+            "counts": queue_counts(db, min_severity=sev, include_rejected=include_rejected, check=check)}
+
+
+def queue_face(db: Database, face_id: int, *, min_severity: Optional[float] = None,
+               collector_path: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Одна карточка очереди (после отмены — показать лицо снова)."""
+    sev = REVIEW_MIN_SEVERITY if min_severity is None else float(min_severity)
+    face = db.query_one(
+        "SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.reject_reason, f.detector, "
+        "a.width AS image_width, a.height AS image_height, a.source_kind, a.frame_ms, fp.person_id, "
+        "q.total AS quality, (f.face_id IN (SELECT face_id FROM excluded_faces)) AS excluded FROM faces f "
+        "LEFT JOIN analysis_images a ON a.sha256 = f.sha256 LEFT JOIN face_person fp ON fp.face_id = f.face_id "
+        "LEFT JOIN face_quality q ON q.face_id = f.face_id WHERE f.face_id = ?", (face_id,))
+    if face is None:
+        return None
+    item = dict(face)
+    item.update(source_info(db, item["image_id"], collector_path))
+    item["questions"] = face_questions(db, face_id, min_severity=sev)
+    item["max_severity"] = max((q["severity"] for q in item["questions"]), default=0.0)
+    item["n_questions"] = len(item["questions"])
+    return item
+
+
+def source_info(db: Database, image_id: Optional[int], collector_path: Optional[str]) -> dict[str, Any]:
+    """Откуда снимок: сайт, страница, адрес картинки (из базы сбора)."""
+    empty = {"domain": None, "page_url": None, "page_title": None, "source_url": None}
+    if image_id is None or not _attach(db, collector_path):
+        return empty
+    try:
+        row = db.query_one("SELECT domain, page_url, page_title, source_url FROM col.images WHERE image_id = ?",
+                           (int(image_id),))
+    except Exception:  # noqa: BLE001 — старая база сбора без колонок
+        return empty
+    return dict(row) if row else empty
+
+
+def _open_face_flags(db: Database, face_id: int, min_severity: float = 0.0, *,
+                     include_sensitive: bool = True) -> list[dict[str, Any]]:
+    """Открытые флаги лица, в т.ч. пары «тот же ли человек», где это лицо — новое."""
+    hidden = () if include_sensitive else sensitive_attributes()
+    rows = db.query_all(
+        "SELECT * FROM review_flags WHERE status = 'open' AND face_id = ? AND severity >= ? "
+        "UNION ALL "
+        f"SELECT rf.* FROM review_flags rf WHERE rf.status = 'open' AND rf.face_id IS NULL "
+        f"AND rf.face_pair_json IS NOT NULL AND rf.severity >= ? AND ({_QFACE}) = ?",
+        (face_id, min_severity, min_severity, face_id))
+    return [dict(r) for r in rows if r["attribute_or_check"] not in hidden]
+
+
+def _word(value: Optional[float], high: float, mid: float, words: tuple[str, str, str]) -> Optional[str]:
+    if value is None:
+        return None
+    return words[0] if value >= high else words[1] if value >= mid else words[2]
+
+
+def importance_word(severity: Optional[float]) -> Optional[str]:
+    return _word(severity, 0.75, 0.5, ("высокая", "средняя", "низкая"))
+
+
+def certainty_word(confidence: Optional[float]) -> Optional[str]:
+    return _word(confidence, 0.8, 0.6, ("высоко", "средне", "низко"))
+
+
+def face_questions(db: Database, face_id: int, *, min_severity: float = 0.0) -> list[dict[str, Any]]:
+    """Вопросы по лицу: признак, предложение моделей, сколько моделей согласны."""
+    from .taxonomy import ATTRIBUTE_LABELS, hotkeys, value_labels
+
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for flag in _open_face_flags(db, face_id, min_severity, include_sensitive=False):
+        key = f"{IDENTITY_CHECK}:{flag['id']}" if flag["attribute_or_check"] == IDENTITY_CHECK \
+            else flag["attribute_or_check"]
+        groups.setdefault(key, []).append(flag)
+    if not groups:
+        return []
+    ensemble = {r["attribute"]: dict(r) for r in db.query_all(
+        "SELECT * FROM face_attribute_ensemble WHERE face_id = ?", (face_id,))}
+    latest: dict[tuple[str, str], Any] = {}
+    for r in db.query_all("SELECT attribute, model_name, value, value_num, confidence, computed_at "
+                          "FROM face_attribute_predictions WHERE face_id = ? ORDER BY computed_at", (face_id,)):
+        latest[(r["attribute"], r["model_name"])] = r
+    models: dict[str, list[dict[str, Any]]] = {}
+    for (attr, model), r in sorted(latest.items()):
+        models.setdefault(attr, []).append({"model": model, "value": r["value"], "value_num": r["value_num"],
+                                            "confidence": r["confidence"]})
+    out = []
+    for key, flags in groups.items():
+        check = flags[0]["attribute_or_check"]
+        spec = ATTRIBUTES.get(check)
+        severity = max(float(f["severity"]) for f in flags)
+        texts = []
+        for f in flags:
+            try:
+                texts.append((json.loads(f["details_json"] or "{}") or {}).get("text") or "")
+            except ValueError:
+                texts.append("")
+        q: dict[str, Any] = {
+            "key": key, "check": check, "label": ATTRIBUTE_LABELS.get(check) or CHECK_LABELS.get(check, check),
+            "flag_ids": [int(f["id"]) for f in flags], "severity": severity,
+            "importance": importance_word(severity),
+            "reasons": list(dict.fromkeys(f["reason"] for f in flags)), "texts": [t for t in texts if t],
+            "suggested": None, "certainty": None, "agree": None, "models": models.get(check, []),
+        }
+        if check == IDENTITY_CHECK:
+            pair = json.loads(flags[0]["face_pair_json"] or "[]")
+            q["kind"] = "identity"
+            q["other_face"] = next((int(x) for x in pair if int(x) != face_id), None)
+            q["person_id"] = flags[0]["person_id"]
+        elif spec is None or check in FACE_CHECKS or spec.kind == "per_model":
+            q["kind"] = "face"
+        else:
+            ens = ensemble.get(check) or {}
+            q["certainty"] = certainty_word(ens.get("confidence"))
+            answered = [m for m in q["models"] if m["value"] is not None or m["value_num"] is not None]
+            if spec.kind == "categorical":
+                q["kind"] = "value"
+                q["values"] = list(spec.values)
+                q["value_labels"] = value_labels(check)
+                q["hotkeys"] = hotkeys(check)
+                q["has_unable"] = spec.has_unable
+                if ens.get("value") not in (None, UNABLE):
+                    q["suggested"] = ens["value"]
+                    q["agree"] = {"n": sum(m["value"] == ens["value"] for m in answered), "of": len(answered)}
+            else:
+                q["kind"] = "number" if spec.value_range else "confirm"
+                q["value_range"] = list(spec.value_range) if spec.value_range else None
+                if ens.get("value_num") is not None:
+                    q["suggested"] = f"{round(float(ens['value_num'])):d}"
+                    tol = spec.tolerance or 0.0
+                    q["agree"] = {"n": sum(m["value_num"] is not None and
+                                           abs(float(m["value_num"]) - float(ens["value_num"])) <= tol
+                                           for m in answered), "of": len(answered)}
+            if q["agree"] is not None and q["agree"]["n"] == 0:
+                # ни одна модель не дала такого ответа (среднее двух далёких чисел) — не предлагать
+                q["suggested"], q["agree"] = None, None
+        out.append(q)
+    # сначала «это вообще лицо / тот же человек?» — ответ «нет» снимает остальные вопросы
+    order = {"face": 0, "identity": 1}
+    out.sort(key=lambda q: (order.get(q["kind"], 2), -q["severity"], q["key"]))
+    return out
+
+
+def _open_flag_ids(db: Database, face_ids: list[int]) -> list[int]:
+    ids: list[int] = []
+    for face_id in face_ids:
+        ids += [int(f["id"]) for f in _open_face_flags(db, face_id)]
+    return ids
+
+
+def _closed_now(db: Database, flag_ids: list[int], now: float) -> list[int]:
+    """Какие из флагов закрыты этой записью (время закрытия = ``now``)."""
+    if not flag_ids:
+        return []
+    rows = db.query_all(
+        f"SELECT id FROM review_flags WHERE id IN ({','.join('?' * len(flag_ids))}) AND status != 'open' "
+        f"AND ABS(resolved_at - ?) < ?", (*flag_ids, now, _EPS))
+    return sorted(int(r["id"]) for r in rows)
+
+
+def _close_flags(db: Database, flag_ids: list[int], status: str, *, reviewer: str, now: float) -> None:
+    for flag_id in flag_ids:
+        db.execute("UPDATE review_flags SET status = ?, resolved_at = ?, resolved_by = ? "
+                   "WHERE id = ? AND status = 'open'", (status, now, f"manual:{reviewer}", flag_id))
+
+
+def exclude_face(db: Database, face_id: int, *, reviewer: str, now: float) -> int:
+    """«Не выгружать (файл остаётся)»: решение по лицу вне группы дублей. Вернуть id решения."""
+    prev = db.query_one("SELECT id FROM face_dup_face_decisions WHERE face_id = ? AND superseded_by IS NULL",
+                        (face_id,))
+    cursor = db.execute(
+        "INSERT INTO face_dup_face_decisions (face_id, group_key, decision, source, reviewer, created_at) "
+        "VALUES (?, NULL, 'drop', 'manual', ?, ?)", (face_id, reviewer, now))
+    new_id = int(cursor.lastrowid)
+    if prev is not None:
+        db.execute("UPDATE face_dup_face_decisions SET superseded_by = ? WHERE id = ?", (new_id, prev["id"]))
+    return new_id
+
+
+def answer_face(db: Database, face_id: int, answers: list[dict[str, Any]], *, reviewer: str, now: float,
+                dismiss_rest: bool = False) -> dict[str, Any]:
+    """Ответы по одному лицу — одной транзакцией; вернуть ключ отмены (``undo_answers``).
+
+    Ответ: ``{"check": признак, "action": ...}``; ``action``:
+    ``label`` (+ ``value``) — ручная метка; ``skip`` — «пропустить (не знаю)», вопрос
+    закрывается без метки; ``yes`` / ``no`` — для «это лицо?» (нет — лицо не выгружать,
+    остальные вопросы снимаются) и «тот же человек?» (+ ``flag_id``).
+    ``dismiss_rest`` — остальные открытые вопросы лица закрыть без метки
+    («фото не подходит»).
+    """
+    if db.query_one("SELECT 1 AS x FROM faces WHERE face_id = ?", (face_id,)) is None:
+        raise KeyError(f"нет лица {face_id}")
+    before = _open_face_flags(db, face_id, include_sensitive=False)
+    before_ids = [int(f["id"]) for f in before]
+    by_check: dict[str, list[int]] = {}
+    for f in before:
+        by_check.setdefault(f["attribute_or_check"], []).append(int(f["id"]))
+    labels: list[int] = []
+    constraints: list[int] = []
+    decisions: list[int] = []
+    with db.transaction():
+        for answer in answers:
+            check = str(answer.get("check") or "")
+            action = answer.get("action") or ("label" if "value" in answer else "")
+            if action == "label":
+                labels.append(set_label(db, face_id, check, None if answer.get("value") is None
+                                        else str(answer["value"]), reviewer=reviewer, now=now,
+                                        note="queue")["label_id"])
+            elif action == "skip":
+                ids = [int(answer["flag_id"])] if answer.get("flag_id") else by_check.get(check, [])
+                _close_flags(db, [i for i in ids if i in before_ids], "dismissed", reviewer=reviewer, now=now)
+            elif action in ("yes", "no") and check == IDENTITY_CHECK:
+                flag_id = int(answer["flag_id"])
+                flag = next((f for f in before if int(f["id"]) == flag_id), None)
+                if flag is None or not flag["face_pair_json"]:
+                    raise KeyError(f"у лица {face_id} нет открытого вопроса-пары {flag_id}")
+                a, b = json.loads(flag["face_pair_json"])
+                cursor = db.execute(
+                    "INSERT INTO manual_face_constraints (face_a, face_b, kind, reviewer, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (a, b, "same_person" if action == "yes" else "different_person", reviewer, now))
+                constraints.append(int(cursor.lastrowid))
+                _close_flags(db, [flag_id], "resolved", reviewer=reviewer, now=now)
+            elif action in ("yes", "no"):
+                _close_flags(db, by_check.get(check, []), "resolved", reviewer=reviewer, now=now)
+                if action == "no":  # не лицо / рамка мимо — не выгружать, остальное не нужно
+                    decisions.append(exclude_face(db, face_id, reviewer=reviewer, now=now))
+                    dismiss_rest = True
+            else:
+                raise ValueError(f"непонятный ответ {answer!r}")
+        if dismiss_rest:
+            _close_flags(db, before_ids, "dismissed", reviewer=reviewer, now=now)
+    closed = _closed_now(db, before_ids, now)
+    return {"face_id": face_id, "labels": len(labels), "closed": len(closed), "excluded": bool(decisions),
+            "left": len(_open_face_flags(db, face_id, include_sensitive=False)),
+            "undo": {"at": now, "labels": labels, "flags": closed, "constraints": constraints,
+                     "decisions": decisions}}
+
+
+def undo_answers(db: Database, token: dict[str, Any], *, reviewer: str, now: float) -> dict[str, int]:
+    """Отменить пачку ответов по ключу из ``answer_face`` / ``confirm_batch``.
+
+    Отменяется только то, что записано в момент ``at`` и с тех пор не менялось:
+    метка — новой строкой с прежним значением (история цела), флаг — снова открыт,
+    ограничение «тот же / разные» — помечено отменённым (``superseded_by`` = свой id),
+    «не выгружать» — прежним решением или ``undone``.
+    """
+    at = float(token["at"])
+    done = {"labels": 0, "flags": 0, "constraints": 0, "decisions": 0}
+    with db.transaction():
+        for label_id in token.get("labels") or []:
+            row = db.query_one("SELECT * FROM manual_labels WHERE id = ?", (int(label_id),))
+            if row is None or row["superseded_by"] is not None or abs(float(row["created_at"]) - at) > _EPS:
+                continue
+            earlier = db.query_one("SELECT value FROM manual_labels WHERE superseded_by = ? ORDER BY id DESC "
+                                   "LIMIT 1", (row["id"],))
+            cursor = db.execute(
+                "INSERT INTO manual_labels (face_id, attribute, value, reviewer, created_at, note) "
+                "VALUES (?, ?, ?, ?, ?, 'undo')",
+                (row["face_id"], row["attribute"], earlier["value"] if earlier else None, reviewer, now))
+            db.execute("UPDATE manual_labels SET superseded_by = ? WHERE id = ?", (int(cursor.lastrowid), row["id"]))
+            done["labels"] += 1
+        for flag_id in token.get("flags") or []:
+            flag = db.query_one("SELECT * FROM review_flags WHERE id = ?", (int(flag_id),))
+            if flag is None or flag["status"] == "open" or flag["resolved_at"] is None \
+                    or abs(float(flag["resolved_at"]) - at) > _EPS:
+                continue
+            if flag["face_id"] is not None and db.query_one(
+                    "SELECT 1 AS x FROM manual_labels WHERE face_id = ? AND attribute = ? "
+                    "AND superseded_by IS NULL AND value IS NOT NULL",
+                    (flag["face_id"], flag["attribute_or_check"])) is not None:
+                continue  # прежняя ручная метка восстановлена — вопрос снова закрыт ею
+            db.execute("UPDATE review_flags SET status = 'open', resolved_at = NULL, resolved_by = NULL "
+                       "WHERE id = ?", (flag["id"],))
+            done["flags"] += 1
+        for cid in token.get("constraints") or []:
+            n = db.execute("UPDATE manual_face_constraints SET superseded_by = id WHERE id = ? "
+                           "AND superseded_by IS NULL AND ABS(created_at - ?) < ?", (int(cid), at, _EPS)).rowcount
+            done["constraints"] += int(n or 0)
+        for did in token.get("decisions") or []:
+            row = db.query_one("SELECT * FROM face_dup_face_decisions WHERE id = ?", (int(did),))
+            if row is None or row["superseded_by"] is not None or abs(float(row["created_at"]) - at) > _EPS:
+                continue
+            earlier = db.query_one("SELECT decision, group_key FROM face_dup_face_decisions WHERE superseded_by = ? "
+                                   "ORDER BY id DESC LIMIT 1", (row["id"],))
+            cursor = db.execute(
+                "INSERT INTO face_dup_face_decisions (face_id, group_key, decision, source, reviewer, created_at) "
+                "VALUES (?, ?, ?, 'manual', ?, ?)",
+                (row["face_id"], earlier["group_key"] if earlier else None,
+                 earlier["decision"] if earlier else "undone", reviewer, now))
+            db.execute("UPDATE face_dup_face_decisions SET superseded_by = ? WHERE id = ?",
+                       (int(cursor.lastrowid), row["id"]))
+            done["decisions"] += 1
+    return done
+
+
+def reviewed_since(db: Database, since: float) -> int:
+    """Сколько лиц человек разметил с момента ``since`` (для «размечено сегодня»)."""
+    row = db.query_one(
+        "SELECT COUNT(*) AS n FROM ("
+        " SELECT face_id FROM manual_labels WHERE created_at >= ? AND superseded_by IS NULL"
+        "  AND value IS NOT NULL AND COALESCE(note, '') != 'undo'"
+        " UNION SELECT face_id FROM review_flags WHERE resolved_at >= ? AND resolved_by LIKE 'manual:%'"
+        "  AND status != 'open' AND face_id IS NOT NULL)", (since, since))
+    return int(row["n"]) if row else 0
+
+
 # --- лицо, человек -------------------------------------------------------------------
 
 
-def face_detail(db: Database, face_id: int) -> Optional[dict[str, Any]]:
+def face_detail(db: Database, face_id: int, collector_path: Optional[str] = None) -> Optional[dict[str, Any]]:
     face = db.query_one("SELECT f.*, fp.person_id, fp.is_best, q.total AS quality, "
                         "a.source_kind, a.video_sha256, a.frame_ms FROM faces f "
                         "LEFT JOIN face_person fp ON fp.face_id = f.face_id "
@@ -407,7 +850,17 @@ def face_detail(db: Database, face_id: int) -> Optional[dict[str, Any]]:
     out["flags"] = [dict(r) for r in db.query_all(
         "SELECT * FROM review_flags WHERE face_id = ? ORDER BY status, severity DESC", (face_id,))]
     out["excluded"] = db.query_one("SELECT 1 AS x FROM excluded_faces WHERE face_id = ?", (face_id,)) is not None
+    out["pending_analysis"] = _pending(db, face_id)
+    out.update(source_info(db, out.get("image_id"), collector_path))
     return out
+
+
+def _pending(db: Database, face_id: int) -> bool:
+    """Лицо добавлено вручную, а ответов моделей ещё нет — «ожидает анализа»."""
+    row = db.query_one(
+        "SELECT 1 AS x FROM manual_faces m WHERE m.face_id = ? AND m.removed_at IS NULL AND NOT EXISTS "
+        "(SELECT 1 FROM face_attribute_predictions p WHERE p.face_id = m.face_id)", (face_id,))
+    return row is not None
 
 
 def person_detail(db: Database, person_id: int) -> dict[str, Any]:
@@ -538,7 +991,7 @@ def list_images(db: Database, *, kind: str = "all", after: Optional[int] = None,
     return {"items": rows, "next": rows[-1]["image_id"] if len(rows) == limit else None, "counts": counts}
 
 
-def image_detail(db: Database, sha256: str) -> Optional[dict[str, Any]]:
+def image_detail(db: Database, sha256: str, collector_path: Optional[str] = None) -> Optional[dict[str, Any]]:
     row = db.query_one("SELECT sha256, image_id, path, width, height, status, reject_reason "
                        "FROM analysis_images WHERE sha256 = ?", (sha256,))
     if row is None:
@@ -546,10 +999,13 @@ def image_detail(db: Database, sha256: str) -> Optional[dict[str, Any]]:
     out = dict(row)
     out["faces"] = [dict(r) for r in db.query_all(
         "SELECT f.face_id, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, f.detector, "
-        "(m.face_id IS NOT NULL AND m.removed_at IS NULL) AS manual FROM faces f "
+        "(m.face_id IS NOT NULL AND m.removed_at IS NULL) AS manual, "
+        "(m.face_id IS NOT NULL AND m.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM face_attribute_predictions p "
+        "WHERE p.face_id = f.face_id)) AS pending FROM faces f "
         "LEFT JOIN manual_faces m ON m.face_id = f.face_id "
         "WHERE f.sha256 = ? AND COALESCE(f.reject_reason, '') != 'manual_removed' ORDER BY f.x",
         (sha256,))]
+    out.update(source_info(db, out.get("image_id"), collector_path))
     return out
 
 
