@@ -10,14 +10,23 @@
    очередь, запреты; ``manifest.json`` с коммитом и sha256 файлов. Хранятся все копии (удаляет только человек).
 3. **Код:** ``git pull --ff-only`` (история не переписывается; расхождение с сервером —
    остановка с объяснением). Показывается, какие коммиты пришли.
-4. **Библиотеки:** ``pip install -r`` тех групп, что установлены (база; analysis —
-   если есть OpenCV; analysis-full — если есть torch): ставится недостающее и то, чего
-   требуют новые минимальные версии; ``--latest`` — обновить всё до последних
-   допустимых. Затем ``pip check``.
+4. **Библиотеки:** ``pip install -r`` групп профиля анализа (``install.json``:
+   fast — база + analysis; balanced / max — ещё analysis-full; ``--profile``,
+   ``--with`` / ``--without`` меняют выбор и запоминаются): ставится недостающее и
+   то, чего требуют новые минимальные версии; ``--latest`` — обновить всё до
+   последних допустимых. Затем ``pip check`` (конфликт — предупреждение).
 5. **Браузер:** ``playwright install chromium`` — версия браузера под версию Playwright.
 6. Дальше — **новым кодом** в свежем процессе (``--upgrade-finish``):
-   **миграции** обеих баз, **модели** анализа профиля (сверка sha256 скачанных,
-   докачка недостающих и битых), **проверка** импорта модулей.
+   **миграции** обеих баз, **модели** анализа профиля — все веса, в том числе кэш
+   библиотек (CLIP, FaceNet): сверка sha256, докачка недостающих и битых; не
+   скачался вес детектора/эмбеддера — ошибка, остальных — предупреждение;
+   **самопроверка** (``parser/doctor.py``).
+
+Свежая установка (нет баз и ``install.json``, обычно из ``./setup.sh``): копия и
+проверка правок в git не нужны, создаются каталоги ``data/`` и шаблоны из ``examples/``.
+
+Коды выхода: 0 — всё в порядке; 1 — ошибка; 2 — отказ до изменений (ничего не
+тронуто); 3 — сделано, но с предупреждениями (pip check, необязательная модель).
 
 Повторный запуск безопасен (каждый шаг идемпотентен). Откат — в конце печатается
 готовая инструкция: ``git checkout <старый коммит>`` и восстановление баз из копии.
@@ -46,7 +55,7 @@ KEEP_BACKUPS = 0  # 0 — хранить все копии (решение вл�
 CONFIG_FILES = ("settings.json", "analysis_settings.json", "queue.txt")
 CONFIG_DIRS = ("block",)
 
-EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
+EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_DEGRADED = 0, 1, 2, 3
 
 
 @dataclass
@@ -97,8 +106,11 @@ class Report:
         for s in self.steps:
             mark = {"ok": "✓", "warn": "!", "fail": "✗", "skip": "–"}.get(s.status, "?")
             self.line(f"   [{mark}] {s.name:<26} {s.seconds:6.1f} с  {s.detail}")
-        failed = [s for s in self.steps if s.status == "fail"]
-        return EXIT_FAILED if failed else EXIT_OK
+        if any(s.status == "fail" for s in self.steps):
+            return EXIT_FAILED
+        if any(s.status == "warn" for s in self.steps):
+            return EXIT_DEGRADED
+        return EXIT_OK
 
 
 class UpgradeRefused(RuntimeError):
@@ -146,8 +158,50 @@ def _file_sha256(path: str) -> str:
 # --- шаги стадии 1 (старый код: до git pull) -------------------------------------
 
 
-def preflight(root: str, *, pull: bool, deps: bool) -> tuple[str, str]:
-    """Можно ли обновляться. Иначе ``UpgradeRefused`` — ничего не тронуто."""
+def is_fresh_install() -> bool:
+    """Свежая установка: ещё нет ни одной базы и нет ``install.json``."""
+    cfg = _paths()
+    from .install_state import load_install_state
+
+    return (not any(os.path.isfile(p) for p in (cfg.db_path(), cfg.analysis_db_path()))
+            and load_install_state() is None)
+
+
+def has_local_edits(root: str) -> bool:
+    try:
+        return bool(_git(["status", "--porcelain", "--untracked-files=no"], root))
+    except (subprocess.CalledProcessError, OSError):
+        return False
+
+
+def prepare_layout(root: str) -> list[str]:
+    """Каталоги data/ и недостающие шаблоны из examples/ (существующее не трогается)."""
+    cfg = _paths()
+    created = []
+    for directory in (cfg.raw_all_dir(), cfg.database_dir(), cfg.blocklist_path()):
+        if not os.path.isdir(directory):
+            os.makedirs(directory, exist_ok=True)
+            created.append(directory)
+    examples = os.path.join(root, "examples")
+    pairs = [(os.path.join(examples, "queue.txt"), cfg.queue_file_path())]
+    block_src = os.path.join(examples, "block")
+    if os.path.isdir(block_src):
+        for name in sorted(os.listdir(block_src)):
+            pairs.append((os.path.join(block_src, name), os.path.join(cfg.blocklist_path(), name)))
+    for src, dest in pairs:
+        if os.path.isfile(src) and not os.path.exists(dest):
+            os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+            shutil.copy2(src, dest)
+            created.append(dest)
+    return created
+
+
+def preflight(root: str, *, pull: bool, deps: bool, fresh: bool = False) -> tuple[str, str]:
+    """Можно ли обновляться. Иначе ``UpgradeRefused`` — ничего не тронуто.
+
+    ``fresh`` — свежая установка: правки в файлах не мешают (код тогда не обновляется,
+    см. шаг 3), места под копию баз не нужно.
+    """
     cfg = _paths()
     from .locks import is_locked
 
@@ -176,7 +230,7 @@ def preflight(root: str, *, pull: bool, deps: bool) -> tuple[str, str]:
                 problems.append(f"{root} — не git-репозиторий (или --skip-pull)")
             else:
                 dirty = _git(["status", "--porcelain", "--untracked-files=no"], root)
-                if dirty:
+                if dirty and not fresh:
                     files = ", ".join(line[3:] for line in dirty.splitlines()[:5])
                     problems.append(f"в файлах проекта есть ваши правки ({files}…): git pull их бы не "
                                     "принял. Сохраните их (git stash / git commit) или добавьте --skip-pull")
@@ -189,7 +243,7 @@ def preflight(root: str, *, pull: bool, deps: bool) -> tuple[str, str]:
         problems.append(f"мало места: свободно {free >> 20} МБ, под копию баз нужно ≈ {db_bytes * 1.2 / 2**20:.0f} МБ")
     if problems:
         raise UpgradeRefused("; ".join(problems))
-    return "ok", "окружение, git, блокировки, место — в порядке"
+    return "ok", ("свежая установка: " if fresh else "") + "окружение, git, блокировки, место — в порядке"
 
 
 def backup(root: str, *, stamp: Optional[str] = None, keep: int = KEEP_BACKUPS) -> tuple[str, str, str]:
@@ -305,21 +359,17 @@ def pull(root: str, report: Report) -> tuple[str, str, str, str]:
 
 
 def requirement_files(root: str, *, groups: Optional[Sequence[str]] = None) -> list[str]:
-    """Какие группы ставить: что уже установлено (или явно запрошено)."""
-    chosen = list(groups or [])
-    if not groups:
-        chosen = ["base"]
-        if importlib.util.find_spec("cv2") is not None:
-            chosen.append("analysis")
-        if importlib.util.find_spec("torch") is not None:
-            chosen.append("analysis-full")
-    names = {"base": "requirements.txt", "analysis": "requirements-analysis.txt",
-             "analysis-full": "requirements-analysis-full.txt", "dev": "requirements-dev.txt"}
-    return [os.path.join(root, names[g]) for g in chosen if os.path.isfile(os.path.join(root, names[g]))]
+    """Файлы requirements групп; без ``groups`` — по профилю (``install.json``)."""
+    from .install_state import requirement_paths, resolve_choice
+
+    chosen = list(groups) if groups else resolve_choice()["groups"]
+    return requirement_paths(root, chosen)
 
 
 def install_libraries(root: str, report: Report, *, latest: bool = False,
-                      groups: Optional[Sequence[str]] = None) -> tuple[str, str]:
+                      groups: Optional[Sequence[str]] = None,
+                      choice: Optional[dict] = None) -> tuple[str, str]:
+    """pip install групп; после успеха выбор запоминается в install.json (``choice``)."""
     files = requirement_files(root, groups=groups)
     cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
     cmd += ["--upgrade"] if latest else ["--upgrade-strategy", "only-if-needed"]
@@ -328,6 +378,10 @@ def install_libraries(root: str, report: Report, *, latest: bool = False,
     _run(cmd, cwd=root, report=report, timeout=3600)
     check = _run([sys.executable, "-m", "pip", "check"], cwd=root, report=report, check=False)
     groups_text = ", ".join(os.path.basename(f) for f in files)
+    if choice is not None:
+        from .install_state import save_install_state
+
+        save_install_state(choice)
     if check.returncode != 0:
         return "warn", f"{groups_text}: установлено, но pip check нашёл конфликты (см. журнал)"
     return "ok", f"{groups_text}: " + ("обновлено до последних допустимых" if latest else "всё нужное на месте")
@@ -404,25 +458,29 @@ def _migration_names(path: str) -> list[str]:
 
 
 def update_models(report: Report) -> tuple[str, str]:
-    """Веса профиля анализа: сверка sha256 скачанных, докачка недостающих и битых."""
-    if importlib.util.find_spec("cv2") is None:
-        return "skip", "анализ не установлен (нет OpenCV) — модели не нужны"
-    from .analysis import models
-    from .analysis.config import load_config
-    from .analysis.zoo import registry as zoo
+    """Все веса профиля анализа: сверка sha256, докачка недостающих и битых.
 
-    cfg = load_config(warn=report.line)
-    names = zoo.select(cfg.profile, enable=cfg.enable_models, disable=cfg.disable_models)
-    weights = sorted({w for n in names for w in zoo.ZOO[n].weights})
+    Веса из кэша библиотек (CLIP, FaceNet) — тоже: без torch это ошибка выбора групп,
+    а не «пропущено». Не скачался вес детектора или эмбеддера — ``fail`` (анализ не
+    пойдёт), остальных — ``warn`` (анализ обойдётся без этой модели).
+    """
+    from .install_state import resolve_choice
+
+    choice = resolve_choice()
+    if not choice["analysis"]:
+        return "skip", "анализ не выбран (--without analysis) — модели не нужны"
+    if importlib.util.find_spec("cv2") is None:
+        return "fail", "библиотеки анализа не установлены (нет OpenCV): python main.py --upgrade"
+    from .analysis import models
+    from .doctor import profile_weights
+
+    profile, weights = profile_weights()
     fetched, broken, failed = [], [], []
-    for name in weights:
+    for item in weights:
+        name = item["name"]
         spec = models.get_spec(name)
         if spec.library:
             if models.is_available(name):
-                continue
-            needs_torch = importlib.util.find_spec("torch") is None
-            if needs_torch:
-                report.line(f"     – {name}: нужен requirements-analysis-full (torch) — пропущено")
                 continue
         elif models.is_available(name) and models.verify_model(name):
             continue
@@ -432,15 +490,35 @@ def update_models(report: Report) -> tuple[str, str]:
             models.download_model(name, force=name in broken, log=report.line)
             fetched.append(name)
         except models.ModelError as exc:
-            failed.append(f"{name}: {exc}")
-    text = f"профиль {cfg.profile}: весов {len(weights)}, скачано {len(fetched)}"
+            failed.append((name, str(exc)))
+    text = f"профиль {profile}: весов {len(weights)}, скачано {len(fetched)}"
     if broken:
         text += f", заменено битых {len(broken)} ({', '.join(broken)})"
     if failed:
-        for line in failed:
-            report.line(f"     ✗ {line}")
-        return "warn", text + f", не скачалось {len(failed)} (анализ пропустит их модели)"
+        for name, why in failed:
+            report.line(f"     ✗ {name}: {why}")
+        critical = {w["name"] for w in weights if w["critical"]}
+        names = [n for n, _ in failed]
+        if set(names) & critical:
+            return "fail", text + f"; не скачались {', '.join(names)} — без них анализ не идёт"
+        return "warn", text + f"; не скачались {', '.join(names)} (анализ обойдётся без этих моделей)"
     return "ok", text + ("" if fetched else " — все на месте, sha256 сходится")
+
+
+def run_doctor(report: Report) -> tuple[str, str]:
+    """Последний шаг — самопроверка (как ``python -m scraper doctor``)."""
+    from .doctor import EXIT_DEGRADED as DOC_DEGRADED, EXIT_FAILED as DOC_FAILED
+    from .doctor import exit_code, format_check, run_checks
+
+    checks = run_checks(on_check=lambda c: report.line(format_check(c)))
+    code = exit_code(checks)
+    bad = [c.name for c in checks if c.status == "fail"]
+    warn = [c.name for c in checks if c.status == "warn"]
+    if code == DOC_FAILED:
+        return "fail", f"ошибки: {', '.join(bad)}"
+    if code == DOC_DEGRADED:
+        return "warn", f"предупреждения: {', '.join(warn)}"
+    return "ok", f"проверок {len(checks)}: всё в порядке"
 
 
 def self_check(report: Report) -> tuple[str, str]:
@@ -479,11 +557,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-deps", action="store_true", help="не ставить библиотеки")
     ap.add_argument("--skip-browser", action="store_true", help="не ставить Chromium для Playwright")
     ap.add_argument("--skip-models", action="store_true", help="не проверять и не качать модели анализа")
+    ap.add_argument("--skip-doctor", action="store_true",
+                    help="вместо полной самопроверки — только импорт модулей (быстрее)")
     ap.add_argument("--latest", action="store_true",
                     help="обновить библиотеки до последних допустимых версий (по умолчанию — только нужное)")
+    ap.add_argument("--profile", choices=("fast", "balanced", "max"), default=None,
+                    help="профиль анализа: fast — лёгкие модели без torch; balanced / max — и "
+                         "тяжёлые (CLIP, FaceNet). По умолчанию — запомненный в install.json")
     ap.add_argument("--with", dest="groups", action="append", default=None,
                     choices=("base", "analysis", "analysis-full", "dev"),
-                    help="какие группы библиотек ставить (по умолчанию — уже установленные)")
+                    help="добавить группу библиотек к профилю (запоминается)")
+    ap.add_argument("--without", dest="without", action="append", default=None,
+                    choices=("analysis", "analysis-full", "dev"),
+                    help="не ставить группу (--without analysis — только сбор; запоминается)")
     return ap
 
 
@@ -495,8 +581,15 @@ def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str =
         return finish(args, report)
     report.line(f"photo-parser: обновление · {_dt.datetime.now():%Y-%m-%d %H:%M} · python {sys.version.split()[0]}"
                 f" · {sys.prefix}")
+    fresh = is_fresh_install()
+    from .install_state import resolve_choice, set_analysis_profile
+
+    choice = resolve_choice(profile=args.profile, with_groups=args.groups, without_groups=args.without)
+    report.line(f"Профиль анализа: {choice['profile']}; группы библиотек: {', '.join(choice['groups'])}"
+                + (" · свежая установка" if fresh else ""))
     try:
-        report.run("1. Проверки", lambda: preflight(root, pull=not args.skip_pull, deps=not args.skip_deps))
+        report.run("1. Проверки", lambda: preflight(root, pull=not args.skip_pull, deps=not args.skip_deps,
+                                                      fresh=fresh))
     except UpgradeRefused as exc:
         report.line(f"\n[!] Обновление не начато — ничего не изменено. {exc}")
         report.summary()
@@ -508,12 +601,25 @@ def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str =
         holder["backup"] = dest
         return status, text
 
-    if report.run("2. Резервная копия", do_backup).status == "fail":
+    if fresh:
+        def do_layout() -> tuple[str, str]:
+            made = prepare_layout(root)
+            shown = [os.path.relpath(p, root) if p.startswith(root) else p for p in made]
+            return "skip", ("свежая установка — копировать нечего; создано: "
+                            + (", ".join(shown) if shown else "ничего (всё уже есть)"))
+
+        report.run("2. Резервная копия", do_layout)
+    elif report.run("2. Резервная копия", do_backup).status == "fail":
         report.line("\n[!] Без копии дальше не идём.")
         return report.summary()
+    if args.profile:
+        set_analysis_profile(args.profile)  # анализ и докачка моделей — по тому же профилю
     old_commit = ""
     if args.skip_pull:
         report.steps.append(Step("3. Код (git pull)", "skip", "--skip-pull"))
+    elif fresh and has_local_edits(root):
+        report.steps.append(Step("3. Код (git pull)", "warn",
+                                 "в файлах проекта есть правки — код не обновлял (git stash / commit)"))
     else:
         def do_pull() -> tuple[str, str]:
             status, text, old, _new = pull(root, report)
@@ -526,8 +632,12 @@ def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str =
         old_commit = holder.get("old", "")
     if args.skip_deps:
         report.steps.append(Step("4. Библиотеки", "skip", "--skip-deps"))
+        if fresh or args.profile or args.groups or args.without:
+            from .install_state import save_install_state
+
+            save_install_state(choice)  # выбор запоминается и без установки библиотек
     elif report.run("4. Библиотеки", lambda: install_libraries(
-            root, report, latest=args.latest, groups=args.groups)).status == "fail":
+            root, report, latest=args.latest, groups=choice["groups"], choice=choice)).status == "fail":
         report.line("\n[!] Библиотеки не поставились — миграции не запускаю (новый код мог бы не запуститься).")
         return report.summary()
     if args.skip_browser:
@@ -539,6 +649,8 @@ def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str =
            "--upgrade-backup", holder.get("backup", ""), "--upgrade-from", old_commit]
     if args.skip_models:
         cmd.append("--skip-models")
+    if args.skip_doctor:
+        cmd.append("--skip-doctor")
     for step in report.steps:
         cmd += ["--upgrade-step", f"{step.status}|{step.seconds:.1f}|{step.name}|{step.detail}"]
     report.line("\n== Дальше — новым кодом (отдельный процесс)")
@@ -556,7 +668,10 @@ def finish(args: argparse.Namespace, report: Report) -> int:
         report.steps.append(Step("7. Модели анализа", "skip", "--skip-models"))
     else:
         report.run("7. Модели анализа", lambda: update_models(report))
-    report.run("8. Проверка", lambda: self_check(report))
+    if getattr(args, "skip_doctor", False):
+        report.run("8. Проверка", lambda: self_check(report))
+    else:
+        report.run("8. Самопроверка", lambda: run_doctor(report))
     code = report.summary()
     if args.upgrade_backup:
         report.line(f"\nКопия до обновления: {args.upgrade_backup}")

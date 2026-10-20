@@ -1,14 +1,20 @@
-"""Массовая загрузка ссылок в очередь: ``data/database/queue.txt``.
+"""Очередь страниц: файл ``data/database/queue.txt`` и общий смысл «разобрать очередь».
 
 Не путать с ``data/database/block/urls.txt`` — тот файл только запрещает.
 Формат тот же: один URL на строку, ``#`` — комментарий.
+
+Ссылки, которые поставил человек (``queue.txt``, ``scraper add``, стартовые URL), лежат
+в очереди с глубиной 0 и разбираются всегда, какой бы ни была глубина обхода. Глубина
+ограничивает только ссылки, найденные обходом на страницах. Одно и то же значение
+у всех входов: пункт меню «Разобрать очередь», ``--parse-queue``, ``scraper run`` без
+URL, ``scraper resume`` и ``scraper watch`` — см. ``begin_queue_run``.
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from . import config, urls
 from .activity import log as activity_log
@@ -27,9 +33,9 @@ _HEADER = (
     "# Пустые строки и комментарии (# …) пропускаются.\n"
     "# Разобранные ссылки парсер сам комментирует: «# спарсено ГГГГ-ММ-ДД: URL».\n"
     "#\n"
-    "# Загрузить в очередь:\n"
-    "#   python main.py --import-queue\n"
-    "#   или меню: 4) Вручную загрузить ссылки по шаблону queue.txt\n"
+    "# Сбор подхватывает файл сам: python -m scraper run (без URL), scraper watch,\n"
+    "# меню «Разобрать очередь». Только добавить в очередь, не разбирая:\n"
+    "#   python -m scraper import   (или меню: «Добавить ссылки из queue.txt в очередь»)\n"
     "\n"
 )
 
@@ -43,6 +49,8 @@ class ImportResult:
     known_status: list[tuple[str, Optional[str]]] = field(default_factory=list)
     skipped_lines: list[str] = field(default_factory=list)
     commented: int = 0
+    # уже известные ссылки из файла, у которых глубина была > 0 (старые версии клали 1)
+    repaired: int = 0
 
 
 def queue_file_path() -> str:
@@ -88,6 +96,7 @@ def import_queue(
     raw_lines = read_queue_lines(target)
     seen: set[str] = set()
     fresh: list[str] = []
+    lowered: list[str] = []
     source = os.path.basename(target)
     for line in raw_lines:
         scheme = line.split(":", 1)[0].lower()
@@ -115,10 +124,16 @@ def import_queue(
         if row is not None:
             result.known += 1
             result.known_status.append((url, row["status"]))
+            if row["status"] != "parsed" and int(row["depth"] or 0) > 0:
+                lowered.append(url)
             continue
         fresh.append(url)
+    # глубина 0: ссылку поставил человек — разбирается при любой глубине обхода
     if fresh:
-        result.added = links.add_discovered(fresh, source_url=source, depth=1)
+        result.added = links.add_discovered(fresh, source_url=source, depth=0)
+    if lowered:
+        links.add_discovered(lowered, source_url=source, depth=0)  # MIN(depth, 0)
+        result.repaired = len(lowered)
     result.commented = comment_parsed(links, path=target)
     activity_log(
         "queue_import",
@@ -164,11 +179,21 @@ def comment_parsed(links: "LinkRepository", *, path: Optional[str] = None) -> in
     import time
 
     target = path or queue_file_path()
-    if not os.path.isfile(target):
-        return 0
+    for _attempt in range(5):
+        if not os.path.isfile(target):
+            return 0
+        changed = _comment_parsed_once(links, target, time.strftime("%Y-%m-%d"))
+        if changed is not None:
+            return changed
+        time.sleep(0.05)  # файл дописали, пока мы его переписывали: ещё раз, ничего не теряя
+    return 0
+
+
+def _comment_parsed_once(links: "LinkRepository", target: str, today: str) -> Optional[int]:
+    """Один проход; None — файл изменился между чтением и заменой (строки не потеряны)."""
+    before = os.stat(target)
     with open(target, encoding="utf-8") as fh:
         lines = fh.readlines()
-    today = time.strftime("%Y-%m-%d")
     changed = 0
     out: list[str] = []
     for raw in lines:
@@ -189,6 +214,169 @@ def comment_parsed(links: "LinkRepository", *, path: Optional[str] = None) -> in
         fh.writelines(out)
         fh.flush()
         os.fsync(fh.fileno())
+    now = os.stat(target)
+    if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+        os.remove(tmp)
+        return None
     os.replace(tmp, target)
     activity_log("queue_commented", target, f"count={changed}", level="ok")
     return changed
+
+
+# --- общий смысл «разобрать очередь» --------------------------------------------------
+
+
+def last_run_config(db: Any) -> dict[str, Any]:
+    """Настройки последнего прогона (``runs.config_json``) — для продолжения с места обрыва."""
+    import json
+
+    row = db.query_one(
+        "SELECT config_json FROM runs WHERE config_json IS NOT NULL ORDER BY run_id DESC LIMIT 1"
+    )
+    if row is None:
+        return {}
+    try:
+        data = json.loads(row["config_json"] or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def effective_depth(args: Any) -> int:
+    """Глубина, с которой пойдёт сбор: «весь сайт» без явной глубины — без предела."""
+    from .settings import UNLIMITED_DEPTH
+
+    depth = int(getattr(args, "crawl_depth", 0) or 0)
+    if getattr(args, "crawl_whole_site", False) and depth == 0:
+        return UNLIMITED_DEPTH
+    return max(0, depth)
+
+
+def due_count(links: "LinkRepository", max_depth: int, *,
+              allowed_domains: Optional[list[str]] = None) -> int:
+    """Сколько страниц можно разобрать прямо сейчас: глубина ≤ ``max_depth``, срок
+    повтора наступил, домен не на паузе."""
+    import time
+
+    from .db.repository import _DOMAIN_READY_SQL, QUEUE_PREDICATE_SQL
+
+    now = time.time()
+    sql = (f"SELECT COUNT(*) AS n FROM links WHERE {QUEUE_PREDICATE_SQL} AND {_DOMAIN_READY_SQL} "
+           "AND depth <= ?")
+    params: list[Any] = [now, now, now, max_depth]
+    if allowed_domains is not None:
+        allowed = list(allowed_domains) or [""]
+        sql += f" AND domain IN ({','.join('?' * len(allowed))})"
+        params.extend(allowed)
+    row = links.db.query_one(sql, params)
+    return int(row["n"]) if row else 0
+
+
+def waiting_count(links: "LinkRepository", *, min_depth: int = 0) -> int:
+    """Ждут разбора (в том числе с отложенным повтором) с глубиной ≥ ``min_depth``."""
+    row = links.db.query_one(
+        "SELECT COUNT(*) AS n FROM links WHERE (status IS NULL OR status IN "
+        "('parsing', 'failed', 'captcha')) AND depth >= ?",
+        (min_depth,),
+    )
+    return int(row["n"]) if row else 0
+
+
+def resolve_queue_depth(args: Any, db: Any, *, explicit: Optional[int], settings: Any) -> int:
+    """Глубина для разбора очереди: флаг → settings.json → прерванный прогон → умолчание.
+
+    ``args`` уже прошли ``settings.apply_to_args``: там 0 (только явно заданные ссылки)
+    или «без предела», если в настройках «весь сайт» / лимит страниц.
+    """
+    if explicit is not None:
+        return max(0, int(explicit))
+    if getattr(settings, "crawl_depth", None) is not None:
+        return int(args.crawl_depth)
+    last = last_run_config(db).get("crawl_depth")
+    if last is not None:
+        try:
+            return max(0, int(last))
+        except (TypeError, ValueError):
+            pass
+    return int(getattr(args, "crawl_depth", 0) or 0)
+
+
+def begin_queue_run(
+    args: Any,
+    links: "LinkRepository",
+    *,
+    explicit_depth: Optional[int],
+    settings: Any,
+    import_file: bool = True,
+    log: Callable[[str], None] = print,
+) -> None:
+    """Подготовить ``args`` к разбору очереди — одинаково для меню, флагов и команд.
+
+    1. ``queue.txt`` подхватывается (новые строки — в очередь с глубиной 0);
+    2. глубина — ``resolve_queue_depth``; ссылки, поставленные человеком, — всегда;
+    3. режим продолжения: страницы очереди и новые ссылки в пределах глубины;
+    4. сколько найденных обходом ссылок ждут за пределом глубины — подсказка.
+    """
+    from .settings import UNLIMITED_DEPTH
+
+    if import_file and os.path.isfile(queue_file_path()):
+        result = import_queue(links)
+        if result.added or result.repaired:
+            log(f"[+] queue.txt: новых в очереди {result.added}"
+                + (f", поправлена глубина у {result.repaired}" if result.repaired else ""))
+    args.crawl_depth = resolve_queue_depth(args, links.db, explicit=explicit_depth, settings=settings)
+    args.resume = True
+    args.queue_only = False
+    depth = effective_depth(args)
+    beyond = waiting_count(links, min_depth=depth + 1) if depth < UNLIMITED_DEPTH else 0
+    if beyond:
+        log(f"[*] Ещё {beyond} найденных обходом ссылок ждут за пределом глубины {depth}; "
+            f"разобрать и их: --depth {depth + 1} (или crawl_depth в настройках)")
+
+
+@dataclass
+class AddResult:
+    added: list[str] = field(default_factory=list)
+    known: list[tuple[str, Optional[str]]] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    reset: int = 0
+
+
+def add_urls(links: "LinkRepository", raw_urls: list[str], *, force: bool = False) -> AddResult:
+    """Поставить URL в очередь (глубина 0), ничего не открывая. ``force`` — разобрать заново."""
+    result = AddResult()
+    for raw in raw_urls:
+        text = (raw or "").strip()
+        scheme = text.split(":", 1)[0].lower() if ":" in text else ""
+        if not text or scheme in _SKIP_SCHEMES or scheme == "ftp":
+            result.skipped.append(raw)
+            continue
+        url = urls.stored_http_url(text if "://" in text else f"https://{text}")
+        if not is_followable(url):
+            result.skipped.append(raw)
+            continue
+        row = links.get(url)
+        if row is not None and force and row["status"] is not None:
+            result.reset += links.reset_links(url=url)
+            row = links.get(url)
+        if links.add_discovered([url], source_url=url, depth=0):
+            result.added.append(url)
+        else:
+            result.known.append((url, row["status"] if row is not None else None))
+    activity_log("queue_add", "links", f"added={len(result.added)} known={len(result.known)}",
+                 level="ok" if result.added else "info")
+    return result
+
+
+def pending_file_lines(links: Optional["LinkRepository"] = None,
+                       path: Optional[str] = None) -> tuple[int, int]:
+    """(активных строк в queue.txt, из них ещё не в базе — не подхвачены)."""
+    lines = read_queue_lines(path)
+    if links is None:
+        return len(lines), len(lines)
+    missing = 0
+    for line in lines:
+        url = normalize_listed_url(line)
+        if url and links.get(url) is None:
+            missing += 1
+    return len(lines), missing

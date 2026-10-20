@@ -207,6 +207,7 @@ def run_analysis_menu() -> None:
         "  8) Сравнить модели → MODEL_COMPARISON.md\n"
         "  9) Откалибровать ансамбль по моим ручным меткам (≥ 50 на атрибут)\n"
         "  10) Открыть раздел «Разметка» (адрес в браузере)\n"
+        "  11) Дообучить модели на ручной разметке (фоновый анализ делает это сам)\n"
         "  0) Назад"
     )
     choice = _ask("Пункт", "2")
@@ -240,6 +241,11 @@ def run_analysis_menu() -> None:
         run("compare-models")
     elif choice == "9":
         run("calibrate")
+    elif choice == "11":
+        try:
+            run("train")
+        except SystemExit:  # команды ещё нет в этой версии анализа
+            print("[!] Дообучение недоступно в этой версии: python main.py --upgrade")
     elif choice == "10":
         from .dashboard import server as dashboard
 
@@ -247,6 +253,52 @@ def run_analysis_menu() -> None:
         url = (handle.url.rstrip("/") + "/review") if handle is not None and handle.alive else None
         print(f"[*] Разметка: {url}" if url else
               "[!] Дашборд не запущен: запустите main.py без --no-dashboard — адрес будет /review")
+
+
+def run_parse_queue(session: "MenuSession", run_capture: Callable[..., int],
+                    make_capture_args: Callable[..., Any]) -> int:
+    """«Разобрать очередь» — то же, что ``python -m scraper run`` без URL.
+
+    Ваши ссылки (queue.txt, add, стартовые) — всегда; найденные обходом — в пределах
+    глубины. Если за пределом что-то ждёт, меню спросит, на какую глубину идти.
+    """
+    from .queuefile import begin_queue_run, effective_depth, waiting_count
+    from .settings import UNLIMITED_DEPTH
+
+    assert session.links is not None
+    settings = load_settings()
+    args = make_capture_args(url="очередь")
+    settings.apply_to_args(args)
+    begin_queue_run(args, session.links, explicit_depth=None, settings=settings)
+    depth = effective_depth(args)
+    if depth < UNLIMITED_DEPTH and waiting_count(session.links, min_depth=depth + 1):
+        answer = _ask("Глубина обхода (больше — разобрать и найденные ссылки)", str(depth))
+        try:
+            args.crawl_depth = max(0, int(answer))
+        except ValueError:
+            print("[!] не число — оставляю прежнюю глубину")
+    crawl = settings.resolve_crawl()
+    print(f"[*] разбор очереди: глубина {args.crawl_depth}, страниц за прогон до {crawl['max_pages']}")
+    if crawl["time_limit_seconds"] is not None:
+        print(f"[*] таймер: {crawl['time_limit_seconds']} с")
+    return run_capture(args, session.images, session.runs, session.links)
+
+
+def run_command_item(action: str, session: "MenuSession") -> int:
+    """Пункты меню, которые просто вызывают команды ``python -m scraper``."""
+    from .cli import main as scraper_main
+
+    argv = {"watch": ["watch"], "status_all": ["status", "--all"],
+            "retry_failed": ["retry-failed"], "doctor": ["doctor"]}[action]
+    if session.db_path:
+        argv = ["--db", session.db_path, *argv]
+    if action == "watch":
+        print("[*] Автосбор: Ctrl+C — остановить и вернуться в меню")
+    try:
+        return scraper_main(argv)
+    except KeyboardInterrupt:
+        print("\n[*] остановлено")
+        return 0
 
 
 def run_upgrade_from_menu(session: "MenuSession") -> bool:
@@ -290,6 +342,10 @@ def run_menu(
         "10": "errors",
         "11": "analysis",
         "12": "upgrade",
+        "13": "watch",
+        "14": "status_all",
+        "15": "retry_failed",
+        "16": "doctor",
         "0": "quit",
         "q": "quit",
         "quit": "quit",
@@ -302,8 +358,8 @@ def run_menu(
                 "photo-parser\n"
                 "  1) Статистика БД\n"
                 "  2) Собрать картинки с URL…\n"
-                "  3) Разобрать очередь (уже собранные ссылки)\n"
-                "  4) Вручную загрузить ссылки по шаблону queue.txt\n"
+                "  3) Разобрать очередь (queue.txt подхватывается сам)\n"
+                "  4) Добавить ссылки из queue.txt в очередь (не разбирая)\n"
                 "  5) Сбросить очередь (domain / url)\n"
                 "  6) Настройки\n"
                 "  7) Досчитать техническое (phash / title / дубли)\n"
@@ -312,6 +368,10 @@ def run_menu(
                 "  10) Показать ошибки\n"
                 "  11) Анализ лиц и лучшие кадры…\n"
                 "  12) Обновить программу (копия баз → git pull → библиотеки → миграции → модели)\n"
+                "  13) Автосбор: следить за очередью и queue.txt (Ctrl+C — назад в меню)\n"
+                "  14) Состояние всего: сбор, очередь, анализ, разметка, модели\n"
+                "  15) Вернуть упавшие страницы в очередь\n"
+                "  16) Самопроверка установки (doctor)\n"
                 "  0) Выход"
             )
             try:
@@ -392,22 +452,9 @@ def run_menu(
                             print(f"[*] таймер: {crawl['time_limit_seconds']} с")
                         run_capture(args, session.images, session.runs, session.links)
                 elif action == "parse_queue":
-                    settings = load_settings()
-                    args = make_capture_args(url="очередь")
-                    settings.apply_to_args(args)
-                    args.queue_only = True
-                    crawl = settings.resolve_crawl()
-                    print(
-                        "[*] разбор очереди: уже собранные, не parsed, не blocked; "
-                        "новые ссылки запишу, но не открою"
-                    )
-                    print(
-                        f"[*] настройки страницы: images={crawl['max_images'] or '∞'}, "
-                        f"pages={crawl['max_pages']}"
-                    )
-                    if crawl["time_limit_seconds"] is not None:
-                        print(f"[*] таймер: {crawl['time_limit_seconds']} с")
-                    run_capture(args, session.images, session.runs, session.links)
+                    run_parse_queue(session, run_capture, make_capture_args)
+                elif action in ("watch", "status_all", "retry_failed", "doctor"):
+                    run_command_item(action, session)
             except (EOFError, KeyboardInterrupt):
                 print("\n[!] отменено")
             except Exception as e:  # noqa: BLE001 — меню не должно падать целиком

@@ -1,4 +1,7 @@
-"""Запуск сборщика. Код: ``code/collector/``."""
+"""``python main.py`` — меню; флаги сбора — ``--help``. Команды: ``python -m scraper --help``.
+
+Код: ``code/collector/``. Установка и обновление: ``./setup.sh`` (= ``--upgrade``).
+"""
 
 from __future__ import annotations
 
@@ -14,6 +17,11 @@ if __name__ == "__main__" and ({"--upgrade", "--upgrade-finish"} & set(sys.argv[
     from parser.upgrade import main as _upgrade  # noqa: E402
 
     sys.exit(_upgrade(sys.argv[1:]))
+if __name__ == "__main__" and "--doctor" in sys.argv[1:]:
+    # самопроверка — тоже до проверки зависимостей: она и объясняет, чего не хватает
+    from parser.doctor import main as _doctor  # noqa: E402
+
+    sys.exit(_doctor([a for a in sys.argv[1:] if a != "--doctor"]))
 
 from depcheck import ensure_dependencies  # noqa: E402
 

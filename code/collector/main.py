@@ -1,4 +1,10 @@
-"""CLI: python main.py --url URL [--headed/--headless] [--channel chrome] …"""
+"""``python main.py``: меню (без аргументов) и флаги сбора ``--url URL [--depth N] …``.
+
+Те же действия командами — ``python -m scraper run|add|watch|stop|status|doctor|…``
+(``parser/cli.py``). Имена флагов общие: ``--depth``, ``--time-limit``, ``--whole-site``,
+``--no-profile``, ``--port``; прежние (``--crawl-depth``, ``--time-limit-seconds``,
+``--crawl-whole-site``, ``--no-user-data-dir``, ``--dashboard-port``) работают как синонимы.
+"""
 
 from __future__ import annotations
 
@@ -52,7 +58,7 @@ from parser.menu import run_clean_all, run_menu, run_set_clean_password
 from parser.network_capture import NetworkImageCapture
 from parser.settings import UNLIMITED_DEPTH, load_settings
 from parser.activity import log as activity_log
-from parser.queuefile import import_queue, print_import_result
+from parser.queuefile import begin_queue_run, import_queue, print_import_result
 from parser.console import install as install_console
 from parser.dashboard import launch_dashboard, wait_until_interrupt
 from parser.errors import dump_to_terminal, report, report_exc
@@ -92,10 +98,37 @@ def _capture_args_from(base, **overrides):
     return args
 
 
+class OldFlagName(argparse.Action):
+    """Прежнее имя флага: работает как новое, в stderr — подсказка о новом имени."""
+
+    def __init__(self, option_strings, dest, *, new_name: str, store_true: bool = False, **kwargs):
+        self.new_name = new_name
+        self.store_true = store_true
+        if store_true:
+            kwargs["nargs"] = 0
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(f"[*] {option_string} — прежнее имя, теперь {self.new_name} (работает и так)",
+              file=sys.stderr)
+        setattr(namespace, self.dest, True if self.store_true else values)
+
+
+def add_old_name(ap: argparse.ArgumentParser, old: str, new: str, dest: str, *,
+                 store_true: bool = False, type=None) -> None:  # noqa: A002 — как у argparse
+    """Скрытый синоним: в справке не показывается, значение — в тот же ``dest``."""
+    kwargs: dict = {"help": argparse.SUPPRESS, "new_name": new, "store_true": store_true,
+                    "default": argparse.SUPPRESS}
+    if type is not None:
+        kwargs["type"] = type
+    ap.add_argument(old, dest=dest, action=OldFlagName, **kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Парсер флагов сбора; новый CLI (python -m scraper) берёт из него умолчания."""
     ap = argparse.ArgumentParser(
-        description="Собрать image-ресурсы страницы; с --crawl-depth — рекурсивно по ссылкам сайта"
+        description="Без аргументов — меню. Собрать картинки страницы (--url); с --depth — "
+                    "рекурсивно по ссылкам сайта. Команды: python -m scraper --help"
     )
     ap.add_argument("--url", help="URL страницы")
     ap.add_argument(
@@ -133,7 +166,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--upgrade",
         action="store_true",
         help="Полное обновление одной командой: копия баз → git pull → библиотеки → браузер → "
-             "миграции → модели → проверка (python main.py --upgrade --help — параметры)",
+             "миграции → модели → самопроверка (python main.py --upgrade --help — параметры). "
+             "На новом компьютере — ./setup.sh",
+    )
+    ap.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Самопроверка: версии, Chromium, базы, модели, пробное фото "
+             "(= python -m scraper doctor; --doctor --help — параметры)",
     )
     ap.add_argument(
         "--clean-all",
@@ -188,10 +228,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Профиль браузера (без значения = ~/.photo-parser/chrome-profile)",
     )
     ap.add_argument(
-        "--no-user-data-dir",
+        "--no-profile",
+        dest="no_user_data_dir",
         action="store_true",
         help="Одноразовый браузер: не сохранять логины и cookies",
     )
+    add_old_name(ap, "--no-user-data-dir", "--no-profile", "no_user_data_dir", store_true=True)
     ap.add_argument(
         "--system-profile",
         action="store_true",
@@ -248,9 +290,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--wait-ms", type=int, default=3000)
     ap.add_argument("--device-scale-factor", type=float, default=2.0)
     ap.add_argument("--slow-mo", type=int, default=0)
-    ap.add_argument("--crawl-depth", type=int, default=0)
+    ap.add_argument("--depth", dest="crawl_depth", type=int, default=None, metavar="N",
+                    help="Глубина обхода по найденным ссылкам (0 — только сама страница; "
+                         "ссылки, поставленные в очередь вами, разбираются всегда)")
+    add_old_name(ap, "--crawl-depth", "--depth", "crawl_depth", type=int)
     ap.add_argument("--max-pages", type=int, default=200)
-    ap.add_argument("--crawl-whole-site", dest="crawl_whole_site", action="store_true")
+    ap.add_argument("--whole-site", dest="crawl_whole_site", action="store_true",
+                    help="Весь сайт: без предела глубины, не уходить на чужие домены")
+    add_old_name(ap, "--crawl-whole-site", "--whole-site", "crawl_whole_site", store_true=True)
     ap.add_argument(
         "--reset-domain",
         metavar="HOST",
@@ -264,8 +311,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--parse-queue",
         action="store_true",
-        help="Разобрать уже собранные ссылки в очереди "
-             "(не parsed, не blocked, не popup_closed). "
+        help="Разобрать очередь (= python -m scraper run без URL): queue.txt подхватывается, "
+             "ваши ссылки — всегда, найденные обходом — в пределах --depth. "
              "Настройки — из settings.json, как у обычного сбора",
     )
     ap.add_argument(
@@ -274,17 +321,18 @@ def build_parser() -> argparse.ArgumentParser:
         const="",
         default=None,
         metavar="FILE",
-        help="Добавить ссылки из txt в очередь (по умолчанию data/database/queue.txt). "
+        help="Только добавить ссылки из txt в очередь (по умолчанию data/database/queue.txt). "
              "Один URL на строку, как block/urls.txt",
     )
     ap.add_argument(
-        "--time-limit-seconds",
+        "--time-limit",
         type=int,
         default=None,
         metavar="SEC",
         dest="time_limit_seconds",
         help="Лимит секунд на весь прогон (по умолчанию без лимита)",
     )
+    add_old_name(ap, "--time-limit-seconds", "--time-limit", "time_limit_seconds", type=int)
     ap.add_argument(
         "--dashboard",
         action="store_true",
@@ -296,13 +344,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Не поднимать веб-дашборд",
     )
     ap.add_argument(
-        "--dashboard-port",
+        "--port",
+        dest="dashboard_port",
         type=int,
         default=None,
         metavar="PORT",
         help=f"Порт дашборда (по умолчанию {config.DEFAULT_DASHBOARD_PORT} "
              "или PHOTO_PARSER_DASHBOARD_PORT)",
     )
+    add_old_name(ap, "--dashboard-port", "--port", "dashboard_port", type=int)
     ap.add_argument(
         "--unattended",
         action="store_true",
@@ -391,6 +441,10 @@ def main() -> int:
         from parser.upgrade import main as upgrade_main
 
         return upgrade_main(sys.argv[1:])
+    if "--doctor" in sys.argv[1:]:
+        from parser.doctor import main as doctor_main
+
+        return doctor_main([a for a in sys.argv[1:] if a != "--doctor"])
     try:
         return _main()
     except SchemaTooNew as exc:
@@ -524,8 +578,18 @@ def _main() -> int:
         if args.parse_queue:
             if links is None:
                 ap.error("--parse-queue требует БД")
-            load_settings().apply_to_args(args)
-            args.queue_only = True
+            # то же, что python -m scraper run без URL (parser.queuefile.begin_queue_run)
+            explicit = {"depth": args.crawl_depth, "time": args.time_limit_seconds,
+                        "whole": args.crawl_whole_site}
+            settings = load_settings()
+            settings.apply_to_args(args)
+            if explicit["time"] is not None:
+                args.time_limit_seconds = explicit["time"]
+            if explicit["whole"]:
+                args.crawl_whole_site = args.same_domain_only = True
+            if args.url:
+                links.add_discovered([args.url], source_url=args.url, depth=0)
+            begin_queue_run(args, links, explicit_depth=explicit["depth"], settings=settings)
             if not args.url:
                 args.url = "очередь"
             if not args.no_db:
@@ -534,6 +598,8 @@ def _main() -> int:
 
         if not args.url:
             ap.error("нужен --url")
+        if args.crawl_depth is None:
+            args.crawl_depth = 0
 
         if args.crawl_depth > 0 and args.no_db:
             ap.error("--crawl-depth требует БД: таблица links хранит parsed/NULL")
@@ -661,6 +727,10 @@ def _run_capture_with_lock(args, images, runs, links) -> int:
     lock_path = config.collector_lock_path() if slot is None else (
         f"{config.collector_lock_path()}.w{int(slot)}"
     )
+    if getattr(args, "lock_held", False):
+        # автосбор (scraper watch) держит блокировку всю сессию и сам запустил фоновый анализ
+        with graceful_signals():
+            return _run_capture_locked(args, images, runs, links)
     lock = ProcessLock(lock_path, purpose="collector" if slot is None else f"worker {slot}")
     try:
         lock.acquire()
@@ -708,7 +778,11 @@ def _run_capture_locked(args, images, runs, links) -> int:
         channel=channel,
     )
 
-    crawl_depth = getattr(args, "crawl_depth", 0)
+    from parser.watch import stop_check
+
+    run_started_at = float(getattr(args, "stop_since", None) or time.time())
+    check_stop_request = stop_check(run_started_at)
+    crawl_depth = int(getattr(args, "crawl_depth", 0) or 0)
     max_pages = getattr(args, "max_pages", 200)
     time_limit = getattr(args, "time_limit_seconds", None)
     queue_only = bool(getattr(args, "queue_only", False))
@@ -737,6 +811,15 @@ def _run_capture_locked(args, images, runs, links) -> int:
         print("[*] очередь пуста: нет неспарсенных ссылок")
         activity_log("parse_queue", "links", "empty")
         return EXIT_OK
+    if getattr(args, "resume", False) and not worker_mode and links is not None:
+        # разбор очереди: нечего делать сейчас — без прогона и без браузера
+        from parser.queuefile import due_count
+
+        allowed = links.seed_domains() if same_domain_only else None
+        if not due_count(links, crawl_depth, allowed_domains=allowed):
+            print("[*] очередь пуста: разбирать сейчас нечего")
+            activity_log("resume", "links", "empty")
+            return EXIT_OK
 
     # номер прогона — атомарно: воркеры стартуют одновременно
     run_no = runs.allocate() if runs is not None else next_run_number(runs=runs)
@@ -992,7 +1075,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
                         True if getattr(args, "log_known_links", False) else None
                     ),
                     stop=lambda: bool(
-                        (args.max_images and len(store.saved) >= args.max_images)
+                        check_stop_request()  # scraper stop: StopFileRequested
+                        or (args.max_images and len(store.saved) >= args.max_images)
                         or (
                             time_limit is not None
                             and time.monotonic() - started >= time_limit
