@@ -183,6 +183,75 @@ def place_count_mismatch(faces: Sequence[ConsensusFace], models: Sequence[str],
         kept[0].flags.append(mismatch)
 
 
+RULES_RESOLVER = "pipeline:rules"
+
+
+def _missing_from_text(text: str) -> list[str]:
+    """«yunet: лицо 0.85; mp_detector, x: лица нет» → ['mp_detector', 'x']."""
+    if "; " not in text or not text.endswith("лица нет"):
+        return []
+    tail = text.rsplit("; ", 1)[1][: -len(": лица нет")]
+    return [m.strip() for m in tail.split(",") if m.strip()]
+
+
+def _models_from_count_text(text: str) -> list[str]:
+    """«yunet: 3 лиц(а), scrfd: 2 лиц(а)» → ['yunet', 'scrfd']."""
+    return [part.split(":", 1)[0].strip() for part in text.split(", ") if ":" in part]
+
+
+def recheck_detection_flags(db: Database, *, now: float) -> int:
+    """Открытые флаги детекции, поставленные прежними правилами, — проверить по сохранённым рамкам.
+
+    Детекция заново не запускается: промахи детектора ближнего плана на мелких лицах и
+    «разное число лиц» по уже отбракованным лицам закрываются (``pipeline:rules``), новые
+    флаги не ставятся. Возвращает, сколько закрыто.
+    """
+    rows = db.query_all(
+        "SELECT rf.id, rf.reason, rf.details_json, f.face_id, f.sha256, f.h AS face_h, a.height AS image_h "
+        "FROM review_flags rf JOIN faces f ON f.face_id = rf.face_id "
+        "LEFT JOIN analysis_images a ON a.sha256 = f.sha256 "
+        "WHERE rf.status = 'open' AND rf.attribute_or_check = 'face_detection' "
+        "AND rf.reason IN ('detectors_disagree', 'face_count_mismatch')")
+    stale: list[int] = []
+    groups_by_sha: dict[str, list[dict[str, Detection]]] = {}
+    for row in rows:
+        try:
+            details = json.loads(row["details_json"] or "{}")
+        except ValueError:
+            continue
+        text = str(details.get("text") or "")
+        image_h = float(row["image_h"]) if row["image_h"] else None
+        if row["reason"] == "detectors_disagree":
+            missing = _missing_from_text(text)
+            boxes = [m.get("box") for m in (details.get("models") or {}).values() if isinstance(m, dict)]
+            face_h = max([float(b[3]) for b in boxes if b and len(b) == 4] + [float(row["face_h"] or 0)])
+            if missing and all(_excused(m, face_h, image_h) for m in missing):
+                stale.append(int(row["id"]))
+            continue
+        models = _models_from_count_text(text)
+        if not models:
+            continue
+        sha = row["sha256"]
+        if sha not in groups_by_sha:
+            groups: dict[int, dict[str, Detection]] = {}
+            for d in db.query_all(
+                    "SELECT d.face_id, d.model_name, d.x, d.y, d.w, d.h, d.score FROM face_detections d "
+                    "JOIN faces f ON f.face_id = d.face_id WHERE d.sha256 = ? AND f.reject_reason IS NULL",
+                    (sha,)):
+                groups.setdefault(int(d["face_id"]), {})[d["model_name"]] = Detection(
+                    x=float(d["x"]), y=float(d["y"]), w=float(d["w"]), h=float(d["h"]),
+                    score=float(d["score"] or 0))
+            groups_by_sha[sha] = list(groups.values())
+        if count_mismatch(groups_by_sha[sha], models, image_h) is None:
+            stale.append(int(row["id"]))
+    if stale:
+        with db.transaction():
+            for flag_id in stale:
+                db.execute("UPDATE review_flags SET status = 'resolved', resolved_at = ?, resolved_by = ? "
+                           "WHERE id = ? AND status = 'open'", (now, RULES_RESOLVER, flag_id))
+    return len(stale)
+
+
 # --- флаги -----------------------------------------------------------------------------
 
 

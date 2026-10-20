@@ -257,3 +257,36 @@ def test_binary_attributes_calibrate_from_25_labels():
     assert min_labels_for("facial_hair") == 50 and min_labels_for("age_estimate") == 50
     assert min_labels_for("eyes", 10) == 10
     assert mm.REVIEW_MIN_SEVERITY == 0.6
+
+
+def test_old_detection_flags_are_rechecked_on_stored_boxes(tmp_path):
+    """Флаги детекции, поставленные до правила «ближний план», закрываются без новой детекции."""
+    from parser.analysis_db import initialize_analysis_database
+
+    db = initialize_analysis_database(str(tmp_path / "a.sqlite"))
+    try:
+        with db.transaction():
+            db.execute("INSERT INTO analysis_images (sha256, width, height, status) VALUES ('s', 1000, 600, 'done')")
+            for fid, (h, reject) in enumerate([(60, None), (240, None), (55, "too_small")], start=1):
+                db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, det_score, created_at, reject_reason) "
+                           "VALUES (?, 's', 100, 100, ?, ?, 0.9, 0, ?)", (fid, h, h, reject))
+                for model in ("yunet", "scrfd"):
+                    db.execute("INSERT INTO face_detections (sha256, face_id, model_name, model_version, x, y, w, h, "
+                               "score, computed_at) VALUES ('s', ?, ?, 'v', 100, 100, ?, ?, 0.9, 0)", (fid, model, h, h))
+            # 1 — мелкое лицо (10 % кадра): промах mp_detector не в счёт; 2 — крупное: флаг остаётся
+            for fid, h in ((1, 60), (2, 240)):
+                db.execute("INSERT INTO review_flags (face_id, attribute_or_check, reason, severity, details_json, "
+                           "status, created_at) VALUES (?, 'face_detection', 'detectors_disagree', 0.9, ?, 'open', 0)",
+                           (fid, json.dumps({"text": "yunet: лицо 0.90, scrfd: лицо 0.90; mp_detector: лица нет",
+                                             "models": {"yunet": {"score": 0.9, "box": [100, 100, h, h]}}})))
+            db.execute("INSERT INTO review_flags (face_id, attribute_or_check, reason, severity, details_json, status, "
+                       "created_at) VALUES (1, 'face_detection', 'face_count_mismatch', 0.6, ?, 'open', 0)",
+                       (json.dumps({"text": "yunet: 3 лиц(а), scrfd: 3 лиц(а), mp_detector: 1 лиц(а)"}),))
+        # годные: мелкое (промах прощён) и крупное (mp его нашёл бы) — mp не нашёл крупное → расхождение
+        assert mm.recheck_detection_flags(db, now=1.0) == 1
+        left = {(r["face_id"], r["reason"]) for r in db.query_all(
+            "SELECT face_id, reason FROM review_flags WHERE status = 'open'")}
+        assert left == {(2, "detectors_disagree"), (1, "face_count_mismatch")}
+        assert mm.recheck_detection_flags(db, now=2.0) == 0
+    finally:
+        db.close()
