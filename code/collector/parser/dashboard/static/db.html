@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>photo-parser — базы данных</title>
+  <style>
+    :root {
+      --bg: #ececec; --paper: #fff; --line: #c8c8c8; --ink: #222; --muted: #666;
+      --link: #0b57d0; --ok: #0b7a2b; --bad: #b42318; --warn: #8a5a00;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--ink); }
+    body { font: 13px/1.45 system-ui, "Segoe UI", Tahoma, sans-serif; min-height: 100vh; }
+    .mono, code, table, pre { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+    header {
+      display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+      padding: 10px 16px 8px; background: var(--paper); border-bottom: 1px solid var(--line);
+    }
+    h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    h1 span { color: var(--muted); font-weight: 400; }
+    header a { color: var(--link); text-decoration: none; }
+    .muted { color: var(--muted); }
+    .layout { display: grid; grid-template-columns: 280px 1fr; gap: 0; min-height: calc(100vh - 42px); }
+    @media (max-width: 800px) { .layout { grid-template-columns: 1fr; } }
+    aside { background: var(--paper); border-right: 1px solid var(--line); padding: 8px 0; overflow: auto; max-height: calc(100vh - 42px); }
+    aside h2 { font-size: 12px; margin: 10px 12px 4px; color: var(--muted); font-weight: 600; }
+    aside .dbmeta { font-size: 11px; color: var(--muted); margin: 0 12px 6px; }
+    aside a { display: flex; justify-content: space-between; gap: 6px; padding: 3px 12px; color: var(--ink); text-decoration: none; font-size: 12px; }
+    aside a:hover { background: #f3f3f3; }
+    aside a.active { background: #e6eefc; font-weight: 600; }
+    aside a .n { color: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
+    aside a.view { font-style: italic; }
+    main { padding: 12px 16px 36px; min-width: 0; }
+    .card { background: var(--paper); border: 1px solid var(--line); padding: 10px 12px; margin-bottom: 8px; }
+    h3 { margin: 0 0 4px; font-size: 14px; }
+    .tabs { display: flex; gap: 0; margin: 8px 0; border-bottom: 1px solid var(--line); }
+    .tabs button { background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 6px 12px; cursor: pointer; font: inherit; }
+    .tabs button.active { border-bottom-color: var(--ink); font-weight: 600; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 4px 7px; border-bottom: 1px solid #ddd; vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; background: #f6f6f6; white-space: nowrap; }
+    .table-wrap { max-height: calc(100vh - 290px); overflow: auto; border: 1px solid var(--line); background: var(--paper); }
+    .table-wrap thead th { position: sticky; top: 0; z-index: 1; }
+    td.cell { max-width: 360px; word-break: break-word; }
+    .null { color: #aaa; }
+    .dep { color: var(--warn); font-size: 11px; }
+    .fk { color: var(--link); font-size: 11px; }
+    .bar { display: inline-block; width: 60px; height: 6px; background: #ddd; vertical-align: middle; margin-right: 4px; }
+    .bar i { display: block; height: 100%; background: var(--ok); }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+    .toolbar select, .toolbar input, .toolbar button, .pager button, a.btn {
+      background: var(--paper); color: var(--ink); border: 1px solid var(--line); padding: 3px 8px; font: inherit;
+    }
+    .toolbar button, .pager button, a.btn { cursor: pointer; text-decoration: none; }
+    .toolbar button:hover, .pager button:hover, a.btn:hover { background: #f3f3f3; }
+    .chip { display: inline-flex; gap: 4px; align-items: center; background: #e6eefc; border: 1px solid #b9cdf3; padding: 1px 6px; font-size: 12px; }
+    .chip button { border: 0; background: transparent; cursor: pointer; color: var(--muted); padding: 0 2px; }
+    .pager { display: flex; gap: 6px; align-items: center; margin-top: 8px; color: var(--muted); font-size: 12px; }
+    .pager button:disabled { opacity: .45; cursor: default; }
+    details summary { cursor: pointer; color: var(--link); }
+    details pre { margin: 4px 0 0; white-space: pre-wrap; max-height: 300px; overflow: auto; background: #fafafa; padding: 4px; border: 1px solid #eee; }
+    img.th { width: 32px; height: 32px; object-fit: cover; vertical-align: middle; border: 1px solid var(--line); margin-right: 4px; background: #f3f3f3; }
+    a.nav { color: var(--link); text-decoration: none; }
+    .err { color: var(--bad); }
+    .note { font-size: 12px; color: var(--muted); margin: 4px 0 0; }
+    pre.sql { white-space: pre-wrap; font-size: 11px; color: var(--muted); margin: 6px 0 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>photo-parser <span>базы данных</span></h1>
+    <span class="muted">только просмотр</span>
+    <a href="/">← дашборд</a>
+    <a href="/review">Разметка</a>
+  </header>
+  <div class="layout">
+    <aside id="side"><div class="muted" style="padding:8px 12px">загрузка…</div></aside>
+    <main id="main">
+      <div class="card">
+        <h3>Базы данных</h3>
+        <p class="note">Слева — таблицы и представления обеих баз: число строк, размер, когда последний раз менялись.
+        Выберите таблицу: колонки с описаниями (словарь данных), просмотр строк с фильтрами, выгрузка CSV.</p>
+        <p class="note">Произвольного SQL здесь нет намеренно: частые связки уже собраны в представления
+        <code>v_face_full</code> (лицо + качество + человек + картинка), <code>v_image_full</code> (картинка + файл),
+        <code>v_current_manual_labels</code>, <code>effective_attributes</code> — их можно фильтровать как таблицы.</p>
+      </div>
+    </main>
+  </div>
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const fmtN = (n) => n === null || n === undefined ? "—" : Number(n).toLocaleString("ru-RU");
+function fmtBytes(b) {
+  if (b === null || b === undefined) return "—";
+  const u = ["Б", "КБ", "МБ", "ГБ"]; let i = 0; let v = b;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i ? v.toFixed(1) : v) + " " + u[i];
+}
+function fmtEpoch(v) {
+  const d = new Date(Number(v) * 1000);
+  if (isNaN(d)) return String(v);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getUTCDate())}.${p(d.getUTCMonth() + 1)}.${d.getUTCFullYear()} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} UTC`;
+}
+async function getJSON(url) {
+  const r = await fetch(url, {cache: "no-store"});
+  const data = await r.json().catch(() => ({error: "плохой ответ"}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+
+// --- состояние в адресе: #db=…&t=…&tab=rows&sort=…&dir=…&f.col=op:val ---------------------------
+function readState() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  const st = {db: p.get("db"), t: p.get("t"), tab: p.get("tab") || "rows", sort: p.get("sort") || "", dir: p.get("dir") || "asc", f: []};
+  for (const [k, v] of p) if (k.startsWith("f.")) st.f.push([k.slice(2), v]);
+  return st;
+}
+function writeState(st) {
+  const p = new URLSearchParams();
+  if (st.db) p.set("db", st.db);
+  if (st.t) p.set("t", st.t);
+  if (st.tab && st.tab !== "rows") p.set("tab", st.tab);
+  if (st.sort) p.set("sort", st.sort);
+  if (st.dir && st.dir !== "asc") p.set("dir", st.dir);
+  for (const [c, v] of st.f) p.append("f." + c, v);
+  location.hash = p.toString();
+}
+function navHash(db, t, col, value) {
+  const p = new URLSearchParams({db, t}); p.append("f." + col, "eq:" + value); return "#" + p.toString();
+}
+
+const INTRO = document.getElementById("main").innerHTML;
+let DBS = null;
+let SCHEMA = null;
+let pages = [];  // курсоры пройденных страниц (для «назад»)
+
+async function loadSide() {
+  try { DBS = await getJSON("/api/db"); } catch (e) { $("#side").innerHTML = `<div class="err" style="padding:8px 12px">${esc(e.message)}</div>`; return; }
+  const st = readState();
+  $("#side").innerHTML = DBS.databases.map((db) => {
+    if (!db.exists) return `<h2>${esc(db.label)}</h2><div class="dbmeta">файла нет</div>`;
+    const items = db.objects.map((o) => {
+      const active = st.db === db.name && st.t === o.name ? "active" : "";
+      const tip = [o.description || "", o.type === "view" ? "представление" : "",
+        o.bytes !== undefined ? `данные ${fmtBytes(o.bytes)}, индексы ${fmtBytes(o.index_bytes)}` : "",
+        o.last_modified ? `изменено ${o.last_modified}` : ""].filter(Boolean).join("\n");
+      return `<a href="#db=${esc(db.name)}&t=${encodeURIComponent(o.name)}" class="${active} ${o.type}" title="${esc(tip)}"><span>${esc(o.name)}</span><span class="n">${fmtN(o.rows)}</span></a>`;
+    }).join("");
+    return `<h2>${esc(db.label)}</h2>
+      <div class="dbmeta">${fmtBytes(db.size_bytes)} · схема v${esc(db.schema_version ?? "?")} (user_version ${esc(db.user_version)})</div>${items}`;
+  }).join("");
+}
+
+function dbOverview() {
+  if (!DBS) return "";
+  return DBS.databases.filter((d) => d.exists).map((db) => `
+    <div class="card"><h3>${esc(db.label)}</h3>
+      <div class="note">${fmtBytes(db.size_bytes)} на диске · схема v${esc(db.schema_version ?? "?")}${db.dbstat ? "" : " · размеры таблиц недоступны (нет dbstat)"}</div>
+      <div class="table-wrap" style="max-height:none;margin-top:6px"><table>
+        <thead><tr><th>Таблица</th><th>Описание</th><th>Строк</th><th>Данные</th><th>Индексы</th><th>Изменено</th></tr></thead>
+        <tbody>${db.objects.map((o) => `<tr>
+          <td><a class="nav" href="#db=${esc(db.name)}&t=${encodeURIComponent(o.name)}">${esc(o.name)}</a>${o.type === "view" ? ' <span class="muted">представление</span>' : ""}</td>
+          <td>${esc(o.description || "")}</td><td class="mono">${fmtN(o.rows)}</td>
+          <td class="mono">${o.type === "table" ? fmtBytes(o.bytes) : ""}</td>
+          <td class="mono" title="${esc((o.indexes || []).map((i) => i.name + ": " + fmtBytes(i.bytes)).join("\n"))}">${o.type === "table" ? fmtBytes(o.index_bytes) : ""}</td>
+          <td class="mono">${esc(o.last_modified || "")}</td></tr>`).join("")}</tbody></table></div></div>`).join("");
+}
+
+// --- таблица ------------------------------------------------------------------------------
+async function render() {
+  const st = readState();
+  document.querySelectorAll("#side a").forEach((a) => {
+    const p = new URLSearchParams(a.getAttribute("href").slice(1));
+    a.classList.toggle("active", p.get("db") === st.db && p.get("t") === st.t);
+  });
+  if (!st.db || !st.t) { $("#main").innerHTML = INTRO + dbOverview(); return; }
+  try {
+    SCHEMA = await getJSON(`/api/db/${encodeURIComponent(st.db)}/${encodeURIComponent(st.t)}/schema`);
+  } catch (e) { $("#main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+  const dep = SCHEMA.columns.filter((c) => c.deprecated).length;
+  $("#main").innerHTML = `
+    <div class="card">
+      <h3>${esc(SCHEMA.table)} <span class="muted" style="font-weight:400">${SCHEMA.type === "view" ? "представление" : "таблица"} · ${esc(st.db)}</span></h3>
+      <div>${esc(SCHEMA.description || "Нет описания в словаре данных.")}</div>
+      ${dep ? `<div class="note dep">Устаревших колонок: ${dep} — будут удалены отдельной миграцией.</div>` : ""}
+    </div>
+    <div class="tabs"><button data-tab="rows">Строки</button><button data-tab="cols">Колонки (${SCHEMA.columns.length})</button></div>
+    <div id="pane"></div>`;
+  document.querySelectorAll(".tabs button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === st.tab);
+    b.addEventListener("click", () => writeState({...readState(), tab: b.dataset.tab}));
+  });
+  if (st.tab === "cols") renderColumns(false); else { pages = []; renderRows(st, null); }
+}
+
+async function renderColumns(fill) {
+  const st = readState();
+  let fillData = null;
+  if (fill) {
+    $("#fillBtn") && ($("#fillBtn").disabled = true, $("#fillBtn").textContent = "считаю…");
+    try { fillData = (await getJSON(`/api/db/${encodeURIComponent(st.db)}/${encodeURIComponent(st.t)}/schema?fill=1`)).fill; }
+    catch (e) { fillData = {error: e.message}; }
+  }
+  const rate = (name) => {
+    if (!fillData || !fillData.columns) return "";
+    const v = fillData.columns[name];
+    if (v === null || v === undefined) return "—";
+    return `<span class="bar"><i style="width:${(v * 100).toFixed(1)}%"></i></span>${(v * 100).toFixed(1)}%`;
+  };
+  $("#pane").innerHTML = `
+    <div class="toolbar"><button id="fillBtn">Посчитать заполненность</button>
+      ${fillData ? (fillData.error ? `<span class="err">${esc(fillData.error)}</span>` : `<span class="muted">из ${fmtN(fillData.total)} строк, посчитано ${esc(fillData.computed_at)} (кэш 10 мин)</span>`) : ""}</div>
+    <div class="table-wrap"><table><thead><tr><th>Колонка</th><th>Тип</th><th>Описание</th><th>Единица</th><th>Ключи</th><th>Заполнено</th></tr></thead><tbody>
+    ${SCHEMA.columns.map((c) => `<tr>
+      <td class="mono">${esc(c.name)}${c.deprecated ? ' <span class="dep">устарела</span>' : ""}</td>
+      <td class="mono">${esc(c.type || "")}${c.notnull ? " NOT NULL" : ""}${c.default !== null ? ` = ${esc(c.default)}` : ""}</td>
+      <td>${c.description ? esc(c.description) : '<span class="err">нет описания</span>'}${c.note ? `<div class="note">${esc(c.note)}</div>` : ""}</td>
+      <td class="mono">${esc(c.unit || "")}</td>
+      <td>${c.pk ? "PK " : ""}${c.fk ? `<span class="fk">→ ${esc(c.fk.table)}.${esc(c.fk.column)}</span> ` : ""}${c.link && !c.fk ? `<span class="fk">→ ${esc(c.link.table)}.${esc(c.link.col)}</span>` : ""}${c.sortable ? ' <span class="muted">сорт.</span>' : ""}</td>
+      <td class="mono">${rate(c.name)}</td></tr>`).join("")}
+    </tbody></table></div>
+    ${SCHEMA.indexes.length ? `<div class="card" style="margin-top:8px"><b>Индексы</b>${SCHEMA.indexes.map((i) => `<div class="mono note">${esc(i.name)} (${esc(i.columns.map((c) => c ?? "выражение").join(", "))})${i.unique ? " UNIQUE" : ""}${i.partial ? " частичный" : ""}</div>`).join("")}</div>` : ""}
+    <details class="card"><summary>SQL определения</summary><pre class="sql">${esc(SCHEMA.sql)}</pre></details>`;
+  $("#fillBtn").addEventListener("click", () => renderColumns(true));
+}
+
+// --- строки ----------------------------------------------------------------------------------
+const OPS = [["eq", "="], ["ne", "≠"], ["like", "содержит"], ["gt", ">"], ["ge", "≥"], ["lt", "<"], ["le", "≤"], ["range", "от..до"], ["null", "пусто"], ["notnull", "не пусто"]];
+const opLabel = Object.fromEntries(OPS);
+
+function rowsQuery(st, after) {
+  const p = new URLSearchParams();
+  if (st.sort) p.set("sort", st.sort);
+  if (st.dir) p.set("dir", st.dir);
+  for (const [c, v] of st.f) p.append("f." + c, v);
+  if (after) p.set("after", after);
+  return p;
+}
+
+function filterChips(st) {
+  return st.f.map(([c, v], i) => {
+    const [op, ...rest] = v.split(":"); const arg = rest.join(":");
+    return `<span class="chip">${esc(c)} ${esc(opLabel[op] || op)} ${esc(arg)}<button data-rm="${i}" title="Убрать">×</button></span>`;
+  }).join(" ");
+}
+
+function cell(value, col, data) {
+  if (value === null) return '<span class="null">NULL</span>';
+  if (typeof value === "object") {
+    if ("$blob" in value) return `<span class="muted">BLOB ${fmtBytes(value.$blob)}</span>`;
+    if ("$trunc" in value) return esc(value.$trunc) + ` <span class="muted">…(обрезано, всего ${fmtN(value.len)} симв.; полностью — в CSV)</span>`;
+  }
+  const unit = data.units[col];
+  const link = data.links[col];
+  let text = esc(value);
+  if (unit === "epoch" && typeof value === "number") text = `<span title="${esc(value)}">${esc(fmtEpoch(value))}</span>`;
+  else if (typeof value === "number" && !Number.isInteger(value)) text = `<span title="${esc(value)}">${esc(+value.toFixed(4))}</span>`;
+  else if (typeof value === "string" && (unit === "json" || /^[\[{]/.test(value))) {
+    try {
+      const pretty = JSON.stringify(JSON.parse(value), null, 2);
+      const short = value.length > 60 ? value.slice(0, 60) + "…" : value;
+      return `<details><summary class="mono">${esc(short)}</summary><pre>${esc(pretty)}</pre></details>`;
+    } catch (e) { /* не JSON — показать как текст */ }
+  }
+  if (!link) return text;
+  const nav = `<a class="nav" href="${navHash(link.db, link.table, link.col, value)}" title="Открыть ${esc(link.table)}">${text}</a>`;
+  if (link.kind === "face") return `<a href="/face/${encodeURIComponent(value)}.jpg" target="_blank"><img class="th" loading="lazy" src="/face/${encodeURIComponent(value)}.jpg" alt="" onerror="this.remove()"></a>${nav}`;
+  if (link.kind === "person") return `<img class="th" loading="lazy" src="/person/${encodeURIComponent(value)}.jpg" alt="" onerror="this.remove()">${nav}`;
+  if (link.kind === "sha" && /^[0-9a-f]{64}$/.test(value)) return `<a href="/orig/${value}" target="_blank" title="Оригинал"><img class="th" loading="lazy" src="/thumb/${value}.jpg" alt="" onerror="this.remove()"></a>${nav}`;
+  if (link.kind === "image") return `${nav} <a class="nav" href="/photo/${encodeURIComponent(value)}" target="_blank" title="Открыть фото">фото</a>`;
+  return nav;
+}
+
+async function renderRows(st, after) {
+  const cols = SCHEMA.columns;
+  const sortOpts = [`<option value="">${SCHEMA.paging === "keyset" ? "по порядку записи" : "без сортировки"}</option>`,
+    ...SCHEMA.sortable.filter((c) => c !== "rowid").map((c) => `<option ${c === st.sort ? "selected" : ""}>${esc(c)}</option>`)].join("");
+  const base = `/api/db/${encodeURIComponent(st.db)}/${encodeURIComponent(st.t)}`;
+  $("#pane").innerHTML = `
+    <div class="toolbar">
+      <select id="fCol">${cols.map((c) => `<option>${esc(c.name)}</option>`).join("")}</select>
+      <select id="fOp">${OPS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("")}</select>
+      <input id="fVal" placeholder="значение" size="18"><button id="fAdd">Фильтр</button>
+      <span>${filterChips(st)}</span>
+      <span style="margin-left:auto"></span>
+      ${SCHEMA.paging === "keyset" ? `<label class="muted">Сортировка <select id="sSort">${sortOpts}</select></label>
+      <select id="sDir"><option value="asc">↑ возр.</option><option value="desc" ${st.dir === "desc" ? "selected" : ""}>↓ убыв.</option></select>` : ""}
+      <a class="btn" href="${base}.csv?${rowsQuery(st)}" title="Не больше ${fmtN(DBS?.limits?.csv_max_rows)} строк, с текущими фильтрами">CSV</a>
+    </div>
+    <div id="rowsBox" class="muted">загрузка…</div>`;
+  $("#fAdd").addEventListener("click", addFilter);
+  $("#fVal").addEventListener("keydown", (e) => e.key === "Enter" && addFilter());
+  $("#fCol").addEventListener("change", hintValue); hintValue();
+  document.querySelectorAll("[data-rm]").forEach((b) => b.addEventListener("click", () => {
+    const s = readState(); s.f.splice(+b.dataset.rm, 1); writeState(s);
+  }));
+  if ($("#sSort")) {
+    $("#sSort").addEventListener("change", (e) => writeState({...readState(), sort: e.target.value}));
+    $("#sDir").addEventListener("change", (e) => writeState({...readState(), dir: e.target.value}));
+  }
+  let data;
+  try { data = await getJSON(`${base}/rows?${rowsQuery(st, after)}`); }
+  catch (e) { $("#rowsBox").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  const depCols = new Set(cols.filter((c) => c.deprecated).map((c) => c.name));
+  const desc = Object.fromEntries(cols.map((c) => [c.name, c.description || ""]));
+  $("#rowsBox").outerHTML = `
+    <div class="table-wrap"><table><thead><tr>${data.columns.map((c) => `<th title="${esc(desc[c])}">${esc(c)}${depCols.has(c) ? ' <span class="dep">устар.</span>' : ""}</th>`).join("")}</tr></thead>
+    <tbody>${data.rows.length ? data.rows.map((r) => `<tr>${r.map((v, i) => `<td class="cell">${cell(v, data.columns[i], data)}</td>`).join("")}</tr>`).join("")
+      : `<tr><td colspan="${data.columns.length}" class="muted">Строк нет</td></tr>`}</tbody></table></div>
+    <div class="pager"><button id="pPrev" ${pages.length ? "" : "disabled"}>← назад</button>
+      <span>страница ${pages.length + 1} · ${data.rows.length} строк</span>
+      <button id="pNext" ${data.next ? "" : "disabled"}>дальше →</button></div>`;
+  $("#pNext").addEventListener("click", () => { pages.push(after); renderRows(readState(), data.next); });
+  $("#pPrev").addEventListener("click", () => { const prev = pages.pop(); renderRows(readState(), prev); });
+}
+
+function hintValue() {
+  const c = SCHEMA.columns.find((x) => x.name === $("#fCol").value);
+  $("#fVal").placeholder = c && c.unit === "epoch" ? "дд.мм.гггг или число" : "значение";
+}
+
+function toEpoch(text) {
+  const m = /^(\d{2})\.(\d{2})\.(\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(text.trim());
+  if (!m) return text.trim();
+  return String(Date.UTC(+m[3], +m[2] - 1, +m[1], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)) / 1000);
+}
+
+function addFilter() {
+  const col = $("#fCol").value, op = $("#fOp").value;
+  let val = $("#fVal").value;
+  const c = SCHEMA.columns.find((x) => x.name === col);
+  if (c && c.unit === "epoch" && op !== "like") val = op === "range" ? val.split("..").map(toEpoch).join("..") : toEpoch(val);
+  if (op === "range" && !val.includes("..")) { alert("Диапазон: от..до (одна сторона может быть пустой)"); return; }
+  const s = readState();
+  s.f.push([col, op === "null" || op === "notnull" ? op : `${op}:${val}`]);
+  writeState(s);
+}
+
+window.addEventListener("hashchange", render);
+loadSide().then(render);
+</script>
+</body>

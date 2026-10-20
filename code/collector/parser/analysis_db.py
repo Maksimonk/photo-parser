@@ -607,6 +607,58 @@ _MANUAL_FACES_SCHEMA = (
     "CREATE INDEX idx_manual_faces_sha ON manual_faces(sha256)",
 )
 
+# --- 009: порядок в данных (этап 5.2 плана улучшений) ---------------------------------
+# Открытые флаги уникальны по (лицо, проверка, пара, причина) — дубли закрываются как
+# migration:dedupe; ответы старых версий моделей — в prediction_archive; словарь данных
+# meta_columns; представления частых связок. Перед изменениями — копия базы.
+_V_FACE_FULL = """
+    CREATE VIEW IF NOT EXISTS v_face_full AS
+    SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.det_score, f.detector,
+           f.reject_reason, f.created_at,
+           q.total AS quality, q.yaw, q.pitch, q.roll, q.sharpness_score,
+           fp.person_id, fp.similarity, fp.is_best,
+           a.path AS image_path, a.width AS image_width, a.height AS image_height, a.source_kind,
+           EXISTS (SELECT 1 FROM excluded_faces x WHERE x.face_id = f.face_id) AS excluded,
+           EXISTS (SELECT 1 FROM manual_faces m WHERE m.face_id = f.face_id
+                    AND m.removed_at IS NULL) AS is_manual_face,
+           (SELECT COUNT(*) FROM manual_labels l WHERE l.face_id = f.face_id
+                AND l.superseded_by IS NULL AND l.value IS NOT NULL) AS manual_labels
+      FROM faces f
+      LEFT JOIN face_quality q ON q.face_id = f.face_id
+      LEFT JOIN face_person fp ON fp.face_id = f.face_id
+      LEFT JOIN analysis_images a ON a.sha256 = f.sha256
+"""
+
+_V_CURRENT_MANUAL_LABELS = """
+    CREATE VIEW IF NOT EXISTS v_current_manual_labels AS
+    SELECT id, face_id, attribute, value, reviewer, created_at, note
+      FROM manual_labels
+     WHERE superseded_by IS NULL AND value IS NOT NULL
+"""
+
+
+def _data_hygiene(db: Database) -> None:
+    """Копия базы, затем все изменения одной транзакцией; повтор после обрыва безопасен."""
+    from . import data_dictionary
+    from .db.migrations import analyze, pre_migration_backup
+    from .db_maintenance import (
+        OPEN_FLAGS_UNIQUE_INDEX,
+        archive_superseded_predictions,
+        dedupe_open_flags,
+    )
+
+    pre_migration_backup(db, "pre-009")
+    with db.transaction():  # вложенные transaction() шагов — часть этой
+        dedupe_open_flags(db)
+        db.execute(OPEN_FLAGS_UNIQUE_INDEX)
+        db.execute(data_dictionary.META_COLUMNS_SCHEMA)
+        db.execute(_V_FACE_FULL)
+        db.execute(_V_CURRENT_MANUAL_LABELS)
+        archive_superseded_predictions(db)
+    data_dictionary.sync_meta_columns(db, data_dictionary.ANALYSIS)
+    analyze(db)
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -633,6 +685,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(6, "006_numeric_labels", _NUMERIC_LABELS_SCHEMA),
     Migration(7, "007_schema_cleanup", run=_schema_cleanup),
     Migration(8, "008_manual_faces", _MANUAL_FACES_SCHEMA),
+    Migration(9, "009_data_hygiene", run=_data_hygiene),
 )
 
 
