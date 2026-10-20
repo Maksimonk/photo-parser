@@ -5,7 +5,7 @@
 
 * в настройках не выключено (``auto_calibrate``, по умолчанию включено);
 * с прошлой калибровки добавилось не меньше ``auto_calibrate_every`` ручных меток;
-* хотя бы у одного атрибута меток не меньше ``MIN_LABELS`` (50) — иначе калибровать
+* хотя бы у одного атрибута меток не меньше ``MIN_LABELS`` (50; да/нет — 25) — иначе калибровать
   нечего.
 
 Где проверяется: в конце ``analyze`` и в фоне сайта — когда человек сделал паузу
@@ -22,7 +22,7 @@ import time
 from typing import Any, Callable, Optional
 
 from ..db.connection import Database
-from .calibration import MIN_LABELS, calibrate, finish_recompute
+from .calibration import MIN_LABELS, calibrate, finish_recompute, min_labels_for
 
 IDLE_SECONDS = 120.0  # столько человек не ставил меток — можно пересчитывать
 CHECK_SECONDS = 30.0
@@ -44,11 +44,12 @@ def due(db: Database, *, every: int, min_labels: int = MIN_LABELS) -> bool:
     """Пора ли калибровать: хватает новых меток и есть атрибут с ≥ min_labels."""
     if labels_count(db) - labels_at_last_calibration(db) < max(1, every):
         return False
-    row = db.query_one(
-        "SELECT MAX(n) AS n FROM (SELECT COUNT(DISTINCT face_id) AS n FROM manual_labels "
+    rows = db.query_all(
+        "SELECT attribute, COUNT(DISTINCT face_id) AS n FROM manual_labels "
         "WHERE superseded_by IS NULL AND value IS NOT NULL AND value != 'unable_to_identify' "
-        "GROUP BY attribute)")
-    return bool(row and row["n"] and int(row["n"]) >= min_labels)
+        "GROUP BY attribute")
+    # у да/нет атрибутов порог ниже (MIN_LABELS_BINARY)
+    return any(int(r["n"]) >= min_labels_for(r["attribute"], min_labels) for r in rows)
 
 
 def run_if_due(db: Database, cfg: Any, *, log: Callable[[str], None] = print,

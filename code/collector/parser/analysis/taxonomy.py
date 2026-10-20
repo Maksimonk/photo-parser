@@ -15,7 +15,12 @@
 * ``tolerance`` — для чисел: разброс моделей больше — флаг;
 * ``value_range`` — для чисел: какие значения можно ввести вручную;
 * ``magnitude`` — сравнивать модули (yaw/pitch: знаки между моделями не
-  выверены на повёрнутых лицах — см. DECISIONS D-016).
+  выверены на повёрнутых лицах — см. DECISIONS D-016);
+* ``min_inter_eye`` — минимальное расстояние между глазами (px), с которого модели
+  голосуют: на мелком лице серьгу, татуировку или закрытые глаза не разглядеть, и
+  ответ модели — шум (ансамбль заменяет его на ``null_reason = too_small``);
+* ``max_abs_yaw`` — при повороте головы больше этого (градусы) модели не голосуют
+  (глаза/взгляд/рот на профиле не видны: ``null_reason = pose``).
 """
 
 from __future__ import annotations
@@ -38,36 +43,56 @@ class AttributeSpec:
     description: str = ""
     has_unable: bool = True
     value_range: Optional[tuple[float, float]] = None  # допустимый диапазон ручного числа
+    min_inter_eye: Optional[float] = None  # px между глазами: меньше — модели не голосуют
+    max_abs_yaw: Optional[float] = None  # градусы: поворот больше — модели не голосуют
 
     def allowed(self) -> tuple[str, ...]:
         return (*self.values, UNABLE) if self.has_unable else self.values
 
 
 def _cat(name: str, values: tuple[str, ...], *, threshold: float = 0.6, critical: bool = False,
-         description: str = "", has_unable: bool = True) -> AttributeSpec:
+         description: str = "", has_unable: bool = True, min_inter_eye: Optional[float] = None,
+         max_abs_yaw: Optional[float] = None) -> AttributeSpec:
     return AttributeSpec(name, "categorical", values, threshold, critical,
-                         description=description, has_unable=has_unable)
+                         description=description, has_unable=has_unable,
+                         min_inter_eye=min_inter_eye, max_abs_yaw=max_abs_yaw)
 
+
+# минимальные размеры лица (px между глазами) по атрибутам — план улучшений, этап 1:
+# мелкие детали (серьги, тату, макияж, глаза) — от 40, рот/выражение/борода — от 25,
+# пол/возраст — от 20
+SMALL_DETAIL_PX = 40.0
+FACE_PART_PX = 25.0
+WHOLE_FACE_PX = 20.0
+PROFILE_YAW = 45.0  # глаза/взгляд/рот при повороте сильнее не оцениваются
 
 ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     _cat("gender", ("male", "female"), threshold=0.75,
-         description="видимый пол по изображению"),
+         description="видимый пол по изображению", min_inter_eye=WHOLE_FACE_PX),
     _cat("age_group", ("0-12", "13-17", "18-25", "26-35", "36-50", "51-65", "65+"),
-         threshold=0.45, description="возрастная группа"),
+         threshold=0.45, description="возрастная группа", min_inter_eye=WHOLE_FACE_PX),
     AttributeSpec("age_estimate", "numeric", tolerance=10.0, description="возраст, лет",
-                  value_range=(0.0, 110.0)),
+                  value_range=(0.0, 110.0), min_inter_eye=WHOLE_FACE_PX),
     _cat("glasses", ("none", "eyeglasses", "sunglasses"), threshold=0.6, critical=True),
     _cat("headwear", ("none", "hat", "cap", "hood", "headscarf", "helmet", "other"),
          threshold=0.55, critical=True),
     _cat("face_mask", ("none", "medical_mask", "other_covering"), threshold=0.6, critical=True),
-    _cat("facial_hair", ("none", "stubble", "mustache", "beard"), threshold=0.5),
-    _cat("tattoo_visible", ("yes", "no"), threshold=0.65, description="лицо/шея"),
-    _cat("piercing_visible", ("yes", "no"), threshold=0.65, description="лицо/уши"),
-    _cat("heavy_makeup_or_filter", ("yes", "no"), threshold=0.65),
-    _cat("eyes", ("open", "closed"), threshold=0.65, critical=True),
-    _cat("mouth", ("closed", "open"), threshold=0.6, critical=True),
-    _cat("expression", ("neutral", "smile", "other"), threshold=0.55, critical=True),
-    _cat("gaze_at_camera", ("yes", "no"), threshold=0.6, critical=True),
+    _cat("facial_hair", ("none", "stubble", "mustache", "beard"), threshold=0.5,
+         min_inter_eye=FACE_PART_PX),
+    _cat("tattoo_visible", ("yes", "no"), threshold=0.65, description="лицо/шея",
+         min_inter_eye=SMALL_DETAIL_PX),
+    _cat("piercing_visible", ("yes", "no"), threshold=0.65, description="лицо/уши",
+         min_inter_eye=SMALL_DETAIL_PX),
+    _cat("heavy_makeup_or_filter", ("yes", "no"), threshold=0.65, min_inter_eye=SMALL_DETAIL_PX),
+    _cat("eyes", ("open", "closed"), threshold=0.65, critical=True,
+         min_inter_eye=SMALL_DETAIL_PX, max_abs_yaw=PROFILE_YAW),
+    # рот, выражение и свет — не «паспортные» отказы: одиночная модель ниже порога не зовёт
+    # человека (раньше critical=True давал сотни флагов на неопределённых улыбках)
+    _cat("mouth", ("closed", "open"), threshold=0.6, min_inter_eye=FACE_PART_PX,
+         max_abs_yaw=PROFILE_YAW),
+    _cat("expression", ("neutral", "smile", "other"), threshold=0.55, min_inter_eye=FACE_PART_PX),
+    _cat("gaze_at_camera", ("yes", "no"), threshold=0.6, critical=True,
+         min_inter_eye=SMALL_DETAIL_PX, max_abs_yaw=PROFILE_YAW),
     _cat("head_pose", ("frontal", "slight_turn", "strong_turn", "profile"), threshold=0.5,
          critical=True),
     AttributeSpec("yaw", "numeric", tolerance=15.0, magnitude=True, description="градусы"),
@@ -76,7 +101,7 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     _cat("hair_over_eyes", ("yes", "no"), threshold=0.6, critical=True),
     _cat("face_visibility", ("full", "mostly", "partial", "low"), threshold=0.5, critical=True),
     AttributeSpec("visible_pct", "numeric", tolerance=20.0, description="% видимой площади лица"),
-    _cat("lighting", ("even", "uneven", "too_dark", "overexposed"), threshold=0.5, critical=True),
+    _cat("lighting", ("even", "uneven", "too_dark", "overexposed"), threshold=0.5),
     _cat("background", ("plain", "busy"), threshold=0.6),
     _cat("image_type", ("photo", "drawing", "screenshot", "render"), threshold=0.6, critical=True),
     _cat("color_mode", ("color", "black_and_white", "toned"), threshold=0.6,
@@ -90,6 +115,8 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     AttributeSpec("mouth_openness", "per_model", description="открытость рта, своя шкала у модели"),
     AttributeSpec("face_quality_native", "per_model",
                   description="сырой выход модели качества (норма MagFace, qs CR-FIQA)"),
+    AttributeSpec("expression_neutrality", "per_model",
+                  description="нейтральность выражения по OFIQ, 0–100 (больше — нейтральнее)"),
 )}
 
 # подписи для человека (сайт «Разметка»): в базе значения остаются английскими
@@ -141,24 +168,84 @@ def hotkeys(attribute: str) -> dict[str, str]:
     return {str(i + 1): v for i, v in enumerate(spec.values[:9])}
 
 
+# --- правила ансамбля по умолчанию ---------------------------------------------------------
+
+# версия логики сведения в коде: меняется — все строки ансамбля пересчитываются
+# (``finish_recompute``), в том числе посчитанные по откалиброванным правилам
+LOGIC_VERSION = "v3-families"
+
+# «семьи» моделей: похожие модели (одна архитектура, одни данные) ошибаются одинаково,
+# поэтому голосуют одним голосом — их вероятности усредняются с весами моделей.
+# Спор двух CLIP между собой — не повод звать человека
+MODEL_FAMILIES: dict[str, str] = {
+    "clip_b32": "clip", "clip_b16": "clip",
+    "parsing_r18": "parsing", "parsing_r34": "parsing",
+    "crfiqa_s": "crfiqa", "crfiqa_l": "crfiqa",
+}
+
+_POSE = ("head_pose", "yaw", "pitch", "roll")
+
+# вес модели по атрибуту по умолчанию (поверх — калибровка по ручным меткам). Основание —
+# аудит живой базы 2026-10-19 (IMPROVEMENT_PLAN, этап 1): CLIP-B32 «видит» закрытые глаза у
+# 77 % лиц, пирсинг у 91 %, татуировку у 75 %, пересвет у 71 %; CLIP-B16 отдаёт 73 % лиц в
+# 0–17 лет; genderage не знает детей (младше 18 не отвечает никогда)
+DEFAULT_ATTRIBUTE_WEIGHTS: dict[str, dict[str, float]] = {
+    "piercing_visible": {"clip_b32": 0.0},
+    "tattoo_visible": {"clip_b32": 0.0},
+    "eyes": {"clip_b32": 0.0},
+    # свет решают эвристики cv; CLIP-B16 — только «тай-брейк» (вес ниже голоса спора)
+    "lighting": {"clip_b32": 0.0, "clip_b16": 0.3, "cv": 1.0},
+    "age_group": {"clip_b16": 0.0, "genderage": 0.0},
+    "age_estimate": {"clip_b16": 0.0, "genderage": 0.3},
+    "visible_pct": {"parsing_r18": 0.5, "parsing_r34": 0.5},
+    "face_visibility": {"parsing_r18": 0.5, "parsing_r34": 0.5},
+}
+
+# модель не голосует по атрибуту, если есть ответ одной из «старших»: поза по 5 точкам
+# расходится с 3D-моделями на 41–47 % лиц — при 3D-68 (или 3DDFA) её голос лишний
+SUPERSEDED_BY: dict[str, dict[str, tuple[str, ...]]] = {
+    attr: {"geometric5": ("landmark3d68", "ofiq_pose")} for attr in _POSE
+}
+
+# голос с весом ниже — «совещательный»: участвует в итоге, но спор с ним флага не даёт
+ADVISORY_WEIGHT = 0.5
+
+# флаги ниже этой важности хранятся, но в очередь «Нужна проверка» по умолчанию не идут
+# (``details_json.priority = "low"``); review.py должен фильтровать ``severity >= …``
+REVIEW_MIN_SEVERITY = 0.6
+
+
 @dataclass
 class EnsembleRules:
     """Правила сведения (версия правил хранится с каждой строкой ансамбля)."""
 
     # смена логики сведения в коде — новая версия: analyze сам пересчитает старые строки
-    version: str = "default-v2-median"
+    version: str = f"default-{LOGIC_VERSION}"
     model_weights: dict[str, float] = field(default_factory=dict)  # model → вес (по умолчанию 1)
     attribute_weights: dict[str, dict[str, float]] = field(default_factory=dict)  # attr → model → вес
     thresholds: dict[str, float] = field(default_factory=dict)  # attr → порог (поверх таксономии)
     confident: float = 0.7  # две модели не ниже — каждая «уверена»: разные ответы → флаг
     strong: float = 0.8  # обе не ниже — сильный конфликт: значение unable_to_identify
     min_agreement: float = 0.6  # доля веса за победителя ниже — флаг
+    families: dict[str, str] = field(default_factory=lambda: dict(MODEL_FAMILIES))
 
     def weight(self, attribute: str, model: str) -> float:
+        """Калибровка по меткам → вес по умолчанию для атрибута → вес модели → 1."""
         per_attr = self.attribute_weights.get(attribute, {})
         if model in per_attr:
             return float(per_attr[model])
+        default = DEFAULT_ATTRIBUTE_WEIGHTS.get(attribute, {})
+        if model in default:
+            return float(default[model])
         return float(self.model_weights.get(model, 1.0))
+
+    def family(self, model: str) -> str:
+        return self.families.get(model, model)
+
+    def superseded(self, attribute: str, model: str, present: set[str]) -> bool:
+        """Голос модели снят: по атрибуту ответила модель, которая её заменяет."""
+        seniors = SUPERSEDED_BY.get(attribute, {}).get(model, ())
+        return any(s in present for s in seniors)
 
     def threshold(self, attribute: str) -> float:
         return float(self.thresholds.get(attribute, ATTRIBUTES[attribute].threshold))
@@ -168,9 +255,17 @@ class EnsembleRules:
             "version": self.version, "model_weights": self.model_weights,
             "attribute_weights": self.attribute_weights, "thresholds": self.thresholds,
             "confident": self.confident, "strong": self.strong, "min_agreement": self.min_agreement,
+            "families": self.families,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "EnsembleRules":
         known = {k: data[k] for k in cls().to_dict() if k in data}
-        return cls(**known)
+        rules = cls(**known)
+        # семьи из старых сохранённых правил дополняются новыми из кода
+        rules.families = {**MODEL_FAMILIES, **rules.families}
+        # правила, сохранённые при старой логике сведения: метка логики в версии — иначе
+        # строки, посчитанные по ним раньше, не пересчитались бы после обновления кода
+        if LOGIC_VERSION not in rules.version:
+            rules.version = f"{rules.version}+{LOGIC_VERSION}"
+        return rules
