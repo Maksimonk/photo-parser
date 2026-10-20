@@ -19,7 +19,7 @@ python -m scraper models list          # что скачано
 > (SCRFD, ArcFace, genderage, 3D-68, 2D-106), разбор лица на CelebAMask-HQ, FaceNet
 > (VGGFace2), FairFace, CR-FIQA (CC BY-NC 4.0). Если проект станет коммерческим — их
 > нужно выключить (`disable_models` в `analysis_settings.json`) или заменить; свободные:
-> YuNet, SFace, MediaPipe, CLIP, MagFace из OFIQ (MIT + Apache-2.0).
+> YuNet, SFace, MediaPipe, CLIP, модели OFIQ (MIT + Apache-2.0).
 
 ## Реестр
 
@@ -27,7 +27,8 @@ python -m scraper models list          # что скачано
 |---|---|---|---|---:|---|---:|
 | `yunet` | детекция | OpenCV Zoo, `face_detection_yunet_2023mar.onnx` | `8f2383e4` | 0,2 МБ | MIT | 6 |
 | `scrfd` | детекция | InsightFace `buffalo_l` v0.7, `det_10g.onnx` | `5838f7fe` | 17 МБ | **некоммерч.** | 65 |
-| `mp_detector` | детекция | MediaPipe BlazeFace short range, float16 v1 | `b4578f35` | 0,2 МБ | Apache-2.0 | 4 |
+| `mp_detector` | детекция (только через `enable_models`) | MediaPipe BlazeFace short range, float16 v1 | `b4578f35` | 0,2 МБ | Apache-2.0 | 4 |
+| `mp_detector_full` | детекция (max) | MediaPipe BlazeFace full range, float16 v1 | `3698b18f` | 1,1 МБ | Apache-2.0 | 2 |
 | `sface` | эмбеддинг (128) | OpenCV Zoo, `face_recognition_sface_2021dec.onnx` | `0ba9fbfa` | 39 МБ | Apache-2.0 | 13 |
 | `arcface` | эмбеддинг (512) | InsightFace `buffalo_l`, `w600k_r50.onnx` | `4c06341c` | 174 МБ | **некоммерч.** | 21 |
 | `facenet` | эмбеддинг (512) | facenet-pytorch, InceptionResnetV1 VGGFace2 | (кэш torch) | 107 МБ | исследоват. | 25 |
@@ -39,6 +40,9 @@ python -m scraper models list          # что скачано
 | `parsing_r34` | разбор лица | то же, ResNet34 | `5b805bba` | 94 МБ | то же | 103 |
 | `fairface` | пол, возраст | FairFace ResNet34 `res34_fair_align_multi_7_20190809.pt` | `37f2e74c` | 85 МБ | CC BY 4.0 (датасет), веса — исследоват. | 28 |
 | `magface` | качество лица 0–100 | OFIQ 1.0 (ISO/IEC 29794-5), `magface_iresnet50_norm.onnx` | `bc03f082` | 174 МБ | MIT + Apache-2.0 | 27 |
+| `ofiq_pose` | поворот головы | OFIQ, 3DDFA_V2 `mb1_120x120.onnx` | `efeb7751` | 13 МБ | MIT | 1 |
+| `ofiq_occlusion` | перекрытие лица, видимая доля | OFIQ, FaceExtraction `face_occlusion_segmentation_ort.onnx` | `e847464b` | 57 МБ | MIT | 18 |
+| `ofiq_expression` | нейтральность выражения | OFIQ: HSEmotion `enet_b0/b2_8_embed_zeroed.onnx` + AdaBoost `hse_1_2_C_adaboost.yml.gz` | `467e6c31`, `9a62be27`, `6555645c` | 16 + 31 + 19 МБ | MIT + Apache-2.0 | 21 (+1 с загрузка) |
 | `crfiqa_s` | качество лица | CR-FIQA(S) iResNet50, CASIA-WebFace (`32572backbone.pth`) | `b9f457a6` | 175 МБ | CC BY-NC 4.0 | 25 |
 | `crfiqa_l` | качество лица | CR-FIQA(L) iResNet100, MS1MV2 (`181952backbone.pth`) | `5fca2473` | 261 МБ | CC BY-NC 4.0 | 60 |
 | `clip_b32` | zero-shot атрибуты, эмбеддинг кадра | OpenAI CLIP ViT-B/32, конфигурация `ViT-B-32-quickgelu` (как при обучении) | (кэш HF) | 0,6 ГБ | MIT | 114** |
@@ -59,14 +63,14 @@ python -m scraper models list          # что скачано
 
 | задача | fast | balanced | max (по умолчанию) |
 |---|---|---|---|
-| детекция | YuNet | YuNet + SCRFD | + MediaPipe |
+| детекция | YuNet | YuNet + SCRFD | + MediaPipe (полный диапазон) |
 | эмбеддинг | ArcFace | SFace (кластеры) + ArcFace | + FaceNet |
-| поза | геометрия + MediaPipe | + 3D-68 | то же |
-| глаза/рот/выражение/взгляд | MediaPipe | + 2D-106 + 2×CLIP | то же |
+| поза | геометрия + MediaPipe | + 3D-68 | + 3DDFA (OFIQ) |
+| глаза/рот/выражение/взгляд | MediaPipe | + 2D-106 + 2×CLIP | + нейтральность OFIQ |
 | пол/возраст | genderage | + FairFace + 2×CLIP | то же |
 | качество лица (обученное) | — | MagFace (OFIQ) | + CR-FIQA S и L |
 | цвет снимка (цвет/ч/б/сепия) | эвристика cv | + 2×CLIP | то же |
-| очки/головной убор/маска/видимость | разбор R18 | + 2×CLIP | + разбор R34 |
+| очки/головной убор/маска/видимость/перекрытие | разбор R18 | + 2×CLIP | + разбор R34 + перекрытие OFIQ |
 | свет/фон/тип кадра/релевантность | эвристики cv | + 2×CLIP | то же |
 
 Замеры скорости и памяти по профилям — `SPEED.md`, раздел «Анализ лиц».
@@ -88,13 +92,35 @@ python -m scraper models list          # что скачано
   одни тензоры. Обрыв загрузки докачивается с места (Google Drive рвёт соединение).
 * Шкала CR-FIQA (у авторов только сырое `qs`) подобрана по MagFace: квантили 10–90 % на
   57 лицах Википедии, корреляция с MagFace S — 0.54, L — 0.73.
-* **Раса.** FairFace выдаёт и её, но анализ эти выходы не использует и не хранит.
+* **Этническая принадлежность (по внешности).** FairFace выдаёт её тем же проходом сети
+  (7 групп своего датасета); с 2026-10-20 по решению владельца хранится как
+  чувствительный атрибут `ethnicity` — оценка модели, не факт; флагов не даёт, в выгрузку
+  — только по `--include-sensitive`. Лицензия весов FairFace не указана (датасет CC BY 4.0):
+  только некоммерческие исследования. Тон кожи (шкала Монка, ITA°) и цвет глаз — эвристики
+  проекта по разбору лица и радужке MediaPipe (`zoo/appearance.py`), тоже оценки.
+* **Модели OFIQ** (поза, перекрытие, выражение) — члены того же архива ISO, sha256 членов
+  закреплены по архиву `8ceb6cec…` (2026-10-19). Предобработка — по исходникам OFIQ
+  (`HeadPose3DDFAV2.cpp`, `FaceOcclusionSegmentation.cpp`, `ExpressionNeutrality.cpp`).
+  Отличия: 5 точек — от наших детекторов (у OFIQ — ADNet 98 точек), выравнивание — по
+  наименьшим квадратам; «область лица» перекрытия — эллипс в выровненном кадре (у OFIQ —
+  оболочка 98 точек); на повороте > 25° перекрытие не отвечает. У 3DDFA формулы OFIQ кладут
+  поворот головы в «pitch», а наклон — в «yaw» (замер против MediaPipe: корреляция −0.99 на
+  18 лицах) — переведено к соглашению анализа; крен при повороте > 30° не выдаётся.
+* **BlazeFace full range** — файл Google (`…/blaze_face_full_range/float16/1/`), sha256
+  закреплён по загрузке; на портрете в 8 % высоты кадра находит лицо, ближний план — нет.
 
 ## Что не взято и почему
 
 * **OFIQ целиком** (C++-библиотека: ещё ~20 мер ISO 29794-5) — отдельная сборка; из
-  архива взят только MagFace. Остальные модели архива (эмоции HSEmotion, окклюзия,
-  разбор лица, поза 3DDFA) — кандидаты в третье мнение для своих атрибутов.
+  архива взяты MagFace, 3DDFA, FaceExtraction и пара HSEmotion + AdaBoost.
+* **8 эмоций HSEmotion** — в архиве OFIQ последний слой обоих HSEmotion **обнулён**
+  (LICENSE.md архива), сети выдают только признаки 1280/1408: классы эмоций из них не
+  получить. Используется то, ради чего они там лежат, — нейтральность по OFIQ.
+* **ADNet, SSD, BiSeNet-400 из OFIQ** — третий детектор/разбор не нужен (свои есть).
+* **Поправка смещения классов CLIP** (вычесть средний логит класса по базе) — не сделана:
+  в базе хранятся округлённые вероятности, а не логиты, и поправка предполагает
+  равновероятные классы — на редких признаках (тату, пирсинг) она «пересправила» бы в
+  обратную сторону. Вместо неё — нулевые веса смещённой модели и новые подсказки.
 * **InsightFace `FaceAnalysis`** не используется: при отсутствии модели качает архив сам.
 
 ## Известные смещения (живая проверка, Википедия)
