@@ -405,7 +405,8 @@ def cmd_watch(ns: argparse.Namespace) -> int:
     try:
         with graceful_signals():
             code = watch_loop(due=due, run_once=run_once, import_queue=import_file, started=started,
-                              interval=max(1.0, float(ns.interval)), until=until, recrawl=recrawl)
+                              interval=max(1.0, float(ns.interval)), until=until, recrawl=recrawl,
+                              housekeeping=_daily_backups)
     except KeyboardInterrupt:
         print("\n[*] Автосбор остановлен (Ctrl+C / сигнал); недоразобранное — в очереди")
     finally:
@@ -414,6 +415,17 @@ def cmd_watch(ns: argparse.Namespace) -> int:
         lock.release()
         activity_log("watch_stop", config.queue_file_path(), "", level="ok")
     return code
+
+
+def _daily_backups() -> None:
+    """Раз в сутки (UTC) — копия обеих баз в backups/ (дешёво, если за сегодня уже есть)."""
+    from .db_maintenance import backup_daily
+
+    for path in (config.db_path(), config.analysis_db_path()):
+        if os.path.isfile(path):
+            res = backup_daily(path)
+            if res["created"]:
+                print(f"[*] Ежедневная копия базы: {res['path']}")
 
 
 def _configured_analysis_mode() -> str:
@@ -648,6 +660,42 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     return doctor_main(argv)
 
 
+def cmd_db(ns: argparse.Namespace) -> int:
+    """Обслуживание баз: ежедневная копия, архив старых ответов моделей, дубли флагов."""
+    from . import db_maintenance as dm
+
+    if ns.db_action == "backup":
+        problems = 0
+        for path in (config.db_path(), config.analysis_db_path()):
+            if not os.path.isfile(path):
+                print(f"[-] {path}: базы нет — пропускаю")
+                continue
+            try:
+                res = dm.backup_daily(path, force=ns.force)
+            except Exception as exc:  # noqa: BLE001 — показать и идти дальше
+                print(f"[!] {path}: копия не удалась: {type(exc).__name__}: {exc}")
+                problems += 1
+                continue
+            state = "сделана, проверка ok" if res["created"] else "за сегодня уже есть"
+            print(f"[+] {os.path.basename(path)}: {state} → {res['path']}")
+            if res["removed"]:
+                print(f"    убраны старые ежедневные копии: {len(res['removed'])}")
+        return EXIT_PROBLEMS if problems else EXIT_OK
+    from .analysis_db import initialize_analysis_database
+
+    adb = initialize_analysis_database()
+    try:
+        if ns.db_action == "archive-predictions":
+            n = dm.archive_superseded_predictions(adb)
+            print(f"[+] Перенесено в prediction_archive устаревших ответов моделей: {n}")
+        else:
+            n = dm.dedupe_open_flags(adb)
+            print(f"[+] Закрыто повторов открытых флагов: {n}")
+    finally:
+        adb.close()
+    return EXIT_OK
+
+
 def cmd_upgrade(ns: argparse.Namespace) -> int:
     from .upgrade import main as upgrade_main
 
@@ -810,6 +858,14 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--deep", action="store_true", help="пересчитать sha256 всех весов (без кэша)")
     dr.add_argument("--quick", action="store_true", help="без запуска Chromium и моделей")
     dr.set_defaults(func=cmd_doctor)
+
+    dbp = sub.add_parser("db", help="обслуживание баз: копия за день, архив старых ответов, повторы флагов")
+    dbp.add_argument("db_action", choices=("backup", "archive-predictions", "dedupe-flags"),
+                     help="backup — ежедневная копия обеих баз (7 дневных + 4 недельных); "
+                          "archive-predictions — старые версии ответов моделей в архив; "
+                          "dedupe-flags — закрыть повторы открытых флагов")
+    dbp.add_argument("--force", action="store_true", help="backup: сделать копию, даже если за сегодня есть")
+    dbp.set_defaults(func=cmd_db)
 
     up = sub.add_parser("upgrade", help="обновить всё (= python main.py --upgrade)", add_help=False)
     up.set_defaults(accepts_extra=True)

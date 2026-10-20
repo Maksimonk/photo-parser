@@ -141,6 +141,7 @@ def watch_loop(
     interval: float = 60.0,
     until: Optional[float] = None,
     recrawl: Optional[Callable[[], int]] = None,
+    housekeeping: Optional[Callable[[], None]] = None,
     queue_path: Optional[str] = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.time,
@@ -165,6 +166,11 @@ def watch_loop(
         if file_mtime(queue_path) != seen_mtime:
             import_queue()
             seen_mtime = file_mtime(queue_path)  # импорт сам комментирует разобранное
+        if housekeeping is not None:
+            try:
+                housekeeping()  # ежедневная копия баз и т. п.; сбой не останавливает автосбор
+            except Exception as exc:  # noqa: BLE001
+                log(f"[!] Автосбор: обслуживание не удалось: {type(exc).__name__}: {exc}")
         if recrawl is not None:
             again = recrawl()
             if again:

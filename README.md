@@ -281,6 +281,12 @@ python -m scraper verify
 python -m scraper sweep
 python -m scraper sweep --apply
 
+# обслуживание баз: копия за сегодня (backups/, 7 дневных + 4 недельных; автосбор делает её сам),
+# старые версии ответов моделей — в архив, повторы открытых флагов — закрыть
+python -m scraper db backup
+python -m scraper db archive-predictions
+python -m scraper db dedupe-flags
+
 # перевести старую базу на новую схему: сначала пробно на копии, потом всерьёз
 python -m scraper migrate --dry-run
 python -m scraper migrate

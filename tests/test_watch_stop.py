@@ -268,3 +268,35 @@ def test_analysis_fallback_lists_every_command(monkeypatch):
     with pytest.raises(SystemExit):
         scraper_main(["status", "--что-угодно"])  # у обычных команд лишнее — ошибка
     assert "train" in cli.ANALYSIS_COMMANDS and "dups" in cli.ANALYSIS_COMMANDS
+
+
+def test_watch_loop_runs_housekeeping_and_survives_its_failure(tmp_path):
+    calls: list[int] = []
+
+    def housekeeping():
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("диск занят")
+
+    logs: list[str] = []
+    code = watch_loop(due=lambda: 0, run_once=lambda: 0, import_queue=lambda: None, started=time.time(),
+                      interval=1.0, housekeeping=housekeeping, queue_path=str(tmp_path / "q.txt"),
+                      sleep=lambda s: None, log=logs.append, max_cycles=2)
+    assert code == 0 and len(calls) == 2
+    assert any("обслуживание не удалось" in line for line in logs)
+
+
+def test_db_command_backup_and_archive(dataset, capsys):
+    from parser.analysis_db import initialize_analysis_database
+
+    initialize_database().close()
+    initialize_analysis_database().close()
+    assert scraper_main(["db", "backup"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("сделана, проверка ok") == 2
+    assert scraper_main(["db", "backup"]) == 0
+    assert capsys.readouterr().out.count("за сегодня уже есть") == 2
+    assert scraper_main(["db", "archive-predictions"]) == 0
+    assert "Перенесено" in capsys.readouterr().out
+    assert scraper_main(["db", "dedupe-flags"]) == 0
+    assert "Закрыто повторов" in capsys.readouterr().out
