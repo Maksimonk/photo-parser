@@ -104,9 +104,16 @@ def _analysis() -> dict[str, Any]:
         out["faces"] = _scalar(conn, "SELECT COUNT(*) FROM faces")
         out["faces_kept"] = _scalar(conn, "SELECT COUNT(*) FROM faces WHERE reject_reason IS NULL")
         out["persons"] = _scalar(conn, "SELECT COUNT(*) FROM persons")
-        out["review_open_flags"] = _scalar(conn, "SELECT COUNT(*) FROM review_flags WHERE status = 'open'")
-        out["review_open_faces"] = _scalar(
-            conn, "SELECT COUNT(DISTINCT face_id) FROM review_flags WHERE status = 'open'")
+        # как очередь «Разметить» по умолчанию: важные вопросы по годным лицам
+        try:
+            from .analysis.taxonomy import REVIEW_MIN_SEVERITY
+        except Exception:  # noqa: BLE001 — анализ не установлен
+            REVIEW_MIN_SEVERITY = 0.6
+        queue_sql = ("FROM review_flags rf LEFT JOIN faces f ON f.face_id = rf.face_id "
+                     "WHERE rf.status = 'open' AND rf.severity >= ? AND f.reject_reason IS NULL")
+        out["review_open_flags"] = _scalar(conn, f"SELECT COUNT(*) {queue_sql}", (REVIEW_MIN_SEVERITY,))
+        out["review_open_faces"] = _scalar(conn, f"SELECT COUNT(DISTINCT rf.face_id) {queue_sql}",
+                                           (REVIEW_MIN_SEVERITY,))
         out["manual_labels"] = _scalar(conn, "SELECT COUNT(*) FROM manual_labels")
     finally:
         conn.close()
@@ -194,7 +201,7 @@ def render(data: dict[str, Any]) -> str:
         else:
             lines.append(f"   задания: {_jobs_line(a.get('jobs') or {})}")
             lines.append(f"   лиц {a.get('faces')}, годных {a.get('faces_kept')}, людей {a.get('persons')}")
-            lines.append(f"Разметка: открытых вопросов {a.get('review_open_flags')} "
+            lines.append(f"Разметка: важных вопросов {a.get('review_open_flags')} "
                          f"по {a.get('review_open_faces')} лицам; ручных меток {a.get('manual_labels')}")
     m = data.get("models", {})
     if not m.get("installed"):
