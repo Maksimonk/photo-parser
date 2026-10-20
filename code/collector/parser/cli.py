@@ -497,6 +497,10 @@ def cmd_serve(ns: argparse.Namespace) -> int:
 def cmd_status(ns: argparse.Namespace) -> int:
     from .maintenance import status
 
+    if not os.path.isfile(ns.db or config.db_path()):
+        print(f"[*] Базы ещё нет ({ns.db or config.db_path()}): сбор не запускался. "
+              "Начать: python -m scraper add URL, затем run (или watch)")
+        return EXIT_OK
     try:
         db = _open_db_read_only(ns.db)
     except SchemaNeedsMigrate as exc:
