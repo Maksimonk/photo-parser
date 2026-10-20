@@ -1,4 +1,4 @@
-"""CLI этапа анализа: подкоманды ``analyze`` / ``export`` / ``models``.
+"""CLI этапа анализа: подкоманды ``analyze`` / ``export`` / ``models`` / ``train`` ….
 
 Встраивание в общий CLI::
 
@@ -142,6 +142,26 @@ def register(subparsers: Any) -> None:
     calib.add_argument("--min-labels", type=int, default=50, metavar="N")
     calib.set_defaults(func=cmd_calibrate)
 
+    train = subparsers.add_parser(
+        "train",
+        help="дообучить модели на ручной разметке (линейные зонды поверх CLIP лица)",
+        description=(
+            "По каждому атрибуту с достаточной ручной разметкой обучается линейная модель поверх "
+            "эмбеддинга CLIP лица и честно проверяется (кросс-проверка) против ансамбля моделей. "
+            "Лучше ансамбля с запасом — внедряется: её ответы идут в ансамбль как ещё одна модель. "
+            "Ручные метки не меняются. В фоне запускается само, когда накопятся новые метки."
+        ),
+    )
+    train.add_argument("--attribute", action="append", default=None, metavar="A",
+                       help="только этот атрибут (можно несколько)")
+    train.add_argument("--force", action="store_true",
+                       help="переобучить, даже если меток не прибавилось")
+    train.add_argument("--dry-run", action="store_true",
+                       help="только показать, что будет обучено (ничего не считать и не записывать)")
+    train.add_argument("--min-new", type=int, default=0, metavar="N",
+                       help="обучать, только если с прошлого обучения прибавилось ≥ N меток")
+    train.set_defaults(func=cmd_train)
+
     models = subparsers.add_parser(
         "models",
         help="веса моделей: list | download [name]",
@@ -256,6 +276,7 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
                                        collector_db=collector_db, analysis_db=analysis_db,
                                        reuse_models=True, log=out)
                 out(f"[+] {stamp()} проход: персон {summary.get('persons', 0)}, задания {summary.get('jobs', {})}")
+                _probes_when_idle(summary, analysis_db, out)
             except locked_error:
                 out(f"[*] {stamp()} идёт ручной analyze — подожду")
                 collector_running = True
@@ -362,6 +383,67 @@ def cmd_calibrate(args: argparse.Namespace, *, out: Callable[[str], None] = prin
         out(f"[*] {attr}: {why}")
     out(f"[*] {result.get('message') or 'правила: ' + result['rule_version']}")
     return 0
+
+
+def cmd_train(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    try:
+        from . import probes
+    except ImportError as exc:
+        out(f"{_MISSING_DEPS} ({exc})")
+        return 1
+    from ..analysis_db import initialize_analysis_database
+
+    _, analysis = db_paths(args)
+    path = analysis or base_config.analysis_db_path()
+    if not os.path.isfile(path):
+        out(f"[!] нет базы анализа {path}: сначала python -m scraper analyze")
+        return 1
+    db = initialize_analysis_database(path)
+    lock = None
+    try:
+        if not args.dry_run:
+            lock = probes.acquire_lock(path)
+            if lock is None:
+                out("[!] обучение уже идёт (в фоне или другой командой) — повторите позже")
+                return 2
+        report = probes.train(db, attributes=args.attribute, force=args.force, dry_run=args.dry_run,
+                              min_new=max(0, int(args.min_new or 0)), log=out)
+    except ImportError as exc:
+        out(f"[!] для обучения нужны scikit-learn и open_clip (requirements-analysis*.txt): {exc}")
+        return 1
+    finally:
+        if lock is not None:
+            lock.release()
+        db.close()
+    out(f"[*] ручных меток после прошлого обучения: {report.new_labels}")
+    if report.status == "skipped":
+        out(f"[*] {report.message}")
+        return 0
+    out(probes.render_table(report))
+    if report.status == "dry-run":
+        out("[*] --dry-run: ничего не обучено и не записано")
+    else:
+        out(f"[+] {probes.render_summary(report)}")
+    return 0
+
+
+def _probes_when_idle(summary: dict, analysis_db: Optional[str], out: Callable[[str], None]) -> None:
+    """Фон: проход без новой работы — дообучить зонды, если пора, и догнать их ответы."""
+    if any((stage or {}).get("done") for stage in (summary.get("stages") or {}).values()):
+        return
+    try:
+        from ..analysis_db import initialize_analysis_database
+        from . import probes
+        from .config import load_config
+
+        path = analysis_db or base_config.analysis_db_path()
+        db = initialize_analysis_database(path)
+        try:
+            probes.auto_train_if_due(db, load_config(warn=lambda _m: None), analysis_path=path, log=out)
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 — дообучение не роняет фоновый анализ
+        out(f"[!] дообучение на ручной разметке: {type(exc).__name__}: {exc}")
 
 
 def cmd_models(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:

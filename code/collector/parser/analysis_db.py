@@ -699,6 +699,56 @@ _DUPS_ALL_SCHEMA = (
     "ALTER TABLE face_dup_groups ADD COLUMN cross_domain INTEGER NOT NULL DEFAULT 0",
 )
 
+# --- 012: дообучение на ручной разметке (analysis/probes.py) ------------------------------
+# Признаки лица (эмбеддинг CLIP кропа) — кэш, пересчитывается при смене модели признаков.
+# Зонды (линейные модели поверх признаков) — все версии хранятся; внедрена не больше
+# одной на атрибут. probe_runs — журнал запусков обучения (метка-водораздел и интервал
+# автозапуска). IF NOT EXISTS: probes.ensure_tables создаёт те же таблицы и сама.
+_PROBES_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS face_clip_embeddings (
+        face_id        INTEGER PRIMARY KEY,
+        model_name     TEXT    NOT NULL,
+        model_version  TEXT    NOT NULL,
+        dim            INTEGER NOT NULL,       -- 0: признаков нет (лицо мало, файла нет)
+        vector         BLOB,                   -- float16, L2-нормирован
+        created_at     REAL    NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS probe_models (
+        id              INTEGER PRIMARY KEY,
+        attribute       TEXT    NOT NULL,
+        model_name      TEXT    NOT NULL,
+        version         TEXT    NOT NULL,
+        kind            TEXT    NOT NULL,      -- categorical | numeric
+        feature_set     TEXT    NOT NULL,      -- clip | clip+arcface
+        feature_version TEXT    NOT NULL,
+        n_labels        INTEGER NOT NULL,
+        classes_json    TEXT,
+        metrics_json    TEXT    NOT NULL,
+        weights         BLOB    NOT NULL,      -- npz без pickle
+        deployed        INTEGER NOT NULL DEFAULT 0 CHECK (deployed IN (0, 1)),
+        reason          TEXT,
+        trained_at      REAL    NOT NULL,
+        label_watermark INTEGER NOT NULL,      -- max(manual_labels.id) на момент обучения
+        UNIQUE (attribute, version)
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_probe_deployed ON probe_models(attribute) WHERE deployed = 1",
+    """
+    CREATE TABLE IF NOT EXISTS probe_runs (
+        id              INTEGER PRIMARY KEY,
+        source          TEXT    NOT NULL,      -- manual | auto
+        started_at      REAL    NOT NULL,
+        finished_at     REAL,
+        label_watermark INTEGER NOT NULL,
+        status          TEXT    NOT NULL DEFAULT 'running',  -- running | done | partial | failed
+        summary_json    TEXT
+    )
+    """,
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -727,6 +777,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(8, "008_manual_faces", _MANUAL_FACES_SCHEMA),
     Migration(9, "009_data_hygiene", run=_data_hygiene),
     Migration(10, "010_dups_all", _DUPS_ALL_SCHEMA),
+    Migration(12, "012_attribute_probes", _PROBES_SCHEMA),
 )
 
 
