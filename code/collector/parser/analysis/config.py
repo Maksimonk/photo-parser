@@ -137,6 +137,12 @@ class AnalysisConfig:
     auto_calibrate: bool = True  # False — только командой calibrate
     auto_calibrate_every: int = 50  # новых ручных меток с прошлой калибровки
 
+    # --- зонды по эмбеддингам CLIP (analysis/probes.py): дообучение по ручным меткам ----------
+    probe_auto: bool = True  # False — зонды обучаются только командой
+    probe_auto_min_new_labels: int = 30  # новых ручных меток с прошлого обучения
+    probe_auto_min_interval_minutes: float = 60.0  # не чаще, чем раз в столько минут
+    probe_auto_time_budget_seconds: float = 600.0  # время на одно автообучение
+
     # --- видео (кадры с лицами → картинки анализа) -------------------------------
     video_frame_interval: float = 1.0  # секунд между проверяемыми кадрами
     video_max_frames: int = 300  # сохранённых кадров с лицами на видео, не больше

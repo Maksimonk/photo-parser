@@ -127,6 +127,25 @@ def test_rejected_faces_get_no_attributes_and_gadget_is_not_face(env):
     assert not query(f"SELECT * FROM review_flags WHERE status = 'open' AND face_id IN ({rejected[0]}, {rejected[1]})")
 
 
+def test_probes_hook_gets_only_accepted_faces(env, monkeypatch):
+    """Зонды (analysis/probes.py, другой модуль) вызываются после атрибутов — только на годных."""
+    import sys
+    import types
+
+    calls = []
+    fake = types.ModuleType("parser.analysis.probes")
+    fake.predict_for_faces = lambda db, face_ids, **kw: calls.append((list(face_ids), sorted(kw)))
+    monkeypatch.setitem(sys.modules, "parser.analysis.probes", fake)
+    import parser.analysis as analysis_pkg
+    monkeypatch.setattr(analysis_pkg, "probes", fake, raising=False)
+    add_photo(env, "good", (320, 240), 1, [FakeFace(GOOD_BOX, 0, score=0.95)])
+    add_photo(env, "gadget", (330, 250), 3, [FakeFace(GOOD_BOX, 2, score=GADGET_SCORE)])
+    run(env, {"fake_attr": FakeAttr(), "fake_parsing": FakeParsing()})
+    good = query("SELECT face_id FROM faces WHERE reject_reason IS NULL")
+    assert sorted(fid for ids, _ in calls for fid in ids) == [g["face_id"] for g in good]
+    assert all(kw == ["clip_model", "images", "log", "now"] for _, kw in calls)
+
+
 def test_face_accepted_later_gets_attributes_and_new_model_only_on_accepted(env):
     add_photo(env, "good", (320, 240), 1, [FakeFace(GOOD_BOX, 0, score=0.95)])
     add_photo(env, "unsure", (310, 230), 2, [FakeFace(GOOD_BOX, 1, score=0.5)])

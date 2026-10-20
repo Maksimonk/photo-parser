@@ -953,9 +953,11 @@ class Pipeline:
             # модели считают вне транзакции (долго), пишется всё одной транзакцией на картинку
             results: list[tuple[int, str, str, list]] = []
             not_faces: list[int] = []
+            accepted: list[int] = []  # годные лица (им — атрибуты и ответы зондов)
             for (face_id, ctx), face in zip(contexts, faces, strict=True):
                 if self._skip_attributes(face, ctx, bgr, gray):
                     continue  # отбракованное лицо: атрибуты и флаги ему не нужны
+                accepted.append(face_id)
                 gate_done = False
                 for name, model in ordered:
                     is_gate = "visible_pct" in getattr(model, "attributes", ())
@@ -1002,6 +1004,15 @@ class Pipeline:
                 else:
                     self.queue.enqueue(job.sha256, STAGE_QUALITY)
                 self.queue.complete(job)
+            try:  # дообучение: ответы внедрённых зондов (без зондов — ничего)
+                from . import probes
+                probes.predict_for_faces(self.db, [fid for fid in accepted if fid not in not_faces],
+                                         clip_model=self.attribute_models.get("clip_b16"),
+                                         images={job.sha256: bgr}, now=now, log=self.log)
+            except ImportError:
+                pass
+            except Exception as exc:  # noqa: BLE001 — зонды не роняют анализ
+                self.log(f"[!] зонды: {type(exc).__name__}: {exc}")
         else:
             with self.db.transaction():
                 self.queue.enqueue(job.sha256, STAGE_QUALITY)

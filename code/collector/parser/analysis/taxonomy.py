@@ -252,6 +252,9 @@ SUPERSEDED_BY: dict[str, dict[str, tuple[str, ...]]] = {
     attr: {"geometric5": ("landmark3d68", "ofiq_pose")} for attr in _POSE
 }
 
+# модели-зонды (analysis/probes.py) называются probe_<…>
+PROBE_PREFIX = "probe_"
+
 # голос с весом ниже — «совещательный»: участвует в итоге, но спор с ним флага не даёт
 ADVISORY_WEIGHT = 0.5
 
@@ -273,18 +276,27 @@ class EnsembleRules:
     strong: float = 0.8  # обе не ниже — сильный конфликт: значение unable_to_identify
     min_agreement: float = 0.6  # доля веса за победителя ниже — флаг
     families: dict[str, str] = field(default_factory=lambda: dict(MODEL_FAMILIES))
+    # зонды по эмбеддингам CLIP, обученные на ваших метках (analysis/probes.py): вес голоса
+    probe_weight: float = 2.0
 
     def weight(self, attribute: str, model: str) -> float:
-        """Калибровка по меткам → вес по умолчанию для атрибута → вес модели → 1."""
+        """Калибровка по меткам → вес по умолчанию для атрибута → вес модели → зонд → 1."""
         per_attr = self.attribute_weights.get(attribute, {})
         if model in per_attr:
             return float(per_attr[model])
         default = DEFAULT_ATTRIBUTE_WEIGHTS.get(attribute, {})
         if model in default:
             return float(default[model])
-        return float(self.model_weights.get(model, 1.0))
+        if model in self.model_weights:
+            return float(self.model_weights[model])
+        if model.startswith(PROBE_PREFIX):
+            return float(self.probe_weight)
+        return 1.0
 
     def family(self, model: str) -> str:
+        """Семья модели; зонды — своя семья ``probe`` (не clip: обучены на ваших метках)."""
+        if model.startswith(PROBE_PREFIX):
+            return self.families.get(model, "probe")
         return self.families.get(model, model)
 
     def superseded(self, attribute: str, model: str, present: set[str]) -> bool:
@@ -300,7 +312,7 @@ class EnsembleRules:
             "version": self.version, "model_weights": self.model_weights,
             "attribute_weights": self.attribute_weights, "thresholds": self.thresholds,
             "confident": self.confident, "strong": self.strong, "min_agreement": self.min_agreement,
-            "families": self.families,
+            "families": self.families, "probe_weight": self.probe_weight,
         }
 
     @classmethod

@@ -104,6 +104,17 @@ def test_coarse_neutral_voter_for_expression():
     assert r.value == "smile" and r.agreement == 1.0 and not r.flags
 
 
+def test_probe_is_an_independent_heavier_voter():
+    """Зонд (probe_*) — своя семья, не clip; вес — probe_weight (поверх явных весов — явные)."""
+    rules = EnsembleRules()
+    assert rules.family("probe_facial_hair") == "probe" and rules.weight("facial_hair", "probe_facial_hair") == 2.0
+    assert EnsembleRules(model_weights={"probe_x": 0.5}).weight("eyes", "probe_x") == 0.5
+    assert EnsembleRules.from_dict({**rules.to_dict(), "probe_weight": 3.0}).probe_weight == 3.0
+    r = combine("facial_hair", [vote("clip_b32", "facial_hair", {"none": .6, "beard": .4}),
+                                vote("probe_facial_hair", "facial_hair", {"beard": .9, "none": .1})])
+    assert r.value == "beard" and {c.get("family") for c in r.contributing} == {"clip", "probe"}
+
+
 def test_saved_rules_get_logic_version_and_defaults():
     old = EnsembleRules.from_dict({"version": "calibrated-20261001-120000",
                                    "attribute_weights": {"facial_hair": {"clip_b32": 1.5}}})
