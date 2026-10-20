@@ -152,7 +152,7 @@ def test_refusal_returns_code_2_without_backup(repos, monkeypatch):
 def test_finish_migrates_and_checks(tmp_path, monkeypatch):
     out = []
     report = upgrade.Report(log_path=str(tmp_path / "u.log"), out=out.append)
-    args = argparse.Namespace(upgrade_step=["ok|1.0|1. Проверки|ok"], skip_models=True,
+    args = argparse.Namespace(upgrade_step=["ok|1.0|1. Проверки|ok"], skip_models=True, skip_doctor=True,
                               upgrade_backup=str(tmp_path / "b"), upgrade_from="abc")
     code = upgrade.finish(args, report)
     names = [s.name for s in report.steps]
@@ -161,7 +161,7 @@ def test_finish_migrates_and_checks(tmp_path, monkeypatch):
     assert code == 0 and os.path.isfile(config.db_path()) and os.path.isfile(config.analysis_db_path())
     # второй раз — схемы уже последние
     report2 = upgrade.Report(log_path=None, out=out.append)
-    upgrade.finish(argparse.Namespace(upgrade_step=None, skip_models=True, upgrade_backup=None,
+    upgrade.finish(argparse.Namespace(upgrade_step=None, skip_models=True, skip_doctor=True, upgrade_backup=None,
                                       upgrade_from=None), report2)
     assert "уже последние" in report2.steps[0].detail
 

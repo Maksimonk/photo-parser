@@ -47,12 +47,14 @@ def hint(missing: list[str], root: str) -> str:
         lines.append(f"      source {venvs[0]}/bin/activate")
         lines.append("    и запустите команду снова.")
     elif not _in_venv():
-        lines.append("    Создайте окружение проекта и установите зависимости:")
-        lines.append("      python3 -m venv photo_parser && source photo_parser/bin/activate")
-        lines.append("      pip install -r requirements.txt && playwright install chromium")
+        lines.append("    Установите одной командой (создаст окружение .venv и поставит всё):")
+        lines.append("      ./setup.sh")
+        lines.append("    затем запускайте через него: .venv/bin/python main.py")
     else:
         lines.append("    В этом окружении они не установлены:")
-        lines.append("      pip install -r requirements.txt")
+        lines.append("      pip install -r requirements.txt   (или всё сразу: ./setup.sh)")
+    if not _in_venv() and venvs:
+        lines.append("    Или просто: ./setup.sh — найдёт окружение и доставит недостающее.")
     return "\n".join(lines)
 
 
