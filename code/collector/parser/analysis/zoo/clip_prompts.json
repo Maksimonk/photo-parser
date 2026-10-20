@@ -1,5 +1,5 @@
 {
-  "_comment": "CLIP zero-shot: несколько подсказок на класс, вероятности — softmax по классам атрибута. scope: face — кроп лица с полем, image — кадр целиком. Класс unable_to_identify ансамбль ставит сам по порогам.",
+  "_comment": "CLIP zero-shot: несколько подсказок на класс, вероятности — softmax по классам атрибута. scope: face — кроп лица с полем, image — кадр целиком. Класс unable_to_identify ансамбль ставит сам по порогам. Пирсинг/тату/глаза (2026-10-20): подсказки «крупным планом» — уха с серьгой, кожи лица/шеи с тату, обоих век; CLIP-B32 по глазам/пирсингу/тату всё равно не голосует (вес 0 в taxonomy.DEFAULT_ATTRIBUTE_WEIGHTS).",
   "gender": {
     "scope": "face",
     "classes": {
@@ -59,15 +59,15 @@
   "tattoo_visible": {
     "scope": "face",
     "classes": {
-      "yes": ["a photo of a person with a tattoo on the face or neck", "a face with visible tattoos"],
-      "no": ["a photo of a person without tattoos", "a face with no tattoos"]
+      "yes": ["a close-up photo of a face with a visible ink tattoo on the cheek, forehead or neck", "a portrait of a person with a tattoo drawn on the skin of the face or neck"],
+      "no": ["a close-up photo of a face with clean skin and no tattoos", "a portrait of a person with plain untattooed skin on the face and neck"]
     }
   },
   "piercing_visible": {
     "scope": "face",
     "classes": {
-      "yes": ["a photo of a person with a facial piercing or earrings", "a face with a nose ring or lip piercing"],
-      "no": ["a photo of a person without piercings or earrings", "a face with no piercings"]
+      "yes": ["a close-up photo of an ear with an earring", "a close-up of a face with a nose ring or lip ring", "a portrait of a person with a metal piercing on the face"],
+      "no": ["a close-up photo of an ear without any earring", "a close-up of a face with no piercings or jewelry", "a portrait of a person without earrings or facial jewelry"]
     }
   },
   "heavy_makeup_or_filter": {
@@ -80,8 +80,8 @@
   "eyes": {
     "scope": "face",
     "classes": {
-      "open": ["a photo of a person with open eyes", "a face with eyes open"],
-      "closed": ["a photo of a person with closed eyes", "a face with eyes shut"]
+      "open": ["a close-up photo of a face with both eyes wide open", "a portrait with open eyes and visible pupils"],
+      "closed": ["a close-up photo of a face with both eyelids shut", "a portrait of a person blinking with eyes fully closed"]
     }
   },
   "mouth": {
