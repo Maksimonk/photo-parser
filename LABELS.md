@@ -11,26 +11,28 @@
 
 | атрибут | значения | порог | модели | паспорт/релев. |
 |---|---|---:|---|:---:|
-| gender | male, female | 0.75 | genderage, fairface, clip_b32, clip_b16 | |
-| age_group | 0-12 … 65+ | 0.45 | genderage, fairface, clip_b32, clip_b16 | |
-| age_estimate | лет (допуск 10), вручную 0–110 | — | genderage, fairface, clip_b32, clip_b16 | |
+| gender | male, female | 0.75 | genderage, fairface, clip_b32, clip_b16 (от 20 px между глазами) | |
+| age_group | 0-12 … 65+ | 0.45 | fairface, clip_b32 (genderage и clip_b16 — вес 0) | |
+| age_estimate | лет (допуск 10), вручную 0–110 | — | fairface, clip_b32, genderage (вес 0.3, совещательный); clip_b16 — 0 | |
 | glasses | none, eyeglasses, sunglasses | 0.6 | parsing_r18, clip_b32, clip_b16 | ✓ |
 | headwear | none, hat, cap, hood, headscarf, helmet, other | 0.55 | parsing_r18 (есть/нет), clip_b32, clip_b16 | ✓ |
 | face_mask | none, medical_mask, other_covering | 0.6 | parsing_r18 (есть/нет), clip_b32, clip_b16 | ✓ |
 | facial_hair | none, stubble, mustache, beard | 0.5 | clip_b32, clip_b16 | |
-| tattoo_visible | yes, no | 0.65 | clip_b32, clip_b16 | |
-| piercing_visible | yes, no | 0.65 | parsing_r18 (серьги), clip_b32, clip_b16 | |
-| heavy_makeup_or_filter | yes, no | 0.65 | clip_b32, clip_b16 | |
-| eyes | open, closed | 0.65 | mp_landmarker, landmark2d106, clip_b32, clip_b16 | ✓ |
-| mouth | closed, open | 0.6 | mp_landmarker, landmark2d106, clip_b32, clip_b16 | ✓ |
-| expression | neutral, smile, other | 0.55 | mp_landmarker, clip_b32, clip_b16 | ✓ |
-| gaze_at_camera | yes, no | 0.6 | mp_landmarker (радужка + поза), clip_b32, clip_b16 | ✓ |
-| head_pose | frontal, slight_turn, strong_turn, profile | 0.5 | geometric5, landmark3d68, mp_landmarker | ✓ |
-| yaw / pitch / roll | градусы (допуск 15) | — | geometric5 (yaw, roll), landmark3d68, mp_landmarker | |
+| tattoo_visible | yes, no | 0.65 | clip_b16 (clip_b32 — вес 0); от 40 px | |
+| piercing_visible | yes, no | 0.65 | разбор (серьги), clip_b16 (clip_b32 — 0); от 40 px | |
+| heavy_makeup_or_filter | yes, no | 0.65 | clip_b32, clip_b16; от 40 px | |
+| eyes | open, closed | 0.65 | mp_landmarker, landmark2d106, clip_b16 (clip_b32 — 0); от 40 px, поворот ≤ 45° | ✓ |
+| mouth | closed, open | 0.6 | mp_landmarker, landmark2d106, clip_b32, clip_b16; от 25 px, поворот ≤ 45° | |
+| expression | neutral, smile, other | 0.55 | mp_landmarker, clip_b32, clip_b16, ofiq_expression (нейтр./не нейтр.); от 25 px | |
+| gaze_at_camera | yes, no | 0.6 | mp_landmarker (радужка + поза), clip_b32, clip_b16; от 40 px, поворот ≤ 45° | ✓ |
+| head_pose | frontal, slight_turn, strong_turn, profile | 0.5 | landmark3d68, ofiq_pose, mp_landmarker; geometric5 — только без 3D-моделей | ✓ |
+| yaw / pitch / roll | градусы (допуск 15) | — | landmark3d68, ofiq_pose (3DDFA), mp_landmarker; geometric5 — только без 3D-моделей | |
 | hair_over_eyes | yes, no | 0.6 | parsing_r18, clip_b32, clip_b16 | ✓ |
-| face_visibility | full, mostly, partial, low | 0.5 | parsing_r18 — **одна модель** (в max: + parsing_r34) | ✓ |
-| visible_pct | % (допуск 20) | — | parsing_r18 — **одна модель** (в max: + parsing_r34) | |
-| lighting | even, uneven, too_dark, overexposed | 0.5 | cv, clip_b32, clip_b16 | ✓ |
+| face_visibility | full, mostly, partial, low | 0.5 | разбор (R18+R34 — один голос), ofiq_occlusion | ✓ |
+| visible_pct | % (допуск 20) | — | разбор (R18+R34 — один голос), ofiq_occlusion; < 25 % — лицо `not_face` | |
+| occlusion | none, hand, mask, hair, glasses_sunglasses, other | 0.5 | разбор (волосы/очки/ткань), clip_b32, clip_b16 (в т. ч. рука), ofiq_occlusion (есть/нет) | |
+| occlusion_pct | % закрытого (допуск 20) | — | разбор, ofiq_occlusion | |
+| lighting | even, uneven, too_dark, overexposed | 0.5 | cv; clip_b16 — тай-брейк (вес 0.3), clip_b32 — 0 | |
 | background | plain, busy | 0.6 | cv, clip_b32, clip_b16 | |
 | image_type | photo, drawing, screenshot, render | 0.6 | cv (фото/рисунок), clip_b32, clip_b16 | ✓ |
 | color_mode | color, black_and_white, toned | 0.6 | cv (хрома Lab), clip_b32, clip_b16 | |
@@ -39,9 +41,29 @@
 | multiple_faces | yes, no | — | cv (по числу лиц детекции) — детерминировано | |
 | relevance | relevant, irrelevant | 0.6 | clip_b32, clip_b16 | ✓ |
 | eye_openness, mouth_openness | у каждой модели своя шкала | — | только ответы моделей, без ансамбля | |
+| expression_neutrality | 0–100, шкала OFIQ | — | ofiq_expression, только ответ модели | |
+| skin_tone ⚠ | 1–10 (шкала Монка) | 0.3 | разбор: кожа → Lab (эвристика) | |
+| skin_ita ⚠ | ITA°, −90…90 | — | разбор: кожа → Lab | |
+| eye_color ⚠ | brown, dark_brown, hazel, green, blue, gray, unclear | 0.4 | mp_landmarker: радужка → Lab (эвристика); от 60 px, глаза открыты | |
+| ethnicity ⚠ | white, black, latino_hispanic, east_asian, southeast_asian, indian, middle_eastern | 0.5 | fairface (тот же проход, что пол/возраст) | |
 
 «Паспорт/релев.» — атрибут влияет на «паспортность» или релевантность: если по нему
 голосует одна модель и она ниже порога, поднимается флаг ручной проверки.
+«от N px» — минимальное расстояние между глазами: на лице мельче модели по атрибуту не
+голосуют (`null_reason = too_small`), «поворот ≤ 45°» — на сильнее повёрнутом лице тоже
+(`pose`). Пороги — поля `min_inter_eye` / `max_abs_yaw` таксономии.
+
+### ⚠ Чувствительные атрибуты (`sensitive=True`)
+
+`skin_tone`, `skin_ita`, `eye_color`, `ethnicity` — **оценки по внешности на снимке, а не
+факты о человеке** (свет, баланс белого, макияж и фильтры их сдвигают; «этническая
+принадлежность» — это то, как модель FairFace классифицирует лицо по 7 группам своего
+датасета). Нужны как черновая разметка для обучения своих моделей. Правила:
+никогда не критичны, флагов ручной проверки не поднимают (разметить вручную можно),
+выгрузка исключает их без явного `--include-sensitive` (список —
+`taxonomy.SENSITIVE_ATTRIBUTES`). FairFace: датасет — CC BY 4.0, веса — исследовательские
+(лицензия не указана): только некоммерческие исследования. Тон кожи и цвет глаз —
+эвристики проекта (`zoo/appearance.py`), без обучения.
 `facial_hair`, `tattoo_visible`, `heavy_makeup_or_filter`, `relevance` — два мнения
 одного семейства (две разные модели CLIP, разные датасеты обучения); третьего
 независимого источника для них нет.
@@ -50,6 +72,16 @@
 
 Правила — `analysis/ensemble.py`, параметры — `EnsembleRules` (версия правил хранится
 с каждой строкой ансамбля).
+
+* **Семьи моделей** (`taxonomy.MODEL_FAMILIES`): две CLIP — семья `clip`, разбор R18+R34 —
+  `parsing`. Семья голосует **одним голосом** (вероятности членов усредняются с их весами),
+  поэтому спор CLIP с CLIP флага не даёт, а два разбора не перевешивают третью модель вдвое.
+* **Веса по умолчанию** (`taxonomy.DEFAULT_ATTRIBUTE_WEIGHTS`, аудит 2026-10-19): CLIP-B32 не
+  голосует за пирсинг, тату, глаза и свет; CLIP-B16 и genderage — за возрастную группу;
+  genderage по возрасту в годах — совещательный (0.3). Калибровка по меткам — поверх.
+  Голос с весом < 0.5 — **совещательный**: входит в итог, но спора не поднимает.
+* **Вытеснение:** поза по 5 точкам (`geometric5`) не голосует, если есть 3D-модель
+  (`landmark3d68`, `ofiq_pose`) — на живой базе она расходилась с ними на 41–47 % лиц.
 
 * **Категории:** взвешенное голосование по вероятностям моделей (веса 1, после
   `calibrate` — по точности на ручных метках). Уверенность = итоговая вероятность
@@ -72,6 +104,13 @@
   против согласного большинства (спор 1:1 — выше в очереди).
 * **Калибровка** — сама, по мере ручной разметки (каждые 50 новых меток; D-026): вес
   модели — по её точности против ваших меток (у чисел — по средней ошибке).
+  Атрибуту нужно ≥ 50 меток, бинарному (да/нет) — ≥ 25.
+* **Без флага:** некритичный атрибут, который в итоге «не определить»; любой
+  чувствительный; любое отбракованное лицо (мелкое, размытое, `not_face`, дубль…) — его
+  открытые флаги закрываются как `pipeline:rejected`. Промах BlazeFace по лицу мельче
+  20 % высоты кадра (полный диапазон — 6 %) — не «детекторы расходятся».
+* **Низкий приоритет:** флаг важностью < 0.6 (`REVIEW_MIN_SEVERITY`) хранится с
+  `priority: low` в `details_json` и в очередь «Нужна проверка» по умолчанию не идёт.
 * Флаги не удаляются никогда: ручная метка закрывает их (`resolved_by = manual:<имя>`),
   пересчёт без расхождения — `pipeline:recompute`, «закрыть без метки» — `dismissed`.
 

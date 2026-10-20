@@ -21,6 +21,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from . import appearance
 from .base import FaceContext, Prediction, head_pose_bins, rotation_to_euler, sigmoid
 
 COARSE_NOT_NONE = "~none"
@@ -135,14 +136,20 @@ class FairFace:
     Независимое от InsightFace мнение: другой датасет (FairFace, сбалансирован по
     возрасту/полу) и другая архитектура. Предобработка — как у авторов: кроп,
     выровненный по глазам так же, как dlib ``get_face_chip(padding=0.25)``, 224×224,
-    нормализация ImageNet, RGB. Выход сети — 18 чисел; первые 7 (раса) анализ
-    не использует и не хранит: такой атрибут не нужен и в таксономии его нет.
+    нормализация ImageNet, RGB. Выход сети — 18 чисел: первые 7 — «раса» FairFace по
+    внешности (White, Black, Latino_Hispanic, East Asian, Southeast Asian, Indian, Middle
+    Eastern). По решению владельца (2026-10-20) они хранятся как чувствительный атрибут
+    ``ethnicity`` — оценка модели по внешности, не факт о человеке; флагов не даёт, в
+    выгрузку — только по явному запросу. Тот же проход сети, без лишних вычислений.
     Веса — pickle PyTorch: грузятся только ``weights_only=True`` (без исполнения кода).
     """
 
     name = "fairface"
-    version = "res34_fair_align_multi_7_20190809/dlibchip-pad0.25"
-    attributes = ("gender", "age_estimate", "age_group")
+    version = "res34_fair_align_multi_7_20190809/dlibchip-pad0.25/race7"
+    attributes = ("gender", "age_estimate", "age_group", "ethnicity")
+    # порядок первых 7 выходов (README FairFace, race_7)
+    ETHNICITY = ("white", "black", "latino_hispanic", "east_asian", "southeast_asian", "indian",
+                 "middle_eastern")
     # корзины возраста FairFace: [от, до) лет и середина для матожидания
     AGE_BINS = ((0, 3), (3, 10), (10, 20), (20, 30), (30, 40), (40, 50), (50, 60), (60, 70), (70, 90))
 
@@ -189,6 +196,7 @@ class FairFace:
         x = ((rgb - self._mean) / self._std).transpose(2, 0, 1)[None]
         with self._torch.no_grad():
             out = self._net(self._torch.from_numpy(np.ascontiguousarray(x))).numpy()[0].astype(np.float64)
+        race = _softmax(out[0:7])
         gender = _softmax(out[7:9])
         age = _softmax(out[9:18])
         estimate = sum(p * (lo + hi) / 2.0 for p, (lo, hi) in zip(age, self.AGE_BINS, strict=True))
@@ -196,6 +204,8 @@ class FairFace:
             Prediction.categorical("gender", {"male": float(gender[0]), "female": float(gender[1])}),
             Prediction.numeric("age_estimate", estimate, float(age.max())),
             Prediction.categorical("age_group", rebin_age(age, self.AGE_BINS)),
+            Prediction.categorical("ethnicity", dict(zip(self.ETHNICITY, (float(p) for p in race),
+                                                         strict=True))),
         ]
 
 
@@ -311,11 +321,15 @@ class InsightLandmark2D:
 # --- MediaPipe Face Landmarker: 478 точек, радужка, blendshapes, поза ------------
 
 
+EYE_COLOR_MIN_IOD = 60.0  # px между глазами: мельче радужка — несколько пикселей
+
+
 class MediaPipeLandmarker:
     name = "mp_landmarker"
-    version = "face_landmarker/float16/1"
+    # /eyecolor-v1: + цвет радужки (чувствительный атрибут, appearance.eye_color)
+    version = "face_landmarker/float16/1/eyecolor-v1"
     attributes = ("yaw", "pitch", "roll", "head_pose", "eyes", "mouth", "expression",
-                  "gaze_at_camera", "eye_openness", "mouth_openness")
+                  "gaze_at_camera", "eye_openness", "mouth_openness", "eye_color")
 
     def __init__(self, model_path: str):
         from mediapipe.tasks.python import BaseOptions, vision
@@ -362,7 +376,21 @@ class MediaPipeLandmarker:
             "expression", {"smile": p_smile, "other": p_other,
                            "neutral": max(0.0, 1 - p_smile - p_other)}))
         out.append(self._gaze(result.face_landmarks[0], yaw))
+        out.append(self._eye_color(ctx, crop, result.face_landmarks[0], blink, shapes))
         return out
+
+    @staticmethod
+    def _eye_color(ctx: FaceContext, crop: np.ndarray, points, blink: float,
+                   shapes: dict[str, float]) -> Prediction:
+        """Цвет радужки: только крупное лицо (≥ 60 px между глазами) с открытыми глазами."""
+        lm = ctx.detection.landmarks
+        iod = float(np.hypot(*(np.asarray(lm[1]) - np.asarray(lm[0])))) if lm is not None else 0.0
+        if iod < EYE_COLOR_MIN_IOD:
+            return Prediction("eye_color", null_reason="too_small")
+        if max(shapes.get("eyeBlinkLeft", 0.0), shapes.get("eyeBlinkRight", 0.0), blink) > 0.4:
+            return Prediction("eye_color", null_reason="eyes_closed")
+        h, w = crop.shape[:2]
+        return appearance.eye_color(crop, appearance.iris_from_landmarks(points, w, h))
 
     @staticmethod
     def _gaze(points, yaw: Optional[float]) -> Prediction:
@@ -392,17 +420,46 @@ _FACE_PARTS = {1, 2, 3, 4, 5, 6, 10, 11, 12, 13}
 _C = {name: i for i, name in enumerate(PARSING_CLASSES)}
 
 
+def occlusion_predictions(seg: np.ndarray, inside: np.ndarray, eye_line: int,
+                          visible: float) -> list[Prediction]:
+    """Перекрытие по разбору: доля закрытого и чем — по классам «не лица» внутри эллипса.
+
+    Волосы → hair, очки → glasses_sunglasses, одежда/шея ниже линии глаз → mask, прочее
+    (фон, предметы) → other. Руку разбор не различает (её нет среди 19 классов
+    CelebAMask-HQ) — рука попадает в other, отличит её CLIP.
+    """
+    # очки в разборе — «часть лица» (видимость их не вычитает), но для перекрытия они — предмет
+    occluded = inside & (~np.isin(seg, list(_FACE_PARTS)) | (seg == _C["eye_g"]))
+    area = max(1, int(inside.sum()))
+    pct = min(100.0, max(100.0 - visible, 100.0 * float(occluded.sum()) / area / 0.92))
+    p_none = sigmoid((15.0 - pct) / 5.0)  # закрыто до ~15 % — «ничем»
+    lower = np.zeros_like(inside)
+    lower[max(0, eye_line):, :] = True
+    counts = {
+        "hair": float((occluded & (seg == _C["hair"])).sum()),
+        "glasses_sunglasses": float((occluded & (seg == _C["eye_g"])).sum()),
+        "mask": float((occluded & lower & np.isin(seg, [_C["cloth"], _C["neck_l"]])).sum()),
+    }
+    counts["other"] = max(0.0, float(occluded.sum()) - sum(counts.values()))
+    total = sum(counts.values())
+    shares = {k: v / total for k, v in counts.items()} if total > 0 else {"other": 1.0}
+    scores = {"none": p_none, **{k: (1.0 - p_none) * s for k, s in shares.items()}}
+    return [Prediction.categorical("occlusion", scores), Prediction.numeric("occlusion_pct", pct, 0.7)]
+
+
 class FaceParsing:
-    """BiSeNet: маска частей лица → видимость, очки, головной убор, маска, серьги."""
+    """BiSeNet: маска частей лица → видимость, очки, головной убор, маска, серьги, перекрытие."""
 
     attributes = ("visible_pct", "face_visibility", "glasses", "headwear", "face_mask",
-                  "piercing_visible", "hair_over_eyes")
+                  "piercing_visible", "hair_over_eyes", "occlusion", "occlusion_pct",
+                  "skin_tone", "skin_ita")
 
     def __init__(self, name: str, model_path: str):
         import onnxruntime as ort
 
         self.name = name
-        self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1"
+        # v2: + перекрытие лица (тип и доля) и тон кожи — старые ответы досчитываются по версии
+        self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1/v2-occl-skin"
         options = ort.SessionOptions()
         options.log_severity_level = 3
         self._session = ort.InferenceSession(model_path, options, providers=["CPUExecutionProvider"])
@@ -455,6 +512,10 @@ class FaceParsing:
         out.append(Prediction.categorical("face_mask", {"none": 1 - p_mask, COARSE_NOT_NONE: p_mask}))
         earring = float((seg == _C["ear_r"]).mean())
         out.append(Prediction.binary("piercing_visible", sigmoid((earring - 0.0008) / 0.0003)))
+        out += occlusion_predictions(seg, inside, center[1], visible)
+        crop, _ = ctx.crop(margin=0.4, square=True)
+        out += appearance.skin_tone(crop, appearance.skin_mask_for_crop(seg, _C["skin"], crop.shape[:2]),
+                                    ctx.bgr)
         return out
 
     def _eyes(self, ctx: FaceContext, seg: np.ndarray, ox: int, oy: int, k: float) -> list[Prediction]:

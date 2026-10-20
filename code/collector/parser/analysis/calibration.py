@@ -6,7 +6,7 @@
 ансамбля, матрицы ошибок, рекомендуемый порог.
 
 ``calibrate`` подбирает веса моделей и пороги по ручным меткам — только для
-атрибутов, где меток не меньше ``min_labels`` (по умолчанию 50); остальные
+атрибутов, где меток не меньше ``min_labels`` (по умолчанию 50, у да/нет — 25); остальные
 остаются по умолчанию (и это сказано в отчёте). Правила — новая версия в
 ``ensemble_rules``; ансамбль пересчитывается. Ответы моделей и ручные метки не
 меняются никогда.
@@ -22,10 +22,21 @@ from typing import Any, Optional
 
 from ..db.connection import Database
 from . import multimodel
-from .taxonomy import ATTRIBUTES, UNABLE, EnsembleRules
+from .taxonomy import ATTRIBUTES, LOGIC_VERSION, UNABLE, EnsembleRules
 
 MIN_LABELS = 50
+# да/нет (глаза, пирсинг, татуировка…) — классов два, точность модели видна по меньшему
+# числу меток; иначе калибровка не наступала месяцами (план улучшений, этап 1)
+MIN_LABELS_BINARY = 25
 TARGET_PRECISION = 0.9  # порог ансамбля: при уверенности выше — точность не ниже этого
+
+
+def min_labels_for(attribute: str, min_labels: int = MIN_LABELS) -> int:
+    """Сколько ручных меток нужно атрибуту для калибровки (бинарному — меньше)."""
+    spec = ATTRIBUTES.get(attribute)
+    if spec is not None and spec.kind == "categorical" and len(spec.values) == 2:
+        return min(min_labels, MIN_LABELS_BINARY)
+    return min_labels
 
 
 def _latest_predictions(db: Database) -> dict[tuple[int, str], dict[str, Any]]:
@@ -266,13 +277,14 @@ def calibrate(db: Database, *, min_labels: int = MIN_LABELS, now: Optional[float
         n = acc.get("labels", 0)
         if e["kind"] != "categorical":
             continue
-        if n < min_labels:
+        need = min_labels_for(attr, min_labels)
+        if n < need:
             if n:
-                skipped[attr] = f"меток {n} < {min_labels}: правила по умолчанию"
+                skipped[attr] = f"меток {n} < {need}: правила по умолчанию"
             continue
         weights = {}
         for m, v in acc["models"].items():
-            if v["n"] >= min_labels // 2:
+            if v["n"] >= need // 2:
                 # точность → вес: 0.5 и ниже почти не голосует, 1.0 — двойной вес
                 weights[m] = round(max(0.05, (v["accuracy"] - 0.5) * 4), 3)
         if weights:
@@ -285,6 +297,7 @@ def calibrate(db: Database, *, min_labels: int = MIN_LABELS, now: Optional[float
                 "message": f"нет атрибутов с ≥ {min_labels} ручными метками — правила не менялись"}
     prefix = "auto" if source == "auto" else "calibrated"
     rules.version = f"{prefix}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}"
+    rules.version += f"+{LOGIC_VERSION}"  # версия логики кода — в имени правил
     labels_now = db.query_one("SELECT COUNT(*) AS n FROM manual_labels WHERE superseded_by IS NULL "
                               "AND value IS NOT NULL")
     with db.transaction():
@@ -309,6 +322,9 @@ def finish_recompute(db: Database, *, rules: Optional[EnsembleRules] = None,
         # без сохранённых правил — правила по умолчанию текущей версии кода
         rules = multimodel.load_rules(db)
     now = now or time.time()
+    with db.transaction():
+        # флаги отбракованных лиц (ложные, мелкие, дубли) — решать по ним нечего
+        multimodel.close_rejected_flags(db, now)
     total = 0
     while True:
         faces = [int(r["face_id"]) for r in db.query_all(
@@ -316,10 +332,15 @@ def finish_recompute(db: Database, *, rules: Optional[EnsembleRules] = None,
             (rules.version, RECOMPUTE_BATCH))]
         if not faces:
             return total
+        shas = {r["sha256"] for r in db.query_all(
+            f"SELECT DISTINCT sha256 FROM faces WHERE face_id IN ({','.join('?' * len(faces))})", faces)}
         with db.transaction():
             for face_id in faces:
                 multimodel.recompute_ensemble(db, face_id, rules, now)
                 # атрибуты без ответов моделей (устаревшие строки) — пометить версией, чтобы не крутиться
                 db.execute("UPDATE face_attribute_ensemble SET rule_version = ? WHERE face_id = ?",
                            (rules.version, face_id))
+            # правила флагов детекции тоже из кода: пересчитать по сохранённым рамкам
+            for sha in sorted(shas):
+                multimodel.recompute_detection_flags(db, sha, now)
         total += len(faces)

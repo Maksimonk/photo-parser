@@ -62,7 +62,9 @@ from .quality import (
     REASON_LOW_CONFIDENCE,
     REASON_NOT_PHOTO,
     REASON_TOO_SMALL,
+    REASON_NOT_FACE,
     assess_face,
+    false_face_reason,
     looks_not_photo,
     most_severe,
     quality_reject_reason,
@@ -599,8 +601,14 @@ class Pipeline:
 
     # --- detect ----------------------------------------------------------------------
 
-    def _relevance_reason(self, det: Detection, bgr: np.ndarray) -> Optional[str]:
-        """Фильтр «лицо по делу»: уверенность, размер относительно кадра, не рисунок."""
+    def _relevance_reason(self, det: Detection, bgr: np.ndarray,
+                          members: Optional[dict[str, Detection]] = None,
+                          detectors: int = 1) -> Optional[str]:
+        """Фильтр «лицо по делу»: уверенность, размер относительно кадра, не рисунок, не лицо.
+
+        ``members`` — рамки детекторов, нашедших лицо (консенсус), ``detectors`` — сколько
+        детекторов работало: лицо одного из нескольких без уверенности — ``not_face``.
+        """
         height, width = bgr.shape[:2]
         min_face = max(float(self.cfg.min_face_px), self.cfg.min_face_fraction * min(width, height))
         reasons = []
@@ -610,6 +618,10 @@ class Pipeline:
             reasons.append(REASON_TOO_SMALL)
         if looks_not_photo(bgr, det, self.cfg):
             reasons.append(REASON_NOT_PHOTO)
+        reasons.append(false_face_reason(
+            self.cfg, found=len(members) if members else None, detectors=detectors,
+            best_score=max((d.score for d in members.values()), default=None) if members else None,
+            landmarks=det.landmarks, box_w=det.w))
         return most_severe(*reasons)
 
     def _detect(self, job: Job, stats: StageStats) -> None:
@@ -642,16 +654,22 @@ class Pipeline:
                 continue
             per_model[det_model.name] = (det_model.version, found)
         if len(per_model) > 1:
-            consensus = multimodel.consensus({m: d for m, (_, d) in per_model.items()})
+            consensus = multimodel.consensus({m: d for m, (_, d) in per_model.items()},
+                                             image_size=(bgr.shape[1], bgr.shape[0]))
             detections = [c.detection for c in consensus]
             det_name = "consensus"
             det_version = "+".join(per_model)
+            faces = [(c.detection, self._relevance_reason(c.detection, bgr, c.members, len(per_model)))
+                     for c in consensus]
+            # «разное число лиц» — только по лицам, прошедшим фильтры детекции
+            multimodel.place_count_mismatch(consensus, list(per_model), float(bgr.shape[0]),
+                                            [reason is None for _, reason in faces])
         else:
             consensus = None
             detections = per_model[self.detector.name][1] if self.detector.name in per_model else []
             detections.sort(key=lambda d: (-d.score, d.x, d.y))
             det_name, det_version = self.detector.name, self.detector.version
-        faces = [(det, self._relevance_reason(det, bgr)) for det in detections]
+            faces = [(det, self._relevance_reason(det, bgr)) for det in detections]
         now = self.now()
         relevant = sum(1 for _, reason in faces if reason is None)
         face_ids: list[int] = []
@@ -859,6 +877,55 @@ class Pipeline:
                 for points, face_id in found:
                     self.db.execute("UPDATE faces SET landmarks_json = ? WHERE face_id = ?", (points, face_id))
 
+    def _skip_attributes(self, face: Any, ctx: FaceContext, bgr: np.ndarray, gray: np.ndarray) -> bool:
+        """Лицо отбраковано (уже или будет на этапе качества) — атрибуты ему не считаются.
+
+        Причины качества (мелкое, размытое, сильный поворот) известны только после этапа
+        quality, который идёт позже; здесь они считаются заранее той же функцией —
+        иначе модели работали бы на сотнях «нелиц» (аудит: 86 % флагов — на них).
+        """
+        if face["reject_reason"] is not None:
+            return True
+        quality = assess_face(bgr, ctx.detection, self.cfg, gray=gray)
+        return quality_reject_reason(quality, ctx.detection, self.cfg) is not None
+
+    def _not_face_after_gate(self, face: Any, face_id: int, results: list[tuple[int, str, str, list]]) -> bool:
+        """После моделей разбора лица: видно ли лицо (``not_face`` — нет). Ручные — всегда да."""
+        if face["detector"] == "manual":
+            return False
+        values = [p.value_num for fid, _, _, preds in results if fid == face_id for p in preds
+                  if p.attribute == "visible_pct" and p.value_num is not None]
+        visible = (sum(values) / len(values)) if values else multimodel.stored_visible_pct(self.db, face_id)
+        return false_face_reason(self.cfg, visible_pct=visible) == REASON_NOT_FACE
+
+    def refilter_false_faces(self) -> int:
+        """Годные лица, которые по сохранённым данным — ``not_face``: отбраковать.
+
+        Для баз, разобранных до фильтра ложных лиц: модели заново не запускаются,
+        решают уже сохранённые разбор лица, рамки детекторов и точки. Лицо выходит из
+        персоны, его флаги закрываются. Повторный вызов ничего не меняет.
+        """
+        now = self.now()
+        changed = 0
+        rows = self.db.query_all(
+            "SELECT face_id, sha256 FROM faces WHERE reject_reason IS NULL ORDER BY face_id")
+        for r in rows:
+            face_id = int(r["face_id"])
+            if multimodel.stored_false_face(self.db, face_id, self.cfg) != REASON_NOT_FACE:
+                continue
+            with self.db.transaction():
+                self.db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?",
+                                (REASON_NOT_FACE, face_id))
+                clustering.detach_faces(self.db, [face_id], now)
+                multimodel.close_face_flags(self.db, face_id, now)
+                # число людей на снимке и лучший кадр — пересчитает этап качества
+                self.queue.requeue_one(r["sha256"], STAGE_QUALITY)
+            changed += 1
+        if changed:
+            with self.db.transaction():
+                clustering.update_best_shots(self.db, now)
+        return changed
+
     def _attributes(self, job: Job, stats: StageStats) -> None:
         row = self._image_row(job.sha256)
         faces = self._faces(job.sha256)
@@ -876,12 +943,29 @@ class Pipeline:
             faces = self._faces(job.sha256)  # точки ручных лиц могли появиться
             now = self.now()
             rules = self.rules or multimodel.load_rules(self.db)
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
             contexts = [(int(f["face_id"]), FaceContext(bgr, _detection_from_row(f), face_count=len(faces)))
                         for f in faces]
+            # модели «ворот» (разбор лица, окклюзия) — первыми: по видимой доле лица ложное
+            # лицо отсеивается до остальных моделей
+            ordered = sorted(self.attribute_models.items(),
+                             key=lambda item: "visible_pct" not in getattr(item[1], "attributes", ()))
             # модели считают вне транзакции (долго), пишется всё одной транзакцией на картинку
             results: list[tuple[int, str, str, list]] = []
-            for face_id, ctx in contexts:
-                for name, model in self.attribute_models.items():
+            not_faces: list[int] = []
+            accepted: list[int] = []  # годные лица (им — атрибуты и ответы зондов)
+            for (face_id, ctx), face in zip(contexts, faces, strict=True):
+                if self._skip_attributes(face, ctx, bgr, gray):
+                    continue  # отбракованное лицо: атрибуты и флаги ему не нужны
+                accepted.append(face_id)
+                gate_done = False
+                for name, model in ordered:
+                    is_gate = "visible_pct" in getattr(model, "attributes", ())
+                    if not is_gate and not gate_done:
+                        gate_done = True
+                        if self._not_face_after_gate(face, face_id, results):
+                            not_faces.append(face_id)
+                            break
                     force = name in self.force_models
                     if not force and multimodel.has_predictions(self.db, face_id, name, model.version):
                         continue
@@ -891,6 +975,9 @@ class Pipeline:
                         self.log(f"[!] {name}: лицо {face_id}: {type(exc).__name__}: {exc}")
                         continue
                     results.append((face_id, name, model.version, preds))
+                else:
+                    if not gate_done and self._not_face_after_gate(face, face_id, results):
+                        not_faces.append(face_id)
             image_vectors = []
             for name, model in self.attribute_models.items():
                 if hasattr(model, "image_embedding") and contexts:
@@ -904,14 +991,28 @@ class Pipeline:
                 for name, version, vector in image_vectors:
                     multimodel.store_image_embedding(self.db, job.sha256, row["image_id"], name,
                                                      version, vector, now)
+                for face_id in not_faces:
+                    self.db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?",
+                                    (REASON_NOT_FACE, face_id))
+                    multimodel.close_face_flags(self.db, face_id, now)
+                    stats.faces[REASON_NOT_FACE] += 1
                 for face_id, _ in contexts:
                     multimodel.recompute_ensemble(self.db, face_id, rules, now)
-                if results:
+                if results or not_faces:
                     # новые ответы (в т.ч. моделей качества) — качество и лучший снимок пересчитать
                     self.queue.requeue_one(job.sha256, STAGE_QUALITY)
                 else:
                     self.queue.enqueue(job.sha256, STAGE_QUALITY)
                 self.queue.complete(job)
+            try:  # дообучение: ответы внедрённых зондов (без зондов — ничего)
+                from . import probes
+                probes.predict_for_faces(self.db, [fid for fid in accepted if fid not in not_faces],
+                                         clip_model=self.attribute_models.get("clip_b16"),
+                                         images={job.sha256: bgr}, now=now, log=self.log)
+            except ImportError:
+                pass
+            except Exception as exc:  # noqa: BLE001 — зонды не роняют анализ
+                self.log(f"[!] зонды: {type(exc).__name__}: {exc}")
         else:
             with self.db.transaction():
                 self.queue.enqueue(job.sha256, STAGE_QUALITY)
@@ -1008,6 +1109,9 @@ class Pipeline:
                         "UPDATE faces SET reject_reason = ? WHERE face_id = ?",
                         (reason, int(face["face_id"])),
                     )
+                if reason is not None:
+                    # отбракованное лицо: открытые флаги закрыть — решать по нему нечего
+                    multimodel.close_face_flags(self.db, int(face["face_id"]), now)
             if row["image_id"] is not None:
                 # люди на снимке — годные лица (ложные срабатывания, мелкие и т. п. не в счёт)
                 people = sum(1 for _, _, reason in results if reason is None)
@@ -1358,6 +1462,12 @@ def run_analysis(
                 released = queue.release_orphaned_leases()
                 if released:
                     note(f"осиротевших заданий после прошлого запуска: {released}")
+            if STAGE_ATTRIBUTES in stage_list:
+                # базы, разобранные до фильтра ложных лиц: отсеять по сохранённым данным
+                refiltered = Pipeline(db, cfg, queue, data_dir=dataset_root, now=now,
+                                      log=log).refilter_false_faces()
+                if refiltered:
+                    note(f"ложные лица (not_face) по сохранённым данным: {refiltered}")
             if STAGE_ATTRIBUTES in stage_list and attr_models and not reanalyze:
                 # в профиль добавили модель (или обновили её версию) — досчитать её на старых
                 # картинках; уже посчитанные модели пропускаются по версии

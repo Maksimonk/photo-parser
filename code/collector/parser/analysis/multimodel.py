@@ -6,7 +6,11 @@
 * ``face_attribute_predictions`` — ответ каждой модели (пересчёт — upsert только сюда);
 * ``face_attribute_ensemble`` — итог по правилам версии ``rule_version``;
 * ``review_flags`` — «нужна ручная проверка»: не удаляются никогда, закрываются
-  ручной меткой (``resolved_by = manual``) или пересчётом, когда расхождения нет;
+  ручной меткой (``resolved_by = manual``), пересчётом, когда расхождения нет
+  (``pipeline:recompute``), или отбраковкой лица (``pipeline:rejected``: у ложного,
+  мелкого, дубля и т. п. решать нечего — флаги на таких лицах не ставятся вовсе);
+  флаг важностью ниже ``REVIEW_MIN_SEVERITY`` хранится с ``priority = low`` в
+  ``details_json`` и в очередь по умолчанию не идёт;
 * ``face_embeddings`` / ``image_embeddings`` — векторы по моделям.
 
 Ручные метки (``manual_labels``) этот модуль только читает.
@@ -15,21 +19,30 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
 from ..db.connection import Database
-from .detectors import Detection
-from .ensemble import EnsembleResult, FlagSpec, ModelVote, combine
-from .taxonomy import ATTRIBUTES, EnsembleRules
+from .detectors import Detection, landmarks_from_list
+from .ensemble import EnsembleResult, FaceGeometry, FlagSpec, ModelVote, combine
+from .taxonomy import ATTRIBUTES, REVIEW_MIN_SEVERITY, EnsembleRules
 from .zoo.base import FaceContext, Prediction
 
 PIPELINE_VERSION = "analysis-ensemble-v1"
 MATCH_IOU = 0.4  # рамки разных детекторов — одно лицо
 DISAGREE_IOU = 0.5  # совпали, но рамки разошлись сильнее — флаг
 CONFIDENT_DET = 0.8  # лицо нашёл один детектор с такой уверенностью — флаг
+RESOLVED_REJECTED = "pipeline:rejected"
+# детекторы ближнего плана: лицо ниже этой доли высоты кадра они не видят по построению —
+# их промах на таком лице не флаг (BlazeFace short range: 173 из 184 «детекторы расходятся»)
+SHORT_RANGE_DETECTORS = {"mp_detector": 0.20, "mp_detector_full": 0.06}
+# поза для отсечения глаз/рта на повёрнутых лицах — от самой надёжной модели к грубой
+POSE_SOURCES = ("landmark3d68", "ofiq_pose", "mp_landmarker", "geometric5")
+# REVIEW_MIN_SEVERITY (порог очереди «Нужна проверка») импортирован из taxonomy и
+# доступен как multimodel.REVIEW_MIN_SEVERITY — рядом с флагами
 
 
 def iou(a: Detection, b: Detection) -> float:
@@ -49,15 +62,67 @@ class ConsensusFace:
 
 # у BlazeFace нет углов рта: они достроены от центра рта (zoo/faces.py) — в среднее точек
 # такие идут, только если точных (YuNet, SCRFD) нет; иначе сдвигают кроп для моделей
-APPROX_LANDMARKS = frozenset({"mp_detector"})
+APPROX_LANDMARKS = frozenset({"mp_detector", "mp_detector_full"})
 
 
-def consensus(per_model: dict[str, list[Detection]]) -> list[ConsensusFace]:
+def _excused(model: str, face_h: float, image_h: Optional[float]) -> bool:
+    """Промах детектора ближнего плана на лице мельче его доли кадра — не промах."""
+    share = SHORT_RANGE_DETECTORS.get(model)
+    return bool(share and image_h and face_h < share * image_h)
+
+
+def detection_flags(group: dict[str, Detection], models: Sequence[str],
+                    image_h: Optional[float] = None) -> list[FlagSpec]:
+    """Флаги одного лица: кто-то из детекторов его не нашёл; рамки разошлись."""
+    dets = list(group.values())
+    face_h = max(d.h for d in dets)
+    flags: list[FlagSpec] = []
+    missing = [m for m in models if m not in group and not _excused(m, face_h, image_h)]
+    best = max(d.score for d in dets)
+    if missing and best >= CONFIDENT_DET:
+        found = ", ".join(f"{m}: лицо {d.score:.2f}" for m, d in group.items())
+        flags.append(FlagSpec("detectors_disagree", round(min(1.0, 0.4 + best / 2), 3),
+                              f"{found}; {', '.join(missing)}: лица нет"))
+    if len(dets) >= 2:
+        worst = min(iou(a, b) for i, a in enumerate(dets) for b in dets[i + 1:])
+        if worst < DISAGREE_IOU:
+            flags.append(FlagSpec("box_disagreement", round(1.0 - worst, 3),
+                                  f"рамки детекторов совпадают слабо: IoU {worst:.2f}"))
+    return flags
+
+
+def count_mismatch(groups: Sequence[dict[str, Detection]], models: Sequence[str],
+                   image_h: Optional[float] = None) -> Optional[FlagSpec]:
+    """Детекторы насчитали разное число лиц (промахи ближнего плана по дальним — не в счёт).
+
+    Считаются только лица, которые хоть один детектор нашёл уверенно (как у
+    ``detectors_disagree``): лишняя неуверенная рамка одного детектора — не повод.
+    """
+    groups = [g for g in groups if max(d.score for d in g.values()) >= CONFIDENT_DET]
+    if not groups:
+        return None
+    seen = {m: 0 for m in models}
+    raw = {m: 0 for m in models}
+    for group in groups:
+        face_h = max(d.h for d in group.values())
+        for m in models:
+            raw[m] += m in group
+            seen[m] += m in group or _excused(m, face_h, image_h)
+    if len(set(seen.values())) <= 1:
+        return None
+    return FlagSpec("face_count_mismatch", 0.6, ", ".join(f"{m}: {n} лиц(а)" for m, n in raw.items()))
+
+
+def consensus(per_model: dict[str, list[Detection]],
+              image_size: Optional[tuple[int, int]] = None) -> list[ConsensusFace]:
     """Сопоставить рамки детекторов по IoU и усреднить с весом уверенности.
 
     Точки лица — от детекторов, у которых они полные (взвешенно); так SCRFD/YuNet
     дают глаза, а квадратная рамка BlazeFace лишь уточняет положение.
+    ``image_size`` — (ширина, высота) кадра: по нему промахи детекторов ближнего
+    плана на дальних лицах не считаются расхождением.
     """
+    image_h = float(image_size[1]) if image_size else None
     groups: list[dict[str, Detection]] = []
     for model, dets in per_model.items():
         for det in sorted(dets, key=lambda d: -d.score):
@@ -95,25 +160,27 @@ def consensus(per_model: dict[str, list[Detection]]) -> list[ConsensusFace]:
         # план) дальние лица не видит по построению, и штраф ×2/3 ронял их в low_confidence
         found_share = len(dets) / max(1, n_models)
         score = float(np.average([d.score for d in dets], weights=weights)) * (0.85 + 0.15 * found_share)
-        flags: list[FlagSpec] = []
-        missing = [m for m in per_model if m not in group]
-        if missing and max(d.score for d in dets) >= CONFIDENT_DET:
-            found = ", ".join(f"{m}: лицо {d.score:.2f}" for m, d in group.items())
-            flags.append(FlagSpec("detectors_disagree", round(min(1.0, 0.4 + max(d.score for d in dets) / 2), 3),
-                                  f"{found}; {', '.join(missing)}: лица нет"))
-        if len(dets) >= 2:
-            worst = min(iou(a, b) for i, a in enumerate(dets) for b in dets[i + 1:])
-            if worst < DISAGREE_IOU:
-                flags.append(FlagSpec("box_disagreement", round(1.0 - worst, 3),
-                                      f"рамки детекторов совпадают слабо: IoU {worst:.2f}"))
+        flags = detection_flags(group, list(per_model), image_h)
         faces.append(ConsensusFace(Detection(x=x, y=y, w=w, h=h, score=score, landmarks=landmarks),
                                    dict(group), flags))
-    counts = {m: len(d) for m, d in per_model.items()}
-    if len(set(counts.values())) > 1 and faces:
-        text = ", ".join(f"{m}: {n} лиц(а)" for m, n in counts.items())
-        faces[0].flags.append(FlagSpec("face_count_mismatch", 0.6, text))
     faces.sort(key=lambda f: (-f.detection.score, f.detection.x, f.detection.y))
+    place_count_mismatch(faces, list(per_model), image_h, [True] * len(faces))
     return faces
+
+
+def place_count_mismatch(faces: Sequence[ConsensusFace], models: Sequence[str],
+                         image_h: Optional[float], usable: Sequence[bool]) -> None:
+    """Флаг «разное число лиц» — на первое годное лицо, по годным лицам картинки.
+
+    Лица, отбракованные фильтрами детекции (неуверенные, ложные), не считаются: их
+    разногласие уже решено отбраковкой.
+    """
+    for face in faces:
+        face.flags = [f for f in face.flags if f.reason != "face_count_mismatch"]
+    kept = [f for f, ok in zip(faces, usable, strict=True) if ok]
+    mismatch = count_mismatch([f.members for f in kept], models, image_h)
+    if mismatch is not None and kept:
+        kept[0].flags.append(mismatch)
 
 
 # --- флаги -----------------------------------------------------------------------------
@@ -126,15 +193,46 @@ def current_manual(db: Database, face_id: int, attribute: str) -> Optional[Any]:
     )
 
 
+def is_rejected(db: Database, face_id: int) -> bool:
+    row = db.query_one("SELECT reject_reason FROM faces WHERE face_id = ?", (face_id,))
+    return row is not None and row["reject_reason"] is not None
+
+
+def close_face_flags(db: Database, face_id: int, now: float) -> int:
+    """Лицо отбраковано — все его открытые флаги закрыть (``pipeline:rejected``)."""
+    cursor = db.execute(
+        "UPDATE review_flags SET status = 'resolved', resolved_at = ?, resolved_by = ? "
+        "WHERE face_id = ? AND status = 'open'", (now, RESOLVED_REJECTED, face_id))
+    return int(cursor.rowcount or 0)
+
+
+def close_rejected_flags(db: Database, now: float) -> int:
+    """Открытые флаги всех отбракованных лиц — закрыть (одним запросом, идемпотентно)."""
+    cursor = db.execute(
+        "UPDATE review_flags SET status = 'resolved', resolved_at = ?, resolved_by = ? "
+        "WHERE status = 'open' AND face_id IN (SELECT face_id FROM faces WHERE reject_reason IS NOT NULL)",
+        (now, RESOLVED_REJECTED))
+    return int(cursor.rowcount or 0)
+
+
 def sync_flags(db: Database, *, face_id: Optional[int], check: str, flags: Sequence[FlagSpec],
                details: Any, now: float, person_id: Optional[int] = None,
                pair: Optional[Sequence[int]] = None) -> int:
     """Привести открытые флаги (лицо, проверка) к текущему пересчёту. Вернуть новых.
 
     Ручная метка по этому атрибуту есть — новых флагов нет, открытые закрываются
-    как ``manual``. Флаг с той же причиной обновляется (не дублируется); причины,
-    которых больше нет, закрываются как ``pipeline:recompute``. Ничего не удаляется.
+    как ``manual``. Лицо отбраковано (ложное, мелкое, дубль…) — новых флагов нет,
+    открытые закрываются как ``pipeline:rejected``. Флаг с той же причиной
+    обновляется (не дублируется); причины, которых больше нет, закрываются как
+    ``pipeline:recompute``. Ничего не удаляется.
     """
+    if face_id is not None and is_rejected(db, face_id):
+        db.execute(
+            "UPDATE review_flags SET status = 'resolved', resolved_at = ?, resolved_by = ? "
+            "WHERE face_id = ? AND attribute_or_check = ? AND status = 'open'",
+            (now, RESOLVED_REJECTED, face_id, check),
+        )
+        return 0
     if face_id is not None and current_manual(db, face_id, check) is not None:
         db.execute(
             "UPDATE review_flags SET status = 'resolved', resolved_at = ?, resolved_by = 'manual' "
@@ -156,7 +254,10 @@ def sync_flags(db: Database, *, face_id: Optional[int], check: str, flags: Seque
     seen = set()
     for flag in flags:
         seen.add(flag.reason)
-        payload = json.dumps({"text": flag.text, "models": details}, ensure_ascii=False, default=str)
+        body: dict[str, Any] = {"text": flag.text, "models": details}
+        if flag.severity < REVIEW_MIN_SEVERITY:
+            body["priority"] = "low"  # хранится, но в очередь по умолчанию не идёт
+        payload = json.dumps(body, ensure_ascii=False, default=str)
         if flag.reason in existing:
             db.execute("UPDATE review_flags SET severity = ?, details_json = ? WHERE id = ?",
                        (flag.severity, payload, existing[flag.reason]["id"]))
@@ -192,14 +293,17 @@ def has_predictions(db: Database, face_id: int, model: str, version: str) -> boo
 def images_missing_models(db: Database, versions: dict[str, str]) -> list[str]:
     """Картинки, у лиц которых нет ответа какой-то модели этой версии (модель новая/обновлена).
 
-    Только картинки, где этап атрибутов уже прошёл: остальные и так в очереди.
+    Только картинки, где этап атрибутов уже прошёл: остальные и так в очереди. Только
+    годные лица: у отбракованных атрибуты не считаются, а лицо, ставшее годным
+    (человек вернул его, файл снова на месте), так попадёт в очередь само.
     """
     shas: set[str] = set()
     for model, version in versions.items():
         rows = db.query_all(
             "SELECT DISTINCT f.sha256 FROM faces f "
             "JOIN analysis_jobs j ON j.sha256 = f.sha256 AND j.stage = 'attributes' AND j.status = 'done' "
-            "WHERE NOT EXISTS (SELECT 1 FROM face_attribute_predictions p WHERE p.face_id = f.face_id "
+            "WHERE f.reject_reason IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM face_attribute_predictions p WHERE p.face_id = f.face_id "
             "AND p.model_name = ? AND p.model_version = ?)", (model, version))
         shas.update(r["sha256"] for r in rows)
     return sorted(shas)
@@ -247,11 +351,52 @@ def load_votes(db: Database, face_id: int) -> dict[str, list[ModelVote]]:
     return votes
 
 
+def _face_landmarks(row: Any) -> Optional[np.ndarray]:
+    if row is None or not row["landmarks_json"]:
+        return None
+    try:
+        return landmarks_from_list(json.loads(row["landmarks_json"]))
+    except (TypeError, ValueError):
+        return None
+
+
+def inter_eye(landmarks: Optional[np.ndarray]) -> Optional[float]:
+    if landmarks is None:
+        return None
+    points = np.asarray(landmarks, dtype=np.float64).reshape(-1, 2)
+    if len(points) < 2 or not np.all(np.isfinite(points[:2])):
+        return None
+    return float(np.hypot(*(points[1] - points[0])))
+
+
+def pose_yaw(votes: dict[str, list[ModelVote]]) -> Optional[float]:
+    """Поворот головы для отсечения глаз/рта: ответ самой надёжной модели позы."""
+    by_model = {v.model: v.prediction.value_num for v in votes.get("yaw", [])
+                if v.prediction.value_num is not None and math.isfinite(v.prediction.value_num)}
+    for model in POSE_SOURCES:
+        if model in by_model:
+            return float(by_model[model])
+    return next(iter(by_model.values()), None)
+
+
+def face_geometry(db: Database, face_id: int, votes: dict[str, list[ModelVote]]) -> FaceGeometry:
+    row = db.query_one("SELECT landmarks_json FROM faces WHERE face_id = ?", (face_id,))
+    return FaceGeometry(inter_eye=inter_eye(_face_landmarks(row)), yaw=pose_yaw(votes))
+
+
 def recompute_ensemble(db: Database, face_id: int, rules: EnsembleRules, now: float) -> dict[str, EnsembleResult]:
-    """Пересчитать ансамбль и флаги лица. Ответы моделей и ручные метки не трогаются."""
+    """Пересчитать ансамбль и флаги лица. Ответы моделей и ручные метки не трогаются.
+
+    На отбракованном лице ансамбль считается (дёшево, нужен выгрузке), а флаги — нет:
+    ``sync_flags`` закрывает их как ``pipeline:rejected``.
+    """
     results: dict[str, EnsembleResult] = {}
-    for attribute, votes in load_votes(db, face_id).items():
-        result = combine(attribute, votes, rules)
+    all_votes = load_votes(db, face_id)
+    geometry = face_geometry(db, face_id, all_votes)
+    for attribute, votes in all_votes.items():
+        if attribute not in ATTRIBUTES:
+            continue
+        result = combine(attribute, votes, rules, geometry)
         if result is None:
             continue
         results[attribute] = result
@@ -345,3 +490,74 @@ def load_rules(db: Database) -> EnsembleRules:
     if row is None:
         return EnsembleRules()
     return EnsembleRules.from_dict(json.loads(row["rules_json"]))
+
+
+# --- пересчёт по уже сохранённым данным (без повторного прогона моделей) ------------------
+
+
+def _stored_groups(db: Database, sha256: str) -> tuple[list[tuple[int, dict[str, Detection]]], list[str]]:
+    """Группы рамок детекторов по лицам консенсуса и список детекторов, что работали."""
+    faces = db.query_all(
+        "SELECT face_id, detector_version FROM faces WHERE sha256 = ? AND detector = 'consensus' "
+        "ORDER BY face_id", (sha256,))
+    if not faces:
+        return [], []
+    models = [m for m in (faces[0]["detector_version"] or "").split("+") if m]
+    groups: dict[int, dict[str, Detection]] = {int(f["face_id"]): {} for f in faces}
+    for r in db.query_all("SELECT face_id, model_name, x, y, w, h, score FROM face_detections "
+                          "WHERE sha256 = ? AND face_id IS NOT NULL", (sha256,)):
+        face_id = int(r["face_id"])
+        if face_id in groups:
+            groups[face_id][r["model_name"]] = Detection(
+                x=float(r["x"]), y=float(r["y"]), w=float(r["w"]), h=float(r["h"]), score=float(r["score"]))
+    return [(fid, g) for fid, g in groups.items() if g], models
+
+
+def recompute_detection_flags(db: Database, sha256: str, now: float) -> None:
+    """Флаги «детекторы расходятся» картинки по сохранённым рамкам — по текущим правилам.
+
+    Нужен, когда правила флагов поменялись (промахи ближнего плана больше не флаг), а
+    детекция уже прошла: детекторы заново не запускаются. Вызывается в транзакции.
+    """
+    groups, models = _stored_groups(db, sha256)
+    if len(models) < 2 or not groups:
+        return
+    row = db.query_one("SELECT height FROM analysis_images WHERE sha256 = ?", (sha256,))
+    image_h = float(row["height"]) if row and row["height"] else None
+    accepted = [(fid, g) for fid, g in groups if not is_rejected(db, fid)]
+    mismatch = count_mismatch([g for _, g in accepted], models, image_h)
+    first = accepted[0][0] if accepted else None
+    for face_id, group in groups:
+        flags = detection_flags(group, models, image_h)
+        if face_id == first and mismatch is not None:
+            flags.append(mismatch)
+        sync_flags(db, face_id=face_id, check="face_detection", flags=flags,
+                   details={m: {"score": round(d.score, 3),
+                                "box": [round(d.x), round(d.y), round(d.w), round(d.h)]}
+                            for m, d in group.items()},
+                   now=now)
+
+
+def stored_visible_pct(db: Database, face_id: int) -> Optional[float]:
+    """Средняя видимая доля лица (%) по последним ответам моделей разбора/окклюзии."""
+    votes = load_votes(db, face_id).get("visible_pct", [])
+    values = [v.prediction.value_num for v in votes
+              if v.prediction.value_num is not None and math.isfinite(v.prediction.value_num)]
+    return float(sum(values) / len(values)) if values else None
+
+
+def stored_false_face(db: Database, face_id: int, cfg: Any) -> Optional[str]:
+    """``not_face`` по уже сохранённым данным лица (разбор, рамки детекторов, точки)."""
+    from .quality import false_face_reason
+
+    face = db.query_one("SELECT * FROM faces WHERE face_id = ?", (face_id,))
+    if face is None or face["detector"] == "manual":
+        return None  # лицо, нарисованное человеком, — не ложное по определению
+    dets = db.query_all("SELECT score FROM face_detections WHERE face_id = ?", (face_id,))
+    detectors = len([m for m in (face["detector_version"] or "").split("+") if m]) \
+        if face["detector"] == "consensus" else 1
+    return false_face_reason(
+        cfg, visible_pct=stored_visible_pct(db, face_id),
+        found=len(dets) if dets else None, detectors=detectors,
+        best_score=max((float(d["score"]) for d in dets), default=None),
+        landmarks=_face_landmarks(face), box_w=float(face["w"] or 0.0))

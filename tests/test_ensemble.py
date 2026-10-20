@@ -47,7 +47,7 @@ def test_coarse_model_compared_at_none_vs_any_level():
 
 
 def test_low_confidence_becomes_unable_and_single_critical_model_flags():
-    r = combine("expression", [vote("only", "expression", {"neutral": .4, "smile": .35, "other": .25})])
+    r = combine("glasses", [vote("only", "glasses", {"none": .4, "eyeglasses": .35, "sunglasses": .25})])
     assert r.value == UNABLE
     assert [f.reason for f in r.flags] == ["single_model_low_conf"]
 

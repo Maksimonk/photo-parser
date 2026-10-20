@@ -41,6 +41,9 @@ from .detectors import Detection
 
 REASON_DUPLICATE = "duplicate"
 REASON_NOT_PHOTO = "not_photo"
+# ложное срабатывание детектора: лица по разбору почти не видно, его нашёл один детектор
+# без уверенности или точки лица неправдоподобны (экран гаджета, узор, ткань)
+REASON_NOT_FACE = "not_face"
 REASON_LOW_CONFIDENCE = "low_confidence"
 REASON_TOO_SMALL = "too_small"
 REASON_EXTREME_POSE = "extreme_pose"
@@ -52,6 +55,7 @@ REASON_SOURCE_DELETED = "source_deleted"
 REJECT_SEVERITY = (
     REASON_DUPLICATE,
     REASON_NOT_PHOTO,
+    REASON_NOT_FACE,
     REASON_LOW_CONFIDENCE,
     REASON_TOO_SMALL,
     REASON_EXTREME_POSE,
@@ -65,9 +69,11 @@ REJECT_SEVERITY = (
 REASON_MANUAL_REMOVED = "manual_removed"
 
 CLUSTER_EXCLUDED = frozenset(
-    {REASON_DUPLICATE, REASON_NOT_PHOTO, REASON_LOW_CONFIDENCE, REASON_TOO_SMALL,
+    {REASON_DUPLICATE, REASON_NOT_PHOTO, REASON_NOT_FACE, REASON_LOW_CONFIDENCE, REASON_TOO_SMALL,
      REASON_SOURCE_DELETED, REASON_MANUAL_REMOVED}
 )
+# «это не лицо» — как low_confidence везде (папки, счётчики людей): ложные срабатывания
+FALSE_FACE_REASONS = frozenset({REASON_NOT_FACE, REASON_LOW_CONFIDENCE})
 
 
 def most_severe(*reasons: Optional[str]) -> Optional[str]:
@@ -629,6 +635,62 @@ def assess_face(
     )
     quality.total = weighted_total(quality.components(), cfg.normalized_weights())
     return quality
+
+
+def implausible_landmarks(landmarks: Optional[np.ndarray], box_w: float) -> bool:
+    """5 точек не похожи на лицо: в системе линии глаз нос не ниже глаз, рот не ниже носа,
+    рот шире 1.6 или уже 0.35 расстояния между глазами, глаза занимают меньше 0.15 или
+    больше 0.9 ширины рамки. Нет точек — проверить нечем (False).
+
+    Пороги шире, чем у ``occlusion_score``: на живой базе ни одно годное лицо их не
+    нарушает (аудит 2026-10-19), а повёрнутые лица отсекает extreme_pose.
+    """
+    if landmarks is None:
+        return False
+    points = np.asarray(landmarks, dtype=np.float64).reshape(-1, 2)
+    if points.shape != (5, 2) or not np.all(np.isfinite(points)):
+        return False
+    delta = points[1] - points[0]
+    iod = float(np.hypot(*delta))
+    if iod < 1e-6:
+        return True
+    angle = -math.atan2(delta[1], delta[0])
+    rot = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+    local = (points - points[:2].mean(axis=0)) @ rot.T / iod
+    nose_y = float(local[2, 1])
+    mouth_y = float(local[3:, 1].mean())
+    mouth_w = float(np.hypot(*(points[4] - points[3]))) / iod
+    if nose_y <= 0.1 or mouth_y - nose_y <= 0.1:
+        return True
+    if not 0.35 <= mouth_w <= 1.6:
+        return True
+    return box_w > 0 and not 0.15 <= iod / box_w <= 0.9
+
+
+def false_face_reason(
+    cfg: AnalysisConfig,
+    *,
+    visible_pct: Optional[float] = None,
+    found: Optional[int] = None,
+    detectors: Optional[int] = None,
+    best_score: Optional[float] = None,
+    landmarks: Optional[np.ndarray] = None,
+    box_w: float = 0.0,
+) -> Optional[str]:
+    """``not_face``, если это не лицо; None — похоже на лицо (или проверить нечем).
+
+    * по разбору видно меньше ``not_face_visible_pct`` % лица;
+    * детекторов несколько, нашёл один, и его уверенность ниже ``not_face_single_score``;
+    * точки лица неправдоподобны (``implausible_landmarks``).
+    """
+    if visible_pct is not None and visible_pct < cfg.not_face_visible_pct:
+        return REASON_NOT_FACE
+    if (detectors or 0) >= 2 and found == 1 and best_score is not None \
+            and best_score < cfg.not_face_single_score:
+        return REASON_NOT_FACE
+    if implausible_landmarks(landmarks, box_w):
+        return REASON_NOT_FACE
+    return None
 
 
 def quality_reject_reason(quality: FaceQuality, det: Detection, cfg: AnalysisConfig) -> Optional[str]:
