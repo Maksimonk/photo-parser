@@ -414,3 +414,17 @@ def test_phash_enrichment_fills_null_fields(dataset, images):
     # одноцветные картинки одного размера дают одинаковый dhash
     assert linked >= 1
     assert images.count("duplicate_of IS NOT NULL") == linked
+
+
+def test_late_image_of_previous_page_keeps_its_own_title(dataset, images):
+    """Картинка прошлой страницы докачалась, когда браузер уже на следующей (uefa → iphones)."""
+    store = store_for(1, images)
+    store.set_page_title("Футбол", page_url="https://a.example/")
+    store.set_page_title("Айфоны", page_url="https://b.example/")
+    add(store, make_png(width=10, height=10), "https://cdn.a.example/x.png", page_url="https://a.example/")
+    add(store, make_png(width=11, height=10), "https://cdn.b.example/y.png", page_url="https://b.example/")
+    add(store, make_png(width=12, height=10), "https://cdn.c.example/z.png", page_url="https://c.example/")
+    store.flush()
+    assert images.find_by_url("https://cdn.a.example/x.png")["page_title"] == "Футбол"
+    assert images.find_by_url("https://cdn.b.example/y.png")["page_title"] == "Айфоны"
+    assert not images.find_by_url("https://cdn.c.example/z.png")["page_title"]  # чужой не берём

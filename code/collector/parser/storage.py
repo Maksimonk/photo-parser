@@ -210,6 +210,9 @@ class ImageStore:
         self.min_side = max(0, int(min_side))
         self.max_bytes = max(0, int(max_bytes))
         self.page_title: Optional[str] = None
+        # заголовок — свой у каждой страницы: картинки прошлой страницы докачиваются,
+        # когда браузер уже на следующей, и брать «текущий» заголовок им нельзя
+        self._titles: dict[str, str] = {}
         os.makedirs(self.all_dir, exist_ok=True)
         self.known_sha: "OrderedDict[str, _Original]" = OrderedDict()
         # подписи со страниц (alt/title/подпись/контекст) по ключу URL и по ключу без
@@ -357,7 +360,7 @@ class ImageStore:
             ImageRecord(
                 source_url=url,
                 page_url=page_url,
-                page_title=self.page_title,
+                page_title=self.title_for(page_url),
                 source_type=self.source_type,
                 run_id=self.run_no,
                 path=rel_path,
@@ -464,7 +467,7 @@ class ImageStore:
                 ImageRecord(
                     source_url=url,
                     page_url=page_url,
-                    page_title=self.page_title,
+                    page_title=self.title_for(page_url),
                     source_type=self.source_type,
                     run_id=self.run_no,
                     http_status=http_status,
@@ -482,12 +485,21 @@ class ImageStore:
             level="warn",
         )
 
+    def title_for(self, page_url: Optional[str]) -> Optional[str]:
+        """Заголовок именно этой страницы; без адреса — последний известный (как раньше)."""
+        if page_url:
+            return self._titles.get(page_url)
+        return self.page_title
+
     def set_page_title(self, title: Optional[str], *, page_url: Optional[str] = None) -> None:
         """Заголовок часто появляется после первых image-ответов: дописываем в буфер и БД."""
         title = (title or "").strip() or None
         self.page_title = title
         if not title:
             return
+        if page_url:
+            with self._lock:
+                self._titles[page_url] = title
         with self._lock:
             for pending in self._pending:
                 if pending.record.page_title:
@@ -627,7 +639,7 @@ class ImageStore:
         record = ImageRecord(
             source_url=url,
             page_url=page_url,
-            page_title=self.page_title,
+            page_title=self.title_for(page_url),
             source_type=self.source_type,
             run_id=self.run_no,
             path=original.path,
