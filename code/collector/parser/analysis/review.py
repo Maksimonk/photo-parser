@@ -16,7 +16,7 @@ import os
 from typing import Any, Optional
 
 from ..db.connection import Database
-from .taxonomy import ATTRIBUTES, UNABLE
+from .taxonomy import ATTRIBUTES, REVIEW_MIN_SEVERITY, UNABLE  # порог очереди: ниже — «мелкие вопросы»
 
 # действующее число: ручная метка (текст "34"), иначе ансамбль; нет — в конец
 _MANUAL_NUM = "(CASE WHEN m.value = 'unable_to_identify' THEN NULL ELSE CAST(m.value AS REAL) END)"
@@ -378,8 +378,6 @@ def resolve_identity_flag(db: Database, flag_id: int, same: bool, *, reviewer: s
 # флагов; теперь карточка — лицо, строки — его вопросы (несколько причин по одному
 # признаку — один вопрос). Ответы пишутся одной транзакцией и отменяются целиком:
 # ключ отмены — время записи и id созданных/закрытых строк (схема не меняется).
-
-from .taxonomy import REVIEW_MIN_SEVERITY  # общий порог очереди (ниже — «мелкие вопросы»)
 
 IDENTITY_CHECK = "identity"
 # подписи проверок, которых нет в таксономии (вопросы о самом лице)

@@ -231,10 +231,9 @@ def test_manual_face_waits_for_analysis(adb):
 
 
 def test_sensitive_attributes_stay_out_of_queue(adb, monkeypatch):
-    # флаг sensitive заводит другой этап; читаем его через getattr — проверяем на подмене
-    monkeypatch.setitem(review.ATTRIBUTES, "skin_tone",
-                        SimpleNamespace(name="skin_tone", kind="categorical", sensitive=True))
-    assert review.sensitive_attributes() == ("skin_tone",)
+    from parser.analysis.taxonomy import SENSITIVE_ATTRIBUTES
+
+    assert set(review.sensitive_attributes()) == set(SENSITIVE_ATTRIBUTES) and "skin_tone" in SENSITIVE_ATTRIBUTES
     hidden = flag(adb, 1, "skin_tone", "models_disagree", 0.9)
     flag(adb, 2, "eyes", "models_disagree", 0.7)
     data = review.list_face_queue(adb, min_severity=0)

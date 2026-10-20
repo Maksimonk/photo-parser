@@ -612,11 +612,11 @@ def _image_chunk(db: Database, rows: list[dict[str, Any]], bands: BandIndex, cli
         rids = {sha: rid_of.get(sha, 1 << 62) for sha in members}
         cluster_id = min(rids.values())
 
-        def area(sha: str) -> int:
+        def area(sha: str, rids: dict[str, int] = rids) -> int:
             m = meta.get(rids[sha]) or {}
             return int(m.get("width") or 0) * int(m.get("height") or 0)
 
-        canonical = max(members, key=lambda sha: (area(sha), -rids[sha]))
+        canonical = max(members, key=lambda sha: (area(sha), -rids[sha]))  # noqa: B023 — вызывается сразу
         domains = sorted({d for sha in members for d in own.get(sha, [])})
         multi += int(len(members) > 1)
         for sha in members:

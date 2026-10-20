@@ -359,7 +359,7 @@ def _fill_rates(conn: sqlite3.Connection, path: str, table: str, cols: list[str]
         return {"error": f"не посчитано: {e}"}
     total = int(row[0])
     result = {"total": total, "computed_at": fmt_epoch(time.time()),
-              "columns": {c: (int(n) / total if total else None) for c, n in zip(cols, row[1:])}}
+              "columns": {c: (int(n) / total if total else None) for c, n in zip(cols, row[1:], strict=True)}}
     with _cache_lock:
         _fill_cache[key] = (time.monotonic(), result)
     return result

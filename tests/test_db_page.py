@@ -5,8 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
-import os
 import socket
+import sqlite3
 import time
 import urllib.error
 import urllib.request
@@ -134,7 +134,7 @@ def test_names_are_validated_and_injection_is_refused(ctx):
 def test_connections_are_read_only(ctx):
     conn = db_api.open_ro(ctx.analysis_path)
     try:
-        with pytest.raises(Exception):
+        with pytest.raises(sqlite3.OperationalError):
             conn.execute("DELETE FROM faces")
     finally:
         conn.close()

@@ -122,7 +122,7 @@ def test_rejected_faces_get_no_attributes_and_gadget_is_not_face(env):
     assert faces[0.5]["reject_reason"] == "low_confidence"
     assert faces[0.95]["reject_reason"] is None and faces[0.95]["person_id"] is not None
     rejected = [faces[GADGET_SCORE]["face_id"], faces[0.5]["face_id"]]
-    preds = query(f"SELECT DISTINCT face_id FROM face_attribute_predictions WHERE model_name = 'fake_attr'")
+    preds = query("SELECT DISTINCT face_id FROM face_attribute_predictions WHERE model_name = 'fake_attr'")
     assert {p["face_id"] for p in preds} == {faces[0.95]["face_id"]}
     assert not query(f"SELECT * FROM review_flags WHERE status = 'open' AND face_id IN ({rejected[0]}, {rejected[1]})")
 
