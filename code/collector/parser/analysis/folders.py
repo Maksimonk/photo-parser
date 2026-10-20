@@ -17,7 +17,7 @@
   лица, уверенность детектора в процентах; зелёная — годное лицо, оранжевая —
   отбраковано (причина подписана).
 
-Ложные срабатывания (``low_confidence``) в ``faces`` не попадают, на ``annotated``
+Ложные срабатывания (``low_confidence``, ``not_face``) в ``faces`` не попадают, на ``annotated``
 видны оранжевыми. Папки — производные: пересобираются (``--rebuild``) или
 досчитываются при каждом анализе; удаляются только файлы, записанные сюда же
 (список — ``.manifest.json``). Исходные фото и базы не меняются.
@@ -41,9 +41,10 @@ import numpy as np
 
 from ..db.connection import Database
 from .config import AnalysisConfig
+from .quality import NOT_REAL_FACES
 
 FOLDERS = ("raw", "faces", "annotated")
-FALSE_FACES = frozenset({"low_confidence", "manual_removed"})
+FALSE_FACES = NOT_REAL_FACES
 CROP_CODE_VERSION = 4  # 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _SPACES = re.compile(r"\s+")
@@ -128,7 +129,7 @@ def cut(bgr: np.ndarray, box: tuple[int, int, int, int], padding: str = "replica
     return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_REPLICATE)
 
 
-ANNOTATE_VERSION = "annotated-v5-no-false"
+ANNOTATE_VERSION = "annotated-v6-not-face"
 FACE_CROP_CHECK = "face_crop"  # проверка в review_flags: лицо не уложить в долю кадра
 
 
@@ -159,7 +160,7 @@ def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings) -> tuple[n
 
 
 # короткие подписи причин отказа (полные — в базе и в разделе «Разметка»)
-_SHORT_REASON = {"blurry": "blur", "extreme_pose": "pose", "low_confidence": "low", "too_small": "small",
+_SHORT_REASON = {"blurry": "blur", "extreme_pose": "pose", "low_confidence": "low", "not_face": "not face", "too_small": "small",
                  "not_photo": "not photo", "duplicate": "dup", "low_quality": "quality"}
 
 

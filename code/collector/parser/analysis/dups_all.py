@@ -54,12 +54,13 @@ from . import knn
 from .dedup import BAND_BITS, BAND_COUNT, band_radius, flip_masks
 from .embedders import from_blob
 from .face_dups import PairSettings, _clip_vectors, _hamming, _measure, _model_vectors
+from .quality import NOT_REAL_FACES
 
 ALGO_VERSION = "dups-all-v1"
 METHOD_IMAGES = "images"
 METHOD_FACES = "faces"
 SCOPES = ("new", "all")
-FALSE_FACES = ("low_confidence", "manual_removed")
+FALSE_FACES = tuple(sorted(NOT_REAL_FACES))
 # лица, которые сверяются по рамке внутри кластера: годные и «дубликат снимка»
 PAIRABLE_REJECTS = ("duplicate",)
 MAX_CLUSTER_MEMBERS = 200  # сверка по рамке — не больше стольких снимков кластера

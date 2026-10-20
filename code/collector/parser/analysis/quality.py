@@ -74,6 +74,8 @@ CLUSTER_EXCLUDED = frozenset(
 )
 # «это не лицо» — как low_confidence везде (папки, счётчики людей): ложные срабатывания
 FALSE_FACE_REASONS = frozenset({REASON_NOT_FACE, REASON_LOW_CONFIDENCE})
+# не лица вовсе: ложные срабатывания и лица, убранные человеком (не рисуются, не выгружаются)
+NOT_REAL_FACES = FALSE_FACE_REASONS | {REASON_MANUAL_REMOVED}
 
 
 def most_severe(*reasons: Optional[str]) -> Optional[str]:

@@ -379,14 +379,7 @@ def resolve_identity_flag(db: Database, flag_id: int, same: bool, *, reviewer: s
 # признаку — один вопрос). Ответы пишутся одной транзакцией и отменяются целиком:
 # ключ отмены — время записи и id созданных/закрытых строк (схема не меняется).
 
-try:  # этап 1 заводит общий порог важности; до слияния — свой
-    from .taxonomy import REVIEW_MIN_SEVERITY  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover — зависит от порядка слияния
-    try:
-        from .multimodel import REVIEW_MIN_SEVERITY  # type: ignore[attr-defined]
-    except ImportError:
-        # TODO: убрать, когда этап 1 (REVIEW_MIN_SEVERITY) будет в main — импортировать оттуда
-        REVIEW_MIN_SEVERITY = 0.6
+from .taxonomy import REVIEW_MIN_SEVERITY  # общий порог очереди (ниже — «мелкие вопросы»)
 
 IDENTITY_CHECK = "identity"
 # подписи проверок, которых нет в таксономии (вопросы о самом лице)

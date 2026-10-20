@@ -44,9 +44,10 @@ from .. import config as base_config
 from .config import AnalysisConfig, export_dir, load_config, project_root
 from .export import EXPORT_LOCK, QUALITY_FIELDS
 from .source import readonly_uri
+from .quality import NOT_REAL_FACES
 
 XLSX_MAX_ROWS = 200_000
-FALSE_FACES = ("low_confidence", "manual_removed")
+FALSE_FACES = tuple(sorted(NOT_REAL_FACES))
 DEFAULT_SENSITIVE = frozenset({"skin_tone", "skin_ita", "eye_color", "ethnicity"})
 _IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".bmp", ".tif", ".tiff"}
 
