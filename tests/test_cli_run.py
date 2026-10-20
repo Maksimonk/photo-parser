@@ -148,7 +148,10 @@ def test_parse_queue_visits_collected_links(dataset, monkeypatch):
 
     stub_browser(monkeypatch, collect)
     monkeypatch.setattr(cli, "collect_site_links", lambda page: [])
+    # найденные обходом (глубина 1) — только в пределах --depth, как у scraper run
     assert run_cli(monkeypatch, "--parse-queue") == 0
+    assert seen == []
+    assert run_cli(monkeypatch, "--parse-queue", "--depth", "1") == 0
     assert seen == ["https://example.com/a", "https://example.com/b"]
 
 

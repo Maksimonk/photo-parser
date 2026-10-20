@@ -1,0 +1,215 @@
+"""Сводка «всё сразу» для ``python -m scraper status --all`` (только чтение).
+
+Сбор (кто держит блокировку, просьба остановиться), очередь (можно сейчас / ждёт /
+за пределом глубины), ``queue.txt``, фоновый анализ и его задания, открытые вопросы
+разметки, модели профиля, диск, ``install.json``. Каждая часть независима: нет
+analysis.sqlite или пакета анализа — в этой части пометка, остальное печатается.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+import time
+from typing import Any, Optional
+
+from . import config
+
+
+def _lock_info(path: str) -> dict[str, Any]:
+    from .locks import is_locked, locked_holder_pid, read_holder
+
+    running = is_locked(path)
+    holder = (read_holder(path) or {}) if running else {}
+    started = holder.get("started_at")
+    return {
+        "running": running,
+        "pid": locked_holder_pid(path) if running else None,
+        "purpose": holder.get("purpose"),
+        "since": time.strftime("%d.%m.%Y %H:%M", time.localtime(float(started))) if started else None,
+    }
+
+
+def _queue(db: Any) -> dict[str, Any]:
+    from .db import LinkRepository
+    from .queuefile import due_count, last_run_config, pending_file_lines, waiting_count
+    from .settings import UNLIMITED_DEPTH, load_settings
+
+    links = LinkRepository(db)
+    settings = load_settings()
+    if settings.crawl_depth is not None:
+        depth = max(0, settings.crawl_depth)
+    elif settings.crawl_whole_site or settings.max_pages is not None:
+        depth = UNLIMITED_DEPTH
+    else:
+        try:
+            depth = max(0, int(last_run_config(db).get("crawl_depth") or 0))
+        except (TypeError, ValueError):
+            depth = 0
+    lines, not_imported = pending_file_lines(links)
+    return {
+        "depth": depth if depth < UNLIMITED_DEPTH else "без предела",
+        "due_now": due_count(links, depth),
+        "waiting": waiting_count(links),
+        "beyond_depth": waiting_count(links, min_depth=depth + 1) if depth < UNLIMITED_DEPTH else 0,
+        "queue_file": config.queue_file_path(),
+        "queue_file_lines": lines,
+        "queue_file_not_imported": not_imported,
+    }
+
+
+def _ro(path: str) -> Optional[sqlite3.Connection]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except sqlite3.Error:
+        return None
+
+
+def _scalar(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> Optional[int]:
+    try:
+        row = conn.execute(sql, params).fetchone()
+    except sqlite3.Error:
+        return None
+    return int(row[0]) if row is not None and row[0] is not None else 0
+
+
+def _analysis() -> dict[str, Any]:
+    from .analysis_background import analysis_log_path, follow_lock_path
+
+    adb_path = config.analysis_db_path()
+    out: dict[str, Any] = {
+        "background": _lock_info(follow_lock_path()),
+        "foreground": _lock_info(os.path.join(os.path.dirname(os.path.abspath(adb_path)), "analysis.lock")),
+        "log": analysis_log_path(),
+    }
+    conn = _ro(adb_path)
+    if conn is None:
+        out["db"] = "нет analysis.sqlite"
+        return out
+    try:
+        jobs: dict[str, dict[str, int]] = {}
+        try:
+            for row in conn.execute(
+                "SELECT stage, status, COUNT(*) AS n FROM analysis_jobs GROUP BY stage, status"
+            ):
+                jobs.setdefault(row["stage"], {})[row["status"]] = int(row["n"])
+        except sqlite3.Error:
+            pass
+        out["jobs"] = jobs
+        out["faces"] = _scalar(conn, "SELECT COUNT(*) FROM faces")
+        out["faces_kept"] = _scalar(conn, "SELECT COUNT(*) FROM faces WHERE reject_reason IS NULL")
+        out["persons"] = _scalar(conn, "SELECT COUNT(*) FROM persons")
+        out["review_open_flags"] = _scalar(conn, "SELECT COUNT(*) FROM review_flags WHERE status = 'open'")
+        out["review_open_faces"] = _scalar(
+            conn, "SELECT COUNT(DISTINCT face_id) FROM review_flags WHERE status = 'open'")
+        out["manual_labels"] = _scalar(conn, "SELECT COUNT(*) FROM manual_labels")
+    finally:
+        conn.close()
+    return out
+
+
+def _models() -> dict[str, Any]:
+    try:
+        from .analysis import models
+        from .analysis.config import load_config
+        from .analysis.zoo import registry as zoo
+    except Exception as exc:  # noqa: BLE001 — анализ не установлен
+        return {"installed": False, "reason": f"{type(exc).__name__}: {exc}"}
+    cfg = load_config(warn=lambda _m: None)
+    names = zoo.select(cfg.profile, enable=cfg.enable_models, disable=cfg.disable_models)
+    weights = sorted({w for n in names for w in zoo.ZOO[n].weights})
+    missing = [w for w in weights if not models.is_available(w)]
+    return {"installed": True, "profile": cfg.profile, "models": len(names), "weights": len(weights),
+            "missing": missing, "models_dir": models.models_dir()}
+
+
+def overview(db: Any) -> dict[str, Any]:
+    from .install_state import load_install_state
+    from .watch import stop_file_path, stop_requested
+
+    collector = _lock_info(config.collector_lock_path())
+    collector["stop_requested"] = bool(collector["running"] and os.path.isfile(stop_file_path())
+                                       and stop_requested(0))
+    data: dict[str, Any] = {"collector": collector}
+    for key, fn in (("queue", lambda: _queue(db)), ("analysis", _analysis), ("models", _models)):
+        try:
+            data[key] = fn()
+        except Exception as exc:  # noqa: BLE001 — одна часть не мешает остальным
+            data[key] = {"error": f"{type(exc).__name__}: {exc}"}
+    try:
+        data["disk_free_mb"] = shutil.disk_usage(
+            config.data_root() if os.path.isdir(config.data_root()) else ".").free // (1024 * 1024)
+    except OSError:
+        pass
+    data["install"] = load_install_state() or {}
+    return data
+
+
+def _jobs_line(jobs: dict[str, dict[str, int]]) -> str:
+    totals: dict[str, int] = {}
+    for per_status in jobs.values():
+        for status, n in per_status.items():
+            totals[status] = totals.get(status, 0) + n
+    order = ("pending", "in_progress", "failed", "done", "skipped")
+    names = {"pending": "ждут", "in_progress": "в работе", "failed": "ошибки", "done": "готово",
+             "skipped": "пропущено"}
+    return ", ".join(f"{names[s]} {totals[s]}" for s in order if totals.get(s)) or "заданий нет"
+
+
+def render(data: dict[str, Any]) -> str:
+    """Человеческий текст сводки."""
+    lines = ["== Всё сразу"]
+    c = data.get("collector", {})
+    if c.get("running"):
+        what = {"watch": "автосбор (watch)", "collector": "сбор (run)"}.get(c.get("purpose") or "",
+                                                                            c.get("purpose") or "сбор")
+        lines.append(f"Сбор: идёт — {what}, pid {c.get('pid') or '?'}, с {c.get('since') or '?'}"
+                     + ("; попросили остановиться" if c.get("stop_requested") else ""))
+    else:
+        lines.append("Сбор: не идёт")
+    q = data.get("queue", {})
+    if "error" in q:
+        lines.append(f"Очередь: не прочитать ({q['error']})")
+    else:
+        lines.append(f"Очередь: можно разобрать сейчас {q['due_now']}, всего ждут {q['waiting']} "
+                     f"(глубина {q['depth']}"
+                     + (f"; за её пределом {q['beyond_depth']}" if q.get("beyond_depth") else "") + ")")
+        lines.append(f"queue.txt: активных строк {q['queue_file_lines']}, ещё не в очереди "
+                     f"{q['queue_file_not_imported']} ({q['queue_file']})")
+    a = data.get("analysis", {})
+    if "error" in a:
+        lines.append(f"Анализ: не прочитать ({a['error']})")
+    else:
+        bg, fg = a.get("background", {}), a.get("foreground", {})
+        state = (f"фоновый идёт, pid {bg.get('pid') or '?'}" if bg.get("running")
+                 else f"идёт в окне, pid {fg.get('pid') or '?'}" if fg.get("running") else "не идёт")
+        lines.append(f"Анализ: {state}; журнал {a.get('log')}")
+        if a.get("db"):
+            lines.append(f"   {a['db']}")
+        else:
+            lines.append(f"   задания: {_jobs_line(a.get('jobs') or {})}")
+            lines.append(f"   лиц {a.get('faces')}, годных {a.get('faces_kept')}, людей {a.get('persons')}")
+            lines.append(f"Разметка: открытых вопросов {a.get('review_open_flags')} "
+                         f"по {a.get('review_open_faces')} лицам; ручных меток {a.get('manual_labels')}")
+    m = data.get("models", {})
+    if not m.get("installed"):
+        lines.append("Модели: анализ не установлен" + (f" ({m['reason']})" if m.get("reason") else "")
+                     if "error" not in m else f"Модели: не прочитать ({m['error']})")
+    else:
+        miss = m.get("missing") or []
+        lines.append(f"Модели: профиль {m['profile']}, моделей {m['models']}, весов {m['weights']}"
+                     + (f"; не хватает {len(miss)}: {', '.join(miss[:6])} — python main.py --upgrade"
+                        if miss else " — все на месте"))
+    if "disk_free_mb" in data:
+        lines.append(f"Диск: свободно {data['disk_free_mb']} МБ")
+    inst = data.get("install") or {}
+    if inst:
+        lines.append(f"Установка: профиль {inst.get('profile', '?')}, группы "
+                     f"{', '.join(inst.get('groups') or [])}, обновлено {inst.get('updated_at', '?')}")
+    lines.append("Самопроверка: python -m scraper doctor")
+    return "\n".join(lines)

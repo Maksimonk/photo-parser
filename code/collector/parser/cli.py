@@ -1,27 +1,42 @@
-"""Единая точка входа для автономной работы: ``python -m scraper <команда>``.
+"""Команды без меню: ``python -m scraper <команда>`` (меню — ``python main.py`` без аргументов).
 
-Команды::
+Сбор::
 
-    run [URL ...]     собрать; без URL (или на существующей БД) — продолжить очередь
+    run [URL ...]     собрать; без URL — разобрать очередь (queue.txt подхватывается сам)
     resume            то же, что run без URL
-    status [--json]   очередь, прогоны, паузы доменов, место на диске
-    retry-failed      вернуть failed/dead/captcha в очередь
+    add URL [URL …]   поставить ссылки в очередь, ничего не открывая
+    watch             автосбор: следить за queue.txt и очередью, разбирать новое, спать без дела
+    stop [--now]      мягко остановить идущий сбор / автосбор (после текущей страницы)
+    import [FILE]     добавить ссылки из txt (по умолчанию queue.txt) в очередь
+    retry-failed      вернуть failed/dead (и по флагам captcha/gone) в очередь
+
+Состояние и обслуживание::
+
+    status [--all] [--json]   сбор, очередь, прогоны, паузы доменов; --all — и анализ, разметка, модели
+    serve [--port N]  дашборд и раздел «Разметка» в браузере
     verify [--hash]   согласованность БД и файлов (только чтение)
     sweep [--apply]   сироты: *.tmp, файлы без строк (в карантин), строки без файлов
     migrate           перевести старую БД на новую схему (--dry-run — на копии)
-    import FILE       добавить ссылки из txt в очередь
-    analyze / export / models — анализ лиц (если установлены зависимости анализа)
+    doctor            самопроверка установки (то же — последний шаг --upgrade)
+    upgrade           обновить всё (= python main.py --upgrade)
 
-``run`` всегда автономный: ни одного вопроса в терминале, капча откладывается,
-Ctrl+C/SIGTERM — мягкая остановка, повторный ``run`` продолжает с места обрыва.
-Интерактивное меню и все старые флаги остаются в ``python main.py``.
+Анализ лиц (если установлены зависимости анализа): analyze, reanalyze, export, photos,
+compare-models, calibrate, models, dups, train — ``python -m scraper <команда> --help``.
+
+«Очередь» везде значит одно (``parser.queuefile.begin_queue_run``): ссылки, которые
+поставил человек (стартовые URL, queue.txt, add), разбираются всегда; найденные
+обходом — в пределах глубины ``--depth``. ``run`` автономный: ни одного обязательного
+вопроса, капча откладывается, Ctrl+C/SIGTERM — мягкая остановка, повторный ``run``
+продолжает с места обрыва.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
 from typing import Any, Optional, Sequence
 
 from . import config
@@ -29,6 +44,10 @@ from .activity import log as activity_log
 
 EXIT_OK = 0
 EXIT_PROBLEMS = 1
+
+# все команды анализа: если пакет анализа не грузится, они всё равно есть и объясняют, что ставить
+ANALYSIS_COMMANDS = ("analyze", "reanalyze", "export", "photos", "compare-models", "calibrate",
+                     "models", "dups", "train")
 
 
 def _bootstrap() -> None:
@@ -73,16 +92,9 @@ def _open_db_read_only(path: Optional[str] = None):
 
 
 def _last_run_config(db) -> dict[str, Any]:
-    row = db.query_one(
-        "SELECT config_json FROM runs WHERE config_json IS NOT NULL ORDER BY run_id DESC LIMIT 1"
-    )
-    if row is None:
-        return {}
-    try:
-        data = json.loads(row["config_json"] or "{}")
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+    from .queuefile import last_run_config
+
+    return last_run_config(db)
 
 
 def _has_tty() -> bool:
@@ -93,19 +105,19 @@ def _has_tty() -> bool:
 
 
 def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
-    """Флаги сбора: умолчания main.py → settings.json → прошлый прогон (для resume) → CLI."""
+    """Флаги сбора: умолчания main.py → settings.json → прошлый прогон (для очереди) → CLI."""
     import main as collector_main  # code/collector/main.py
 
+    from .queuefile import resolve_queue_depth
     from .settings import load_settings
 
     args = collector_main.build_parser().parse_args([])
     settings = load_settings()
     settings.apply_to_args(args)
     if not ns.urls:
-        # resume: глубина и «весь сайт» — как у прерванного прогона, если не задано явно
+        # очередь: глубина — флаг → настройки → прерванный прогон (resolve_queue_depth)
+        args.crawl_depth = resolve_queue_depth(args, db, explicit=ns.depth, settings=settings)
         last = _last_run_config(db)
-        if ns.depth is None and settings.crawl_depth is None and last.get("crawl_depth") is not None:
-            args.crawl_depth = int(last["crawl_depth"])
         if settings.max_pages is None and last.get("max_pages"):
             args.max_pages = int(last["max_pages"])
     if ns.depth is not None:
@@ -119,9 +131,12 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
         args.time_limit_seconds = ns.time_limit
     if ns.max_attempts is not None:
         args.max_attempts = ns.max_attempts
-    # окно всегда, если не попросили иначе: человек может пройти капчу / cookie / вход,
-    # пока сбор ждёт в терминале.
-    args.headed = not getattr(ns, "headless", False)
+    # окно по умолчанию: человек может пройти капчу / cookie / вход, пока сбор ждёт.
+    # --headed / --headless сильнее настройки headed в settings.json.
+    if getattr(ns, "headed", None) is not None:
+        args.headed = bool(ns.headed)
+    elif settings.headed is None:
+        args.headed = True
     if ns.no_profile:
         args.no_user_data_dir = True
         args.channel = "chromium"
@@ -180,6 +195,18 @@ def cmd_run(ns: argparse.Namespace) -> int:
         if slot is not None:
             args.worker_slot = int(slot)
             args.url = f"воркер {slot}"
+        elif not ns.urls:
+            from .queuefile import begin_queue_run
+            from .settings import load_settings
+
+            begin_queue_run(args, links, explicit_depth=ns.depth, settings=load_settings())
+        if getattr(ns, "lock_held", False):
+            args.lock_held = True
+            args.stop_since = getattr(ns, "stop_since", None)
+        if getattr(ns, "until_ts", None):
+            left = max(1, int(ns.until_ts - time.time()))
+            current = getattr(args, "time_limit_seconds", None)
+            args.time_limit_seconds = left if current is None else min(int(current), left)
         workers = int(getattr(ns, "workers", 1) or 1)
         if workers > 1 and slot is None:
             db.close()
@@ -212,27 +239,13 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     except LockBusy as busy:
         print(f"[!] Сбор этого датасета уже идёт: pid={busy.holder.get('pid')}")
         return collector_main.EXIT_BUSY
-    if (getattr(ns, "analysis_mode", None) or "background") == "background":
+    analysis_mode = getattr(ns, "analysis_mode", None) or getattr(args, "analysis_mode", None) \
+        or "background"
+    if analysis_mode == "background":
         from .analysis_background import start_background_analysis
 
         start_background_analysis()
-    common: list[str] = ["--depth", str(args.crawl_depth), "--max-pages", str(args.max_pages)]
-    if ns.db:
-        common = ["--db", ns.db, *common]
-    for flag, enabled in (("--fast", ns.fast), ("--headless", ns.headless),
-                          ("--whole-site", ns.whole_site)):
-        if enabled:
-            common.append(flag)
-    if ns.time_limit is not None:
-        common += ["--time-limit", str(ns.time_limit)]
-    if ns.max_attempts is not None:
-        common += ["--max-attempts", str(ns.max_attempts)]
-    if ns.captcha_timeout is not None:
-        common += ["--captcha-timeout", str(ns.captcha_timeout)]
-    if getattr(ns, "video_mode", None):
-        common += ["--video", ns.video_mode]
-    # один профиль Chrome нельзя открыть двумя процессами — воркерам одноразовые
-    common.append("--no-profile")
+    common = worker_flags(ns, args)
     procs: list[subprocess.Popen] = []
     previous = {}
 
@@ -251,8 +264,7 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     try:
         for slot in range(workers):
             db_flag = ["--db", ns.db] if ns.db else []
-            rest = [a for a in common if a not in db_flag] if db_flag else common
-            cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *rest]
+            cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *common]
             procs.append(subprocess.Popen(cmd))
         codes = []
         for proc in procs:
@@ -270,6 +282,196 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         return collector_main.EXIT_INTERRUPTED
     bad = [code for code in codes if code not in (0, collector_main.EXIT_INTERRUPTED)]
     return max(bad) if bad else 0
+
+
+def worker_flags(ns: argparse.Namespace, args: argparse.Namespace) -> list[str]:
+    """Флаги воркера: всё, что родитель уже вычислил (глубина, лимиты, режимы)."""
+    common: list[str] = ["--depth", str(args.crawl_depth), "--max-pages", str(args.max_pages)]
+    for flag, enabled in (("--fast", ns.fast), ("--whole-site", ns.whole_site)):
+        if enabled:
+            common.append(flag)
+    common.append("--headed" if args.headed else "--headless")
+    if ns.time_limit is not None or getattr(args, "time_limit_seconds", None) is not None:
+        common += ["--time-limit", str(args.time_limit_seconds)]
+    if ns.max_attempts is not None:
+        common += ["--max-attempts", str(ns.max_attempts)]
+    if ns.captcha_timeout is not None:
+        common += ["--captcha-timeout", str(ns.captcha_timeout)]
+    video = getattr(ns, "video_mode", None) or getattr(args, "video_mode", None)
+    if video:
+        common += ["--video", video]
+    analysis = getattr(ns, "analysis_mode", None) or getattr(args, "analysis_mode", None)
+    if analysis:
+        common += ["--analysis", analysis]
+    # один профиль Chrome нельзя открыть двумя процессами — воркерам одноразовые
+    common.append("--no-profile")
+    return common
+
+
+def cmd_add(ns: argparse.Namespace) -> int:
+    """Поставить ссылки в очередь без обхода."""
+    from .db import LinkRepository
+    from .queuefile import add_urls
+
+    _bootstrap()
+    db = _open_db(ns.db, verbose=False)
+    try:
+        result = add_urls(LinkRepository(db), list(ns.urls), force=ns.force)
+    finally:
+        db.close()
+    for url in result.added:
+        print(f"[+] в очереди: {url}")
+    for url, status in result.known:
+        label = "ждёт в очереди" if status in (None, "parsing", "failed", "captcha") else status
+        hint = " (--force — разобрать заново)" if status == "parsed" else ""
+        print(f"[*] уже в базе: {url} — {label}{hint}")
+    for raw in result.skipped:
+        print(f"[!] не страница, пропускаю: {raw}")
+    print(f"[+] новых в очереди: {len(result.added)}"
+          + (f", возвращено на повторный разбор: {result.reset}" if result.reset else "")
+          + ". Разобрать: python -m scraper run (или автосбор: python -m scraper watch)")
+    return EXIT_OK
+
+
+def cmd_watch(ns: argparse.Namespace) -> int:
+    """Автосбор: одна блокировка на всю сессию, прогоны по мере появления работы."""
+    import main as collector_main
+
+    from .db import LinkRepository
+    from .locks import LockBusy, ProcessLock
+    from .outcomes import graceful_signals
+    from .queuefile import begin_queue_run, due_count, effective_depth, import_queue, print_import_result
+    from .settings import load_settings
+    from .watch import clear_stop, parse_until, requeue_stale_seeds, watch_loop
+
+    _bootstrap()
+    try:
+        until = parse_until(ns.until) if ns.until else None
+    except ValueError as exc:
+        print(f"[!] {exc}")
+        return EXIT_PROBLEMS
+    try:
+        lock = ProcessLock(config.collector_lock_path(), purpose="watch").acquire()
+    except LockBusy as busy:
+        print(f"[!] Сбор этого датасета уже идёт: pid={busy.holder.get('pid')} "
+              f"({busy.holder.get('purpose', '?')}). Остановить: python -m scraper stop")
+        return collector_main.EXIT_BUSY
+    started = time.time()
+    db = _open_db(ns.db, verbose=False)
+    links = LinkRepository(db)
+    print(f"[*] Автосбор: слежу за {config.queue_file_path()} и очередью; "
+          f"интервал {ns.interval} с" + (f", до {ns.until}" if ns.until else ""))
+    activity_log("watch_start", config.queue_file_path(), f"interval={ns.interval}", level="ok")
+    mode = ns.analysis_mode or None
+    if (mode or _configured_analysis_mode()) == "background":
+        from .analysis_background import start_background_analysis
+
+        start_background_analysis(mode="background")
+
+    def import_file() -> None:
+        result = import_queue(links)
+        if result.added or result.repaired or result.skipped:
+            print_import_result(result)
+
+    def queue_depth() -> tuple[int, Optional[list[str]]]:
+        probe = build_run_args(_as_run_ns(ns), db)
+        begin_queue_run(probe, links, explicit_depth=ns.depth, settings=load_settings(),
+                        import_file=False, log=lambda _m: None)
+        same = bool(getattr(probe, "crawl_whole_site", False) or getattr(probe, "same_domain_only", False))
+        return effective_depth(probe), (links.seed_domains() if same else None)
+
+    def due() -> int:
+        depth, allowed = queue_depth()
+        return due_count(links, depth, allowed_domains=allowed)
+
+    def run_once() -> int:
+        run_ns = _as_run_ns(ns)
+        run_ns.lock_held = True
+        run_ns.stop_since = started
+        run_ns.until_ts = until
+        try:
+            return int(cmd_run(run_ns) or 0)
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:  # noqa: BLE001 — один прогон не роняет автосбор
+            from .errors import report_exc
+
+            report_exc("watch_run", "очередь", exc)
+            print(f"[!] Автосбор: прогон упал ({type(exc).__name__}: {exc}) — продолжу после паузы")
+            return 1
+
+    recrawl = (lambda: requeue_stale_seeds(links, ns.recrawl_days)) if ns.recrawl_days else None
+    code = EXIT_OK
+    try:
+        with graceful_signals():
+            code = watch_loop(due=due, run_once=run_once, import_queue=import_file, started=started,
+                              interval=max(1.0, float(ns.interval)), until=until, recrawl=recrawl)
+    except KeyboardInterrupt:
+        print("\n[*] Автосбор остановлен (Ctrl+C / сигнал); недоразобранное — в очереди")
+    finally:
+        db.close()
+        clear_stop()
+        lock.release()
+        activity_log("watch_stop", config.queue_file_path(), "", level="ok")
+    return code
+
+
+def _configured_analysis_mode() -> str:
+    from .analysis_background import configured_mode
+
+    return configured_mode()
+
+
+def _as_run_ns(ns: argparse.Namespace) -> argparse.Namespace:
+    """Флаги watch → флаги run без URL."""
+    fields = dict(urls=[], force=False, workers=1, slot=None, db=ns.db, depth=ns.depth,
+                  max_pages=ns.max_pages, whole_site=ns.whole_site, time_limit=ns.time_limit,
+                  max_attempts=ns.max_attempts, headed=ns.headed, captcha_timeout=ns.captcha_timeout,
+                  pause_after_load=False, video_mode=ns.video_mode, analysis_mode=ns.analysis_mode,
+                  no_profile=ns.no_profile, fast=ns.fast)
+    return argparse.Namespace(**fields)
+
+
+def cmd_stop(ns: argparse.Namespace) -> int:
+    """Мягко остановить сбор, кто бы его ни держал (run, watch, воркеры)."""
+    import signal
+
+    from .locks import is_locked, locked_holder_pid, read_holder
+    from .watch import clear_stop, request_stop
+
+    lock_path = config.collector_lock_path()
+    if not is_locked(lock_path):
+        print("[*] Сбор не идёт — останавливать нечего")
+        clear_stop()
+        return EXIT_OK
+    holder = read_holder(lock_path) or {}
+    pid = locked_holder_pid(lock_path)
+    request_stop(now=ns.now)
+    what = f"pid {pid or holder.get('pid', '?')} ({holder.get('purpose', 'сбор')})"
+    if ns.now and pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            print(f"[*] {what}: SIGTERM — текущая страница вернётся в очередь")
+        except OSError as exc:
+            print(f"[!] {what}: не удалось послать SIGTERM: {exc}")
+    else:
+        print(f"[*] {what}: попросил остановиться после текущей страницы")
+    activity_log("stop_request", lock_path, what, level="warn")
+    deadline = time.monotonic() + max(0.0, float(ns.wait))
+    while time.monotonic() < deadline:
+        if not is_locked(lock_path):
+            clear_stop()
+            print("[+] Сбор остановлен. Продолжить: python -m scraper run (или watch)")
+            return EXIT_OK
+        time.sleep(0.5)
+    if not is_locked(lock_path):
+        clear_stop()
+        print("[+] Сбор остановлен")
+        return EXIT_OK
+    if ns.wait:
+        print(f"[*] За {int(ns.wait)} с ещё не остановился: дособирает страницу (или ждёт капчу). "
+              "Сразу: python -m scraper stop --now")
+    return EXIT_PROBLEMS if ns.wait else EXIT_OK
 
 
 def cmd_serve(ns: argparse.Namespace) -> int:
@@ -302,12 +504,15 @@ def cmd_status(ns: argparse.Namespace) -> int:
         return EXIT_PROBLEMS
     try:
         data = status(db)
+        if ns.all:
+            from .overview import overview
+
+            data["overview"] = overview(db)
     finally:
         db.close()
     if ns.json:
         print(json.dumps(data, ensure_ascii=False, indent=1, default=str))
         return EXIT_OK
-    import time
 
     print(f"БД: {data['db']} (схема v{data['schema']})")
     pid = data.get("collector_running_pid")
@@ -326,9 +531,14 @@ def cmd_status(ns: argparse.Namespace) -> int:
         print(f"Прогон {run['run_id']}: {run['status']} {run['started_at']} → "
               f"{run['finished_at'] or '…'}; сохранено {run['saved']}"
               f"{'; ' + run['stop_reason'] if run['stop_reason'] else ''}"
-              f"{'; ' + stats if stats else ''}")
+              f"{'; ' + stats if stats and not ns.all else ''}")
     if "disk_free_mb" in data:
         print(f"Свободно на диске: {data['disk_free_mb']} МБ")
+    if ns.all:
+        from .overview import render
+
+        print()
+        print(render(data["overview"]))
     return EXIT_OK
 
 
@@ -421,6 +631,25 @@ def cmd_import(ns: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_doctor(ns: argparse.Namespace) -> int:
+    from .doctor import main as doctor_main
+
+    argv = []
+    if ns.json:
+        argv.append("--json")
+    if ns.deep:
+        argv.append("--deep")
+    if ns.quick:
+        argv.append("--quick")
+    return doctor_main(argv)
+
+
+def cmd_upgrade(ns: argparse.Namespace) -> int:
+    from .upgrade import main as upgrade_main
+
+    return upgrade_main(["--upgrade", *(getattr(ns, "extra", None) or [])])
+
+
 def _register_analysis(sub) -> None:
     """Команды анализа лиц — если пакет анализа и его зависимости на месте."""
     try:
@@ -430,28 +659,38 @@ def _register_analysis(sub) -> None:
 
         def unavailable(_ns: argparse.Namespace) -> int:
             print(f"[!] Анализ недоступен ({reason}). Установите: "
-                  "pip install -r requirements-analysis.txt")
+                  "./setup.sh (или python main.py --upgrade --with analysis)")
             return EXIT_PROBLEMS
 
-        for name in ("analyze", "export", "models", "photos", "reanalyze"):
+        for name in ANALYSIS_COMMANDS:
             p = sub.add_parser(name, help="анализ лиц (нужен requirements-analysis.txt)")
+            p.set_defaults(accepts_extra=True)
             p.set_defaults(func=unavailable)
         return
     register(sub)
 
 
+def _old_name(p: argparse.ArgumentParser, old: str, new: str, dest: str, **kw) -> None:
+    import main as collector_main
+
+    collector_main.add_old_name(p, old, new, dest, **kw)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="python -m scraper",
-        description="photo-parser: отказоустойчивый сбор фото и анализ лиц",
+        description="photo-parser: отказоустойчивый сбор фото и анализ лиц. Меню — python main.py",
+        epilog="Подробности команды: python -m scraper <команда> --help",
     )
     ap.add_argument("--db", default="", help="файл SQLite (по умолчанию из PHOTO_PARSER_DB / data/)")
-    sub = ap.add_subparsers(dest="command", required=True)
+    sub = ap.add_subparsers(dest="command", required=True, metavar="команда")
 
     def browser_mode(p, *, pause: bool = True) -> None:
-        p.add_argument("--headless", action="store_true",
-                       help="без окна браузера (капчу тогда пройти негде — страница отложится)")
-        p.add_argument("--headed", action="store_true", help=argparse.SUPPRESS)  # прежний флаг
+        window = p.add_mutually_exclusive_group()
+        window.add_argument("--headed", dest="headed", action="store_const", const=True, default=None,
+                            help="с окном браузера (по умолчанию; сильнее настройки headed)")
+        window.add_argument("--headless", dest="headed", action="store_const", const=False,
+                            help="без окна браузера (капчу тогда пройти негде — страница отложится)")
         p.add_argument("--captcha-timeout", type=int, default=None,
                        help="секунд ждать, пока вы пройдёте капчу в окне (0 — без лимита; "
                             "по умолчанию 300)")
@@ -464,17 +703,28 @@ def build_parser() -> argparse.ArgumentParser:
                        help="анализ лиц: background (по умолчанию) — фоновым процессом параллельно "
                             "со сбором | manual — только командой analyze")
 
-    run = sub.add_parser("run", help="собрать / продолжить очередь")
-    run.add_argument("urls", nargs="*", help="стартовые URL (без них — продолжить очередь)")
-    run.add_argument("--depth", type=int, default=None, help="глубина обхода от стартовых URL")
-    run.add_argument("--max-pages", type=int, default=None)
-    run.add_argument("--whole-site", action="store_true", help="не уходить на чужие домены")
-    run.add_argument("--time-limit", type=int, default=None, help="секунд на прогон")
-    run.add_argument("--max-attempts", type=int, default=None)
+    def crawl_limits(p) -> None:
+        p.add_argument("--depth", type=int, default=None, metavar="N",
+                       help="глубина по найденным ссылкам (ваши ссылки — всегда; по умолчанию "
+                            "из настроек / прерванного прогона, иначе 0)")
+        _old_name(p, "--crawl-depth", "--depth", "depth", type=int)
+        p.add_argument("--max-pages", type=int, default=None, metavar="N", help="страниц за прогон")
+        p.add_argument("--whole-site", action="store_true",
+                       help="весь сайт: без предела глубины, не уходить на чужие домены")
+        _old_name(p, "--crawl-whole-site", "--whole-site", "whole_site", store_true=True)
+        p.add_argument("--time-limit", type=int, default=None, metavar="SEC", help="секунд на прогон")
+        _old_name(p, "--time-limit-seconds", "--time-limit", "time_limit", type=int)
+        p.add_argument("--max-attempts", type=int, default=None, metavar="N",
+                       help="после стольких падений подряд страница — dead (3)")
+        p.add_argument("--no-profile", action="store_true",
+                       help="одноразовый Chromium вместо профиля ~/.photo-parser/chrome-profile")
+        _old_name(p, "--no-user-data-dir", "--no-profile", "no_profile", store_true=True)
+        p.add_argument("--fast", action="store_true", help="без фиксированных пауз (ждём по факту сети)")
+
+    run = sub.add_parser("run", help="собрать URL; без URL — разобрать очередь")
+    run.add_argument("urls", nargs="*", help="стартовые URL (без них — разобрать очередь)")
+    crawl_limits(run)
     browser_mode(run)
-    run.add_argument("--no-profile", action="store_true",
-                     help="одноразовый Chromium вместо профиля ~/.photo-parser/chrome-profile")
-    run.add_argument("--fast", action="store_true", help="без фиксированных пауз (ждём по факту сети)")
     run.add_argument("--force", action="store_true", help="разобрать стартовые URL заново")
     run.add_argument("--workers", type=int, default=1,
                      help="процессов-браузеров параллельно (на домене всё равно одна страница)")
@@ -482,31 +732,49 @@ def build_parser() -> argparse.ArgumentParser:
 
     worker = sub.add_parser("worker", help=argparse.SUPPRESS)
     worker.add_argument("--slot", type=int, required=True)
+    crawl_limits(worker)
     browser_mode(worker, pause=False)
-    for flag in ("--no-profile", "--fast", "--whole-site"):
-        worker.add_argument(flag, action="store_true")
-    worker.add_argument("--depth", type=int, default=None)
-    worker.add_argument("--max-pages", type=int, default=None)
-    worker.add_argument("--time-limit", type=int, default=None)
-    worker.add_argument("--max-attempts", type=int, default=None)
     worker.set_defaults(func=cmd_run, urls=[], force=False, workers=1)
 
-    resume = sub.add_parser("resume", help="продолжить очередь (= run без URL)")
+    resume = sub.add_parser("resume", help="разобрать очередь (= run без URL)")
+    crawl_limits(resume)
     browser_mode(resume)
-    for flag in ("--no-profile", "--fast", "--whole-site"):
-        resume.add_argument(flag, action="store_true")
-    resume.add_argument("--depth", type=int, default=None)
-    resume.add_argument("--max-pages", type=int, default=None)
-    resume.add_argument("--time-limit", type=int, default=None)
-    resume.add_argument("--max-attempts", type=int, default=None)
     resume.add_argument("--workers", type=int, default=1)
     resume.set_defaults(func=cmd_run, urls=[], force=False)
 
+    add = sub.add_parser("add", help="поставить ссылки в очередь, ничего не открывая")
+    add.add_argument("urls", nargs="+", metavar="URL")
+    add.add_argument("--force", action="store_true", help="уже разобранные — разобрать заново")
+    add.set_defaults(func=cmd_add)
+
+    watch = sub.add_parser(
+        "watch", help="автосбор: следить за queue.txt и очередью, разбирать новое",
+        description="Держит сбор всю сессию: queue.txt изменился — ссылки в очередь; есть работа — "
+                    "прогон; нет — сон. Ctrl+C, SIGTERM или python -m scraper stop — выход.")
+    watch.add_argument("--interval", type=float, default=60.0, metavar="SEC",
+                       help="как часто проверять очередь без дела (60 с; queue.txt будит сразу)")
+    watch.add_argument("--until", default=None, metavar="ЧЧ:ММ", help="закончить к этому времени")
+    watch.add_argument("--recrawl-days", type=float, default=None, metavar="N",
+                       help="стартовые страницы, разобранные больше N дней назад, — разобрать снова")
+    crawl_limits(watch)
+    browser_mode(watch, pause=False)
+    watch.set_defaults(func=cmd_watch)
+
+    stop = sub.add_parser("stop", help="мягко остановить идущий сбор / автосбор")
+    stop.add_argument("--now", action="store_true",
+                      help="сразу (SIGTERM): текущая страница вернётся в очередь")
+    stop.add_argument("--wait", type=float, default=60.0, metavar="SEC",
+                      help="сколько ждать остановки (60; 0 — только попросить)")
+    stop.set_defaults(func=cmd_stop)
+
     serve = sub.add_parser("serve", help="дашборд и раздел «Разметка» в браузере (до Ctrl+C)")
     serve.add_argument("--port", type=int, default=None, help="порт (по умолчанию первый свободный)")
+    _old_name(serve, "--dashboard-port", "--port", "port", type=int)
     serve.set_defaults(func=cmd_serve)
 
-    st = sub.add_parser("status", help="очередь, прогоны, паузы доменов")
+    st = sub.add_parser("status", help="очередь, прогоны, паузы доменов; --all — всё сразу")
+    st.add_argument("--all", action="store_true",
+                    help="и автосбор, queue.txt, фоновый анализ, задания анализа, разметка, модели, диск")
     st.add_argument("--json", action="store_true")
     st.set_defaults(func=cmd_status)
 
@@ -529,9 +797,19 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--hash", action="store_true", help="сверить sha256 файлов")
     mg.set_defaults(func=cmd_migrate)
 
-    im = sub.add_parser("import", help="добавить ссылки из txt в очередь")
+    im = sub.add_parser("import", help="добавить ссылки из txt (по умолчанию queue.txt) в очередь")
     im.add_argument("file", nargs="?", default="")
     im.set_defaults(func=cmd_import)
+
+    dr = sub.add_parser("doctor", help="самопроверка: версии, Chromium, базы, модели, пробное фото")
+    dr.add_argument("--json", action="store_true", help="результат в JSON")
+    dr.add_argument("--deep", action="store_true", help="пересчитать sha256 всех весов (без кэша)")
+    dr.add_argument("--quick", action="store_true", help="без запуска Chromium и моделей")
+    dr.set_defaults(func=cmd_doctor)
+
+    up = sub.add_parser("upgrade", help="обновить всё (= python main.py --upgrade)", add_help=False)
+    up.set_defaults(accepts_extra=True)
+    up.set_defaults(func=cmd_upgrade)
 
     _register_analysis(sub)
     return ap
@@ -544,12 +822,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # PHOTO_PARSER_MODELS_DIR, …) нужны и analyze/export/models, а не только run
     load_dotenv()
     ap = build_parser()
-    ns = ap.parse_args(list(argv) if argv is not None else None)
+    ns, extra = ap.parse_known_args(list(argv) if argv is not None else None)
+    if extra:
+        if not getattr(ns, "accepts_extra", False):
+            ap.error(f"неизвестные аргументы: {' '.join(extra)}")
+        ns.extra = extra  # upgrade и заглушки анализа: флаги передаются дальше как есть
     from .db import SchemaHistoryMismatch, SchemaTooNew
 
     try:
         return int(ns.func(ns) or 0)
-    except (SchemaHistoryMismatch, SchemaTooNew) as exc:
+    except SchemaTooNew as exc:
+        print(f"[!] {exc}\n    Код старее базы — обновите программу: python main.py --upgrade")
+        return EXIT_PROBLEMS
+    except SchemaHistoryMismatch as exc:
         print(f"[!] {exc}")
         return EXIT_PROBLEMS
 
