@@ -114,6 +114,19 @@ class Database:
     def query_all(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
         return self.execute(sql, params).fetchall()
 
+    # --- версия схемы --------------------------------------------------------
+
+    @property
+    def user_version(self) -> int:
+        """``PRAGMA user_version``: зеркало последней применённой миграции."""
+        row = self.query_one("PRAGMA user_version")
+        return int(row[0]) if row else 0
+
+    @user_version.setter
+    def user_version(self, value: int) -> None:
+        # PRAGMA не принимает параметры: только целое из кода, не ввод пользователя
+        self.execute(f"PRAGMA user_version = {int(value)}")
+
     # --- транзакции ----------------------------------------------------------
 
     @contextmanager

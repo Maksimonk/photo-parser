@@ -295,10 +295,74 @@ _002_VIDEOS = (
     "CREATE INDEX idx_videos_sha ON videos(sha256)",
 )
 
+
+
+def pre_migration_backup(db: Database, label: str) -> Optional[str]:
+    """Копия непустой базы-файла в ``<каталог>/backups/<имя>.<label>.<UTC>.bak``
+    (``VACUUM INTO``: согласованная, без открытой транзакции). Возвращает путь."""
+    import os
+    import time
+
+    if not db.path or db.path == ":memory:" or not os.path.isfile(db.path):
+        return None
+    tables = [r["name"] for r in db.query_all(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+        "AND name NOT IN ('schema_migrations', 'meta_columns')")]
+    if not any(db.query_one(f'SELECT 1 AS x FROM "{t}" LIMIT 1') is not None for t in tables):
+        return None
+    backups = os.path.join(os.path.dirname(os.path.abspath(db.path)), "backups")
+    os.makedirs(backups, exist_ok=True)
+    # initialize_database только что сделал общую копию перед миграцией — вторая не нужна
+    prefix = os.path.basename(db.path) + "."
+    for name in os.listdir(backups):
+        full = os.path.join(backups, name)
+        if name.startswith(prefix) and name.endswith(".bak") and time.time() - os.path.getmtime(full) < 120:
+            return full
+    stamp_ = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dest = os.path.join(backups, f"{os.path.basename(db.path)}.{label}.{stamp_}.bak")
+    db.execute("VACUUM INTO ?", (dest,))
+    return dest
+
+
+def analyze(db: Database) -> None:
+    """Статистика планировщику (sqlite_stat1); analysis_limit — быстро и на больших базах."""
+    db.execute("PRAGMA analysis_limit = 1000")
+    db.execute("ANALYZE")
+
+
+# --- 003: словарь данных, представление «картинка + файл» ----------------------------
+# meta_columns — копия parser/data_dictionary.py (пересеивается при открытии, если код
+# изменился). v_image_full — частая связка images ⨝ image_files.
+_V_IMAGE_FULL = """
+    CREATE VIEW IF NOT EXISTS v_image_full AS
+    SELECT i.image_id, i.run_id, i.domain, i.page_url, i.source_url, i.download_status,
+           i.duplicate_of, i.sha256, f.path AS file_path,
+           COALESCE(f.file_size, i.file_size) AS file_size,
+           COALESCE(f.width, i.width) AS width, COALESCE(f.height, i.height) AS height,
+           COALESCE(f.format, i.format) AS format, COALESCE(f.phash, i.phash) AS phash,
+           f.first_seen_at AS file_first_seen_at, f.verified_at AS file_verified_at,
+           i.downloaded_at, i.created_at
+      FROM images i
+      LEFT JOIN image_files f ON f.sha256 = i.sha256
+"""
+
+
+def _003_dictionary_views(db: Database) -> None:
+    from .. import data_dictionary
+
+    pre_migration_backup(db, "pre-003")
+    with db.transaction():
+        db.execute(data_dictionary.META_COLUMNS_SCHEMA)
+        db.execute(_V_IMAGE_FULL)
+    data_dictionary.sync_meta_columns(db, data_dictionary.COLLECTOR)
+    analyze(db)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
     Migration(2, "002_videos", _002_VIDEOS),
+    Migration(3, "003_dictionary_views", run=_003_dictionary_views),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
@@ -365,7 +429,23 @@ def apply_migrations(
                     db.execute(statement)
                 _record(db, migration)
         applied.append(migration.name)
+    _after_migrations(db)
     return applied
+
+
+def _after_migrations(db: Database) -> None:
+    """Версия схемы — и в PRAGMA user_version (видна любой программе для SQLite);
+    словарь данных в meta_columns — как в коде."""
+    if getattr(db, "read_only", False):
+        return
+    version = current_version(db)
+    if db.user_version != version:
+        db.user_version = version
+    from .. import data_dictionary
+
+    kind = data_dictionary.kind_of(db)
+    if kind is not None:
+        data_dictionary.sync_meta_columns(db, kind)
 
 
 def _record(db: Database, migration: Migration) -> None:
