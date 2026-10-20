@@ -210,7 +210,7 @@
     <button data-tab="runs">Прогоны</button>
     <button data-tab="blocklist">Запреты</button>
     <button data-tab="blocked">Попытки запретов</button>
-    <a class="review-link" href="/review" title="Разметка лиц: проверка атрибутов, флаги, дубли">Разметка<span id="reviewBadge"></span></a>
+    <a class="review-link" href="/review" title="Разметка лиц: разметить, дубли и люди, фото">Разметка<span id="reviewBadge"></span></a>
   </nav>
   <main>
     <section id="overview" class="panel active">
@@ -1071,12 +1071,14 @@
     setInterval(refresh, 1000);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
   
-// раздел «Разметка»: сколько ждёт человека (флаги + дубли)
+// раздел «Разметка»: сколько ждёт человека (лица с вопросами + дубли)
 async function refreshReviewBadge() {
   try {
     const r = await fetch("/api/review/summary"); const d = await r.json();
     if (d.empty) return;
-    const n = (d.open_flags || 0) + (d.groups ? (d.groups.manual || 0) + (d.groups.confident || 0) : 0);
+    // лица с вопросами (очередь «Разметить») + группы дублей, ждущие решения
+    const faces = d.queue ? (d.queue.faces || 0) : (d.open_flags || 0);
+    const n = faces + (d.groups ? (d.groups.manual || 0) + (d.groups.confident || 0) : 0);
     document.getElementById("reviewBadge").textContent = n ? String(n) : "";
   } catch (e) { /* анализ ещё не запускался */ }
 }
