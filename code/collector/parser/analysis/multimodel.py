@@ -38,7 +38,7 @@ CONFIDENT_DET = 0.8  # лицо нашёл один детектор с тако
 RESOLVED_REJECTED = "pipeline:rejected"
 # детекторы ближнего плана: лицо ниже этой доли высоты кадра они не видят по построению —
 # их промах на таком лице не флаг (BlazeFace short range: 173 из 184 «детекторы расходятся»)
-SHORT_RANGE_DETECTORS = {"mp_detector": 0.20}
+SHORT_RANGE_DETECTORS = {"mp_detector": 0.20, "mp_detector_full": 0.06}
 # поза для отсечения глаз/рта на повёрнутых лицах — от самой надёжной модели к грубой
 POSE_SOURCES = ("landmark3d68", "ofiq_pose", "mp_landmarker", "geometric5")
 # REVIEW_MIN_SEVERITY (порог очереди «Нужна проверка») импортирован из taxonomy и

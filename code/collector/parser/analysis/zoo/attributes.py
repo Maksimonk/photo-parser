@@ -392,17 +392,45 @@ _FACE_PARTS = {1, 2, 3, 4, 5, 6, 10, 11, 12, 13}
 _C = {name: i for i, name in enumerate(PARSING_CLASSES)}
 
 
+def occlusion_predictions(seg: np.ndarray, inside: np.ndarray, eye_line: int,
+                          visible: float) -> list[Prediction]:
+    """Перекрытие по разбору: доля закрытого и чем — по классам «не лица» внутри эллипса.
+
+    Волосы → hair, очки → glasses_sunglasses, одежда/шея ниже линии глаз → mask, прочее
+    (фон, предметы) → other. Руку разбор не различает (её нет среди 19 классов
+    CelebAMask-HQ) — рука попадает в other, отличит её CLIP.
+    """
+    # очки в разборе — «часть лица» (видимость их не вычитает), но для перекрытия они — предмет
+    occluded = inside & (~np.isin(seg, list(_FACE_PARTS)) | (seg == _C["eye_g"]))
+    area = max(1, int(inside.sum()))
+    pct = min(100.0, max(100.0 - visible, 100.0 * float(occluded.sum()) / area / 0.92))
+    p_none = sigmoid((15.0 - pct) / 5.0)  # закрыто до ~15 % — «ничем»
+    lower = np.zeros_like(inside)
+    lower[max(0, eye_line):, :] = True
+    counts = {
+        "hair": float((occluded & (seg == _C["hair"])).sum()),
+        "glasses_sunglasses": float((occluded & (seg == _C["eye_g"])).sum()),
+        "mask": float((occluded & lower & np.isin(seg, [_C["cloth"], _C["neck_l"]])).sum()),
+    }
+    counts["other"] = max(0.0, float(occluded.sum()) - sum(counts.values()))
+    total = sum(counts.values())
+    shares = {k: v / total for k, v in counts.items()} if total > 0 else {"other": 1.0}
+    scores = {"none": p_none, **{k: (1.0 - p_none) * s for k, s in shares.items()}}
+    return [Prediction.categorical("occlusion", scores), Prediction.numeric("occlusion_pct", pct, 0.7)]
+
+
 class FaceParsing:
-    """BiSeNet: маска частей лица → видимость, очки, головной убор, маска, серьги."""
+    """BiSeNet: маска частей лица → видимость, очки, головной убор, маска, серьги, перекрытие."""
 
     attributes = ("visible_pct", "face_visibility", "glasses", "headwear", "face_mask",
-                  "piercing_visible", "hair_over_eyes")
+                  "piercing_visible", "hair_over_eyes", "occlusion", "occlusion_pct")
 
     def __init__(self, name: str, model_path: str):
         import onnxruntime as ort
 
         self.name = name
-        self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1"
+        # occl-v1: + перекрытие лица (тип и доля) — старые ответы досчитываются по версии
+        self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1/occl-v1"
         options = ort.SessionOptions()
         options.log_severity_level = 3
         self._session = ort.InferenceSession(model_path, options, providers=["CPUExecutionProvider"])
@@ -455,6 +483,7 @@ class FaceParsing:
         out.append(Prediction.categorical("face_mask", {"none": 1 - p_mask, COARSE_NOT_NONE: p_mask}))
         earring = float((seg == _C["ear_r"]).mean())
         out.append(Prediction.binary("piercing_visible", sigmoid((earring - 0.0008) / 0.0003)))
+        out += occlusion_predictions(seg, inside, center[1], visible)
         return out
 
     def _eyes(self, ctx: FaceContext, seg: np.ndarray, ox: int, oy: int, k: float) -> list[Prediction]:

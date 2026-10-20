@@ -53,6 +53,22 @@ def _mp_detector():
     return MediaPipeDetector(_path("mp_detector"))
 
 
+def _mp_detector_full():
+    from .faces import MediaPipeDetector
+
+    return MediaPipeDetector(_path("mp_detector_full"), name="mp_detector_full",
+                             version="blaze_face_full_range/float16/1")
+
+
+def _ofiq(cls_name: str, *weights: str):
+    def build():
+        from . import ofiq
+
+        return getattr(ofiq, cls_name)(*(_path(w) for w in weights))
+
+    return build
+
+
 def _sface():
     from ..embedders import SFaceEmbedder
 
@@ -106,7 +122,10 @@ MAX = ("max",)
 ZOO: dict[str, ZooEntry] = {e.name: e for e in (
     ZooEntry("yunet", "detect", ALL, ("yunet",), _yunet),
     ZooEntry("scrfd", "detect", BAL, ("scrfd",), _scrfd, "веса InsightFace — некоммерческие"),
-    ZooEntry("mp_detector", "detect", MAX, ("mp_detector",), _mp_detector),
+    # BlazeFace ближнего плана не видит лица мельче ~20 % кадра (173 из 184 «детекторы
+    # расходятся» в живой базе) — в max теперь полный диапазон; ближний — через enable_models
+    ZooEntry("mp_detector", "detect", (), ("mp_detector",), _mp_detector),
+    ZooEntry("mp_detector_full", "detect", MAX, ("mp_detector_full",), _mp_detector_full),
     ZooEntry("arcface", "embed", ALL, ("arcface",), _arcface, "веса InsightFace — некоммерческие"),
     ZooEntry("sface", "embed", BAL, ("sface",), _sface),
     ZooEntry("facenet", "embed", MAX, ("facenet",), _facenet, "нужен requirements-analysis-full"),
@@ -131,6 +150,13 @@ ZOO: dict[str, ZooEntry] = {e.name: e for e in (
              "нужен requirements-analysis-full; веса CC BY-NC"),
     ZooEntry("crfiqa_l", "attributes", MAX, ("crfiqa_l",), _fiqa("crfiqa_l"),
              "нужен requirements-analysis-full; веса CC BY-NC"),
+    ZooEntry("ofiq_pose", "attributes", MAX, ("ofiq_pose",), _ofiq("OfiqHeadPose", "ofiq_pose"),
+             "3DDFA_V2 из OFIQ: поворот головы"),
+    ZooEntry("ofiq_occlusion", "attributes", MAX, ("ofiq_occlusion",),
+             _ofiq("OfiqOcclusion", "ofiq_occlusion"), "FaceExtraction из OFIQ: перекрытие лица"),
+    ZooEntry("ofiq_expression", "attributes", MAX, ("ofiq_hse_b0", "ofiq_hse_b2", "ofiq_expr_adaboost"),
+             _ofiq("OfiqExpression", "ofiq_hse_b0", "ofiq_hse_b2", "ofiq_expr_adaboost"),
+             "HSEmotion + AdaBoost из OFIQ: нейтральность выражения"),
     ZooEntry("clip_b32", "attributes", BAL, ("clip_b32",),
              # веса OpenAI обучены с QuickGELU: обычный ViT-B-32 давал чуть искажённые ответы
              _attr("ClipZeroShot", "clip_b32", "ViT-B-32-quickgelu", "openai"), "нужен requirements-analysis-full"),

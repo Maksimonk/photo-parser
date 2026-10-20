@@ -101,6 +101,12 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     _cat("hair_over_eyes", ("yes", "no"), threshold=0.6, critical=True),
     _cat("face_visibility", ("full", "mostly", "partial", "low"), threshold=0.5, critical=True),
     AttributeSpec("visible_pct", "numeric", tolerance=20.0, description="% видимой площади лица"),
+    # чем закрыто лицо (главное перекрытие): разбор лица различает волосы/очки/маску, CLIP —
+    # ещё и руку, перекрытие OFIQ — только «есть / нет»
+    _cat("occlusion", ("none", "hand", "mask", "hair", "glasses_sunglasses", "other"), threshold=0.5,
+         description="чем закрыта часть лица (паспортные очки/маска — отдельные атрибуты)"),
+    AttributeSpec("occlusion_pct", "numeric", tolerance=20.0, value_range=(0.0, 100.0),
+                  description="% закрытой площади лица"),
     _cat("lighting", ("even", "uneven", "too_dark", "overexposed"), threshold=0.5),
     _cat("background", ("plain", "busy"), threshold=0.6),
     _cat("image_type", ("photo", "drawing", "screenshot", "render"), threshold=0.6, critical=True),
@@ -129,6 +135,10 @@ ATTRIBUTE_LABELS: dict[str, str] = {
     "hair_over_eyes": "волосы на глазах", "face_visibility": "видимость лица", "visible_pct": "видно лица, %",
     "lighting": "свет", "background": "фон", "image_type": "тип кадра", "color_mode": "цвет снимка",
     "face_quality": "качество лица", "multiple_faces": "несколько лиц", "relevance": "пригодность",
+    "occlusion": "перекрытие лица", "occlusion_pct": "закрыто лица, %",
+    "expression_neutrality": "нейтральность выражения (OFIQ)",
+    "eye_openness": "открытость глаз (шкала модели)", "mouth_openness": "открытость рта (шкала модели)",
+    "face_quality_native": "качество лица (шкала модели)",
 }
 _YES_NO = {"yes": "да", "no": "нет"}
 VALUE_LABELS: dict[str, dict[str, str]] = {
@@ -152,6 +162,8 @@ VALUE_LABELS: dict[str, dict[str, str]] = {
     "image_type": {"photo": "фото", "drawing": "рисунок", "screenshot": "скриншот", "render": "3D/рендер"},
     "color_mode": {"color": "цветное", "black_and_white": "чёрно-белое", "toned": "тонированное (сепия)"},
     "relevance": {"relevant": "годится", "irrelevant": "не годится"},
+    "occlusion": {"none": "ничем", "hand": "рукой", "mask": "маской/тканью", "hair": "волосами",
+                  "glasses_sunglasses": "очками", "other": "другим"},
 }
 UNABLE_LABEL = "не определить"
 

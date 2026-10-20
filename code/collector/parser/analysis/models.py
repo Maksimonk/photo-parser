@@ -59,6 +59,18 @@ CRFIQA_L_SHA, CRFIQA_L_SIZE = "5fca24736e4f8df5fbfc0f31ca533fbcca5eb119e2bad8fff
 OFIQ_SHA = "8ceb6cec30c95056044e9191bbf8aa26e3e29a639b40a7636a60e13063987f36"
 MAGFACE_MEMBER = "models/unified_quality_score/magface_iresnet50_norm.onnx"
 MAGFACE_SHA, MAGFACE_SIZE = "bc03f082a59ccb3189c6c9aec429f376523fe6586e207c401ab8d1694888babb", 174_394_035
+OFIQ_URL = "https://standards.iso.org/iso-iec/29794/-5/ed-1/en/OFIQ-MODELS.zip"
+_OFIQ_LICENSE = "MIT (OFIQ, BSI)"
+
+
+def _ofiq(name: str, member: str, sha: str, size: int, task: str, description: str,
+          license: str) -> "ModelSpec":
+    """Член архива моделей OFIQ: sha256 закреплены по архиву с портала ISO (2026-10-19)."""
+    return ModelSpec(
+        name=name, url=OFIQ_URL, archive_sha256=OFIQ_SHA, member=f"models/{member}",
+        sha256=sha, filename=f"ofiq/{os.path.basename(member)}", size=size,
+        description=description, task=task, license=license,
+    )
 
 _BUFFALO_L = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
 _BUFFALO_L_SHA = "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f"
@@ -125,6 +137,19 @@ REGISTRY: dict[str, ModelSpec] = {
         filename="blaze_face_short_range.tflite",
         size=229_746,
         description="детектор лиц MediaPipe BlazeFace (ближний план)",
+        task="detect",
+        license="Apache-2.0",
+    ),
+    # полный диапазон: видит лица от ~8 % высоты кадра (ближний план — от ~20 %); sha256
+    # закреплён по загрузке 2026-10-19 (Google публикует только файл)
+    "mp_detector_full": ModelSpec(
+        name="mp_detector_full",
+        url=("https://storage.googleapis.com/mediapipe-models/face_detector/"
+             "blaze_face_full_range/float16/1/blaze_face_full_range.tflite"),
+        sha256="3698b18f063835bc609069ef052228fbe86d9c9a6dc8dcb7c7c2d69aed2b181b",
+        filename="blaze_face_full_range.tflite",
+        size=1_083_786,
+        description="детектор лиц MediaPipe BlazeFace (полный диапазон: дальние лица)",
         task="detect",
         license="Apache-2.0",
     ),
@@ -230,6 +255,31 @@ REGISTRY: dict[str, ModelSpec] = {
         task="quality",
         license="MIT (OFIQ, BSI) + Apache-2.0 (MagFace)",
     ),
+    # остальные модели того же архива OFIQ (sha256 членов — по архиву OFIQ_SHA)
+    "ofiq_pose": _ofiq(
+        "ofiq_pose", "head_pose_estimation/mb1_120x120.onnx",
+        "efeb77517d067c197a314bc3d72aa04f03ceb6468f121d6c9f185dd44736e4ae", 13_046_240, "attributes",
+        "3DDFA_V2 MobileNet (OFIQ): поворот головы yaw/pitch/roll", f"{_OFIQ_LICENSE} + MIT (3DDFA_V2)"),
+    "ofiq_occlusion": _ofiq(
+        "ofiq_occlusion", "face_occlusion_segmentation/face_occlusion_segmentation_ort.onnx",
+        "e847464bd8c0c596e8921c18d303fc6bf0ddb4a127ba4d1213c19701ed8790d0", 57_307_779, "attributes",
+        "FaceExtraction (OFIQ): маска видимой, ничем не закрытой кожи лица",
+        f"{_OFIQ_LICENSE} + MIT (FaceExtraction)"),
+    "ofiq_hse_b0": _ofiq(
+        "ofiq_hse_b0", "expression_neutrality/hsemotion/enet_b0_8_best_vgaf_embed_zeroed.onnx",
+        "467e6c31152cd6db94f50c5d0b8e2ce4d1280f2fbd7b826609aefb92779a9e15", 16_052_940, "attributes",
+        "HSEmotion EfficientNet-B0 (OFIQ): признаки выражения (классификатор обнулён)",
+        f"{_OFIQ_LICENSE} + Apache-2.0 (HSEmotion)"),
+    "ofiq_hse_b2": _ofiq(
+        "ofiq_hse_b2", "expression_neutrality/hsemotion/enet_b2_8_embed_zeroed.onnx",
+        "9a62be277daf63e553900ff15fe2124fb4ba9b4d759364e21f07464f351e8b44", 30_800_917, "attributes",
+        "HSEmotion EfficientNet-B2 (OFIQ): признаки выражения (классификатор обнулён)",
+        f"{_OFIQ_LICENSE} + Apache-2.0 (HSEmotion)"),
+    "ofiq_expr_adaboost": _ofiq(
+        "ofiq_expr_adaboost", "expression_neutrality/grimmer/hse_1_2_C_adaboost.yml.gz",
+        "6555645c47dd2d3ff290a6e881890fa8ca8adeaf31d4678a4bd2a3524d25ad87", 19_368_922, "attributes",
+        "AdaBoost Grimmer et al. (OFIQ): нейтральность выражения по признакам HSEmotion",
+        f"{_OFIQ_LICENSE} + MIT (dasec)"),
     "facenet": ModelSpec(
         name="facenet", url="https://github.com/timesler/facenet-pytorch/releases",
         sha256="", filename="", size=0, task="embed",

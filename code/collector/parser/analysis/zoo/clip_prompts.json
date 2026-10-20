@@ -113,6 +113,17 @@
       "no": ["a photo of a face with clearly visible eyes", "a face with hair away from the eyes"]
     }
   },
+  "occlusion": {
+    "scope": "face",
+    "classes": {
+      "none": ["a close-up photo of a fully visible face with nothing covering it", "an unobstructed face"],
+      "hand": ["a photo of a face partly covered by a hand", "a person covering part of the face with their hand"],
+      "mask": ["a photo of a face covered by a mask or scarf over the mouth and nose", "a face with the lower half covered by fabric"],
+      "hair": ["a photo of a face partly covered by hair", "long hair falling over the face"],
+      "glasses_sunglasses": ["a photo of a face with the eyes covered by sunglasses or thick glasses", "a face wearing large glasses"],
+      "other": ["a photo of a face partly hidden behind an object", "a face partly blocked by a phone, cup or microphone"]
+    }
+  },
   "lighting": {
     "scope": "face",
     "classes": {

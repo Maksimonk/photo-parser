@@ -113,7 +113,8 @@ class MediaPipeDetector:
 
     name = "mp_detector"
 
-    def __init__(self, model_path: str, score_threshold: float = 0.5):
+    def __init__(self, model_path: str, score_threshold: float = 0.5, *,
+                 name: str = "mp_detector", version: str = "blaze_face_short_range/float16/1"):
         from mediapipe.tasks.python import BaseOptions, vision
 
         if not os.path.isfile(model_path):
@@ -123,7 +124,9 @@ class MediaPipeDetector:
             min_detection_confidence=score_threshold,
         )
         self._net = vision.FaceDetector.create_from_options(options)
-        self.version = "blaze_face_short_range/float16/1"
+        # тот же класс — и для полного диапазона (mp_detector_full): другой файл весов
+        self.name = name
+        self.version = version
 
     def detect(self, bgr: np.ndarray) -> list[Detection]:
         import mediapipe as mp
