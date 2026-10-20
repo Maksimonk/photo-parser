@@ -438,7 +438,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                  "manual_labeled_at"]
     with archive.entry("attributes.csv") as wc:
         sink = _CsvSink(wc, attr_cols)
-        jsonl: list[bytes] = []
+        jsonl = _Spill()
         for part in _chunks(ids):
             contrib = {(int(r["face_id"]), r["attribute"]): r["contributing_models_json"] for r in conn.execute(
                 f"SELECT face_id, attribute, contributing_models_json FROM face_attribute_ensemble "
@@ -458,12 +458,10 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                        "manual_reviewer": r["reviewer"], "manual_labeled_at": _iso(r["labeled_at"])}
                 sink.row([json.dumps(v, ensure_ascii=False) if k == "contributing_models" else v
                           for k, v in rec.items()])
-                jsonl.append((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
-            if len(jsonl) > 50_000:  # jsonl копится порциями во временный файл ниже
-                _spill(jsonl)
+                jsonl.add((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
         counts["attributes.csv"] = sink.rows
     with archive.entry("attributes.jsonl") as wj:
-        _drain(wj, jsonl)
+        jsonl.drain(wj)
     counts["attributes.jsonl"] = counts["attributes.csv"]
 
     # 5) история ручных меток (все версии; пустое значение — метка снята)
@@ -561,35 +559,32 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
             "counts": counts, "manifest": manifest}
 
 
-_SPILL: list[str] = []
+class _Spill:
+    """Строки jsonl, пока пишется attributes.csv (в zip открыт один элемент за раз):
+    в памяти не больше порции, остальное — во временном файле."""
 
+    LIMIT = 50_000
 
-def _spill(lines: list[bytes]) -> None:
-    """Слишком много строк jsonl в памяти — во временный файл (порядок сохраняется)."""
-    import tempfile
+    def __init__(self) -> None:
+        import tempfile
 
-    fd, path = tempfile.mkstemp(prefix="photo-parser-export-", suffix=".jsonl")
-    with os.fdopen(fd, "wb") as fh:
-        fh.writelines(lines)
-    _SPILL.append(path)
-    lines.clear()
+        self.lines: list[bytes] = []
+        self.file = tempfile.TemporaryFile(prefix="photo-parser-export-")
 
+    def add(self, line: bytes) -> None:
+        self.lines.append(line)
+        if len(self.lines) >= self.LIMIT:
+            self.file.writelines(self.lines)
+            self.lines.clear()
 
-def _drain(w: _Hashing, rest: list[bytes]) -> None:
-    try:
-        for path in _SPILL:
-            with open(path, "rb") as fh:
-                for block in iter(lambda: fh.read(1 << 20), b""):
-                    w.write(block)
-        for line in rest:
-            w.write(line)
-    finally:
-        for path in _SPILL:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-        _SPILL.clear()
+    def drain(self, w: _Hashing) -> None:
+        try:
+            self.file.writelines(self.lines)
+            self.file.seek(0)
+            for block in iter(lambda: self.file.read(1 << 20), b""):
+                w.write(block)
+        finally:
+            self.file.close()
 
 
 def _git_commit() -> Optional[str]:
