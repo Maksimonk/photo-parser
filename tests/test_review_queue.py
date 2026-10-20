@@ -27,12 +27,20 @@ def predict(db, face_id, model, attr, scores):
 
 def flag(db, face_id, check, reason, severity, pair=None, person_id=None):
     with db.transaction():
+        # открытый флаг с тем же ключом мог уже поставить пересчёт ансамбля (индекс уникальности) —
+        # тогда обновить важность у него
         db.execute(
-            "INSERT INTO review_flags (face_id, person_id, face_pair_json, attribute_or_check, reason, severity, "
+            "UPDATE review_flags SET severity = ? WHERE status = 'open' AND face_id IS ? AND attribute_or_check = ? "
+            "AND reason = ? AND COALESCE(face_pair_json, '') = ?",
+            (severity, face_id, check, reason, json.dumps(sorted(pair)) if pair else ""))
+        db.execute(
+            "INSERT OR IGNORE INTO review_flags (face_id, person_id, face_pair_json, attribute_or_check, reason, severity, "
             "details_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 0)",
             (face_id, person_id, json.dumps(sorted(pair)) if pair else None, check, reason, severity,
              json.dumps({"text": f"{check}: {reason}"})))
-        return db.query_one("SELECT MAX(id) AS id FROM review_flags")["id"]
+        return db.query_one(
+            "SELECT MAX(id) AS id FROM review_flags WHERE status = 'open' AND face_id IS ? AND attribute_or_check = ? "
+            "AND reason = ?", (face_id, check, reason))["id"]
 
 
 @pytest.fixture

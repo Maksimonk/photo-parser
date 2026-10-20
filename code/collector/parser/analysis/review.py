@@ -770,6 +770,12 @@ def undo_answers(db: Database, token: dict[str, Any], *, reviewer: str, now: flo
                     "AND superseded_by IS NULL AND value IS NOT NULL",
                     (flag["face_id"], flag["attribute_or_check"])) is not None:
                 continue  # прежняя ручная метка восстановлена — вопрос снова закрыт ею
+            if db.query_one(
+                    "SELECT 1 AS x FROM review_flags WHERE status = 'open' AND id != ? AND face_id IS ? "
+                    "AND attribute_or_check = ? AND reason = ? AND COALESCE(face_pair_json, '') = ?",
+                    (flag["id"], flag["face_id"], flag["attribute_or_check"], flag["reason"],
+                     flag["face_pair_json"] or "")) is not None:
+                continue  # такой вопрос уже снова открыт (пересчёт) — второй открытый не нужен
             db.execute("UPDATE review_flags SET status = 'open', resolved_at = NULL, resolved_by = NULL "
                        "WHERE id = ?", (flag["id"],))
             done["flags"] += 1
