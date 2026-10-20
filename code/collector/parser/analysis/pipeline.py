@@ -661,6 +661,9 @@ class Pipeline:
             det_version = "+".join(per_model)
             faces = [(c.detection, self._relevance_reason(c.detection, bgr, c.members, len(per_model)))
                      for c in consensus]
+            # «разное число лиц» — только по лицам, прошедшим фильтры детекции
+            multimodel.place_count_mismatch(consensus, list(per_model), float(bgr.shape[0]),
+                                            [reason is None for _, reason in faces])
         else:
             consensus = None
             detections = per_model[self.detector.name][1] if self.detector.name in per_model else []

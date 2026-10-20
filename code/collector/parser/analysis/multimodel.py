@@ -93,7 +93,12 @@ def detection_flags(group: dict[str, Detection], models: Sequence[str],
 
 def count_mismatch(groups: Sequence[dict[str, Detection]], models: Sequence[str],
                    image_h: Optional[float] = None) -> Optional[FlagSpec]:
-    """Детекторы насчитали разное число лиц (промахи ближнего плана по дальним — не в счёт)."""
+    """Детекторы насчитали разное число лиц (промахи ближнего плана по дальним — не в счёт).
+
+    Считаются только лица, которые хоть один детектор нашёл уверенно (как у
+    ``detectors_disagree``): лишняя неуверенная рамка одного детектора — не повод.
+    """
+    groups = [g for g in groups if max(d.score for d in g.values()) >= CONFIDENT_DET]
     if not groups:
         return None
     seen = {m: 0 for m in models}
@@ -158,11 +163,24 @@ def consensus(per_model: dict[str, list[Detection]],
         flags = detection_flags(group, list(per_model), image_h)
         faces.append(ConsensusFace(Detection(x=x, y=y, w=w, h=h, score=score, landmarks=landmarks),
                                    dict(group), flags))
-    mismatch = count_mismatch(groups, list(per_model), image_h)
-    if mismatch is not None and faces:
-        faces[0].flags.append(mismatch)
     faces.sort(key=lambda f: (-f.detection.score, f.detection.x, f.detection.y))
+    place_count_mismatch(faces, list(per_model), image_h, [True] * len(faces))
     return faces
+
+
+def place_count_mismatch(faces: Sequence[ConsensusFace], models: Sequence[str],
+                         image_h: Optional[float], usable: Sequence[bool]) -> None:
+    """Флаг «разное число лиц» — на первое годное лицо, по годным лицам картинки.
+
+    Лица, отбракованные фильтрами детекции (неуверенные, ложные), не считаются: их
+    разногласие уже решено отбраковкой.
+    """
+    for face in faces:
+        face.flags = [f for f in face.flags if f.reason != "face_count_mismatch"]
+    kept = [f for f, ok in zip(faces, usable, strict=True) if ok]
+    mismatch = count_mismatch([f.members for f in kept], models, image_h)
+    if mismatch is not None and kept:
+        kept[0].flags.append(mismatch)
 
 
 # --- флаги -----------------------------------------------------------------------------
@@ -506,10 +524,12 @@ def recompute_detection_flags(db: Database, sha256: str, now: float) -> None:
         return
     row = db.query_one("SELECT height FROM analysis_images WHERE sha256 = ?", (sha256,))
     image_h = float(row["height"]) if row and row["height"] else None
-    mismatch = count_mismatch([g for _, g in groups], models, image_h)
-    for i, (face_id, group) in enumerate(groups):
+    accepted = [(fid, g) for fid, g in groups if not is_rejected(db, fid)]
+    mismatch = count_mismatch([g for _, g in accepted], models, image_h)
+    first = accepted[0][0] if accepted else None
+    for face_id, group in groups:
         flags = detection_flags(group, models, image_h)
-        if i == 0 and mismatch is not None:
+        if face_id == first and mismatch is not None:
             flags.append(mismatch)
         sync_flags(db, face_id=face_id, check="face_detection", flags=flags,
                    details={m: {"score": round(d.score, 3),
