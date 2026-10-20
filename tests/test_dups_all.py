@@ -83,6 +83,8 @@ def test_image_clusters_by_sha_dhash_and_clip_with_cross_domain(adb, collector):
                   clip=_unit(2, 512, clip_a, 0.005))  # подрезка: dHash далеко, CLIP ≈ 1
         add_image(adb, "D", phash="fedcba9876543210", clip=_unit(3, 512))  # другой снимок
         add_image(adb, "E", phash="00000000ffffffff")  # одиночка, но на двух сайтах
+        add_image(adb, "F", phash="0000000000000000")  # однотонные заглушки: dHash совпал,
+        add_image(adb, "G", phash="0000000000000001")  # но это не связь
     with cdb.transaction():
         add_source(cdb, 1, "A", "https://cdn.a.ru/1.jpg", "https://a.ru/news/1")
         add_source(cdb, 2, "A", "https://cdn.a.ru/1-copy.jpg", "https://a.ru/news/2")
@@ -93,7 +95,8 @@ def test_image_clusters_by_sha_dhash_and_clip_with_cross_domain(adb, collector):
         add_source(cdb, 7, "E", "https://c.org/e.jpg", "https://c.org/p")
     summary = da.run(adb, collector_path=cpath, **QUIET)
     got = clusters(adb)
-    assert set(got) == {"A", "B", "C", "D", "E"}
+    assert set(got) == {"A", "B", "C", "D", "E", "F", "G"}
+    assert got["F"]["size"] == got["G"]["size"] == 1
     ids = {sha: got[sha]["cluster_id"] for sha in got}
     assert ids["A"] == ids["B"] == ids["C"] != ids["D"]
     assert got["B"]["canonical_sha"] == "A" and got["A"]["size"] == 3 and got["D"]["size"] == 1

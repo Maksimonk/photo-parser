@@ -90,7 +90,7 @@ class DupSettings:
         return replace(base, **{k: v for k, v in overrides.items() if v is not None})
 
     def image_params(self, model: str, version: str) -> str:
-        return _digest({"algo": ALGO_VERSION, "phash": self.phash, "clip": self.clip,
+        return _digest({"algo": ALGO_VERSION, "phash": self.phash, "min_bits": MIN_HASH_BITS, "clip": self.clip,
                         "clip_k": self.clip_k, "model": model, "version": version})
 
     def face_params(self, model: str, version: str, image_params: str) -> str:
@@ -299,14 +299,26 @@ class BandIndex:
                 if exclude_key is None or int(self.keys[p]) != exclude_key]
 
 
+# dHash почти из одних нулей (или единиц) — однотонная картинка/плавный градиент: заглушки,
+# пустые баннеры разных сайтов совпадают «до бита», хотя это разные снимки. Такой хэш
+# не связь (на реальной базе — 5 заглушек iphones.ru + uefa.com в одном «кластере»).
+MIN_HASH_BITS = 8
+
+
 def _parse_hash(value: Optional[str]) -> Optional[int]:
+    """Хэш как число; None — нет хэша или он неинформативен (однотонная картинка)."""
     if not value:
         return None
     try:
         parsed = int(value, 16)
     except (TypeError, ValueError):
         return None
-    return parsed if parsed < (1 << 64) else None
+    if parsed >= (1 << 64):
+        return None
+    bits = parsed.bit_count()
+    if bits < MIN_HASH_BITS or bits > 64 - MIN_HASH_BITS:
+        return None
+    return parsed
 
 
 # --- сайты картинки из базы коллектора ---------------------------------------------------
@@ -859,6 +871,9 @@ def _classify(fa: dict[str, Any], fb: dict[str, Any], iou: Optional[float], same
     va = from_blob(fa["embedding"], fa["embedding_dim"]) if fa["embedding"] is not None else None
     vb = from_blob(fb["embedding"], fb["embedding_dim"]) if fb["embedding"] is not None else None
     # без персоны — «неизвестно», а не «та же» (None == None)
+    # неинформативный dHash (однотонная картинка) — не довод «тот же снимок»
+    fa = dict(fa, phash=fa["phash"] if _parse_hash(fa["phash"]) is not None else None)
+    fb = dict(fb, phash=fb["phash"] if _parse_hash(fb["phash"]) is not None else None)
     pa = dict(fa, person_id=fa["person_id"] if fa["person_id"] is not None else -int(fa["face_id"]))
     pb = dict(fb, person_id=fb["person_id"] if fb["person_id"] is not None else -int(fb["face_id"]))
     if va is not None and vb is not None and va.size == vb.size:
