@@ -358,9 +358,15 @@ def weighted_median(values: Sequence[float], weights: Sequence[float]) -> float:
 def combine(attribute: str, votes: Sequence[ModelVote],
             rules: Optional[EnsembleRules] = None,
             geometry: Optional[FaceGeometry] = None) -> Optional[EnsembleResult]:
-    kind = ATTRIBUTES[attribute].kind
-    if kind == "categorical":
-        return combine_categorical(attribute, votes, rules, geometry)
-    if kind == "numeric":
-        return combine_numeric(attribute, votes, rules, geometry)
-    return None  # per_model — только ответы моделей
+    spec = ATTRIBUTES[attribute]
+    if spec.kind == "categorical":
+        result = combine_categorical(attribute, votes, rules, geometry)
+    elif spec.kind == "numeric":
+        result = combine_numeric(attribute, votes, rules, geometry)
+    else:
+        return None  # per_model — только ответы моделей
+    if spec.sensitive:
+        # тон кожи, цвет глаз, этническая принадлежность: человека не зовём никогда —
+        # разметить их можно вручную, но очередь проверки ими не засоряется
+        result.flags = []
+    return result

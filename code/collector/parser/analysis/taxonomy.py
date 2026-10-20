@@ -45,6 +45,10 @@ class AttributeSpec:
     value_range: Optional[tuple[float, float]] = None  # допустимый диапазон ручного числа
     min_inter_eye: Optional[float] = None  # px между глазами: меньше — модели не голосуют
     max_abs_yaw: Optional[float] = None  # градусы: поворот больше — модели не голосуют
+    # чувствительный признак (тон кожи, цвет глаз, этническая принадлежность по внешности):
+    # оценка модели, а не факт; никогда не критичен, флагов не поднимает, в выгрузку — только
+    # по явному --include-sensitive (SENSITIVE_ATTRIBUTES)
+    sensitive: bool = False
 
     def allowed(self) -> tuple[str, ...]:
         return (*self.values, UNABLE) if self.has_unable else self.values
@@ -52,10 +56,12 @@ class AttributeSpec:
 
 def _cat(name: str, values: tuple[str, ...], *, threshold: float = 0.6, critical: bool = False,
          description: str = "", has_unable: bool = True, min_inter_eye: Optional[float] = None,
-         max_abs_yaw: Optional[float] = None) -> AttributeSpec:
+         max_abs_yaw: Optional[float] = None, sensitive: bool = False) -> AttributeSpec:
+    if sensitive and critical:
+        raise ValueError(f"{name}: чувствительный атрибут не бывает критичным")
     return AttributeSpec(name, "categorical", values, threshold, critical,
                          description=description, has_unable=has_unable,
-                         min_inter_eye=min_inter_eye, max_abs_yaw=max_abs_yaw)
+                         min_inter_eye=min_inter_eye, max_abs_yaw=max_abs_yaw, sensitive=sensitive)
 
 
 # минимальные размеры лица (px между глазами) по атрибутам — план улучшений, этап 1:
@@ -65,6 +71,7 @@ SMALL_DETAIL_PX = 40.0
 FACE_PART_PX = 25.0
 WHOLE_FACE_PX = 20.0
 PROFILE_YAW = 45.0  # глаза/взгляд/рот при повороте сильнее не оцениваются
+EYE_COLOR_PX = 60.0  # цвет радужки различим только на крупном лице
 
 ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     _cat("gender", ("male", "female"), threshold=0.75,
@@ -117,6 +124,19 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     _cat("multiple_faces", ("yes", "no"), threshold=0.5, has_unable=False),
     _cat("relevance", ("relevant", "irrelevant"), threshold=0.6, critical=True,
          description="пригодность снимка для датасета"),
+    # --- чувствительные: оценки по внешности для обучения своих моделей (решение владельца,
+    # 2026-10-20); не истина, а мнение модели/эвристики ---
+    _cat("skin_tone", tuple(str(i) for i in range(1, 11)), threshold=0.3, sensitive=True,
+         min_inter_eye=WHOLE_FACE_PX, description="тон кожи по шкале Монка (1 — светлый, 10 — тёмный)"),
+    AttributeSpec("skin_ita", "numeric", value_range=(-90.0, 90.0), min_inter_eye=WHOLE_FACE_PX,
+                  sensitive=True, description="индивидуальный типологический угол кожи (ITA°)"),
+    _cat("eye_color", ("brown", "dark_brown", "hazel", "green", "blue", "gray", "unclear"),
+         threshold=0.4, sensitive=True, min_inter_eye=EYE_COLOR_PX, max_abs_yaw=PROFILE_YAW,
+         description="цвет радужки (эвристика по точкам радужки MediaPipe)"),
+    _cat("ethnicity", ("white", "black", "latino_hispanic", "east_asian", "southeast_asian",
+                       "indian", "middle_eastern"), threshold=0.5, sensitive=True,
+         min_inter_eye=WHOLE_FACE_PX,
+         description="этническая принадлежность по внешности — оценка модели FairFace"),
     AttributeSpec("eye_openness", "per_model", description="открытость глаз, своя шкала у модели"),
     AttributeSpec("mouth_openness", "per_model", description="открытость рта, своя шкала у модели"),
     AttributeSpec("face_quality_native", "per_model",
@@ -124,6 +144,9 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     AttributeSpec("expression_neutrality", "per_model",
                   description="нейтральность выражения по OFIQ, 0–100 (больше — нейтральнее)"),
 )}
+
+# чувствительные атрибуты: выгрузка исключает их без явного --include-sensitive
+SENSITIVE_ATTRIBUTES: frozenset[str] = frozenset(a for a, spec in ATTRIBUTES.items() if spec.sensitive)
 
 # подписи для человека (сайт «Разметка»): в базе значения остаются английскими
 ATTRIBUTE_LABELS: dict[str, str] = {
@@ -139,6 +162,9 @@ ATTRIBUTE_LABELS: dict[str, str] = {
     "expression_neutrality": "нейтральность выражения (OFIQ)",
     "eye_openness": "открытость глаз (шкала модели)", "mouth_openness": "открытость рта (шкала модели)",
     "face_quality_native": "качество лица (шкала модели)",
+    "skin_tone": "Тон кожи (шкала Монка)", "skin_ita": "Тон кожи, ITA°",
+    "eye_color": "Цвет глаз",
+    "ethnicity": "Этническая принадлежность (по внешности, оценка модели)",
 }
 _YES_NO = {"yes": "да", "no": "нет"}
 VALUE_LABELS: dict[str, dict[str, str]] = {
@@ -164,6 +190,13 @@ VALUE_LABELS: dict[str, dict[str, str]] = {
     "relevance": {"relevant": "годится", "irrelevant": "не годится"},
     "occlusion": {"none": "ничем", "hand": "рукой", "mask": "маской/тканью", "hair": "волосами",
                   "glasses_sunglasses": "очками", "other": "другим"},
+    "skin_tone": {str(i): f"{i} по Монку" for i in range(1, 11)},
+    "eye_color": {"brown": "карие", "dark_brown": "тёмно-карие", "hazel": "ореховые", "green": "зелёные",
+                  "blue": "голубые/синие", "gray": "серые", "unclear": "неясно"},
+    "ethnicity": {"white": "европеоидная (White)", "black": "темнокожие (Black)",
+                  "latino_hispanic": "латиноамериканская", "east_asian": "восточноазиатская",
+                  "southeast_asian": "юго-восточноазиатская", "indian": "южноазиатская (Индия)",
+                  "middle_eastern": "ближневосточная"},
 }
 UNABLE_LABEL = "не определить"
 
