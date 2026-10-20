@@ -259,13 +259,19 @@ def clone_or_copy(src: str, dst: str) -> None:
     os.replace(tmp, dst)
 
 
-def _write_jpeg(path: str, image: np.ndarray, quality: int = 92) -> None:
+def jpeg_bytes(image: np.ndarray, quality: int = 92) -> bytes:
+    """BGR → байты JPEG (для папок и выгрузки в zip)."""
     ok, buf = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         raise ValueError("не удалось закодировать JPEG")
+    return buf.tobytes()
+
+
+def _write_jpeg(path: str, image: np.ndarray, quality: int = 92) -> None:
+    data = jpeg_bytes(image, quality)
     tmp = f"{path}.tmp-{os.getpid()}"
     with open(tmp, "wb") as fh:
-        fh.write(buf.tobytes())
+        fh.write(data)
     os.replace(tmp, path)
 
 

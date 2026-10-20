@@ -102,6 +102,7 @@ def register(subparsers: Any) -> None:
     )
     export.add_argument("--out", default=None, metavar="DIR", help="каталог выгрузки")
     export.set_defaults(func=cmd_export)
+    _register_dups_and_zip(subparsers, export)
 
     photos = subparsers.add_parser(
         "photos",
@@ -270,6 +271,8 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
 
 
 def cmd_export(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    if getattr(args, "zip", False):
+        return cmd_export_zip(args, out=out)
     try:
         from .export import export_best
     except ImportError as exc:
@@ -379,6 +382,117 @@ def cmd_models(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
             out(f"[!] {exc}")
             code = 1
     return code
+
+
+# --- этап 6: дубли по всей базе и выгрузка в zip -----------------------------------------
+
+
+def _register_dups_and_zip(subparsers: Any, export: argparse.ArgumentParser) -> None:
+    dups = subparsers.add_parser(
+        "dups",
+        help="дубли по всей базе: одинаковые снимки (sha256, dHash, CLIP), затем лица",
+        description=(
+            "Сначала одинаковые снимки — кластерами (точные копии, пересжатие, подрезка), с пометкой "
+            "«на разных сайтах»; потом лица: новые против всех. Возобновляемо: прервали — запустите "
+            "ещё раз, продолжит с места; повторный запуск берёт только новое. Файлы не удаляются."
+        ),
+    )
+    dups.add_argument("--scope", choices=("new", "all"), default="new",
+                      help="new — только новое (по умолчанию); all — пройти всю базу заново")
+    dups.add_argument("--rebuild", action="store_true",
+                      help="забыть сохранённый ход и кластеры снимков, посчитать с нуля")
+    dups.add_argument("--chunk", type=int, default=None, metavar="N",
+                      help="строк в одной порции (транзакции), по умолчанию 10000")
+    dups.add_argument("--json", action="store_true", help="сводку — JSON в stdout")
+    dups.set_defaults(func=cmd_dups)
+
+    export.add_argument("--zip", action="store_true",
+                        help="архив: кропы лиц + таблицы (лица, атрибуты, история меток, источники, дубли) + манифест")
+    export.add_argument("--verified-only", action="store_true", help="zip: только лица с ручной разметкой")
+    export.add_argument("--accepted-only", action="store_true",
+                        help="zip: только годные (не забракованы и не убраны дублем)")
+    export.add_argument("--no-open-flags", action="store_true", help="zip: без открытых флагов «Нужна проверка»")
+    export.add_argument("--domain", action="append", default=[], metavar="D", help="zip: только с сайта (можно несколько)")
+    export.add_argument("--person", action="append", type=int, default=[], metavar="N", help="zip: только персона N")
+    export.add_argument("--attribute", action="append", default=[], metavar="k=v",
+                        help="zip: действующее значение атрибута, например gender=female")
+    export.add_argument("--min-quality", type=float, default=None, metavar="Q", help="zip: качество лица ≥ Q (0–1)")
+    export.add_argument("--include-originals", action="store_true", help="zip: положить и исходные фото")
+    export.add_argument("--include-sensitive", action="store_true",
+                        help="zip: выгрузить и чувствительные признаки (тон кожи, цвет глаз, этничность)")
+    export.add_argument("--xlsx", action="store_true", help="zip: ещё faces.xlsx (до 200 тыс. строк)")
+
+
+def cmd_dups(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    as_json = bool(getattr(args, "json", False))
+    human = _to_stderr if as_json else out
+    try:
+        from . import dups_all
+        from .config import load_config
+        from .lock import AnalysisLockedError, analysis_lock
+        from .config import lock_path
+    except ImportError as exc:
+        human(f"{_MISSING_DEPS} ({exc})")
+        return 1
+    from ..analysis_db import initialize_analysis_database
+
+    collector_db, analysis_db = db_paths(args)
+    analysis_path = analysis_db or base_config.analysis_db_path()
+    if not os.path.isfile(analysis_path):
+        human(f"[!] dups: нет базы анализа {analysis_path} — сначала analyze")
+        return 1
+    if args.chunk is not None and args.chunk < 1:
+        human("[!] --chunk: целое больше нуля")
+        return 2
+    settings = dups_all.DupSettings.from_config(load_config(warn=human), chunk=args.chunk)
+    try:
+        with analysis_lock(lock_path(analysis_path)):
+            db = initialize_analysis_database(analysis_path)
+            try:
+                summary = dups_all.run(db, settings, scope=args.scope, rebuild=args.rebuild,
+                                       collector_path=collector_db or base_config.db_path(), log=human)
+            finally:
+                db.close()
+    except AnalysisLockedError as exc:
+        human(f"[!] {exc}")
+        return 2
+    except KeyboardInterrupt:
+        human("[*] dups: прервано — сделанные порции сохранены, запустите ещё раз, продолжит с места")
+        return 130
+    if as_json:
+        _print_json(summary)
+    return 0
+
+
+def cmd_export_zip(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    try:
+        from .export_zip import ExportFilters, export_zip, parse_attribute_filters
+    except ImportError as exc:
+        out(f"{_MISSING_DEPS} ({exc})")
+        return 1
+    from .lock import AnalysisLockedError
+
+    try:
+        attrs = parse_attribute_filters(args.attribute)
+    except ValueError as exc:
+        out(f"[!] {exc}")
+        return 2
+    filters = ExportFilters(verified_only=args.verified_only, accepted_only=args.accepted_only,
+                            no_open_flags=args.no_open_flags, domains=list(args.domain),
+                            persons=list(args.person), attributes=attrs, min_quality=args.min_quality,
+                            include_sensitive=args.include_sensitive)
+    collector_db, analysis_db = db_paths(args)
+    try:
+        result = export_zip(filters=filters, out_dir=args.out, analysis_db=analysis_db,
+                            collector_db=collector_db, include_originals=args.include_originals,
+                            xlsx=args.xlsx, log=out)
+    except AnalysisLockedError:
+        out("[!] export: другая выгрузка в этот каталог ещё идёт — повторите позже")
+        return 2
+    if result.get("error"):
+        out(f"[!] export --zip: {result['error']}")
+        return 1
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:

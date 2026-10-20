@@ -273,3 +273,22 @@ def test_faiss_child_path_gives_same_pairs(tmp_path):
         finally:
             db.close()
     assert out["numpy"] == out["faiss"]
+
+
+def test_cli_dups(tmp_path, monkeypatch):
+    from parser.analysis import cli
+
+    path = str(tmp_path / "analysis.sqlite")
+    db = initialize_analysis_database(path)
+    try:
+        _synthetic(db, 100, persons=10)
+    finally:
+        db.close()
+    monkeypatch.setenv("PHOTO_PARSER_ANALYSIS_DB", path)
+    lines: list[str] = []
+    args = cli.build_parser().parse_args(["dups", "--scope", "all", "--chunk", "40"])
+    assert cli.cmd_dups(args, out=lines.append) == 0
+    assert any("дубли лиц: 100/100" in line for line in lines) and lines[-1].startswith("[+] дубли:")
+    again: list[str] = []
+    assert cli.cmd_dups(cli.build_parser().parse_args(["dups"]), out=again.append) == 0
+    assert "лиц просмотрено 0" in again[-1]
