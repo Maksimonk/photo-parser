@@ -208,6 +208,8 @@ def run_analysis_menu() -> None:
         "  9) Откалибровать ансамбль по моим ручным меткам (≥ 50 на атрибут)\n"
         "  10) Открыть раздел «Разметка» (адрес в браузере)\n"
         "  11) Дообучить модели на ручной разметке (фоновый анализ делает это сам)\n"
+        "  12) Найти дубли по всей базе (только новое; полный проход — python -m scraper dups --scope all)\n"
+        "  13) Выгрузить размеченные лица в zip (кропы + таблицы) → export/\n"
         "  0) Назад"
     )
     choice = _ask("Пункт", "2")
@@ -246,6 +248,15 @@ def run_analysis_menu() -> None:
             run("train")
         except SystemExit:  # команды ещё нет в этой версии анализа
             print("[!] Дообучение недоступно в этой версии: python main.py --upgrade")
+    elif choice == "12":
+        run("dups", "--scope", "new")
+    elif choice == "13":
+        argv = ["export", "--zip"]
+        if _ask("Только годные лица (не отбракованные и не убранные дублем)? y/n", "y").lower().startswith("y"):
+            argv.append("--accepted-only")
+        if _ask("Только проверенные вручную? y/n", "n").lower().startswith("y"):
+            argv.append("--verified-only")
+        run(*argv)
     elif choice == "10":
         from .dashboard import server as dashboard
 
