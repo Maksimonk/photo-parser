@@ -11,16 +11,35 @@
 
 ## Установка
 
-```bash
-cd ~/Code/photo-parser
-python3 -m venv photo_parser
-source photo_parser/bin/activate
-pip install -r requirements.txt
-playwright install chromium
+Одна команда — и на чистом компьютере, и для обновления:
 
-# для разработки и тестов
-pip install -r requirements-dev.txt
-pytest
+```bash
+git clone <адрес репозитория> ~/Code/photo-parser
+cd ~/Code/photo-parser
+./setup.sh                      # macOS: можно двойным щелчком по setup.command
+```
+
+`setup.sh` находит Python 3.11–3.14 (лучше 3.12), берёт готовое окружение проекта
+(`photo_parser`, `.venv` или `venv`) или создаёт `.venv`, обновляет в нём pip и запускает
+`python main.py --upgrade`: библиотеки профиля анализа, Chromium, базы, все модели профиля,
+самопроверка. Глобально ничего не ставится. Параметры передаются в `--upgrade`:
+
+```bash
+./setup.sh --profile fast       # лёгкий анализ без torch (быстрее ставится)
+./setup.sh --without analysis   # только сбор фото
+./setup.sh --with dev           # и библиотеки для тестов (pytest)
+```
+
+Выбор (профиль и группы) запоминается в `data/database/install.json` и дальше
+повторяется сам. Профили: `fast` — база + `requirements-analysis.txt`; `balanced` и
+`max` (по умолчанию, как у анализа) — ещё `requirements-analysis-full.txt` (CLIP, FaceNet).
+
+Вручную, без скрипта (то же самое по шагам):
+
+```bash
+python3.12 -m venv .venv && source .venv/bin/activate
+python main.py --upgrade
+# тесты: python main.py --upgrade --with dev && pytest
 # на GitHub тесты гоняются автоматически (.github/workflows/test.yml)
 ```
 
@@ -35,8 +54,8 @@ Playwright ставит собственную сборку **Chrome for Testing
 ## Обновление — одной командой
 
 ```bash
-source photo_parser/bin/activate
-python main.py --upgrade
+git pull   # не обязательно: --upgrade сам делает git pull --ff-only
+./setup.sh                 # или в активированном окружении: python main.py --upgrade
 ```
 
 Что происходит (каждый шаг — строка в итоговой таблице и в `data/database/upgrade.log`):
@@ -44,22 +63,41 @@ python main.py --upgrade
 | шаг | что делает | если не получилось |
 |---|---|---|
 | 1. Проверки | запущено из venv проекта (глобально ничего не ставится); git на ветке; в файлах проекта нет ваших правок; сбор и анализ сейчас не идут; хватает места под копию | обновление **не начинается**, ничего не меняется; причина и что сделать — на экране (код выхода 2) |
-| 2. Резервная копия | `data/database/backups/code-<дата и время коммита>_<хэш>__saved-<время копии>Z/` (видно, с какой версией кода работала база): обе базы (SQLite backup API — целостный снимок, проверка `quick_check`), настройки, очередь, запреты, `manifest.json` с коммитом и sha256. Хранятся **все** копии — удаляете их только вы | дальше не идём |
+| 2. Резервная копия | `data/database/backups/code-<дата и время коммита>_<хэш>__saved-<время копии>Z/` (видно, с какой версией кода работала база): обе базы (SQLite backup API — целостный снимок, проверка `quick_check`), настройки, очередь, запреты, `manifest.json` с коммитом и sha256. Хранятся **все** копии — удаляете их только вы. На **чистом компьютере** (нет баз и `install.json`) копировать нечего: создаются каталоги `data/` и шаблоны из `examples/` | дальше не идём |
 | 3. Код | `git pull --ff-only`: история не переписывается, видно, какие коммиты пришли | расходится с сервером — остановка, разберитесь вручную |
-| 4. Библиотеки | `pip install -r` уже установленных групп (база; анализ — если есть OpenCV; analysis-full — если есть torch): докачивается недостающее и то, что требуют новые версии; затем `pip check` | миграции не запускаются |
+| 4. Библиотеки | `pip install -r` групп профиля (`install.json`; `--profile`, `--with`, `--without` меняют выбор): докачивается недостающее и то, что требуют новые версии; затем `pip check` | миграции не запускаются; конфликт `pip check` — предупреждение |
 | 5. Браузер | Chromium под версию Playwright (длинный таймаут, 3 попытки) | остальное продолжается; повторите позже |
 | 6. Миграции | новым кодом, в свежем процессе: схемы обеих баз до последних, проверка `quick_check` | откат — инструкция на экране |
-| 7. Модели | веса профиля анализа: sha256 скачанных сверяется, недостающие и битые качаются заново | анализ пропустит недостающие модели |
-| 8. Проверка | модули сбора, сайта и анализа импортируются | — |
+| 7. Модели | **все** веса профиля, в том числе кэш библиотек (CLIP, FaceNet): sha256 скачанных сверяется, недостающие и битые качаются заново | не скачался вес детектора или эмбеддера — ошибка; остальных — предупреждение |
+| 8. Самопроверка | `python -m scraper doctor` (см. ниже) | таблица с подсказками |
+
+Коды выхода: `0` — всё в порядке; `1` — ошибка; `2` — отказ до изменений (ничего не тронуто);
+`3` — сделано, но с предупреждениями.
 
 ```bash
 python main.py --upgrade --help            # все параметры
 python main.py --upgrade --skip-pull       # код не трогать (свои правки), остальное — да
 python main.py --upgrade --latest          # библиотеки — до последних допустимых версий
-python main.py --upgrade --with analysis-full   # поставить и тяжёлую группу анализа (CLIP, FaceNet)
+python main.py --upgrade --profile fast    # сменить профиль анализа (запоминается)
 python main.py --upgrade --skip-models     # без проверки весов (быстрее)
 python -m scraper upgrade                  # то же самое
 ```
+
+### Самопроверка: `doctor`
+
+```bash
+python -m scraper doctor          # или python main.py --doctor
+python -m scraper doctor --quick  # без запуска Chromium и моделей
+python -m scraper doctor --deep   # пересчитать sha256 всех весов (обычно — кэш)
+python -m scraper doctor --json   # для скриптов
+```
+
+Проверяет Python и окружение, версии библиотек против requirements, `pip check`, импорт
+модулей, запуск Chromium (`about:blank` за 30 с), запись в `data/`, свободное место, обе
+базы (`quick_check`; «код старее базы» — ошибка), sha256 весов профиля, FAISS и пробный
+прогон `tests/fixtures/faces/astronaut.jpg` через детекторы и эмбеддеры профиля без сети
+(лицо найдено, эмбеддинг нормирован, зеркальная копия похожа). Итог — таблица ✓ / ! / ✗
+с подсказкой; коды выхода те же: `0`, `1`, `3`.
 
 Резервные копии хранятся **только локально**: `data/`, `backups/` и `*.bak` исключены из
 git, а если папку данных перенести внутрь репозитория без такого исключения, обновление
@@ -91,12 +129,29 @@ python main.py --url "https://example.com/article" --headless
 python main.py --url "https://..." --settle-ms 8000 --scroll-passes 3 --wait-ms 5000
 
 # обойти сайт: исходная страница + ссылки с неё + ещё один уровень
-python main.py --url "https://example.com/" --crawl-depth 2 --max-pages 100
+python main.py --url "https://example.com/" --depth 2 --max-pages 100
 
-# массово добавить ссылки из data/database/queue.txt и разобрать очередь
-python main.py --import-queue
+# разобрать очередь: data/database/queue.txt подхватывается сам (= python -m scraper run)
 python main.py --parse-queue
+# только добавить ссылки из queue.txt в очередь, не разбирая
+python main.py --import-queue
 ```
+
+Имена флагов общие с `python -m scraper`: `--depth`, `--time-limit`, `--whole-site`,
+`--no-profile`, `--port`. Прежние (`--crawl-depth`, `--time-limit-seconds`,
+`--crawl-whole-site`, `--no-user-data-dir`, `--dashboard-port`) работают как синонимы
+(в терминале — подсказка о новом имени).
+
+**Очередь** везде значит одно — пункт меню 3, `--parse-queue`, `python -m scraper run` без
+URL, `resume`, `watch`: ссылки, которые поставили вы (`queue.txt`, `scraper add`, стартовые
+URL), разбираются **всегда**; ссылки, найденные обходом на страницах, — в пределах глубины
+`--depth` (по умолчанию из настроек или прерванного прогона, иначе 0). Сколько найденных
+ждёт за пределом глубины, сбор пишет сам.
+
+Меню (`python main.py`): 1–12 — как раньше; **13) Автосбор** (следить за очередью),
+**14) Состояние всего**, **15) Вернуть упавшие страницы в очередь**, **16) Самопроверка**.
+В «Анализ лиц…» — **11) Дообучить модели на ручной разметке** (`python -m scraper train`;
+фоновый анализ делает это сам).
 
 При запуске меню или сбора поднимается **дашборд** на `http://127.0.0.1:8765/`.
 Это только наблюдение: менять настройки, очереди или файлы из браузера нельзя
@@ -191,8 +246,17 @@ python -m scraper run https://example.com/gallery --pause-after-load
 # без окна (капчу тогда пройти негде — страница отложится)
 python -m scraper run --headless
 
-# продолжить после обрыва (глубина и лимиты берутся из прерванного прогона)
+# разобрать очередь / продолжить после обрыва (queue.txt подхватывается сам;
+# глубина и лимиты — из настроек или прерванного прогона)
 python -m scraper run                # то же самое: python -m scraper resume
+
+# поставить ссылки в очередь, ничего не открывая
+python -m scraper add https://example.com/a example.com/b
+
+# автосбор: держит сбор, подхватывает новые строки queue.txt, без дела — спит
+python -m scraper watch                       # --interval 60 --until 07:00 --recrawl-days 7
+python -m scraper stop                        # из другого окна: после текущей страницы
+python -m scraper stop --now                  # сразу (SIGTERM; страница вернётся в очередь)
 
 # несколько браузеров параллельно (на одном домене всё равно одна страница за раз)
 python -m scraper run --workers 4
@@ -202,6 +266,10 @@ python -m scraper run --fast
 
 # что происходит: очередь, прогоны, паузы доменов, место на диске
 python -m scraper status             # --json — для скриптов
+python -m scraper status --all       # и автосбор, queue.txt, фоновый анализ, разметка, модели
+
+# самопроверка установки (то же — последний шаг --upgrade)
+python -m scraper doctor
 
 # вернуть упавшие страницы в очередь (failed/dead; --captcha, --gone — и эти)
 python -m scraper retry-failed
@@ -221,7 +289,24 @@ python -m scraper migrate
 python -m scraper models download
 python -m scraper analyze            # тоже можно прерывать и запускать снова
 python -m scraper export             # → export/best/<person_id>.jpg + manifest
+python -m scraper train              # дообучить модели на ручной разметке
 ```
+
+| команда | что делает |
+|---|---|
+| `run [URL…]` / `resume` | собрать URL; без URL — разобрать очередь |
+| `add URL…` | поставить в очередь без обхода (`--force` — разобрать заново) |
+| `watch` | автосбор: следить за `queue.txt` и очередью |
+| `stop [--now]` | мягко остановить сбор / автосбор |
+| `import [FILE]` | ссылки из файла в очередь |
+| `retry-failed` | вернуть упавшие страницы в очередь |
+| `status [--all]` | состояние; `--all` — всё сразу |
+| `serve` | дашборд и «Разметка» |
+| `verify` / `sweep` / `migrate` | целостность, сироты, схема БД |
+| `doctor` / `upgrade` | самопроверка / обновление |
+| `analyze`, `reanalyze`, `export`, `photos`, `compare-models`, `calibrate`, `models`, `dups`, `train` | анализ лиц |
+
+Коды выхода `watch` и `stop`: `0` — штатно (`stop`: `1` — не остановился за `--wait` секунд).
 
 Коды выхода `run`: `0` — очередь разобрана; `4` — остановлено (Ctrl+C, SIGTERM,
 лимит времени, мало места) — запустите ещё раз; `3` — этот датасет уже собирает
