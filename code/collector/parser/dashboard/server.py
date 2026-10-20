@@ -1008,6 +1008,12 @@ def _make_handler(ctx: _DashboardContext):
             if path in ("/review", "/review.html"):
                 self._send_static("review.html", "text/html; charset=utf-8")
                 return
+            if path in ("/db", "/db.html"):
+                self._send_static("db.html", "text/html; charset=utf-8")
+                return
+            if path == "/api/db" or path.startswith("/api/db/"):
+                self._send_db_api(path, query)
+                return
             if path.startswith("/orig/"):
                 from . import review_api
 
@@ -1060,6 +1066,44 @@ def _make_handler(ctx: _DashboardContext):
                 self._send_json(payload, status=status)
                 return
             self._send_error(404, "not found")
+
+        def _send_db_api(self, path: str, query: dict[str, list[str]]) -> None:
+            """Страница «Базы данных» (db_api.py): JSON или поток CSV, только чтение."""
+            from . import db_api
+
+            route = db_api.csv_route(path)
+            if route is None:
+                status, payload = db_api.handle_get(path, query, ctx)
+                self._send_json(payload, status=status)
+                return
+            try:
+                filename, chunks = db_api.table_csv(ctx, route[0], route[1], query)
+            except db_api.ApiError as e:
+                self._send_error(e.status, e.message)
+                return
+            self._send_stream("text/csv; charset=utf-8", chunks, {
+                "Content-Disposition": f'attachment; filename="{filename}"'})
+
+        def _send_stream(self, content_type: str, chunks: Any, extra: dict[str, str]) -> None:
+            """Ответ кусками (chunked): большая выгрузка не собирается в памяти."""
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            for key, value in extra.items():
+                self.send_header(key, value)
+            self.end_headers()
+            try:
+                for chunk in chunks:
+                    if chunk:
+                        self.wfile.write(b"%X\r\n%s\r\n" % (len(chunk), chunk))
+                self.wfile.write(b"0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            finally:
+                close = getattr(chunks, "close", None)
+                if close:
+                    close()
 
         def _send_photo(self, raw_id: str) -> None:
             try:
