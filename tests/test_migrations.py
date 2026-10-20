@@ -269,8 +269,10 @@ def test_empty_database_of_the_old_chain_is_set_aside_and_recreated(dataset, cap
     for path, init in pairs:
         db = init(path)
         try:
-            names = [r["name"] for r in db.query_all("SELECT name FROM schema_migrations ORDER BY version")]
-            assert names[0] == "001_baseline_2026_10" and current_version(db) == len(names)
+            rows = db.query_all("SELECT version, name FROM schema_migrations ORDER BY version")
+            names = [r["name"] for r in rows]
+            # номера могут идти с пропуском (миграции параллельных веток), важен последний
+            assert names[0] == "001_baseline_2026_10" and current_version(db) == rows[-1]["version"]
         finally:
             db.close()
         backups = os.listdir(os.path.join(os.path.dirname(path), "backups"))

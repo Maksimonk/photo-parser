@@ -1,0 +1,674 @@
+"""Выгрузка размеченных лиц в zip: ``scraper export --zip``.
+
+Состав архива ``faces-export-<время>.zip``:
+
+* ``faces/<сайт>/<персона>_<face_id>.jpg`` — кроп «как на документы» (``folders.face_crop``,
+  параметры — ``CropSettings.from_config``; ключ и версия кода кропа — в манифесте);
+* ``faces.csv`` — строка на лицо: откуда снимок, рамка, качество, персона, годно ли,
+  убрано ли дублем, открытые флаги и по каждому атрибуту действующее значение +
+  источник (вручную/модели) + уверенность;
+* ``attributes.csv`` / ``attributes.jsonl`` — то же «длинно»: строка на (лицо, атрибут) с
+  моделями и их версиями, согласием, ручной меткой (кто, когда);
+* ``labels_history.csv`` — все ручные метки, включая заменённые; пустое значение = метка снята;
+* ``images.csv`` — каждый адрес и каждая страница, где найден снимок (коллектор), и кластер
+  одинаковых снимков (``scraper dups``);
+* ``dup_decisions.csv`` — решения по дублям (группы и пары), вся история;
+* ``originals/`` — исходники (``--include-originals``); ``faces.xlsx`` — ``--xlsx`` (≤ 200 тыс. строк);
+* ``LICENSES.md`` — ограничения весов моделей; ``manifest.json`` — коммит, миграции,
+  фильтры, кроп, модели, водяные знаки данных, число строк и sha256 каждого файла.
+
+Чувствительные атрибуты (``taxonomy.SENSITIVE_ATTRIBUTES``: тон кожи, цвет глаз,
+этничность) не выгружаются без ``--include-sensitive``.
+
+Всё читается в одной транзакции чтения (analysis.sqlite + база коллектора через
+``ATTACH … mode=ro``) — согласованный снимок, пока анализ работает. Архив пишется
+потоком в ``<имя>.zip.part`` (ZIP64, JPEG без сжатия, текст — deflate, sha256 на ходу)
+и переименовывается в конце; под замком выгрузки. Исходники и базы не меняются.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import time
+import zipfile
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
+
+from .. import config as base_config
+from .config import AnalysisConfig, export_dir, load_config, project_root
+from .export import EXPORT_LOCK, QUALITY_FIELDS
+from .source import readonly_uri
+
+XLSX_MAX_ROWS = 200_000
+FALSE_FACES = ("low_confidence", "manual_removed")
+DEFAULT_SENSITIVE = frozenset({"skin_tone", "skin_ita", "eye_color", "ethnicity"})
+_IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".bmp", ".tif", ".tiff"}
+
+
+def sensitive_attributes() -> frozenset[str]:
+    from . import taxonomy
+
+    return frozenset(getattr(taxonomy, "SENSITIVE_ATTRIBUTES", DEFAULT_SENSITIVE))
+
+
+@dataclass
+class ExportFilters:
+    verified_only: bool = False  # есть ручная метка или ручное решение по дублю
+    accepted_only: bool = False  # не убрано дублем и не забраковано (reject_reason IS NULL)
+    no_open_flags: bool = False  # без открытых флагов «Нужна проверка»
+    domains: list[str] = field(default_factory=list)
+    persons: list[int] = field(default_factory=list)
+    attributes: list[tuple[str, str]] = field(default_factory=list)  # (атрибут, значение)
+    min_quality: Optional[float] = None
+    include_sensitive: bool = False
+
+
+def parse_attribute_filters(items: Iterable[str]) -> list[tuple[str, str]]:
+    out = []
+    for item in items or ():
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"--attribute {item!r}: нужно атрибут=значение, например gender=female")
+        out.append((key.strip(), value.strip()))
+    return out
+
+
+class _Hashing:
+    """Запись в открытый элемент zip с подсчётом sha256 и размера."""
+
+    def __init__(self, raw: Any):
+        self.raw, self.sha, self.size = raw, hashlib.sha256(), 0
+
+    def write(self, data: bytes) -> None:
+        self.raw.write(data)
+        self.sha.update(data)
+        self.size += len(data)
+
+
+class _Archive:
+    def __init__(self, path: str):
+        self.zf = zipfile.ZipFile(path, "w", allowZip64=True)
+        self.files: dict[str, dict[str, Any]] = {}
+        self.stamp = time.localtime()[:6]
+
+    def entry(self, name: str, *, stored: bool = False):
+        info = zipfile.ZipInfo(name, date_time=self.stamp)
+        info.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+        info.external_attr = 0o644 << 16
+        archive = self
+
+        class _Ctx:
+            def __enter__(self_inner) -> _Hashing:
+                self_inner.raw = archive.zf.open(info, "w", force_zip64=True)
+                self_inner.w = _Hashing(self_inner.raw)
+                return self_inner.w
+
+            def __exit__(self_inner, *exc: Any) -> None:
+                self_inner.raw.close()
+                if exc[0] is None:
+                    archive.files[name] = {"sha256": self_inner.w.sha.hexdigest(), "bytes": self_inner.w.size}
+
+        return _Ctx()
+
+    def put(self, name: str, data: bytes, *, stored: bool = False) -> None:
+        with self.entry(name, stored=stored) as w:
+            w.write(data)
+
+    def close(self) -> None:
+        self.zf.close()
+
+
+class _CsvSink:
+    """csv.writer → элемент zip (UTF-8 с BOM — чтобы Excel открыл кириллицу)."""
+
+    def __init__(self, w: _Hashing, header: Sequence[str]):
+        self.w, self.buf = w, io.StringIO()
+        self.writer = csv.writer(self.buf, lineterminator="\n")
+        self.rows = 0
+        w.write("﻿".encode("utf-8"))
+        self._emit(header)
+
+    def _emit(self, row: Sequence[Any]) -> None:
+        self.writer.writerow(["" if v is None else v for v in row])
+        self.w.write(self.buf.getvalue().encode("utf-8"))
+        self.buf.seek(0)
+        self.buf.truncate()
+
+    def row(self, row: Sequence[Any]) -> None:
+        self._emit(row)
+        self.rows += 1
+
+
+def _iso(epoch: Any) -> Optional[str]:
+    if epoch is None:
+        return None
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(epoch)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _r(value: Any) -> Any:
+    return round(value, 4) if isinstance(value, float) else value
+
+
+def _chunks(seq: Sequence[Any], n: int = 900) -> Iterator[Sequence[Any]]:
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
+
+
+def _marks(n: int) -> str:
+    return ",".join("?" * n)
+
+
+def _open_snapshot(analysis_path: str, collector_path: str, log: Callable[[str], None]) -> tuple[sqlite3.Connection, bool]:
+    conn = sqlite3.connect(readonly_uri(analysis_path), uri=True, timeout=30.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    has_collector = False
+    if os.path.isfile(collector_path):
+        try:
+            conn.execute("ATTACH DATABASE ? AS c", (readonly_uri(collector_path),))
+            conn.execute("SELECT 1 FROM c.images LIMIT 1").fetchall()
+            has_collector = True
+        except sqlite3.Error as exc:
+            log(f"[!] export --zip: без источников фото — база коллектора не открылась: {exc}")
+    else:
+        log(f"[!] export --zip: без источников фото — нет {collector_path}")
+    conn.execute("BEGIN")  # одна транзакция чтения: согласованный снимок обеих баз
+    return conn, has_collector
+
+
+def _table_exists(conn: sqlite3.Connection, name: str, schema: str = "main") -> bool:
+    return conn.execute(f"SELECT 1 FROM {schema}.sqlite_master WHERE type IN ('table','view') AND name = ?",
+                        (name,)).fetchone() is not None
+
+
+# --- выбор лиц ---------------------------------------------------------------------------
+
+
+_FACES_SQL = """
+    SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.det_score, f.detector,
+           f.detector_version, f.embedder, f.reject_reason, a.path AS a_path, a.width AS img_w,
+           a.height AS img_h, a.source_kind, a.image_id AS a_image_id,
+           {quality}, fp.person_id, COALESCE(fp.is_best, 0) AS is_best,
+           (ex.face_id IS NOT NULL) AS excluded,
+           (SELECT COUNT(*) FROM review_flags rf WHERE rf.face_id = f.face_id AND rf.status = 'open') AS open_flags
+      FROM faces f
+      JOIN analysis_images a ON a.sha256 = f.sha256
+      LEFT JOIN face_quality q ON q.face_id = f.face_id
+      LEFT JOIN face_person fp ON fp.face_id = f.face_id
+      LEFT JOIN (SELECT DISTINCT face_id FROM excluded_faces) ex ON ex.face_id = f.face_id
+     WHERE {where}
+     ORDER BY f.face_id
+"""
+_QUALITY_COLS = ", ".join(f"q.{c} AS q_{c}" for c in QUALITY_FIELDS)
+
+
+def _where(filters: ExportFilters) -> tuple[str, list[Any]]:
+    where = [f"COALESCE(f.reject_reason, '') NOT IN ({_marks(len(FALSE_FACES))})"]
+    params: list[Any] = list(FALSE_FACES)
+    if filters.accepted_only:
+        where += ["f.reject_reason IS NULL", "ex.face_id IS NULL"]
+    if filters.no_open_flags:
+        where.append("NOT EXISTS (SELECT 1 FROM review_flags rf WHERE rf.face_id = f.face_id AND rf.status = 'open')")
+    if filters.verified_only:
+        where.append(
+            "(EXISTS (SELECT 1 FROM manual_labels m WHERE m.face_id = f.face_id AND m.superseded_by IS NULL "
+            "AND m.value IS NOT NULL) OR EXISTS (SELECT 1 FROM face_dup_face_decisions d WHERE d.face_id = f.face_id "
+            "AND d.superseded_by IS NULL AND d.source = 'manual' AND d.decision != 'undone'))")
+    if filters.persons:
+        where.append(f"fp.person_id IN ({_marks(len(filters.persons))})")
+        params += [int(p) for p in filters.persons]
+    if filters.min_quality is not None:
+        where.append("q.total >= ?")
+        params.append(float(filters.min_quality))
+    for attr, value in filters.attributes:
+        where.append("EXISTS (SELECT 1 FROM effective_attributes ea WHERE ea.face_id = f.face_id AND "
+                     "ea.attribute = ? AND (ea.value = ? OR (ea.value IS NULL AND ea.value_num = CAST(? AS REAL))))")
+        params += [attr, value, value]
+    return " AND ".join(where), params
+
+
+def _sources(conn: sqlite3.Connection, has_collector: bool, shas: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """sha256 → первая строка коллектора (адрес, страница, заголовок, сайт) + все сайты."""
+    out: dict[str, dict[str, Any]] = {}
+    if not has_collector:
+        return out
+    from .dups_all import _host, _norm_domain
+
+    for part in _chunks(list(shas)):
+        for r in conn.execute(
+                f"SELECT image_id, sha256, source_url, page_url, page_title, page_domain, domain, path "
+                f"FROM c.images WHERE sha256 IN ({_marks(len(part))}) ORDER BY image_id", list(part)):
+            item = out.get(r["sha256"])
+            domain = _norm_domain(r["page_domain"]) or _norm_domain(r["domain"]) or _host(r["page_url"])
+            if item is None:
+                item = out[r["sha256"]] = {**dict(r), "domain": domain, "domains": set()}
+            if domain:
+                item["domains"].add(domain)
+    return out
+
+
+def _fresh_paths(conn: sqlite3.Connection, has_collector: bool, shas: Sequence[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not has_collector:
+        return out
+    registry = _table_exists(conn, "image_files", "c")
+    for part in _chunks(list(shas)):
+        if registry:
+            for r in conn.execute(f"SELECT sha256, path FROM c.image_files WHERE sha256 IN ({_marks(len(part))})",
+                                  list(part)):
+                out[r["sha256"]] = r["path"]
+        for r in conn.execute(
+                f"SELECT sha256, path FROM c.images WHERE sha256 IN ({_marks(len(part))}) AND path IS NOT NULL "
+                f"AND download_status IN ('downloaded', 'duplicate') ORDER BY image_id", list(part)):
+            out.setdefault(r["sha256"], r["path"])
+    return out
+
+
+def _person_part(person_id: Any) -> str:
+    return f"p{int(person_id)}" if person_id is not None else "noperson"
+
+
+# --- основная функция ----------------------------------------------------------------------
+
+
+def export_zip(cfg: Optional[AnalysisConfig] = None, *, filters: Optional[ExportFilters] = None,
+               out_dir: Optional[str] = None, analysis_db: Optional[str] = None,
+               collector_db: Optional[str] = None, data_dir: Optional[str] = None,
+               include_originals: bool = False, xlsx: bool = False,
+               log: Callable[[str], None] = print) -> dict[str, Any]:
+    """Собрать архив. Вернуть сводку (путь, число лиц, sha256 архива)."""
+    from ..analysis_db import initialize_analysis_database
+    from .lock import analysis_lock
+
+    cfg = cfg or load_config(warn=log)
+    filters = filters or ExportFilters()
+    root = os.path.abspath(out_dir or export_dir())
+    analysis_path = analysis_db or base_config.analysis_db_path()
+    collector_path = collector_db or base_config.db_path()
+    dataset_root = data_dir or base_config.data_dir()
+    if not os.path.isfile(analysis_path):
+        return {"error": f"нет {analysis_path}"}
+    initialize_analysis_database(analysis_path).close()  # схема догнана до чтения
+    os.makedirs(root, exist_ok=True)
+    name = f"faces-export-{time.strftime('%Y%m%d-%H%M%S')}"
+    final = os.path.join(root, f"{name}.zip")
+    part = f"{final}.part"
+    started = time.monotonic()
+    with analysis_lock(os.path.join(root, EXPORT_LOCK)):
+        conn, has_collector = _open_snapshot(analysis_path, collector_path, log)
+        archive = _Archive(part)
+        try:
+            summary = _write_all(conn, has_collector, archive, cfg, filters, dataset_root,
+                                 include_originals, xlsx, analysis_path, collector_path, log)
+            archive.close()
+            os.replace(part, final)
+        except BaseException:
+            archive.close()
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise
+        finally:
+            try:
+                conn.execute("COMMIT")
+            except sqlite3.Error:
+                pass
+            conn.close()
+    digest = hashlib.sha256()
+    with open(final, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    summary.update({"path": final, "sha256": digest.hexdigest(), "bytes": os.path.getsize(final),
+                    "seconds": round(time.monotonic() - started, 2)})
+    log(f"[+] export --zip: лиц {summary['faces']}, кропов {summary['crops']}"
+        + (f", без кропа {summary['crop_errors']}" if summary["crop_errors"] else "")
+        + f" → {final} ({summary['bytes'] / 1e6:.1f} МБ, {summary['seconds']} с)")
+    return summary
+
+
+def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive, cfg: AnalysisConfig,
+               filters: ExportFilters, dataset_root: str, include_originals: bool, xlsx: bool,
+               analysis_path: str, collector_path: str, log: Callable[[str], None]) -> dict[str, Any]:
+    import cv2
+
+    from .folders import CROP_CODE_VERSION, CropSettings, face_crop, jpeg_bytes, slug
+
+    sensitive = sensitive_attributes()
+    hidden = set() if filters.include_sensitive else set(sensitive)
+    where, params = _where(filters)
+    sql = _FACES_SQL.format(quality=_QUALITY_COLS, where=where)
+    # 1) отбор: id лиц, снимки, сайты (фильтр по сайту — в Python: у снимка их может быть несколько)
+    selected: list[dict[str, Any]] = []
+    for r in conn.execute(sql, params):
+        selected.append(dict(r))
+    sources = _sources(conn, has_collector, sorted({f["sha256"] for f in selected}))
+    if filters.domains:
+        want = {d.lower().removeprefix("www.") for d in filters.domains}
+        selected = [f for f in selected if (sources.get(f["sha256"]) or {}).get("domains", set()) & want]
+    ids = [int(f["face_id"]) for f in selected]
+    log(f"[*] export --zip: отобрано лиц {len(ids)}")
+    counts: dict[str, int] = {}
+
+    # 2) кропы (по снимку — одно чтение файла)
+    crop = CropSettings.from_config(cfg)
+    fresh = _fresh_paths(conn, has_collector, sorted({f["sha256"] for f in selected}))
+    by_sha: dict[str, list[dict[str, Any]]] = {}
+    for f in selected:
+        by_sha.setdefault(f["sha256"], []).append(f)
+    crop_info: dict[int, dict[str, Any]] = {}
+    crops = errors = 0
+    for sha, faces in by_sha.items():
+        rel = fresh.get(sha) or faces[0]["a_path"] or ""
+        bgr = cv2.imread(os.path.join(dataset_root, rel), cv2.IMREAD_COLOR) if rel else None
+        domain = slug((sources.get(sha) or {}).get("domain")) or ("video" if faces[0]["source_kind"] == "video_frame" else "_")
+        for f in faces:
+            if bgr is None:
+                crop_info[int(f["face_id"])] = {"error": "исходник не читается"}
+                errors += 1
+                continue
+            image, share = face_crop(bgr, f, crop)
+            entry = f"faces/{domain}/{_person_part(f['person_id'])}_{f['face_id']}.jpg"
+            archive.put(entry, jpeg_bytes(image, cfg.export_jpeg_quality), stored=True)
+            crop_info[int(f["face_id"])] = {"file": entry, "whole_photo": int(share is not None)}
+            crops += 1
+        if len(crop_info) % 2000 < len(faces):
+            log(f"[*] export --zip: кропов {crops}/{len(ids)}")
+    counts["faces/"] = crops
+
+    # 3) атрибуты: список столбцов (без чувствительных, если не просили)
+    attrs = sorted({r[0] for r in conn.execute(
+        "SELECT DISTINCT attribute FROM face_attribute_ensemble UNION SELECT DISTINCT attribute FROM manual_labels")}
+        - hidden)
+    face_cols = ["face_id", "image_id", "sha256", "domain", "source_url", "page_url", "page_title",
+                 "x", "y", "w", "h", "image_width", "image_height", "det_score", "detector", "detector_version",
+                 "embedder", "reject_reason", *[f"quality_{c}" for c in QUALITY_FIELDS], "person_id", "is_best",
+                 "accepted", "excluded", "open_flags", "crop_file", "crop_whole_photo", "crop_error"]
+    for a in attrs:
+        face_cols += [a, f"{a}__source", f"{a}__confidence"]
+    xlsx_rows: Optional[list[list[Any]]] = [] if xlsx and len(ids) <= XLSX_MAX_ROWS else None
+    if xlsx and xlsx_rows is None:
+        log(f"[!] export --zip: faces.xlsx пропущен — строк больше {XLSX_MAX_ROWS}")
+    with archive.entry("faces.csv") as w:
+        sink = _CsvSink(w, face_cols)
+        info_by_id = {int(f["face_id"]): f for f in selected}
+        for part in _chunks(ids):
+            eff: dict[int, dict[str, Any]] = {}
+            for r in conn.execute(f"SELECT * FROM effective_attributes WHERE face_id IN ({_marks(len(part))})",
+                                  list(part)):
+                if r["attribute"] in hidden:
+                    continue
+                eff.setdefault(int(r["face_id"]), {})[r["attribute"]] = dict(r)
+            for fid in part:
+                f = info_by_id[fid]
+                src = sources.get(f["sha256"]) or {}
+                ci = crop_info.get(fid, {})
+                accepted = int(f["reject_reason"] is None and not f["excluded"])
+                row = [fid, src.get("image_id") or f["image_id"] or f["a_image_id"], f["sha256"], src.get("domain"),
+                       src.get("source_url"), src.get("page_url"), src.get("page_title"),
+                       _r(f["x"]), _r(f["y"]), _r(f["w"]), _r(f["h"]), f["img_w"], f["img_h"], _r(f["det_score"]),
+                       f["detector"], f["detector_version"], f["embedder"], f["reject_reason"],
+                       *[_r(f[f"q_{c}"]) for c in QUALITY_FIELDS], f["person_id"], int(f["is_best"] or 0),
+                       accepted, int(bool(f["excluded"])), int(f["open_flags"] or 0), ci.get("file"),
+                       ci.get("whole_photo"), ci.get("error")]
+                for a in attrs:
+                    e = eff.get(fid, {}).get(a)
+                    if e is None:
+                        row += [None, None, None]
+                    else:
+                        value = e["value"] if e["value"] is not None else _r(e["value_num"])
+                        row += [value, e["source"], _r(e["confidence"])]
+                sink.row(row)
+                if xlsx_rows is not None:
+                    xlsx_rows.append(row)
+        counts["faces.csv"] = sink.rows
+
+    # 4) атрибуты «длинно»: модели и версии из ансамбля, ручная метка
+    attr_cols = ["face_id", "attribute", "value", "value_num", "source", "confidence", "agreement", "n_models",
+                 "contributing_models", "model_value", "model_confidence", "rule_version", "manual_reviewer",
+                 "manual_labeled_at"]
+    with archive.entry("attributes.csv") as wc:
+        sink = _CsvSink(wc, attr_cols)
+        jsonl = _Spill()
+        for part in _chunks(ids):
+            contrib = {(int(r["face_id"]), r["attribute"]): r["contributing_models_json"] for r in conn.execute(
+                f"SELECT face_id, attribute, contributing_models_json FROM face_attribute_ensemble "
+                f"WHERE face_id IN ({_marks(len(part))})", list(part))}
+            for r in conn.execute(f"SELECT * FROM effective_attributes WHERE face_id IN ({_marks(len(part))}) "
+                                  f"ORDER BY face_id, attribute", list(part)):
+                if r["attribute"] in hidden:
+                    continue
+                models = json.loads(contrib.get((int(r["face_id"]), r["attribute"])) or "[]")
+                models_short = [{k: m.get(k) for k in ("model", "version", "value", "value_num", "confidence")
+                                 if m.get(k) is not None} for m in models]
+                rec = {"face_id": r["face_id"], "attribute": r["attribute"], "value": r["value"],
+                       "value_num": _r(r["value_num"]), "source": r["source"], "confidence": _r(r["confidence"]),
+                       "agreement": _r(r["agreement_score"]), "n_models": r["n_models"],
+                       "contributing_models": models_short, "model_value": r["model_value"],
+                       "model_confidence": _r(r["model_confidence"]), "rule_version": r["rule_version"],
+                       "manual_reviewer": r["reviewer"], "manual_labeled_at": _iso(r["labeled_at"])}
+                sink.row([json.dumps(v, ensure_ascii=False) if k == "contributing_models" else v
+                          for k, v in rec.items()])
+                jsonl.add((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+        counts["attributes.csv"] = sink.rows
+    with archive.entry("attributes.jsonl") as wj:
+        jsonl.drain(wj)
+    counts["attributes.jsonl"] = counts["attributes.csv"]
+
+    # 5) история ручных меток (все версии; пустое значение — метка снята)
+    with archive.entry("labels_history.csv") as w:
+        sink = _CsvSink(w, ["id", "face_id", "attribute", "value", "removed", "reviewer", "created_at",
+                            "created_at_epoch", "note", "superseded_by", "current"])
+        for part in _chunks(ids):
+            for r in conn.execute(f"SELECT * FROM manual_labels WHERE face_id IN ({_marks(len(part))}) ORDER BY id",
+                                  list(part)):
+                if r["attribute"] in hidden:
+                    continue
+                sink.row([r["id"], r["face_id"], r["attribute"], r["value"], int(r["value"] is None), r["reviewer"],
+                          _iso(r["created_at"]), r["created_at"], r["note"], r["superseded_by"],
+                          int(r["superseded_by"] is None)])
+        counts["labels_history.csv"] = sink.rows
+
+    # 6) снимки: каждый адрес и страница + кластер одинаковых снимков
+    shas = sorted(by_sha)
+    has_clusters = _table_exists(conn, "image_dup_clusters")
+    has_occ = has_collector and _table_exists(conn, "image_occurrences", "c")
+    with archive.entry("images.csv") as w:
+        sink = _CsvSink(w, ["sha256", "kind", "image_id", "source_url", "page_url", "page_title", "domain",
+                            "first_seen", "dup_cluster_id", "dup_canonical_sha", "dup_cluster_size",
+                            "dup_cross_domain", "dup_cluster_domains"])
+        for part in _chunks(shas):
+            cl = {}
+            if has_clusters:
+                cl = {r["sha256"]: dict(r) for r in conn.execute(
+                    f"SELECT * FROM image_dup_clusters WHERE sha256 IN ({_marks(len(part))})", list(part))}
+            rows_by_sha: dict[str, list[list[Any]]] = {sha: [] for sha in part}
+            if has_collector:
+                for r in conn.execute(
+                        f"SELECT image_id, sha256, source_url, page_url, page_title, COALESCE(page_domain, domain) AS d, "
+                        f"discovered_at FROM c.images WHERE sha256 IN ({_marks(len(part))}) ORDER BY image_id",
+                        list(part)):
+                    rows_by_sha[r["sha256"]].append(["image", r["image_id"], r["source_url"], r["page_url"],
+                                                     r["page_title"], r["d"], r["discovered_at"]])
+                if has_occ:
+                    for r in conn.execute(
+                            f"SELECT i.sha256, o.image_id, o.page_url, o.first_seen_at FROM c.image_occurrences o "
+                            f"JOIN c.images i ON i.image_id = o.image_id WHERE i.sha256 IN ({_marks(len(part))}) "
+                            f"ORDER BY o.image_id, o.first_seen_at", list(part)):
+                        rows_by_sha[r["sha256"]].append(["occurrence", r["image_id"], None, r["page_url"], None,
+                                                         None, _iso(r["first_seen_at"])])
+            for sha in part:
+                c = cl.get(sha) or {}
+                tail = [c.get("cluster_id"), c.get("canonical_sha"), c.get("size"), c.get("cross_domain"),
+                        c.get("domains_json")]
+                for row in rows_by_sha[sha] or [["analysis", None, None, None, None, None, None]]:
+                    sink.row([sha, *row, *tail])
+        counts["images.csv"] = sink.rows
+
+    # 7) решения по дублям (вся история)
+    with archive.entry("dup_decisions.csv") as w:
+        sink = _CsvSink(w, ["kind", "id", "face_id", "face_a", "face_b", "group_key", "pair_id", "decision",
+                            "source", "reviewer", "created_at", "superseded_by", "current"])
+        wanted = set(ids)
+        for r in conn.execute("SELECT * FROM face_dup_face_decisions ORDER BY id"):
+            if int(r["face_id"]) in wanted:
+                sink.row(["face", r["id"], r["face_id"], None, None, r["group_key"], None, r["decision"],
+                          r["source"], r["reviewer"], _iso(r["created_at"]), r["superseded_by"],
+                          int(r["superseded_by"] is None)])
+        for r in conn.execute("SELECT * FROM face_dup_decisions ORDER BY id"):
+            if int(r["face_a"]) in wanted or int(r["face_b"]) in wanted:
+                sink.row(["pair", r["id"], None, r["face_a"], r["face_b"], None, r["pair_id"], r["decision"],
+                          r["source"], r["reviewer"], _iso(r["created_at"]), r["superseded_by"],
+                          int(r["superseded_by"] is None)])
+        counts["dup_decisions.csv"] = sink.rows
+
+    # 8) исходники и xlsx
+    originals = 0
+    if include_originals:
+        for sha in shas:
+            rel = fresh.get(sha) or by_sha[sha][0]["a_path"] or ""
+            path = os.path.join(dataset_root, rel)
+            if not rel or not os.path.isfile(path):
+                continue
+            ext = os.path.splitext(rel)[1].lower() or ".bin"
+            with archive.entry(f"originals/{sha}{ext}", stored=ext in _IMAGE_EXT) as w, open(path, "rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    w.write(block)
+            originals += 1
+        counts["originals/"] = originals
+    if xlsx_rows is not None:
+        from ..dashboard.xlsx import build_xlsx
+
+        archive.put("faces.xlsx", build_xlsx(face_cols, xlsx_rows, sheet_name="Лица"))
+        counts["faces.xlsx"] = len(xlsx_rows)
+
+    archive.put("LICENSES.md", _licenses(sensitive, filters.include_sensitive).encode("utf-8"))
+    manifest = _manifest(conn, has_collector, cfg, filters, crop, CROP_CODE_VERSION, counts, archive.files,
+                         hidden, sensitive, analysis_path, collector_path, include_originals)
+    archive.put("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+    return {"faces": len(ids), "crops": crops, "crop_errors": errors, "originals": originals,
+            "counts": counts, "manifest": manifest}
+
+
+class _Spill:
+    """Строки jsonl, пока пишется attributes.csv (в zip открыт один элемент за раз):
+    в памяти не больше порции, остальное — во временном файле."""
+
+    LIMIT = 50_000
+
+    def __init__(self) -> None:
+        import tempfile
+
+        self.lines: list[bytes] = []
+        self.file = tempfile.TemporaryFile(prefix="photo-parser-export-")
+
+    def add(self, line: bytes) -> None:
+        self.lines.append(line)
+        if len(self.lines) >= self.LIMIT:
+            self.file.writelines(self.lines)
+            self.lines.clear()
+
+    def drain(self, w: _Hashing) -> None:
+        try:
+            self.file.writelines(self.lines)
+            self.file.seek(0)
+            for block in iter(lambda: self.file.read(1 << 20), b""):
+                w.write(block)
+        finally:
+            self.file.close()
+
+
+def _git_commit() -> Optional[str]:
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=project_root(), capture_output=True, text=True,
+                             timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None if out.returncode == 0 else None
+
+
+def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig, filters: ExportFilters,
+              crop: Any, crop_code: int, counts: dict[str, int], files: dict[str, dict[str, Any]],
+              hidden: set[str], sensitive: frozenset[str], analysis_path: str, collector_path: str,
+              include_originals: bool) -> dict[str, Any]:
+    def one(sql: str) -> Any:
+        row = conn.execute(sql).fetchone()
+        return row[0] if row else None
+
+    models: dict[str, set[str]] = {}
+    for sql in ("SELECT DISTINCT model_name, model_version FROM face_attribute_predictions",
+                "SELECT DISTINCT model_name, model_version FROM face_embeddings",
+                "SELECT DISTINCT model_name, model_version FROM image_embeddings",
+                "SELECT DISTINCT detector, detector_version FROM faces WHERE detector IS NOT NULL",
+                "SELECT DISTINCT embedder, embedder_version FROM faces WHERE embedder IS NOT NULL"):
+        for name, version in conn.execute(sql):
+            models.setdefault(str(name), set()).add(str(version or ""))
+    migrations = {"analysis": [r[0] for r in conn.execute("SELECT name FROM schema_migrations ORDER BY version")]}
+    watermarks = {"max_face_id": one("SELECT MAX(face_id) FROM faces"),
+                  "max_manual_label_id": one("SELECT MAX(id) FROM manual_labels"),
+                  "max_dup_face_decision_id": one("SELECT MAX(id) FROM face_dup_face_decisions"),
+                  "max_dup_pair_decision_id": one("SELECT MAX(id) FROM face_dup_decisions")}
+    if has_collector:
+        migrations["collector"] = [r[0] for r in conn.execute("SELECT name FROM c.schema_migrations ORDER BY version")]
+        watermarks["max_collector_image_id"] = one("SELECT MAX(image_id) FROM c.images")
+    return {
+        "format": "photo-parser-faces-zip/1",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "git_commit": _git_commit(),
+        "databases": {"analysis": os.path.abspath(analysis_path),
+                      "collector": os.path.abspath(collector_path) if has_collector else None},
+        "migrations": migrations,
+        "filters": {**asdict(filters), "false_detections_excluded": list(FALSE_FACES),
+                    "include_originals": include_originals},
+        "sensitive_attributes": {"known": sorted(sensitive), "included": bool(filters.include_sensitive),
+                                 "excluded": sorted(hidden)},
+        "accepted_definition": "reject_reason IS NULL AND лицо не в excluded_faces",
+        "verified_definition": "текущая ручная метка со значением или ручное решение keep/drop по дублю",
+        "crop": {**asdict(crop), "key": crop.key(), "code_version": crop_code,
+                 "jpeg_quality": cfg.export_jpeg_quality},
+        "profile": cfg.profile,
+        "models": {name: sorted(v) for name, v in sorted(models.items())},
+        "rule_versions": [r[0] for r in conn.execute(
+            "SELECT DISTINCT rule_version FROM face_attribute_ensemble WHERE rule_version IS NOT NULL ORDER BY 1")],
+        "watermarks": watermarks,
+        "row_counts": counts,
+        "files": dict(sorted(files.items())),
+    }
+
+
+def _licenses(sensitive: frozenset[str], included: bool) -> str:
+    lines = [
+        "# Лицензии и ограничения",
+        "",
+        "Метки в этом архиве получены моделями, у части которых веса — только для",
+        "некоммерческого/исследовательского использования. Метки, выведенные из них, наследуют",
+        "это ограничение:",
+        "",
+        "- InsightFace buffalo_l (детектор, эмбеддинги, возраст/пол, ориентиры) — non-commercial research;",
+        "- CR-FIQA (качество лица) — research-only;",
+        "- FairFace (возраст, пол) — CC BY 4.0 на данные, веса — исследовательские;",
+        "- CelebAMask-HQ parsing (разбор лица) — non-commercial (датасет CelebA);",
+        "- VGGFace2 FaceNet (эмбеддинги) — VGGFace2 — только исследовательские цели.",
+        "",
+        "Коммерческое использование меток требует замены этих моделей или отдельной лицензии.",
+        "Кропы и исходные фото — материалы сайтов-источников (адреса в images.csv); права на них",
+        "у владельцев.",
+        "",
+        "## Чувствительные признаки",
+        "",
+        f"Атрибуты {', '.join(sorted(sensitive))} — оценка моделью воспринимаемой внешности на",
+        "снимке (освещение, фильтры, грим), а не факт о человеке; этничность и подобные признаки",
+        "нельзя использовать для решений о людях.",
+        f"В этом архиве они {'ВКЛЮЧЕНЫ (--include-sensitive)' if included else 'не выгружены'}.",
+        "",
+    ]
+    return "\n".join(lines)

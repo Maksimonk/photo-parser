@@ -658,6 +658,46 @@ def _data_hygiene(db: Database) -> None:
     data_dictionary.sync_meta_columns(db, data_dictionary.ANALYSIS)
     analyze(db)
 
+# --- 010: дубли по всей базе (``scraper dups``) ----------------------------------------
+# Сначала одинаковые снимки — кластерами картинок (sha256 / dHash / CLIP картинок), потом
+# лица. Строка image_dup_clusters — на каждую просмотренную картинку (одиночка — кластер
+# из себя: её «точные копии» с разных адресов и сайтов тоже видны). Ход — водяные знаки
+# в dup_scan_state: каждая порция пишет строки и знак одной транзакцией (обрыв — порция
+# заново, не всё). Смена параметров или модели — полный проход.
+_DUPS_ALL_SCHEMA = (
+    """
+    CREATE TABLE image_dup_clusters (
+        sha256           TEXT    PRIMARY KEY,
+        cluster_id       INTEGER NOT NULL,      -- наименьший rowid analysis_images в кластере
+        canonical_sha    TEXT    NOT NULL,      -- самая крупная картинка кластера (w·h)
+        evidence         TEXT,                  -- JSON: copies, pages, dhash, clip — лучшая связь
+        best_dist        INTEGER,               -- наименьший dHash до другой картинки кластера
+        size             INTEGER NOT NULL DEFAULT 1,
+        own_domains_json TEXT,                  -- сайты, где найдена сама картинка
+        domains_json     TEXT,                  -- сайты всего кластера
+        cross_domain     INTEGER NOT NULL DEFAULT 0,  -- кластер встречается больше чем на одном сайте
+        computed_at      REAL    NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_idc_cluster ON image_dup_clusters(cluster_id)",
+    "CREATE INDEX idx_idc_multi ON image_dup_clusters(cross_domain, size) WHERE size > 1 OR cross_domain = 1",
+    """
+    CREATE TABLE dup_scan_state (
+        method          TEXT    PRIMARY KEY,    -- images | faces
+        model_name      TEXT,
+        model_version   TEXT,
+        params_hash     TEXT    NOT NULL,
+        last_face_id    INTEGER NOT NULL DEFAULT 0,
+        last_sha_rowid  INTEGER NOT NULL DEFAULT 0,
+        pass_started_at REAL,
+        pass_done       INTEGER NOT NULL DEFAULT 0,
+        stats_json      TEXT,
+        updated_at      REAL    NOT NULL
+    )
+    """,
+    "ALTER TABLE face_dup_groups ADD COLUMN domains_json TEXT",
+    "ALTER TABLE face_dup_groups ADD COLUMN cross_domain INTEGER NOT NULL DEFAULT 0",
+)
 
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
@@ -686,6 +726,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(7, "007_schema_cleanup", run=_schema_cleanup),
     Migration(8, "008_manual_faces", _MANUAL_FACES_SCHEMA),
     Migration(9, "009_data_hygiene", run=_data_hygiene),
+    Migration(10, "010_dups_all", _DUPS_ALL_SCHEMA),
 )
 
 
