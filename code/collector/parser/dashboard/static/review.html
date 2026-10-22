@@ -85,9 +85,10 @@
     .toast.show { display: block; }
     .grid.photos { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
     .grid.photos .tile img { height: 150px; object-fit: cover; }
-    .imgwrap.drawing { cursor: crosshair; } .imgwrap.drawing img { user-select: none; -webkit-user-drag: none; }
+    .imgwrap.drawing, .qimg.drawing { cursor: crosshair; } .imgwrap.drawing img, .qimg.drawing img { user-select: none; -webkit-user-drag: none; }
     .box-overlay.clickable { pointer-events: auto; cursor: pointer; }
     .box-overlay.draft { border-style: dashed; }
+    .box-overlay.thin { border-width: 1px; opacity: .85; } .box-overlay.thin span { opacity: .9; }
     .tagform { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px 12px; margin: 10px 0; }
     .tagform label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); }
     table.flags td, table.flags th { padding: 3px 8px; }
@@ -166,7 +167,7 @@
       <kbd>1</kbd>…<kbd>9</kbd> — ответ в выбранной строке · <kbd>Space</kbd> — «Да, верно» (как предлагают модели) · <kbd>U</kbd> — не определить ·
       <kbd>S</kbd> — пропустить вопрос (не знаю) · <kbd>Y</kbd>/<kbd>N</kbd> — да/нет · <kbd>↑</kbd><kbd>↓</kbd> — строка ·
       <kbd>Enter</kbd> — сохранить лицо и дальше · <kbd>Esc</kbd> — пропустить лицо · <kbd>Z</kbd> — отменить последнее лицо ·
-      <kbd>X</kbd> — фото не подходит · <kbd>O</kbd> — карточка лица · <kbd>?</kbd> — справка
+      <kbd>X</kbd> — фото не подходит · <kbd>O</kbd> — карточка лица · <kbd>A</kbd> — добавить пропущенное лицо · <kbd>?</kbd> — справка
     </div>
     <div id="qCard"></div>
   </section>
@@ -437,7 +438,9 @@ function renderQueue() {
   const rej = rejectRu(it.reject_reason);
   box.innerHTML = `<div class="qcard">
     <div>
-      <div class="qimg" id="qWrap"><img id="qImg" src="/orig/${esc(it.sha256)}" alt="исходное фото"></div>
+      <div class="qimg" id="qWrap"><img id="qImg" src="/orig/${esc(it.sha256)}" alt="исходное фото" draggable="false"></div>
+      <div class="hint" id="qFacesLine">Лица на фото: загружаю…</div>
+      <div id="qTagBox"></div>
       <div class="qsrc"><img src="/face/${it.face_id}.jpg" alt="лицо" title="Открыть карточку лица (O)" id="qCrop">
         <div class="lines">
           <div>${sourceLine(it)}</div>
@@ -449,7 +452,7 @@ function renderQueue() {
         </div></div>
     </div>
     <div>
-      <div class="qhead"><b>Вопросов по этому лицу: ${it.questions.length}</b><span class="hint">рамка на фото — это лицо</span></div>
+      <div class="qhead"><b>Вопросов по этому лицу: ${it.questions.length}</b><span class="hint">жёлтая рамка на фото — это лицо</span></div>
       <div id="qRows"></div>
       <div class="qnav">
         <button class="btn primary" id="qSave"><kbd>Enter</kbd> Сохранить и дальше</button>
@@ -459,10 +462,24 @@ function renderQueue() {
       </div>
       <details class="more" id="qDev"><summary>Подробнее (модели)</summary><div id="qDevBody"></div></details>
     </div></div>`;
-  const img = $("#qImg");
-  const draw = () => { $("#qWrap").querySelectorAll(".box-overlay").forEach((n) => n.remove()); drawBox($("#qWrap"), img, it, "#facc15", "это лицо"); };
+  const img = $("#qImg"), wrap = $("#qWrap");
+  // все лица снимка: текущее — жёлтое, остальные — тонко, клик — их карточка
+  const draw = () => {
+    wrap.querySelectorAll(".box-overlay").forEach((n) => n.remove());
+    const k = img.clientWidth / (img.naturalWidth || 1);
+    (it._faces || []).filter((f) => f.face_id !== it.face_id).forEach((f) => {
+      const color = faceColor(f);
+      wrap.insertAdjacentHTML("beforeend", `<div class="box-overlay clickable thin" title="${esc(faceTitle(f))} — открыть карточку" data-id="${f.face_id}" style="left:${f.x * k}px;top:${f.y * k}px;width:${f.w * k}px;height:${f.h * k}px;border-color:${color}"><span style="background:${color}">№${f.face_id}${f.manual ? " вручную" : ""}</span></div>`);
+    });
+    wrap.querySelectorAll(".box-overlay.clickable").forEach((n) => n.addEventListener("click", () => openFace(+n.dataset.id, (it._faces || []).map((f) => f.face_id))));
+    drawBox(wrap, img, it, "#facc15", `это лицо №${it.face_id}`);
+    if (Q_DRAWER) Q_DRAWER.paint();
+  };
   img.addEventListener("load", draw); if (img.complete && img.naturalWidth) draw();
   Q.redraw = draw;
+  Q_DRAWER = faceDrawer({wrap, img, sha: it.sha256, hint: $("#qFacesLine"), tagBox: $("#qTagBox"),
+    onSaved: () => refreshQueueFaces(), onCancel: () => renderFacesLine(it)});
+  if (it._faces) renderFacesLine(it); else refreshQueueFaces();
   $("#qCrop").addEventListener("click", () => openFace(it.face_id));
   $("#qOpen").addEventListener("click", () => openFace(it.face_id));
   $("#qPhoto").addEventListener("click", () => openPhoto(it.sha256));
@@ -475,6 +492,22 @@ function renderQueue() {
     ${q.models.length ? `<table><tr><th>модель</th><th>ответ</th><th>уверенность</th></tr>${q.models.map((m) =>
       `<tr><td>${esc(m.model)}</td><td>${esc(vru(q.check, m.value) ?? fmt(m.value_num, 1))}</td><td>${fmt(m.confidence)}</td></tr>`).join("")}</table>` : ""}</div>`).join("");
   renderRows(); prefetch();
+}
+// лица того же снимка (для рамок и «добавить пропущенное»)
+async function refreshQueueFaces() {
+  const it = cur(); if (!it) return;
+  try { it._faces = (await getJSON("/api/review/image/" + it.sha256)).faces; } catch (e) { it._faces = []; }
+  if (cur() !== it) return;
+  renderFacesLine(it); if (Q.redraw) Q.redraw();
+}
+function renderFacesLine(it) {
+  const line = $("#qFacesLine"); if (!line) return;
+  const faces = it._faces || [];
+  const others = faces.filter((f) => f.face_id !== it.face_id);
+  const kept = others.filter((f) => !f.reject_reason).length, rej = others.length - kept;
+  line.innerHTML = `Лиц на снимке: ${faces.length || 1}. Жёлтая рамка — это лицо${others.length ? `; остальные: годных ${kept}${rej ? `, отбраковано ${rej}` : ""} (клик по рамке — карточка)` : ""}.
+    <button class="btn" id="qAddFace" title="Модели пропустили лицо — обведите его мышью"><kbd>A</kbd> Добавить пропущенное лицо</button>`;
+  $("#qAddFace").addEventListener("click", () => Q_DRAWER && Q_DRAWER.begin());
 }
 function hotkeyOf(q, v) { for (const [k, x] of Object.entries(q.hotkeys || {})) if (x === v) return k; return null; }
 function optBtn(i, act, value, label, key, cls = "") {
@@ -604,7 +637,9 @@ async function undoQueue() {
   } catch (e) { Q.history.push(h); toast(e.message, true); }
 }
 function queueKey(e, k) {
+  if (Q_DRAWER && Q_DRAWER.active) { if (k === "escape") { e.preventDefault(); Q_DRAWER.cancel(); } return; }
   const it = cur(); if (!it) { if (k === "z") { e.preventDefault(); undoQueue(); } return; }
+  if (k === "a") { e.preventDefault(); if (Q_DRAWER) Q_DRAWER.begin(); return; }
   const q = it.questions[Q.row];
   if (k === "arrowdown" || k === "j") { e.preventDefault(); Q.row = Math.min(it.questions.length - 1, Q.row + 1); Q.typed = ""; renderRows(); return; }
   if (k === "arrowup" || k === "k") { e.preventDefault(); Q.row = Math.max(0, Q.row - 1); Q.typed = ""; renderRows(); return; }
@@ -1053,6 +1088,7 @@ async function openPerson(personId) {
 }
 function closeModal() {
   const wasFace = $("#modalBox").dataset.face;
+  if (PHOTO_DRAWER) { PHOTO_DRAWER.cancel(); PHOTO_DRAWER = null; }
   $("#modal").classList.remove("open"); $("#modalBox").dataset.face = "";
   // в карточке могли поставить метку — вопросы текущего лица очереди обновить
   const it = cur();
@@ -1102,9 +1138,61 @@ $("#pMore").addEventListener("click", () => loadPhotos(false));
 
 const TAG_ATTRS = ["gender", "glasses", "headwear", "face_mask", "facial_hair", "expression", "eyes", "mouth",
   "head_pose", "gaze_at_camera", "tattoo_visible", "piercing_visible", "heavy_makeup_or_filter", "relevance"];
+let PHOTO_DRAWER = null, Q_DRAWER = null;  // рисование в окне «Фото» и в карточке «Разметить»
+// ---- новое лицо вручную: рамка мышью + теги (общая часть «Фото» и «Разметить») ----
+let DRAWER = null;  // идёт протяжка рамки: окно слушает один обработчик на всю страницу
+window.addEventListener("mousemove", (e) => { if (DRAWER) DRAWER.move(e); });
+window.addEventListener("mouseup", () => { if (DRAWER) DRAWER.up(); });
+const DRAW_HINT = "Обведите лицо мышью: зажмите и тяните от угла до угла. Лучше с запасом: лоб, подбородок, уши. Esc — отмена.";
+function faceDrawer({wrap, img, sha, hint, tagBox, onSaved, onCancel}) {
+  const st = {on: false, start: null, draft: null};
+  const scale = () => img.clientWidth / (img.naturalWidth || 1);
+  const point = (e) => { const r = img.getBoundingClientRect(); const k = scale();
+    return {x: Math.max(0, Math.min(img.naturalWidth, (e.clientX - r.left) / k)), y: Math.max(0, Math.min(img.naturalHeight, (e.clientY - r.top) / k))}; };
+  const api = {
+    get active() { return st.on || !!st.draft; },
+    paint() {
+      wrap.querySelectorAll(".box-overlay.draft").forEach((n) => n.remove());
+      if (!st.draft) return; const k = scale(), d = st.draft;
+      wrap.insertAdjacentHTML("beforeend", `<div class="box-overlay draft" style="left:${d.x * k}px;top:${d.y * k}px;width:${d.w * k}px;height:${d.h * k}px;border-color:#2563eb"><span style="background:#2563eb">новое лицо</span></div>`);
+    },
+    begin() { st.draft = null; st.on = true; tagBox.innerHTML = ""; api.paint(); wrap.classList.add("drawing"); if (hint) hint.textContent = DRAW_HINT; },
+    cancel() { st.on = false; st.start = null; st.draft = null; DRAWER = null; wrap.classList.remove("drawing"); tagBox.innerHTML = ""; api.paint(); if (onCancel) onCancel(); },
+    move(e) { if (!st.start) return; const p = point(e);
+      st.draft = {x: Math.min(st.start.x, p.x), y: Math.min(st.start.y, p.y), w: Math.abs(p.x - st.start.x), h: Math.abs(p.y - st.start.y)}; api.paint(); },
+    up() { if (!st.start) return; st.start = null; DRAWER = null;
+      if (!st.draft || st.draft.w < 8 || st.draft.h < 8) { st.draft = null; api.paint(); return; }
+      st.on = false; wrap.classList.remove("drawing"); showTagForm(); },
+  };
+  wrap.addEventListener("mousedown", (e) => { if (!st.on) return; e.preventDefault(); st.start = point(e); st.draft = {x: st.start.x, y: st.start.y, w: 0, h: 0}; DRAWER = api; });
+  function showTagForm() {
+    const fields = TAG_ATTRS.map((name) => { const a = attrSpec(name); if (!a) return "";
+      return `<label>${esc(aru(name))}<select data-attr="${name}"><option value="">— не знаю</option>${a.values.filter((v) => v !== "unable_to_identify").map((v) => `<option value="${esc(v)}">${esc(vru(name, v))}</option>`).join("")}</select></label>`; }).join("");
+    tagBox.innerHTML = `<div class="card" style="display:block"><b>Теги нового лица</b> <span class="muted">(всё необязательно — остальное досчитают модели)</span>
+      <div class="tagform"><label>возраст, лет<input type="text" inputmode="numeric" data-attr="age_estimate" placeholder="число"></label>${fields}</div>
+      <div class="actions"><button class="btn primary" data-act="save">Сохранить лицо</button><button class="btn" data-act="redraw">Нарисовать заново</button><button class="btn" data-act="cancel">Отмена</button></div></div>`;
+    if (hint) hint.textContent = `Рамка: ${Math.round(st.draft.w)}×${Math.round(st.draft.h)} px. Выберите теги (необязательно) и сохраните.`;
+    tagBox.querySelector('[data-act="redraw"]').addEventListener("click", api.begin);
+    tagBox.querySelector('[data-act="cancel"]').addEventListener("click", api.cancel);
+    tagBox.querySelector('[data-act="save"]').addEventListener("click", async () => {
+      const labels = {}; tagBox.querySelectorAll("[data-attr]").forEach((el) => { if (el.value.trim()) labels[el.dataset.attr] = el.value.trim(); });
+      const d = st.draft;
+      try {
+        if (!await ensureReviewer()) return;
+        const out = await post("face/add", {sha256: sha, box: {x: d.x, y: d.y, w: d.w, h: d.h}, labels});
+        st.draft = null; tagBox.innerHTML = ""; api.paint();
+        toast("Лицо добавлено — остальное досчитает анализ (фоновый или следующий запуск)");
+        if (onSaved) onSaved(out);
+      } catch (e) { toast(e.message, true); }
+    });
+  }
+  return api;
+}
+function faceColor(f) { return f.manual ? "#7c3aed" : (f.reject_reason ? "#f59e0b" : "#16a34a"); }
+function faceTitle(f) { return f.reject_reason ? `отбраковано: ${rejectRu(f.reject_reason)}` : (f.manual ? "добавлено вручную" : "годное лицо"); }
+
 async function openPhoto(sha) {
   const d = await getJSON("/api/review/image/" + sha);
-  let draft = null;
   $("#modalBox").dataset.face = "";
   $("#modalBox").innerHTML = `
     <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><b>Фото №${d.image_id ?? "—"}</b>
@@ -1117,52 +1205,23 @@ async function openPhoto(sha) {
   $("#modal").classList.add("open");
   $("#closeModal").addEventListener("click", closeModal);
   const img = $("#porig"), wrap = $("#pwrap");
-  const scale = () => img.clientWidth / img.naturalWidth;
+  const drawer = faceDrawer({wrap, img, sha: d.sha256, hint: $("#drawHint"), tagBox: $("#tagBox"),
+    onSaved: () => { openPhoto(sha); if (activeTab === "photos") loadPhotos(true); if (activeTab === "label") refreshQueueFaces(); }});
+  PHOTO_DRAWER = drawer;
   const drawFaces = () => {
     wrap.querySelectorAll(".box-overlay").forEach((n) => n.remove());
-    const k = scale();
+    const k = img.clientWidth / (img.naturalWidth || 1);
     d.faces.forEach((f, i) => {
-      const color = f.manual ? "#7c3aed" : (f.reject_reason ? "#f59e0b" : "#16a34a");
-      const label = `№${i + 1}${f.manual ? " вручную" : ""}${f.pending ? " · ожидает анализа" : ""}`;
-      const title = f.reject_reason ? `отбраковано: ${rejectRu(f.reject_reason)}` : (f.manual ? "добавлено вручную" : "годное лицо");
-      wrap.insertAdjacentHTML("beforeend", `<div class="box-overlay clickable" title="${esc(title)}" data-id="${f.face_id}" style="left:${f.x * k}px;top:${f.y * k}px;width:${f.w * k}px;height:${f.h * k}px;border-color:${color}"><span style="background:${color}">${esc(label)}</span></div>`);
+      const color = faceColor(f);
+      const label = `№${f.face_id}${f.manual ? " вручную" : ""}${f.pending ? " · ожидает анализа" : ""}`;
+      wrap.insertAdjacentHTML("beforeend", `<div class="box-overlay clickable" title="${esc(faceTitle(f))}" data-id="${f.face_id}" style="left:${f.x * k}px;top:${f.y * k}px;width:${f.w * k}px;height:${f.h * k}px;border-color:${color}"><span style="background:${color}">${esc(label)}</span></div>`);
     });
     wrap.querySelectorAll(".box-overlay.clickable").forEach((n) => n.addEventListener("click", () => openFace(+n.dataset.id, d.faces.map((f) => f.face_id))));
-    if (draft) wrap.insertAdjacentHTML("beforeend", `<div class="box-overlay draft" style="left:${draft.x * k}px;top:${draft.y * k}px;width:${draft.w * k}px;height:${draft.h * k}px;border-color:#2563eb"></div>`);
+    drawer.paint();
   };
-  img.addEventListener("load", drawFaces);
-  let start = null;
-  const point = (e) => { const r = img.getBoundingClientRect(); const k = scale();
-    return {x: Math.max(0, Math.min(img.naturalWidth, (e.clientX - r.left) / k)), y: Math.max(0, Math.min(img.naturalHeight, (e.clientY - r.top) / k))}; };
-  const onDown = (e) => { if (!wrap.classList.contains("drawing")) return; e.preventDefault(); start = point(e); draft = {x: start.x, y: start.y, w: 0, h: 0}; };
-  const onMove = (e) => { if (!start) return; const p = point(e);
-    draft = {x: Math.min(start.x, p.x), y: Math.min(start.y, p.y), w: Math.abs(p.x - start.x), h: Math.abs(p.y - start.y)}; drawFaces(); };
-  const onUp = () => { if (!start) return; start = null;
-    if (!draft || draft.w < 8 || draft.h < 8) { draft = null; drawFaces(); return; }
-    wrap.classList.remove("drawing"); showTagForm(); };
-  wrap.addEventListener("mousedown", onDown); window.addEventListener("mousemove", onMove); window.addEventListener("mouseup", onUp, {once: false});
-  $("#startDraw").addEventListener("click", () => { draft = null; drawFaces(); $("#tagBox").innerHTML = "";
-    wrap.classList.add("drawing"); $("#drawHint").textContent = "Обведите лицо мышью: зажмите и тяните от угла до угла. Лучше с запасом: лоб, подбородок, уши."; });
-  function showTagForm() {
-    const fields = TAG_ATTRS.map((name) => { const a = attrSpec(name); if (!a) return "";
-      return `<label>${esc(aru(name))}<select data-attr="${name}"><option value="">— не знаю</option>${a.values.filter((v) => v !== "unable_to_identify").map((v) => `<option value="${esc(v)}">${esc(vru(name, v))}</option>`).join("")}</select></label>`; }).join("");
-    $("#tagBox").innerHTML = `<div class="card" style="display:block"><b>Теги нового лица</b> <span class="muted">(всё необязательно — остальное досчитают модели)</span>
-      <div class="tagform"><label>возраст, лет<input type="text" inputmode="numeric" data-attr="age_estimate" placeholder="число"></label>${fields}</div>
-      <div class="actions"><button class="btn primary" id="saveFace">Сохранить лицо</button><button class="btn" id="redraw">Нарисовать заново</button><button class="btn" id="cancelDraw">Отмена</button></div></div>`;
-    $("#drawHint").textContent = `Рамка: ${Math.round(draft.w)}×${Math.round(draft.h)} px. Выберите теги и сохраните.`;
-    $("#redraw").addEventListener("click", () => $("#startDraw").click());
-    $("#cancelDraw").addEventListener("click", () => { draft = null; $("#tagBox").innerHTML = ""; drawFaces(); });
-    $("#saveFace").addEventListener("click", async () => {
-      const labels = {}; $("#tagBox").querySelectorAll("[data-attr]").forEach((el) => { if (el.value.trim()) labels[el.dataset.attr] = el.value.trim(); });
-      try {
-        await post("face/add", {sha256: d.sha256, box: {x: draft.x, y: draft.y, w: draft.w, h: draft.h}, labels});
-        toast("Лицо добавлено — остальное досчитает анализ (фоновый или следующий запуск)");
-        openPhoto(sha); if (activeTab === "photos") loadPhotos(true);
-      } catch (e) { toast(e.message, true); }
-    });
-  }
+  img.addEventListener("load", drawFaces); if (img.complete && img.naturalWidth) drawFaces();
+  $("#startDraw").addEventListener("click", drawer.begin);
 }
-
 // ============================ справка «?» ==========================================================
 const HELP = `<div style="display:flex;justify-content:space-between"><h3>Как размечать</h3><button class="btn" id="helpClose">Закрыть (Esc)</button></div>
   <p><b>Разметить</b> — главная вкладка: одно лицо за раз, все вопросы по нему сразу. Слева — исходное фото с рамкой (это лицо),
@@ -1172,7 +1231,7 @@ const HELP = `<div style="display:flex;justify-content:space-between"><h3>Как
   <tr><td>Разметить</td><td><kbd>1</kbd>…<kbd>9</kbd> — ответ в выбранной строке · <kbd>Space</kbd> — «Да, верно» · <kbd>U</kbd> — не определить ·
     <kbd>S</kbd> — пропустить вопрос (не знаю) · <kbd>Y</kbd>/<kbd>N</kbd> — да/нет · <kbd>↑</kbd><kbd>↓</kbd> — строка · цифры в строке-числе — своё число ·
     <kbd>Enter</kbd> — сохранить лицо и дальше · <kbd>Esc</kbd> — пропустить лицо · <kbd>Z</kbd> — отменить последнее лицо (все его ответы или пропуск) ·
-    <kbd>X</kbd> — фото не подходит · <kbd>O</kbd> — карточка лица</td></tr>
+    <kbd>X</kbd> — фото не подходит · <kbd>O</kbd> — карточка лица · <kbd>A</kbd> — обвести лицо, которое модели пропустили (Esc — отмена)</td></tr>
   <tr><td>Дубли и люди</td><td>клик — выгружать / не выгружать · <kbd>Shift</kbd>+клик — отметить «другой человек» · <kbd>J</kbd>/<kbd>K</kbd> — по группам ·
     <kbd>Enter</kbd> — применить · <kbd>A</kbd> — выгружать все · <kbd>D</kbd> — не выгружать ни одно · <kbd>Z</kbd> — отменить последнее решение (или всю пачку)</td></tr>
   <tr><td>Быстрая проверка по признаку</td><td><kbd>←→↑↓</kbd>/<kbd>J</kbd><kbd>K</kbd> — по лицам · <kbd>Space</kbd>/<kbd>Y</kbd> — «Да, верно» · <kbd>1</kbd>…<kbd>9</kbd> — значение ·
@@ -1212,6 +1271,7 @@ document.addEventListener("keydown", (e) => {
   if (isHelp) { e.preventDefault(); toggleHelp(true); return; }
   const k = e.key.toLowerCase();
   if ($("#modal").classList.contains("open")) {
+    if (k === "escape" && PHOTO_DRAWER && PHOTO_DRAWER.active) { e.preventDefault(); PHOTO_DRAWER.cancel(); return; }
     if (k === "escape") { closeModal(); return; }
     if (k === "arrowleft") { e.preventDefault(); faceStep(-1); return; }
     if (k === "arrowright") { e.preventDefault(); faceStep(1); return; }

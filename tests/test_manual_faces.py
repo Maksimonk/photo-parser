@@ -73,3 +73,16 @@ def test_russian_labels_in_summary():
         if spec.kind == "categorical":
             assert name in ATTRIBUTE_LABELS
             assert all(v in value_labels(name) for v in spec.allowed()), name
+
+
+def test_manual_box_over_found_face_is_refused_but_false_face_is_not(adb):
+    # s2: модель нашла лицо 10,10,50×60 — рамка поверх него не второе лицо
+    with pytest.raises(ValueError, match="уже есть лицо №1"):
+        review.add_manual_face(adb, "s2", {"x": 8, "y": 6, "w": 55, "h": 66}, reviewer="me", now=1.0)
+    # рядом, не поверх — можно
+    review.add_manual_face(adb, "s2", {"x": 120, "y": 10, "w": 50, "h": 60}, reviewer="me", now=2.0)
+    # ложное срабатывание на том же месте не мешает: там лица «нет»
+    with adb.transaction():
+        adb.execute("UPDATE faces SET reject_reason = 'not_face' WHERE face_id = 1")
+    out = review.add_manual_face(adb, "s2", {"x": 8, "y": 6, "w": 55, "h": 66}, reviewer="me", now=3.0)
+    assert out["face_id"] > 1

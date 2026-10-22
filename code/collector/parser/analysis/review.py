@@ -1006,6 +1006,19 @@ def image_detail(db: Database, sha256: str, collector_path: Optional[str] = None
     return out
 
 
+MANUAL_OVERLAP_IOU = 0.5  # рамка человека совпадает с найденным лицом не меньше — это то же лицо
+
+
+def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax, ay, aw, ah = (float(v) for v in a)
+    bx, by, bw, bh = (float(v) for v in b)
+    iw = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+    ih = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    inter = iw * ih
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
 def add_manual_face(db: Database, sha256: str, box: dict[str, float], *, reviewer: str, now: float,
                     labels: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Лицо, которое модели не нашли: рамку рисует человек, теги — его ручные метки.
@@ -1032,6 +1045,17 @@ def add_manual_face(db: Database, sha256: str, box: dict[str, float], *, reviewe
         spec = ATTRIBUTES.get(attr)
         if spec is None or spec.kind == "per_model":
             raise ValueError(f"неизвестный атрибут {attr!r}")
+    # поверх уже найденного лица — не второе лицо, а ошибка: его можно разметить как есть
+    # (ложные срабатывания и убранные вручную не мешают — там лица «нет»)
+    from .quality import NOT_REAL_FACES
+
+    for other in db.query_all("SELECT face_id, x, y, w, h, reject_reason FROM faces WHERE sha256 = ?", (sha256,)):
+        if other["reject_reason"] in NOT_REAL_FACES:
+            continue
+        overlap = _box_iou((x, y, w, h), (other["x"], other["y"], other["w"], other["h"]))
+        if overlap >= MANUAL_OVERLAP_IOU:
+            raise ValueError(f"здесь уже есть лицо №{other['face_id']} (совпадает на {overlap:.0%}) — "
+                             "откройте его карточку, а не рисуйте заново")
     queue = JobQueue(db)
     with db.transaction():
         cur = db.execute(
