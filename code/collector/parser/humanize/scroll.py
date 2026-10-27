@@ -34,20 +34,23 @@ def _wheel(page, dy: int) -> None:
         return
     except Exception:  # noqa: BLE001
         pass
-    try:
-        page.evaluate("dy => window.scrollBy(0, dy)", dy)
-    except Exception:  # noqa: BLE001
-        pass
+    from .. import scroller
+
+    scroller.step(page, dy)
 
 
 def _pointer_in_page(page, rng: random.Random) -> None:
+    """Указатель — внутри того, что листаем: колесо крутит область под курсором."""
+    from .. import scroller
+
     width, height = inner_size(page)
+    x0, y0, x1, y1 = scroller.rect(page) or (0, 0, width, height)
     x, y = last_xy(page)
-    nx = min(max(40, x + rng.randint(-36, 36)), max(80, width - 40))
-    ny = min(max(40, y + rng.randint(-28, 28)), max(80, height - 40))
+    nx = min(max(x0 + 40, x + rng.randint(-36, 36)), max(x0 + 80, x1 - 40))
+    ny = min(max(y0 + 40, y + rng.randint(-28, 28)), max(y0 + 80, y1 - 40))
     if abs(nx - x) < 4 and abs(ny - y) < 4:
-        nx = rng.randint(int(width * 0.25), int(width * 0.75))
-        ny = rng.randint(int(height * 0.28), int(height * 0.72))
+        nx = rng.randint(int(x0 + (x1 - x0) * 0.25), int(x0 + (x1 - x0) * 0.75))
+        ny = rng.randint(int(y0 + (y1 - y0) * 0.28), int(y0 + (y1 - y0) * 0.72))
     move_to(page, nx, ny, rng)
 
 
@@ -55,11 +58,14 @@ def human_scroll_down(page, motion: Optional["Humanize"] = None) -> int:
     """Один «экран» вниз мини-шагами колеса. Возвращает нетто пикселей вниз."""
     from . import Humanize
 
+    from .. import scroller
+
     motion = motion or Humanize()
     rng = motion.rng
     _pointer_in_page(page, rng)
     _, height = inner_size(page)
     total = int(max(280, height * rng.uniform(0.52, 0.92)))
+    before = scroller.metrics(page)
     lo, hi = motion.wheel_ticks
     ticks = rng.randint(lo, hi)
     remaining = total
@@ -73,6 +79,10 @@ def human_scroll_down(page, motion: Optional["Humanize"] = None) -> int:
         _wheel(page, part)
         remaining -= part
         wait_ms(page, scaled_randint(rng, 45, 190))
+    after = scroller.metrics(page)
+    if after.get("top") == before.get("top") and not after.get("atBottom"):
+        # колесо ничего не сдвинуло (под курсором чужой блок, перехват сайта) — прокрутить напрямую
+        scroller.step(page, total)
     net = total
     if rng.random() < motion.reverse_chance:
         back = int(total * rng.uniform(0.08, 0.22))

@@ -26,12 +26,19 @@ class FakePage:
         self.at_bottom = False
         self.scroll_calls = 0
 
-    def evaluate(self, script: str):
-        if "scrollBy" in script:
+    def evaluate(self, script: str, arg=None):
+        # главная область прокрутки (scroller.py): здесь всегда окно
+        if "window.__ppScroller = " in script:
+            return True
+        if "__ppScroller.metrics" in script:
+            return {"target": "window", "height": self.height, "top": 0, "client": 800, "atBottom": self.at_bottom}
+        if "__ppScroller.rect" in script or "__ppScroller.reset" in script:
+            return None
+        if "__ppScroller.step" in script or "scrollBy" in script:
             self.scroll_calls += 1
             if self.store is not None:
                 self.store.saved.append(None)
-            return None
+            return "window"
         if "scrollY" in script:
             return self.at_bottom
         if "scrollHeight" in script:

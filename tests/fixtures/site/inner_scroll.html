@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Inner scroll gallery</title>
+<style>
+  /* окно не прокручивается: лента — во внутреннем блоке (как галерея ICPC) */
+  html, body { height: 100%; margin: 0; overflow: hidden; }
+  .layout { display: flex; height: 100%; }
+  .side { width: 220px; overflow: auto; }          /* боковое меню со своей мелкой прокруткой */
+  .side a { display: block; height: 60px; }
+  .body { flex: 1; overflow: auto; }
+  .item { height: 420px } .item img { width: 320px }
+  #sentinel { height: 40px }
+</style></head>
+<body>
+<div class="layout">
+  <nav class="side" id="side"></nav>
+  <main class="body" id="main"><h1>Gallery</h1><div id="feed"></div><div id="sentinel"></div></main>
+</div>
+<script>
+  const side = document.getElementById('side');
+  for (let i = 0; i < 40; i++) { const a = document.createElement('a'); a.href = '#e' + i; a.textContent = 'event ' + i; side.appendChild(a); }
+  // 5 порций по 4 фото; новая — когда низ ленты виден ВНУТРИ блока прокрутки
+  let batch = 0;
+  const feed = document.getElementById('feed');
+  function addBatch() {
+    if (batch >= 5) return;
+    batch += 1;
+    for (let i = 1; i <= 4; i++) {
+      const div = document.createElement('div'); div.className = 'item';
+      const img = document.createElement('img'); img.src = `/img/inner-${batch}-${i}.jpg`; img.alt = `inner ${batch}.${i}`;
+      div.appendChild(img); feed.appendChild(div);
+    }
+  }
+  addBatch();
+  new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) setTimeout(addBatch, 150);
+  }, {root: document.getElementById('main')}).observe(document.getElementById('sentinel'));
+</script>
+</body></html>

@@ -22,6 +22,7 @@ from .humanize.input_guard import click as guarded_click
 from .humanize.pointer import CURSOR_OVERLAY_JS
 from .humanize.timing import scale_ms
 from .stay import StayOnPage
+from . import scroller
 from .network_capture import NetworkImageCapture
 from .storage import ImageStore
 from .stopkey import pause_keys
@@ -347,7 +348,8 @@ def adaptive_scroll(
         return len(store.saved) if responses is None else responses
 
     last_count = page_images()
-    last_height = page_scroll_height(page)
+    last_height = int(scroller.metrics(page).get("height") or page_scroll_height(page))
+    scroll_target: Optional[str] = "window"  # что листаем: окно или внутренний блок (scroller.py)
 
     def batch_stats() -> tuple[int, int, float]:
         return (
@@ -419,8 +421,30 @@ def adaptive_scroll(
         return 0, False
 
     try_dismiss_auth(page)
+    first_height = last_height  # высота не растёт — страница конечная, а не бесконечная лента
+    extend_top = 0  # позиция при прошлом продлении: продлеваем, только если прокрутка движется
     while True:
         if scrolls >= scroll_budget:
+            # лимит прокруток — защита от бесконечной ленты; конечную страницу (высота не
+            # менялась с начала) долистываем до низа — время всё равно ограничено
+            state = scroller.metrics(page)
+            height_now = int(state.get("height") or 0)
+            top_now = int(state.get("top") or 0)
+            if (height_now and height_now <= first_height and not state.get("atBottom")
+                    and top_now > extend_top):
+                extend_top = top_now
+                step_px = max(300, int((state.get("client") or 800) * 0.9))
+                left = int((height_now - int(state.get("top") or 0) - int(state.get("client") or 0)) / step_px) + 3
+                scroll_budget = scrolls + max(1, left)
+                print(f"[*] Лимит прокруток {scrolls}, но страница конечная (высота {height_now}px не растёт) — "
+                      f"долистываю до низа: ещё ~{left}")
+                activity_log("scroll_extend", page.url, f"finite height={height_now} extra={left}", level="info")
+                continue
+            if height_now and height_now <= first_height and extend_top and top_now <= extend_top:
+                # конечная страница, прокрутка больше не двигается — это низ, а не лимит
+                print(f"[*] Стоп: конец страницы (прокруток: {scrolls}, картинок: {len(store.saved)})")
+                activity_log("scroll_stop", page.url, f"reason=end scrolls={scrolls} images={len(store.saved)}")
+                break
             print(f"[*] Стоп: достигнут лимит прокруток {scroll_budget}")
             activity_log(
                 "scroll_stop",
@@ -465,9 +489,15 @@ def adaptive_scroll(
             humanize.pause_ms = pause_ms
             human_scroll_down(page, humanize)
         else:
-            page.evaluate("window.scrollBy(0, Math.max(600, window.innerHeight * 0.9))")
+            scroller.step(page, max(600, int((scroller.metrics(page).get("client") or 800) * 0.9)))
             page.wait_for_timeout(pause_ms)
         scrolls += 1
+        state = scroller.metrics(page)
+        if state.get("target") != scroll_target:
+            scroll_target = state.get("target")
+            if scroll_target and scroll_target != "window":
+                print(f"[*] Окно не прокручивается — листаю внутреннюю область страницы ({scroll_target})")
+                activity_log("scroll_target", page.url, str(scroll_target), level="info")
         clicks_ok = stay is None or stay.interactions_allowed
         # карусель в кадре — прокликать сейчас, иначе слайды так и не запросят фото
         if reveal_carousels and clicks_ok:
@@ -480,16 +510,10 @@ def adaptive_scroll(
 
         count = len(store.saved)
         seen = page_images()
-        height = page_scroll_height(page)
+        height = int(state.get("height") or page_scroll_height(page))
         grew = height > last_height
         got_new = seen > last_count
-        try:
-            at_bottom = bool(page.evaluate(
-                "(window.innerHeight + window.scrollY) >= "
-                "(Math.max(document.body.scrollHeight, document.documentElement.scrollHeight) - 100)"
-            ))
-        except Exception:  # noqa: BLE001
-            at_bottom = False
+        at_bottom = bool(state.get("atBottom"))
 
         if got_new or grew:
             idle = 0
@@ -530,7 +554,7 @@ def adaptive_scroll(
             dismiss_modals(page)
 
     _safe_emit_hrefs(page, on_hrefs)
-    page.evaluate("window.scrollTo(0, 0)")
+    scroller.reset(page)
     page.wait_for_timeout(scale_ms(500))
     return scrolls, limited
 

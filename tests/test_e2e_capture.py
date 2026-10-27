@@ -135,6 +135,20 @@ def test_infinite_scroll_collects_all_batches(site, chromium, db):
     assert saved_paths(store) == expected
 
 
+def test_inner_scroll_area_is_scrolled_when_window_does_not_scroll(site, chromium, db):
+    """Окно не прокручивается, лента — во внутреннем блоке (галерея ICPC): листать его."""
+    store, _, _, _ = _capture(site, db, "/inner_scroll.html")
+    expected = {f"/img/inner-{b}-{i}.jpg" for b in range(1, 6) for i in range(1, 5)}
+    assert saved_paths(store) == expected
+
+
+def test_finite_page_is_scrolled_to_the_end_despite_scroll_limit(site, chromium, db):
+    """Лимит прокруток — от бесконечных лент; конечную страницу долистываем до низа."""
+    store, _, _, _ = _capture(site, db, "/finite_long.html", max_scrolls=3)
+    expected = {f"/img/finite-{i}.jpg" for i in range(1, 31)}
+    assert saved_paths(store) == expected
+
+
 def test_load_more_clicked_until_gone(site, chromium, db):
     store, _, _, _ = _capture(site, db, "/load_more.html")
     expected = {"/img/more-0-1.jpg", "/img/more-0-2.jpg"} | {

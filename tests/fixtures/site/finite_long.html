@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Finite long gallery</title>
+<style>.item{height:600px} .item img{width:320px;height:240px}</style></head>
+<body>
+<h1>Finite gallery</h1>
+<div id="feed"></div>
+<script>
+  // длинная, но конечная страница: высота сразу полная, фото — только когда карточка в кадре
+  const feed = document.getElementById('feed');
+  const io = new IntersectionObserver((entries) => {
+    // адреса нет в разметке (ни src, ни data-src): только номер — как у виртуальных лент
+    entries.forEach((e) => { if (e.isIntersecting && !e.target.src) e.target.src = '/img/finite-' + e.target.dataset.n + '.jpg'; });
+  });
+  for (let i = 1; i <= 30; i++) {
+    const div = document.createElement('div'); div.className = 'item';
+    const img = document.createElement('img'); img.dataset.n = String(i); img.alt = `finite ${i}`;
+    div.appendChild(img); feed.appendChild(div); io.observe(img);
+  }
+</script>
+</body></html>
