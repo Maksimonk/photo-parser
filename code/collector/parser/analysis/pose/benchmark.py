@@ -9,9 +9,13 @@
   найденных берётся совпадающее с разметкой (IoU ≥ 0.3). Не нашлось — рамка и 5 точек
   из разметки (помечается ``det_fallback``): все оценщики получают один и тот же вход.
 * Ответы оценщиков кэшируются (``<cache>/pose_bench/``) в «сырых» осях — без
-  поправки соглашения: её подбирает ``selector`` на валидации.
+  поправки соглашения: её подбирает ``selector`` на валидации. Ответы по отражению
+  лица (``mirror``) — отдельный кэш ``<оценщик>~mirror``.
 * Соглашение осей разметки приводится к соглашению анализа автоматически — по
   геометрии её же 68 точек (нос/глаза/рот), а не на глаз.
+* Допуск (``tolerance``): 15° — граница примерная, лицо на пару градусов за ней ошибкой
+  не считается. Лица с истинным конусом в (порог, порог + допуск] — нейтральные: их
+  принятие не ошибка, отказ — не пропуск; в точность и полноту они не входят.
 """
 
 from __future__ import annotations
@@ -292,14 +296,20 @@ def detect_samples(samples: Sequence[Sample], dataset: str, detector: Detector,
 
 
 def run_backend(name: str, samples: Sequence[Sample], faces: dict[str, FaceInput], dataset: str,
-                detector_tag: str, *, log: Callable[[str], None] = print) -> dict[str, Record]:
-    """Ответы оценщика на образцах (кэш по версии оценщика и детектора; досчитывается недостающее)."""
+                detector_tag: str, *, mirror: bool = False, log: Callable[[str], None] = print) -> dict[str, Record]:
+    """Ответы оценщика на образцах (кэш по версии оценщика и детектора; досчитывается недостающее).
+
+    ``mirror`` — по отражению лица (сырые оси отражённого кадра: в оси исходного их
+    переводит ``selector`` после поправки соглашения).
+    """
     import cv2
 
     from . import backends
+    from .mirror import SUFFIX, mirror_input
 
     backend = backends.create(name)
-    path = _cache_path(dataset, name, backend.version, hashlib.sha1(detector_tag.encode()).hexdigest()[:10])
+    tag = name + (SUFFIX if mirror else "")
+    path = _cache_path(dataset, tag, backend.version, hashlib.sha1(detector_tag.encode()).hexdigest()[:10])
     records = _read_cache(path)
     todo = [s for s in samples if s.sample_id not in records]
     if not todo:
@@ -318,13 +328,14 @@ def run_backend(name: str, samples: Sequence[Sample], faces: dict[str, FaceInput
                 rec = Record(s.sample_id, name, None, None, None, 0.0, 0.0, "unreadable")
             else:
                 lm = None if face.landmarks5 is None else np.asarray(face.landmarks5, np.float64)
-                est = backend.estimate(PoseInput(bgr, tuple(face.box), lm, face.score))
+                inp = PoseInput(bgr, tuple(face.box), lm, face.score)
+                est = backend.estimate(mirror_input(inp) if mirror else inp)
                 rec = Record(s.sample_id, name, est.yaw, est.pitch, est.roll, est.confidence,
                              round(est.runtime_ms, 3), est.error)
             records[s.sample_id] = rec
             fh.write(json.dumps(rec.__dict__) + "\n")
             if i % 250 == 0:
-                log(f"[*] поза: {name} {i}/{len(todo)} · {time.monotonic() - started:.0f} с")
+                log(f"[*] поза: {tag} {i}/{len(todo)} · {time.monotonic() - started:.0f} с")
     return records
 
 
@@ -351,6 +362,7 @@ class Metrics:
     fn: int = 0
     f_beta_w: float = 0.0  # Fβ, где ложное «годно» весит больше, чем дальше лицо от конуса
     fp_severe: int = 0  # ложных «годно» с истинным конусом больше порога + 10°
+    near: int = 0  # принятых из нейтральной полосы (порог, порог + допуск] — не ошибка
     extra: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -364,33 +376,42 @@ def _nanmean(values: Iterable[float]) -> float:
     return float(np.nanmean(arr)) if arr.size and np.any(np.isfinite(arr)) else float("nan")
 
 
-FP_FREE = 5.0  # ложное «годно» в пределах столько градусов за конусом — обычный вес 1
+FP_FREE = 5.0  # ложное «годно» в пределах столько градусов за допуском — обычный вес 1
 FP_SCALE = 10.0  # дальше вес растёт на 1 каждые столько градусов (профиль при 75° ≈ 6.5)
+TOLERANCE = 3.0  # градусы за порогом, которые ошибкой не считаются (15° — граница примерная)
 
 
-def fp_weight(gt_cone: float, max_cone: float) -> float:
+def fp_weight(gt_cone: float, max_cone: float, tolerance: float = 0.0) -> float:
     """Вес ложного «годно»: чем дальше лицо от конуса, тем хуже (профиль среди «анфас»)."""
-    return 1.0 + max(0.0, gt_cone - max_cone - FP_FREE) / FP_SCALE
+    return 1.0 + max(0.0, gt_cone - max_cone - tolerance - FP_FREE) / FP_SCALE
 
 
-def outcomes(samples: Sequence[Sample], estimates: Sequence[PoseEstimate], rules: ConeRules) -> np.ndarray:
+def truth(gt_cone: float, max_cone: float, tolerance: float) -> int:
+    """Класс по разметке: 1 — в конусе, −1 — за конусом дальше допуска, 0 — нейтральная полоса."""
+    if gt_cone <= max_cone:
+        return 1
+    return -1 if gt_cone > max_cone + tolerance else 0
+
+
+def outcomes(samples: Sequence[Sample], estimates: Sequence[PoseEstimate], rules: ConeRules, *,
+             tolerance: float = 0.0) -> np.ndarray:
     """Исходы по лицам (n × 5): в конусе по разметке, принято (keep), uncertain, без ответа,
-    вес ложного «годно» (0, если не ложное). Из них метрики считаются сложением — так быстро
-    считается бутстреп выбора.
+    вес ложного «годно» (0, если не ложное; нейтральная полоса — не ложное). Из них метрики
+    считаются сложением — так быстро считается бутстреп выбора.
     """
     out = np.zeros((len(samples), 5), dtype=np.float64)
     r = replace(rules, max_roll=None)
     for i, (s, e) in enumerate(zip(samples, estimates, strict=True)):
-        positive = s.cone <= rules.max_cone
-        out[i, 0] = positive
+        cls = truth(s.cone, rules.max_cone, tolerance)
+        out[i, 0] = cls == 1
         if not e.ok:
             out[i, 3] = 1
             continue
         d = decide(e.yaw, e.pitch, e.roll, r, spread=e.spread, guard_cone=e.guard_cone)
         out[i, 1] = d.decision == KEEP
         out[i, 2] = d.decision not in (KEEP, "reject")
-        if d.decision == KEEP and not positive:
-            out[i, 4] = fp_weight(s.cone, rules.max_cone)
+        if d.decision == KEEP and cls == -1:
+            out[i, 4] = fp_weight(s.cone, rules.max_cone, tolerance)
     return out
 
 
@@ -409,19 +430,21 @@ def counts_score(pos_acc: np.ndarray, fpw: np.ndarray, pos: np.ndarray, unc: np.
 
 
 def evaluate(samples: Sequence[Sample], estimates: Sequence[PoseEstimate], rules: ConeRules, *,
-             beta: float = 0.5) -> Metrics:
+             beta: float = 0.5, tolerance: float = 0.0) -> Metrics:
     """Метрики набора: MAE углов (по ответившим), конус keep/reject (P/R/F1/Fβ), доля uncertain, скорость.
 
-    Положительный класс — лицо в конусе по разметке. «Принято» — только ответ keep
-    (uncertain и отказ оценщика — не приняты: на них уходит ручная проверка/пропуск).
+    Положительный класс — лицо в конусе по разметке; ложное «годно» — принятое лицо за
+    конусом дальше допуска (нейтральная полоса не считается ни ошибкой, ни пропуском).
+    «Принято» — только ответ keep (uncertain и отказ оценщика — не приняты).
     """
-    tp = fp = fn = failures = uncertain = severe = 0
+    tp = fp = fn = failures = uncertain = severe = near = 0
     fp_w = 0.0
     err = {"yaw": [], "pitch": [], "roll": [], "cone": []}
     times = []
     for s, e in zip(samples, estimates, strict=True):
         times.append(e.runtime_ms)
-        positive = s.cone <= rules.max_cone
+        cls = truth(s.cone, rules.max_cone, tolerance)
+        positive = cls == 1
         if not e.ok:
             failures += 1
             fn += int(positive)
@@ -434,9 +457,10 @@ def evaluate(samples: Sequence[Sample], estimates: Sequence[PoseEstimate], rules
         d = decide(e.yaw, e.pitch, e.roll, replace(rules, max_roll=None), spread=e.spread, guard_cone=e.guard_cone)
         if d.decision == KEEP:
             tp += int(positive)
-            fp += int(not positive)
-            if not positive:
-                fp_w += fp_weight(s.cone, rules.max_cone)
+            fp += int(cls == -1)
+            near += int(cls == 0)
+            if cls == -1:
+                fp_w += fp_weight(s.cone, rules.max_cone, tolerance)
                 severe += int(s.cone > rules.max_cone + 10)
         else:
             uncertain += int(d.decision != "reject")
@@ -452,4 +476,4 @@ def evaluate(samples: Sequence[Sample], estimates: Sequence[PoseEstimate], rules
     t = np.asarray(times, dtype=np.float64) if times else np.zeros(1)
     return Metrics(n, failures, _nanmean(err["yaw"]), _nanmean(err["pitch"]), _nanmean(err["roll"]),
                    _nanmean(err["cone"]), precision, recall, f1, fb, uncertain / n if n else 0.0,
-                   float(t.mean()), float(np.percentile(t, 95)), tp, fp, fn, fbw, severe)
+                   float(t.mean()), float(np.percentile(t, 95)), tp, fp, fn, fbw, severe, near)

@@ -49,3 +49,14 @@ class FakeByScore(Fake):
         if answer is None:
             raise PoseFailure("no_pose")
         return answer
+
+
+class FakeLeftBright(Fake):
+    """Смотрит на картинку: левая половина светлее — «поворот» 20°, иначе анфас (для проверок по отражению)."""
+
+    name = "fake_lb"
+
+    def _predict(self, inp):
+        w = inp.bgr.shape[1]
+        left, right = float(inp.bgr[:, : w // 2].mean()), float(inp.bgr[:, w // 2:].mean())
+        return (20.0 if left > right else 0.0), 0.0, 0.0, 0.9

@@ -3,13 +3,19 @@
 1. Каждый оценщик прогоняется на валидации (кэш ``benchmark``); соглашение его осей
    (перестановка yaw/pitch, знаки) подбирается по наименьшей ошибке — модели
    обучены в разных системах координат.
-2. Кандидаты: каждый оценщик (с полосой неуверенности у границы конуса и без),
-   ансамбли «медиана» / «взвешенное» (веса — обратные MSE на валидации) / «согласие»
-   (порог расхождения и полоса у границы — перебором) по разным составам.
+2. Кандидаты: каждый оценщик (со сдвигом порога решения и без), ансамбли «медиана»,
+   «медиана по конусу» (голосование), «взвешенное» (веса — обратные MSE на валидации),
+   «согласие» (порог расхождения — перебором) по разным составам; всё это — и с прогоном
+   по отражению лица (``mirror``), если его ответы есть.
 3. Цель (настраивается): Fβ решения keep/reject по конусу (β < 1 — точность важнее:
-   ложное «годно» хуже пропуска) минус штраф за долю ``uncertain`` (это ручная работа);
+   ложное «годно» хуже пропуска; лицо за порогом в пределах допуска — не ошибка) минус
+   штраф за долю ``uncertain`` (0, когда «не уверен» — сразу отказ: ручной работы нет);
    при равенстве — меньше MAE конуса, затем быстрее.
-4. Итог — ``configs/pose_selected.yaml``: выбор, рейтинг, соглашения осей, запасные
+4. Ваши фото без разметки (``real``, если база анализа есть): оценщик, который молчит на
+   большой доле ваших лиц, в выбор не берётся; из неотличимых по AFLW вариантов первым
+   идёт тот, чьё решение устойчивее к отражению фото и повороту кадра (``pose.real``).
+   Разметки на ваших фото нет — подгонки под них нет: только отбор по устойчивости.
+5. Итог — ``configs/pose_selected.yaml``: выбор, рейтинг, соглашения осей, запасные
    оценщики. Отложенный тест здесь не используется никогда (только ``report``).
 """
 
@@ -24,33 +30,38 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-from .benchmark import Metrics, Record, Sample, counts_score, evaluate, outcomes
+from .benchmark import TOLERANCE, Metrics, Record, Sample, counts_score, evaluate, outcomes
 from .cone import ConeRules
-from .ensemble import AGREEMENT, MEDIAN, WEIGHTED, EnsembleSpec, combine, inverse_mse_weights
+from .ensemble import AGREEMENT, MEDIAN, MEDIAN_CONE, WEIGHTED, EnsembleSpec, combine, inverse_mse_weights
+from .mirror import merge, unmirror
+from .real import MAX_FAIL, RealSet, Stability, stability
 from .types import IDENTITY, Convention, PoseEstimate
 
-SELECTION_VERSION = 1
+SELECTION_VERSION = 2
 
 
 @dataclass(frozen=True)
 class Objective:
     beta: float = 0.5  # Fβ: β < 1 — точность (не пропустить «не анфас» в годные) важнее полноты
-    uncertain_penalty: float = 0.2  # штраф за долю uncertain (ручная проверка)
+    uncertain_penalty: float = 0.0  # штраф за долю uncertain (0 — «не уверен» сразу отказ, без человека)
     failure_penalty: float = 0.1  # штраф за долю лиц без ответа
+    tolerance: float = TOLERANCE  # градусы за порогом, которые ошибкой не считаются
 
     def score(self, m: Metrics) -> float:
-        # Fβ со взвешенными ложными «годно» (профиль среди «анфас» хуже лица на 16°)
+        # Fβ со взвешенными ложными «годно» (профиль среди «анфас» хуже лица на 20°)
         return m.f_beta_w - self.uncertain_penalty * m.uncertain - self.failure_penalty * (m.failures / max(1, m.n))
 
     def to_dict(self) -> dict:
         return {"beta": self.beta, "uncertain_penalty": self.uncertain_penalty,
-                "failure_penalty": self.failure_penalty}
+                "failure_penalty": self.failure_penalty, "tolerance": self.tolerance}
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> "Objective":
-        data = data or {}
+        if not data:
+            return cls()
+        # файл выбора старой версии — без допуска (как тогда и выбирали)
         return cls(float(data.get("beta", 0.5)), float(data.get("uncertain_penalty", 0.2)),
-                   float(data.get("failure_penalty", 0.1)))
+                   float(data.get("failure_penalty", 0.1)), float(data.get("tolerance", 0.0)))
 
 
 @dataclass
@@ -65,6 +76,8 @@ class Candidate:
     outcome: Optional[np.ndarray] = None  # исходы по лицам валидации (для бутстрепа)
     guard: Optional[str] = None  # оценщик-страховка (порог — rules.guard_max)
     se_gap: Optional[float] = None  # (лучший − этот) / SE разницы по бутстрепу; ≤ 1 — неотличим
+    mirror: bool = False  # каждый оценщик смотрит и отражение лица
+    real: Optional[Stability] = None  # устойчивость на ваших фото (если считалась)
 
     @property
     def members(self) -> int:
@@ -78,13 +91,16 @@ class Candidate:
         m = self.metrics
         return {"name": self.name, "kind": self.kind, "score": round(self.score, 4),
                 "f_beta": round(m.f_beta, 4), "f_beta_w": round(m.f_beta_w, 4), "f1": round(m.f1, 4),
-                "precision": round(m.precision, 4), "fp_severe": m.fp_severe,
+                "precision": round(m.precision, 4), "fp": m.fp, "fp_severe": m.fp_severe, "near": m.near,
                 "recall": round(m.recall, 4), "uncertain": round(m.uncertain, 4),
                 "failures": m.failures, "mae_yaw": _r(m.mae_yaw), "mae_pitch": _r(m.mae_pitch),
                 "mae_roll": _r(m.mae_roll), "mae_cone": _r(m.mae_cone), "ms": round(m.ms_mean, 2),
-                "margin": self.rules.margin, "max_spread": self.rules.max_spread,
+                "margin": self.rules.margin, "max_spread": self.rules.max_spread, "shift": self.rules.shift,
+                "mirror": self.mirror,
                 "guard": f"{self.guard}>{self.rules.guard_max:g}" if self.guard else None,
-                "se_gap": None if self.se_gap is None or not math.isfinite(self.se_gap) else round(self.se_gap, 2)}
+                "se_gap": None if self.se_gap is None or not math.isfinite(self.se_gap) else round(self.se_gap, 2),
+                **({"real_keep": self.real.keep, "real_unstable": self.real.unstable, "real_failed": self.real.failed}
+                   if self.real is not None else {})}
 
 
 def _r(v: float) -> Optional[float]:
@@ -162,15 +178,26 @@ class SelectionResult:
 
 
 def select(samples: Sequence[Sample], records: dict[str, dict[str, Record]], *, rules: ConeRules,
-           objective: Objective = Objective(), margins: Sequence[float] = (0.0, 1.5, 3.0),
+           objective: Objective = Objective(), margins: Sequence[float] = (0.0,),
+           shifts: Sequence[float] = (-3.0, -1.5, 0.0, 1.5, 3.0),
            spreads: Sequence[float] = (6.0, 8.0, 10.0, 12.0, 15.0), max_members: int = 5,
            one_se: bool = True, guards: Sequence[float] = (25.0, 30.0, 40.0),
-           log: Callable[[str], None] = print) -> SelectionResult:
-    """Выбрать лучший вариант по валидации. ``records[backend][sample_id]`` — ответы (сырые оси)."""
+           mirrors: Optional[dict[str, dict[str, Record]]] = None, real: Optional[RealSet] = None,
+           policy: str = "reject", log: Callable[[str], None] = print) -> SelectionResult:
+    """Выбрать лучший вариант по валидации. ``records[backend][sample_id]`` — ответы (сырые оси);
+    ``mirrors`` — так же, по отражению лица (нет — без вариантов с зеркалом); ``real`` — ответы на
+    ваших фото (без разметки: отбор молчащих оценщиков и устойчивость среди равных).
+
+    ``margins`` — полоса «не уверен» у порога (нужна, только если «не уверен» уходит
+    человеку; при отказе она равна сдвигу порога вниз), ``shifts`` — сдвиги порога решения.
+    """
     val = [s for s in samples]
     conventions: dict[str, Convention] = {}
     estimates: dict[str, list[PoseEstimate]] = {}
-    base0 = replace(rules, margin=0.0, max_spread=None)
+    base0 = replace(rules, margin=0.0, max_spread=None, shift=0.0)
+
+    def ev(ests: Sequence[PoseEstimate], r: ConeRules) -> Metrics:
+        return evaluate(val, ests, r, beta=objective.beta, tolerance=objective.tolerance)
 
     def ests_of(name: str, recs: dict[str, Record], conv: Convention) -> list[PoseEstimate]:
         return [recs[s.sample_id].estimate(conv) if s.sample_id in recs
@@ -184,27 +211,20 @@ def select(samples: Sequence[Sample], records: dict[str, dict[str, Record]], *, 
             # линейная поправка — только если не ухудшает цель (MAE она снижает почти всегда,
             # а решение у границы конуса может испортить: цикл 2, insight3d68)
             ests_t = ests_of(name, recs, tuned)
-            if objective.score(evaluate(val, ests_t, base0, beta=objective.beta)) > \
-                    objective.score(evaluate(val, ests, base0, beta=objective.beta)):
+            if objective.score(ev(ests_t, base0)) > objective.score(ev(ests, base0)):
                 conv, ests = tuned, ests_t
         conventions[name] = conv
         estimates[name] = ests
-    candidates: list[Candidate] = []
-    base = replace(rules, margin=0.0, max_spread=None)
-    singles: dict[str, Metrics] = {}
-    # одиночные оценщики
-    for name, ests in estimates.items():
-        for m in margins:
-            r = replace(base, margin=m)
-            met = evaluate(val, ests, r, beta=objective.beta)
-            if m == 0.0:
-                singles[name] = met
-            if met.failures >= len(val):
-                continue
-            candidates.append(Candidate(name if m == 0 else f"{name}@margin{m:g}", "single", name, None, r,
-                                        met, objective.score(met), outcomes(val, ests, r)))
+    singles: dict[str, Metrics] = {n: ev(e, base0) for n, e in estimates.items()}
+    silent: set[str] = set()  # молчат на ваших фото — в выбор не берутся
+    if real is not None and real.n:
+        silent = {n for n in estimates if real.fail_rate(n) > MAX_FAIL}
+        if silent:
+            log(f"[*] поза: на ваших фото ({real.n} лиц) не отвечают чаще {MAX_FAIL:.0%}: "
+                + ", ".join(f"{n} {real.fail_rate(n):.0%}" for n in sorted(silent)))
     # составы ансамблей: годные одиночки (отвечают ≥ 80 %), лучшие по MAE конуса
-    usable = [n for n, met in singles.items() if met.failures <= 0.2 * len(val) and math.isfinite(met.mae_cone)]
+    usable = [n for n, met in singles.items() if met.failures <= 0.2 * len(val) and math.isfinite(met.mae_cone)
+              and n not in silent]
     usable.sort(key=lambda n: singles[n].mae_cone)
     teams: list[tuple[str, ...]] = []
     for k in range(2, min(max_members, len(usable)) + 1):
@@ -213,40 +233,99 @@ def select(samples: Sequence[Sample], records: dict[str, dict[str, Record]], *, 
     for team in itertools.combinations(usable[:5], 3):
         if team not in teams:
             teams.append(team)
-    per_sample = [{n: estimates[n][i] for n in estimates} for i in range(len(val))]
-    for team in teams:
-        weights = inverse_mse_weights({n: errors_of(val, estimates[n]) for n in team})
-        for mode in (MEDIAN, WEIGHTED):
-            spec = EnsembleSpec(mode, team, weights if mode == WEIGHTED else {})
-            ests = [combine(spec, row) for row in per_sample]
-            for m in margins:
-                r = replace(base, margin=m)
-                met = evaluate(val, ests, r, beta=objective.beta)
-                candidates.append(Candidate(spec.name + (f"@margin{m:g}" if m else ""), "ensemble", None, spec, r,
-                                            met, objective.score(met), outcomes(val, ests, r)))
-            # «согласие»: те же ответы, но спорящие участники → uncertain
-            agree = EnsembleSpec(AGREEMENT, team, spec.weights, combine=mode)
-            ests_a = [replace(e, backend=agree.name) for e in ests]
-            for sp in spreads:
-                for m in margins:
-                    r = replace(base, margin=m, max_spread=sp)
-                    met = evaluate(val, ests_a, r, beta=objective.beta)
-                    candidates.append(Candidate(f"{agree.name}@spread{sp:g}@margin{m:g}", "ensemble", None, agree,
-                                                r, met, objective.score(met), outcomes(val, ests_a, r)))
+    grid = dict(margins=margins, shifts=shifts, spreads=spreads, guards=guards)
+    candidates = _candidates(val, estimates, singles, usable, teams, base0, objective, mirror=False, **grid)
+    if mirrors:
+        # прогон по отражению: соглашение осей — то же, что у прямого (это та же модель)
+        both = {}
+        for name, ests in estimates.items():
+            recs = mirrors.get(name) or {}
+            back = [unmirror(m) for m in ests_of(name, recs, conventions[name])]
+            both[name] = [merge(d, m) for d, m in zip(ests, back, strict=True)]
+        candidates += _candidates(val, both, singles, usable, teams, base0, objective, mirror=True, **grid)
+    if silent:
+        candidates = [c for c in candidates if not ({c.backend, c.guard} | set(c.ensemble.members if c.ensemble else ()))
+                      & silent]
     candidates.sort(key=Candidate.sort_key)
-    candidates += _guarded(candidates, estimates, usable, val, objective, guards=guards)
-    candidates.sort(key=Candidate.sort_key)
-    best = one_se_choice(candidates, objective, log=log) if one_se else candidates[0]
+    real_of = _real_judge(real, conventions, policy) if real is not None and real.n else None
+    best = one_se_choice(candidates, objective, log=log, real_of=real_of) if one_se else candidates[0]
+    if real_of is not None:
+        real_of(best)
     candidates.remove(best)
     candidates.insert(0, best)  # рейтинг: выбранный — первым, дальше по цели
     fallback = [n for n in sorted(singles, key=lambda n: (-objective.score(singles[n]), singles[n].mae_cone))
                 if singles[n].failures < len(val)]
     if best.kind == "single" and best.backend in fallback:
         fallback.remove(best.backend)
-    log(f"[+] поза: выбран {best.name} (цель {best.score:.4f}, Fβ {best.metrics.f_beta:.3f}, "
-        f"точность {best.metrics.precision:.3f}, полнота {best.metrics.recall:.3f}, "
-        f"uncertain {best.metrics.uncertain:.1%})")
+    m = best.metrics
+    log(f"[+] поза: выбран {best.name} (цель {best.score:.4f}, Fβ {m.f_beta:.3f}, точность {m.precision:.3f}, "
+        f"полнота {m.recall:.3f}, ложных «анфас» за допуском {m.fp}, uncertain {m.uncertain:.1%})")
+    if best.real is not None:
+        r = best.real
+        log(f"[+] поза: на ваших фото ({r.n} лиц): принято {r.keep}, решение неустойчиво {r.unstable}, "
+            f"кто-то из оценщиков молчит {r.failed}")
     return SelectionResult(best, candidates, conventions, fallback, singles)
+
+
+def _candidates(val: Sequence[Sample], estimates: dict[str, list[PoseEstimate]], singles: dict[str, Metrics],
+                usable: Sequence[str], teams: Sequence[tuple[str, ...]], base: ConeRules, objective: Objective, *,
+                mirror: bool, margins: Sequence[float], shifts: Sequence[float], spreads: Sequence[float],
+                guards: Sequence[float]) -> list[Candidate]:
+    """Все варианты на одних ответах оценщиков (прямых или сведённых с отражением)."""
+    tag = "+mirror" if mirror else ""
+
+    def make(name, kind, backend, spec, r, ests, guard=None):
+        met = evaluate(val, ests, r, beta=objective.beta, tolerance=objective.tolerance)
+        return Candidate(name, kind, backend, spec, r, met, objective.score(met),
+                         outcomes(val, ests, r, tolerance=objective.tolerance), guard=guard, mirror=mirror)
+
+    def suffix(r: ConeRules) -> str:
+        return (f"@shift{r.shift:+g}" if r.shift else "") + (f"@margin{r.margin:g}" if r.margin else "")
+
+    rule_grid = [replace(base, margin=m, shift=sh) for sh in shifts for m in margins]
+    out: list[Candidate] = []
+    for name, ests in estimates.items():
+        if singles[name].failures >= len(val):
+            continue
+        for r in rule_grid:
+            out.append(make(f"{name}{tag}{suffix(r)}", "single", name, None, r, ests))
+    per_sample = [{n: estimates[n][i] for n in estimates} for i in range(len(val))]
+    for team in teams:
+        weights = inverse_mse_weights({n: errors_of(val, estimates[n]) for n in team})
+        for mode in (MEDIAN, MEDIAN_CONE, WEIGHTED):
+            spec = EnsembleSpec(mode, team, weights if mode == WEIGHTED else {})
+            ests = [combine(spec, row) for row in per_sample]
+            for r in rule_grid:
+                out.append(make(f"{spec.name}{tag}{suffix(r)}", "ensemble", None, spec, r, ests))
+            # «согласие»: те же ответы, но спорящие участники → uncertain
+            agree = EnsembleSpec(AGREEMENT, team, spec.weights, combine=mode)
+            ests_a = [replace(e, backend=agree.name) for e in ests]
+            for sp in spreads:
+                for r in rule_grid:
+                    ra = replace(r, max_spread=sp)
+                    out.append(make(f"{agree.name}{tag}@spread{sp:g}{suffix(r)}", "ensemble", None, agree, ra, ests_a))
+    out.sort(key=Candidate.sort_key)
+    return out + _guarded(out, estimates, usable, val, objective, guards=guards)
+
+
+def _real_judge(real: RealSet, conventions: dict[str, Convention], policy: str) -> Callable[[Candidate], Stability]:
+    """Устойчивость кандидата на ваших фото (считается по требованию и запоминается в кандидате)."""
+    views: dict[tuple[str, bool], dict[str, list[PoseEstimate]]] = {}
+
+    def of(name: str, mirror: bool) -> dict[str, list[PoseEstimate]]:
+        if (name, mirror) not in views:
+            views[(name, mirror)] = real.estimates(name, conventions.get(name, IDENTITY), mirror=mirror)
+        return views[(name, mirror)]
+
+    def judge(c: Candidate) -> Stability:
+        if c.real is None:
+            members = [c.backend] if c.kind == "single" else list(c.ensemble.members)
+            guard = of(c.guard, c.mirror) if c.guard else None
+            c.real = stability({m: of(m, c.mirror) for m in members}, None if c.kind == "single" else c.ensemble,
+                               c.rules, policy=policy, guard=guard)
+        return c.real
+
+    return judge
 
 
 def _variant_estimates(c: Candidate, estimates: dict[str, list[PoseEstimate]], n: int) -> list[PoseEstimate]:
@@ -274,10 +353,11 @@ def _guarded(candidates: list[Candidate], estimates: dict[str, list[PoseEstimate
             for thr in guards:
                 guarded = [replace(e, guard_cone=estimates[g][i].cone) for i, e in enumerate(ests)]
                 r = replace(c.rules, guard_max=thr)
-                met = evaluate(val, guarded, r, beta=objective.beta)
+                met = evaluate(val, guarded, r, beta=objective.beta, tolerance=objective.tolerance)
                 met.ms_mean += float(np.mean([e.runtime_ms for e in estimates[g]]))
                 out.append(Candidate(f"{c.name}+guard:{g}>{thr:g}", c.kind, c.backend, c.ensemble, r, met,
-                                     objective.score(met), outcomes(val, guarded, r), guard=g))
+                                     objective.score(met), outcomes(val, guarded, r, tolerance=objective.tolerance),
+                                     guard=g, mirror=c.mirror))
     return out
 
 
@@ -286,13 +366,19 @@ BOOTSTRAP_SEED = 20261027
 
 
 def one_se_choice(candidates: list[Candidate], objective: Objective, *, top: int = 150,
-                  log: Callable[[str], None] = print) -> Candidate:
+                  log: Callable[[str], None] = print,
+                  real_of: Optional[Callable[[Candidate], Stability]] = None) -> Candidate:
     """Правило одной стандартной ошибки: среди неотличимых от лучшего — самый простой и быстрый.
 
     Парный бутстреп по лицам валидации: для кандидата c — разница целей (лучший − c) на
     ``BOOTSTRAP`` выборках с возвращением; c «неотличим», если средняя разница ≤ её SE.
-    Из неотличимых: одиночный оценщик лучше ансамбля, меньше участников, без полосы
-    uncertain лучше (меньше ручной работы), затем быстрее, затем выше цель.
+    Из неотличимых: сначала устойчивее на ваших фото (``real_of``: доля лиц, где решение
+    меняется от отражения или поворота кадра, — в целых процентах), затем одиночный
+    оценщик лучше ансамбля, меньше участников; ансамбль,
+    сводящий оси по отдельности (медиана, взвешенное), — после медианы по конусу: он может
+    принять позу, которой не видел ни один участник; дальше без отражения, без
+    дополнительных правил (полоса, расхождение, страховка), меньший сдвиг порога, затем
+    быстрее, затем выше цель.
     """
     pool = [c for c in candidates[:top] if c.outcome is not None]
     if len(pool) < 2:
@@ -314,8 +400,15 @@ def one_se_choice(candidates: list[Candidate], objective: Objective, *, top: int
     eligible = [c for c in pool if c.se_gap is not None and c.se_gap <= 1.0]
 
     def simplicity(c: Candidate) -> tuple:
-        no_manual = c.rules.margin > 0 or c.rules.max_spread is not None or c.rules.guard_max is not None
-        return (c.members, no_manual, round(c.metrics.ms_mean, 1), -c.score)
+        extra_rules = c.rules.margin > 0 or c.rules.max_spread is not None or c.rules.guard_max is not None
+        how = None if c.ensemble is None else (c.ensemble.combine if c.ensemble.mode == AGREEMENT else c.ensemble.mode)
+        axis_mix = how in (MEDIAN, WEIGHTED)
+        unstable = 0
+        if real_of is not None:
+            st = real_of(c)
+            unstable = round(100 * (st.unstable + st.failed) / max(1, st.n))
+        return (unstable, c.members, axis_mix, c.mirror, extra_rules, abs(c.rules.shift), round(c.metrics.ms_mean, 1),
+                -c.score)
 
     chosen = min(eligible, key=simplicity) if eligible else pool[0]
     if chosen is not pool[0]:
@@ -336,15 +429,18 @@ def selection_path() -> str:
 def to_document(result: SelectionResult, *, rules: ConeRules, objective: Objective, dataset: dict,
                 top: int = 40) -> dict[str, Any]:
     best = result.best
-    choice: dict[str, Any] = {"kind": best.kind, "name": best.name,
-                              "rules": {"margin": best.rules.margin, "max_spread": best.rules.max_spread}}
+    choice: dict[str, Any] = {"kind": best.kind, "name": best.name, "mirror": best.mirror,
+                              "rules": {"margin": best.rules.margin, "max_spread": best.rules.max_spread,
+                                        "shift": best.rules.shift}}
     if best.guard:
         choice["guard"] = {"backend": best.guard, "max_cone": best.rules.guard_max}
+    if best.real is not None:
+        choice["real"] = best.real.to_dict()
     if best.kind == "single":
         choice["backend"] = best.backend
     else:
         choice["ensemble"] = best.ensemble.to_dict()
-    # по одному лучшему кандидату на «вид» (без вариаций полос) — читаемый рейтинг
+    # по одному лучшему кандидату на «вид» (без вариаций полос и сдвигов) — читаемый рейтинг
     seen, ranking = set(), []
     for c in result.ranking:
         key = c.name.split("@")[0]

@@ -62,7 +62,10 @@ class ConeRules:
     * ``margin`` — полоса у границы [max_cone − margin, max_cone + margin]:
       ответ ``uncertain`` (вопрос человеку) вместо keep/reject; 0 — без полосы;
     * ``max_spread`` — оценщики ансамбля расходятся по направлению сильнее — ``uncertain``;
-      ``None`` — не проверять.
+      ``None`` — не проверять;
+    * ``shift`` — сдвиг порога решения по оценке: годно, если оценка конуса
+      ≤ ``max_cone + shift`` (подбирается на валидации: у разных оценщиков своё смещение
+      у границы; правило «15°» при этом не меняется — по нему считаются метрики).
     """
 
     max_cone: float = 15.0
@@ -72,10 +75,16 @@ class ConeRules:
     # страховка: независимый (обычно дешёвый) оценщик видит конус больше этого, а итог —
     # «годно» → uncertain (ловит редкие грубые промахи одной модели: профиль принят за анфас)
     guard_max: Optional[float] = None
+    shift: float = 0.0
+
+    @property
+    def threshold(self) -> float:
+        """Порог решения по оценке конуса (градусы)."""
+        return self.max_cone + self.shift
 
     def to_dict(self) -> dict:
         return {"max_cone": self.max_cone, "max_roll": self.max_roll, "margin": self.margin,
-                "max_spread": self.max_spread, "guard_max": self.guard_max}
+                "max_spread": self.max_spread, "guard_max": self.guard_max, "shift": self.shift}
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> "ConeRules":
@@ -87,7 +96,8 @@ class ConeRules:
                    max_roll=None if roll is None else float(roll),
                    margin=float(data.get("margin", 0.0) or 0.0),
                    max_spread=None if spread is None else float(spread),
-                   guard_max=None if guard is None else float(guard))
+                   guard_max=None if guard is None else float(guard),
+                   shift=float(data.get("shift", 0.0) or 0.0))
 
 
 @dataclass(frozen=True)
@@ -104,12 +114,26 @@ def decide(yaw: Optional[float], pitch: Optional[float], roll: Optional[float], 
     if rules.max_spread is not None and spread is not None and spread > rules.max_spread:
         return Decision(UNCERTAIN, REASON_UNCERTAIN)
     theta = cone_angle(yaw, pitch)
-    if rules.margin > 0 and abs(theta - rules.max_cone) <= rules.margin:
+    if rules.margin > 0 and abs(theta - rules.threshold) <= rules.margin:
         return Decision(UNCERTAIN, REASON_UNCERTAIN)
-    if theta > rules.max_cone:
+    if theta > rules.threshold:
         return Decision(REJECT, REASON_CONE)
     if rules.guard_max is not None and guard_cone is not None and guard_cone > rules.guard_max:
         return Decision(UNCERTAIN, REASON_UNCERTAIN)  # страховка не согласна: не анфас
     if rules.max_roll is not None and roll is not None and math.isfinite(roll) and abs(roll) > rules.max_roll:
         return Decision(REJECT, REASON_ROLL)
     return Decision(KEEP, None)
+
+
+# что делать с ответом «не уверен»: отказ (по умолчанию — без ручной работы) или вопрос человеку
+UNCERTAIN_REJECT = "reject"
+UNCERTAIN_ASK = "ask"
+UNCERTAIN_POLICIES = (UNCERTAIN_REJECT, UNCERTAIN_ASK)
+
+
+def resolve(decision: Decision, policy: str) -> Decision:
+    """Применить политику к «не уверен»: при ``reject`` — отказ с той же причиной (фильтр анфаса
+    пропускает только подтверждённый анфас), при ``ask`` — без изменений (вопрос в «Разметке»)."""
+    if decision.decision == UNCERTAIN and policy == UNCERTAIN_REJECT:
+        return Decision(REJECT, decision.reason or REASON_UNCERTAIN)
+    return decision

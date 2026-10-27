@@ -1,8 +1,10 @@
 """Поза в базе анализа: ответы оценщиков (``face_pose``) и итог по лицу (``face_pose_decision``).
 
 Итог применяет этап качества: решение reject → причина отказа (``pose_not_frontal`` /
-``pose_tilted``); uncertain → вопрос человеку (флаг «поворот головы»). Ручная метка
-«поворот головы» сильнее моделей: «анфас» — годно, иначе — отказ ``pose_not_frontal``.
+``pose_tilted``; отказ «не уверен» — тоже ``pose_not_frontal``: анфас не подтверждён,
+подробность — в ``face_pose_decision.reason``); uncertain (настройка ``pose_uncertain =
+ask``) → вопрос человеку (флаг «поворот головы»). Ручная метка «поворот головы» сильнее
+моделей: «анфас» — годно, иначе — отказ ``pose_not_frontal``.
 """
 
 from __future__ import annotations
@@ -78,6 +80,8 @@ def effective(db: Database, face_id: int) -> tuple[str, Optional[str]]:
     d = decision_of(db, face_id)
     if d is None:
         return KEEP, None  # позу ещё не считали — не мешаем остальному анализу
+    if d["decision"] == REJECT and d["reason"] not in POSE_REASONS:
+        return REJECT, REASON_CONE  # «не уверен» / «не оценить» → отказ: анфас не подтверждён
     return d["decision"], d["reason"]
 
 

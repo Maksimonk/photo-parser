@@ -1,42 +1,52 @@
 # Выбор оценки позы головы — пишет `python -m scraper pose select` (не править руками:
 # переопределение — настройки анализа pose_backend / --pose-backend).
-version: 1
-created: '2026-10-26T22:24:24Z'
+version: 2
+created: '2026-10-27T19:14:20Z'
 dataset:
   name: AFLW2000-3D
   split: val
   faces: 998
   detector_misses: 0
+  real_faces: 122
+  real_sample: c8b12cdb921c
 rules:
   max_cone: 15.0
   max_roll: 15.0
 objective:
   beta: 0.5
-  uncertain_penalty: 0.2
+  uncertain_penalty: 0.0
   failure_penalty: 0.1
+  tolerance: 3.0
 choice:
   kind: ensemble
-  name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]
+  name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror
+  mirror: true
   rules:
     margin: 0.0
     max_spread: null
+    shift: 0.0
+  real:
+    faces: 122
+    keep: 67
+    unstable: 0
+    failed: 0
   ensemble:
-    mode: median
+    mode: median_cone
     members:
     - sixdrepnet360_lp
-    - ddfa
+    - sixdrepnet
     - insight3d68
     combine: median
     min_members: 2
     weights: {}
 fallback:
-- insight3d68
 - sixdrepnet360_lp
 - ddfa
-- whenet
 - sixdrepnet
-- fsanet
+- insight3d68
+- whenet
 - insight68_pnp
+- fsanet
 - mediapipe
 - hopenet
 - sixdrepnet360
@@ -159,12 +169,14 @@ singles:
   ddfa:
     name: ddfa
     kind: single
-    score: 0.8397
-    f_beta: 0.8451
-    f_beta_w: 0.8397
-    f1: 0.8633
-    precision: 0.8333
+    score: 0.9136
+    f_beta: 0.9146
+    f_beta_w: 0.9136
+    f1: 0.9074
+    precision: 0.9195
+    fp: 21
     fp_severe: 1
+    near: 27
     recall: 0.8955
     uncertain: 0.0
     failures: 0
@@ -175,17 +187,21 @@ singles:
     ms: 1.08
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   fsanet:
     name: fsanet
     kind: single
-    score: 0.8003
-    f_beta: 0.8088
-    f_beta_w: 0.8003
-    f1: 0.7977
-    precision: 0.8164
+    score: 0.8828
+    f_beta: 0.8856
+    f_beta_w: 0.8828
+    f1: 0.8427
+    precision: 0.9167
+    fp: 19
     fp_severe: 1
+    near: 28
     recall: 0.7799
     uncertain: 0.0
     failures: 0
@@ -196,17 +212,21 @@ singles:
     ms: 2.66
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   heuristic5:
     name: heuristic5
     kind: single
-    score: 0.718
-    f_beta: 0.7424
-    f_beta_w: 0.718
-    f1: 0.7094
-    precision: 0.7662
+    score: 0.776
+    f_beta: 0.7902
+    f_beta_w: 0.776
+    f1: 0.736
+    precision: 0.831
+    fp: 36
     fp_severe: 7
+    near: 18
     recall: 0.6604
     uncertain: 0.0
     failures: 0
@@ -217,17 +237,21 @@ singles:
     ms: 0.02
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   hopenet:
     name: hopenet
     kind: single
-    score: 0.7632
-    f_beta: 0.7951
-    f_beta_w: 0.7632
-    f1: 0.7776
-    precision: 0.8072
+    score: 0.8285
+    f_beta: 0.8546
+    f_beta_w: 0.8285
+    f1: 0.8121
+    precision: 0.8855
+    fp: 26
     fp_severe: 5
+    near: 22
     recall: 0.75
     uncertain: 0.0
     failures: 0
@@ -238,17 +262,21 @@ singles:
     ms: 16.0
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   insight3d68:
     name: insight3d68
     kind: single
-    score: 0.8469
-    f_beta: 0.8651
-    f_beta_w: 0.8469
-    f1: 0.8582
-    precision: 0.8697
+    score: 0.9103
+    f_beta: 0.9273
+    f_beta_w: 0.9103
+    f1: 0.8955
+    precision: 0.9498
+    fp: 12
     fp_severe: 2
+    near: 22
     recall: 0.847
     uncertain: 0.0
     failures: 0
@@ -259,17 +287,21 @@ singles:
     ms: 13.66
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   insight68_pnp:
     name: insight68_pnp
     kind: single
-    score: 0.7946
-    f_beta: 0.8026
-    f_beta_w: 0.7973
-    f1: 0.8289
-    precision: 0.786
+    score: 0.8887
+    f_beta: 0.8929
+    f_beta_w: 0.8914
+    f1: 0.8868
+    precision: 0.8969
+    fp: 27
     fp_severe: 1
+    near: 37
     recall: 0.8769
     uncertain: 0.0
     failures: 27
@@ -280,17 +312,21 @@ singles:
     ms: 13.76
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   mediapipe:
     name: mediapipe
     kind: single
-    score: 0.7877
-    f_beta: 0.808
-    f_beta_w: 0.798
-    f1: 0.8448
-    precision: 0.7853
+    score: 0.88
+    f_beta: 0.8955
+    f_beta_w: 0.8902
+    f1: 0.9024
+    precision: 0.8909
+    fp: 30
     fp_severe: 2
+    near: 37
     recall: 0.9142
     uncertain: 0.0
     failures: 102
@@ -301,17 +337,21 @@ singles:
     ms: 3.59
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   pnp5:
     name: pnp5
     kind: single
-    score: 0.6817
-    f_beta: 0.692
-    f_beta_w: 0.6821
-    f1: 0.5835
-    precision: 0.7898
+    score: 0.7345
+    f_beta: 0.7381
+    f_beta_w: 0.7349
+    f1: 0.6034
+    precision: 0.8671
+    fp: 19
     fp_severe: 1
+    near: 14
     recall: 0.4627
     uncertain: 0.0
     failures: 4
@@ -322,17 +362,21 @@ singles:
     ms: 0.03
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   sixdrepnet:
     name: sixdrepnet
     kind: single
-    score: 0.8303
-    f_beta: 0.8382
-    f_beta_w: 0.8303
-    f1: 0.8483
-    precision: 0.8315
+    score: 0.9108
+    f_beta: 0.9148
+    f_beta_w: 0.9108
+    f1: 0.8958
+    precision: 0.928
+    fp: 18
     fp_severe: 2
+    near: 29
     recall: 0.8657
     uncertain: 0.0
     failures: 0
@@ -343,17 +387,21 @@ singles:
     ms: 22.83
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   sixdrepnet360:
     name: sixdrepnet360
     kind: single
-    score: 0.7209
-    f_beta: 0.7346
-    f_beta_w: 0.7209
-    f1: 0.7961
-    precision: 0.6986
+    score: 0.8274
+    f_beta: 0.8333
+    f_beta_w: 0.8274
+    f1: 0.8656
+    precision: 0.8131
+    fp: 57
     fp_severe: 2
+    near: 50
     recall: 0.9254
     uncertain: 0.0
     failures: 0
@@ -364,17 +412,21 @@ singles:
     ms: 15.09
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   sixdrepnet360_lp:
     name: sixdrepnet360_lp
     kind: single
-    score: 0.8419
-    f_beta: 0.8468
-    f_beta_w: 0.8419
-    f1: 0.8524
-    precision: 0.8431
+    score: 0.9215
+    f_beta: 0.9225
+    f_beta_w: 0.9215
+    f1: 0.8988
+    precision: 0.939
+    fp: 15
     fp_severe: 1
+    near: 28
     recall: 0.8619
     uncertain: 0.0
     failures: 0
@@ -385,17 +437,21 @@ singles:
     ms: 15.14
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
   whenet:
     name: whenet
     kind: single
-    score: 0.839
-    f_beta: 0.8442
-    f_beta_w: 0.839
-    f1: 0.8173
-    precision: 0.8631
+    score: 0.8922
+    f_beta: 0.8935
+    f_beta_w: 0.8922
+    f1: 0.8455
+    precision: 0.9286
+    fp: 16
     fp_severe: 0
+    near: 17
     recall: 0.7761
     uncertain: 0.0
     failures: 0
@@ -406,806 +462,1019 @@ singles:
     ms: 6.14
     margin: 0.0
     max_spread: null
+    shift: 0.0
+    mirror: false
     guard: null
     se_gap: null
 ranking:
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror
   kind: ensemble
-  score: 0.8537
-  f_beta: 0.8585
-  f_beta_w: 0.8537
-  f1: 0.8707
-  precision: 0.8505
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
   fp_severe: 1
-  recall: 0.8918
+  near: 27
+  recall: 0.8694
   uncertain: 0.0
   failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 29.87
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 161.62
   margin: 0.0
   max_spread: null
+  shift: 0.0
+  mirror: true
   guard: null
-  se_gap: 0.89
-- name: ensemble:weighted[sixdrepnet+insight68_pnp+insight3d68]@margin1.5+guard:fsanet>40
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median[sixdrepnet+insight3d68+mediapipe]+mirror@shift-1.5
   kind: ensemble
-  score: 0.8641
-  f_beta: 0.8838
-  f_beta_w: 0.8799
-  f1: 0.8621
-  precision: 0.8988
+  score: 0.9438
+  f_beta: 0.9449
+  f_beta_w: 0.9438
+  f1: 0.8992
+  precision: 0.9781
+  fp: 5
   fp_severe: 1
-  recall: 0.8284
-  uncertain: 0.0792
+  near: 18
+  recall: 0.8321
+  uncertain: 0.0
   failures: 0
-  mae_yaw: 3.4
-  mae_pitch: 5.25
-  mae_roll: 4.02
-  mae_cone: 3.27
-  ms: 52.9
-  margin: 1.5
-  max_spread: null
-  guard: fsanet>40
-  se_gap: 0.0
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:fsanet>40
-  kind: ensemble
-  score: 0.8576
-  f_beta: 0.8617
-  f_beta_w: 0.8578
-  f1: 0.8646
-  precision: 0.8598
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.001
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
+  mae_yaw: 3.51
+  mae_pitch: 7.05
+  mae_roll: 5.65
   mae_cone: 3.16
-  ms: 54.29
+  ms: 104.26
   margin: 0.0
   max_spread: null
-  guard: fsanet>40
-  se_gap: 0.64
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:pnp5>40
+  shift: -1.5
+  mirror: true
+  guard: null
+  se_gap: 0.0
+  real_keep: 66
+  real_unstable: 2
+  real_failed: 1
+- name: ensemble:median_cone[sixdrepnet+insight3d68+mediapipe]+mirror@shift-1.5
   kind: ensemble
-  score: 0.8572
-  f_beta: 0.8619
-  f_beta_w: 0.858
-  f1: 0.8619
-  precision: 0.8619
+  score: 0.9428
+  f_beta: 0.9439
+  f_beta_w: 0.9428
+  f1: 0.897
+  precision: 0.978
+  fp: 5
   fp_severe: 1
-  recall: 0.8619
+  near: 18
+  recall: 0.8284
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.68
+  mae_pitch: 6.69
+  mae_roll: 5.65
+  mae_cone: 3.14
+  ms: 104.26
+  margin: 0.0
+  max_spread: null
+  shift: -1.5
+  mirror: true
+  guard: null
+  se_gap: 0.46
+  real_keep: 66
+  real_unstable: 1
+  real_failed: 1
+- name: ensemble:agreement-median[sixdrepnet+insight3d68+mediapipe]+mirror@spread15@shift-1.5
+  kind: ensemble
+  score: 0.9417
+  f_beta: 0.9428
+  f_beta_w: 0.9417
+  f1: 0.8947
+  precision: 0.9779
+  fp: 5
+  fp_severe: 1
+  near: 18
+  recall: 0.8246
+  uncertain: 0.2315
+  failures: 0
+  mae_yaw: 3.51
+  mae_pitch: 7.05
+  mae_roll: 5.65
+  mae_cone: 3.16
+  ms: 104.26
+  margin: 0.0
+  max_spread: 15.0
+  shift: -1.5
+  mirror: true
+  guard: null
+  se_gap: 1.4
+- name: ensemble:agreement-median_cone[sixdrepnet+insight3d68+mediapipe]+mirror@spread15@shift-1.5
+  kind: ensemble
+  score: 0.9407
+  f_beta: 0.9418
+  f_beta_w: 0.9407
+  f1: 0.8925
+  precision: 0.9778
+  fp: 5
+  fp_severe: 1
+  near: 18
+  recall: 0.8209
+  uncertain: 0.2315
+  failures: 0
+  mae_yaw: 3.68
+  mae_pitch: 6.69
+  mae_roll: 5.65
+  mae_cone: 3.14
+  ms: 104.26
+  margin: 0.0
+  max_spread: 15.0
+  shift: -1.5
+  mirror: true
+  guard: null
+  se_gap: 1.25
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:pnp5>40
+  kind: ensemble
+  score: 0.9395
+  f_beta: 0.9405
+  f_beta_w: 0.9395
+  f1: 0.9186
+  precision: 0.9556
+  fp: 11
+  fp_severe: 1
+  near: 26
+  recall: 0.8843
   uncertain: 0.004
   failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 51.67
-  margin: 0.0
-  max_spread: null
-  guard: pnp5>40
-  se_gap: 0.71
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]@margin1.5+guard:fsanet>40
-  kind: ensemble
-  score: 0.8571
-  f_beta: 0.8754
-  f_beta_w: 0.8715
-  f1: 0.8465
-  precision: 0.8958
-  fp_severe: 1
-  recall: 0.8022
-  uncertain: 0.0721
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 54.29
-  margin: 1.5
-  max_spread: null
-  guard: fsanet>40
-  se_gap: 1.08
-- name: ensemble:median[sixdrepnet+insight68_pnp+insight3d68]@margin1.5
-  kind: ensemble
-  score: 0.857
-  f_beta: 0.8783
-  f_beta_w: 0.8748
-  f1: 0.8481
-  precision: 0.8996
-  fp_severe: 1
-  recall: 0.8022
-  uncertain: 0.0892
-  failures: 0
-  mae_yaw: 4.11
-  mae_pitch: 8.84
-  mae_roll: 7.61
-  mae_cone: 3.31
-  ms: 50.25
-  margin: 1.5
-  max_spread: null
-  guard: null
-  se_gap: 0.92
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:fsanet>25
-  kind: ensemble
-  score: 0.8562
-  f_beta: 0.8605
-  f_beta_w: 0.8566
-  f1: 0.8625
-  precision: 0.8593
-  fp_severe: 1
-  recall: 0.8657
-  uncertain: 0.002
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 54.29
-  margin: 0.0
-  max_spread: null
-  guard: fsanet>25
-  se_gap: 0.75
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:fsanet>30
-  kind: ensemble
-  score: 0.8562
-  f_beta: 0.8605
-  f_beta_w: 0.8566
-  f1: 0.8625
-  precision: 0.8593
-  fp_severe: 1
-  recall: 0.8657
-  uncertain: 0.002
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 54.29
-  margin: 0.0
-  max_spread: null
-  guard: fsanet>30
-  se_gap: 0.75
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]+guard:fsanet>40
-  kind: ensemble
-  score: 0.8559
-  f_beta: 0.861
-  f_beta_w: 0.8561
-  f1: 0.8723
-  precision: 0.8536
-  fp_severe: 1
-  recall: 0.8918
-  uncertain: 0.001
-  failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 32.53
-  margin: 0.0
-  max_spread: null
-  guard: fsanet>40
-  se_gap: 0.7
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:ddfa>25
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 52.71
-  margin: 0.0
-  max_spread: null
-  guard: ddfa>25
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:ddfa>30
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 52.71
-  margin: 0.0
-  max_spread: null
-  guard: ddfa>30
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:ddfa>40
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 52.71
-  margin: 0.0
-  max_spread: null
-  guard: ddfa>40
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:mediapipe>25
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 55.22
-  margin: 0.0
-  max_spread: null
-  guard: mediapipe>25
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:mediapipe>30
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 55.22
-  margin: 0.0
-  max_spread: null
-  guard: mediapipe>30
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:mediapipe>40
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 55.22
-  margin: 0.0
-  max_spread: null
-  guard: mediapipe>40
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:whenet>25
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 57.78
-  margin: 0.0
-  max_spread: null
-  guard: whenet>25
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:whenet>30
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 57.78
-  margin: 0.0
-  max_spread: null
-  guard: whenet>30
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:whenet>40
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 57.78
-  margin: 0.0
-  max_spread: null
-  guard: whenet>40
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:insight68_pnp>25
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 65.39
-  margin: 0.0
-  max_spread: null
-  guard: insight68_pnp>25
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:insight68_pnp>30
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 65.39
-  margin: 0.0
-  max_spread: null
-  guard: insight68_pnp>30
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:insight68_pnp>40
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 65.39
-  margin: 0.0
-  max_spread: null
-  guard: insight68_pnp>40
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:sixdrepnet360>30
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 66.72
-  margin: 0.0
-  max_spread: null
-  guard: sixdrepnet360>30
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:sixdrepnet360>40
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 66.72
-  margin: 0.0
-  max_spread: null
-  guard: sixdrepnet360>40
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:hopenet>25
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 67.63
-  margin: 0.0
-  max_spread: null
-  guard: hopenet>25
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:hopenet>30
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 67.63
-  margin: 0.0
-  max_spread: null
-  guard: hopenet>30
-  se_gap: 0.84
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:hopenet>40
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8591
-  f_beta_w: 0.8552
-  f1: 0.863
-  precision: 0.8566
-  fp_severe: 1
-  recall: 0.8694
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 67.63
-  margin: 0.0
-  max_spread: null
-  guard: hopenet>40
-  se_gap: 0.84
-- name: ensemble:weighted[ddfa+sixdrepnet+insight68_pnp]+guard:pnp5>40
-  kind: ensemble
-  score: 0.8552
-  f_beta: 0.8598
-  f_beta_w: 0.8558
-  f1: 0.8702
-  precision: 0.853
-  fp_severe: 1
-  recall: 0.8881
-  uncertain: 0.003
-  failures: 0
-  mae_yaw: 2.91
-  mae_pitch: 4.5
-  mae_roll: 2.9
-  mae_cone: 3.19
-  ms: 37.7
-  margin: 0.0
-  max_spread: null
-  guard: pnp5>40
-  se_gap: 0.85
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]+guard:fsanet>25
-  kind: ensemble
-  score: 0.8546
-  f_beta: 0.8598
-  f_beta_w: 0.855
-  f1: 0.8702
-  precision: 0.853
-  fp_severe: 1
-  recall: 0.8881
-  uncertain: 0.002
-  failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 32.53
-  margin: 0.0
-  max_spread: null
-  guard: fsanet>25
-  se_gap: 0.8
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]+guard:fsanet>30
-  kind: ensemble
-  score: 0.8546
-  f_beta: 0.8598
-  f_beta_w: 0.855
-  f1: 0.8702
-  precision: 0.853
-  fp_severe: 1
-  recall: 0.8881
-  uncertain: 0.002
-  failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 32.53
-  margin: 0.0
-  max_spread: null
-  guard: fsanet>30
-  se_gap: 0.8
-- name: ensemble:weighted[ddfa+sixdrepnet+insight3d68]+guard:fsanet>40
-  kind: ensemble
-  score: 0.8545
-  f_beta: 0.8587
-  f_beta_w: 0.8547
-  f1: 0.8681
-  precision: 0.8525
-  fp_severe: 1
-  recall: 0.8843
-  uncertain: 0.001
-  failures: 0
-  mae_yaw: 2.97
-  mae_pitch: 4.61
-  mae_roll: 2.86
-  mae_cone: 3.24
-  ms: 40.22
-  margin: 0.0
-  max_spread: null
-  guard: fsanet>40
-  se_gap: 0.95
-- name: ensemble:weighted[sixdrepnet360_lp+sixdrepnet+insight68_pnp]@margin1.5+guard:pnp5>40
-  kind: ensemble
-  score: 0.8544
-  f_beta: 0.8718
-  f_beta_w: 0.8685
-  f1: 0.8505
-  precision: 0.8866
-  fp_severe: 1
-  recall: 0.8172
-  uncertain: 0.0701
-  failures: 0
-  mae_yaw: 2.86
-  mae_pitch: 4.16
-  mae_roll: 2.7
-  mae_cone: 3.13
-  ms: 51.76
-  margin: 1.5
-  max_spread: null
-  guard: pnp5>40
-  se_gap: 0.95
-- name: ensemble:weighted[ddfa+sixdrepnet+insight68_pnp]+guard:fsanet>40
-  kind: ensemble
-  score: 0.8543
-  f_beta: 0.8585
-  f_beta_w: 0.8545
-  f1: 0.8707
-  precision: 0.8505
-  fp_severe: 1
-  recall: 0.8918
-  uncertain: 0.001
-  failures: 0
-  mae_yaw: 2.91
-  mae_pitch: 4.5
-  mae_roll: 2.9
-  mae_cone: 3.19
-  ms: 40.32
-  margin: 0.0
-  max_spread: null
-  guard: fsanet>40
-  se_gap: 0.93
-- name: ensemble:weighted[sixdrepnet360_lp+ddfa+sixdrepnet+insight68_pnp+insight3d68]@margin1.5
-  kind: ensemble
-  score: 0.8542
-  f_beta: 0.8718
-  f_beta_w: 0.8685
-  f1: 0.8505
-  precision: 0.8866
-  fp_severe: 1
-  recall: 0.8172
-  uncertain: 0.0711
-  failures: 0
-  mae_yaw: 2.89
-  mae_pitch: 4.25
+  mae_yaw: 3.31
+  mae_pitch: 6.03
   mae_roll: 2.73
-  mae_cone: 3.12
-  ms: 66.46
-  margin: 1.5
+  mae_cone: 3.14
+  ms: 104.14
+  margin: 0.0
   max_spread: null
-  guard: null
-  se_gap: 1.06
-- name: ensemble:median[sixdrepnet360_lp+sixdrepnet+insight3d68]+guard:sixdrepnet360>25
+  shift: 0.0
+  mirror: true
+  guard: pnp5>40
+  se_gap: 0.52
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:agreement-median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror@spread12
   kind: ensemble
-  score: 0.8539
-  f_beta: 0.858
-  f_beta_w: 0.8541
-  f1: 0.8609
-  precision: 0.8561
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
   fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.2505
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 161.62
+  margin: 0.0
+  max_spread: 12.0
+  shift: 0.0
+  mirror: true
+  guard: null
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 2
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:ddfa>25
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 164.33
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: ddfa>25
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:ddfa>30
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 164.33
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: ddfa>30
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:ddfa>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 164.33
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: ddfa>40
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:fsanet>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 169.0
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: fsanet>40
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:mediapipe>25
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 172.12
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: mediapipe>25
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:mediapipe>30
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 172.12
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: mediapipe>30
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:mediapipe>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 172.12
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: mediapipe>40
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:whenet>25
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 182.4
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: whenet>25
+  se_gap: 0.74
+  real_keep: 66
+  real_unstable: 1
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:whenet>30
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 182.4
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: whenet>30
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 1
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:whenet>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 182.4
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: whenet>40
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 1
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:sixdrepnet360>30
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 225.2
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: sixdrepnet360>30
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:sixdrepnet360>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 225.2
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: sixdrepnet360>40
+  se_gap: 0.74
+  real_keep: 67
+  real_unstable: 0
+  real_failed: 0
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:hopenet>25
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 229.49
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: hopenet>25
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:hopenet>30
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 229.49
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: hopenet>30
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:hopenet>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.9119
+  precision: 0.9588
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8694
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 229.49
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: hopenet>40
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+insight3d68+mediapipe]@shift-1.5
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9396
+  f_beta_w: 0.9385
+  f1: 0.8929
+  precision: 0.9736
+  fp: 6
+  fp_severe: 1
+  near: 17
+  recall: 0.8246
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.49
+  mae_pitch: 6.16
+  mae_roll: 5.28
+  mae_cone: 3.09
+  ms: 32.39
+  margin: 0.0
+  max_spread: null
+  shift: -1.5
+  mirror: false
+  guard: null
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 104.04
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: null
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:fsanet>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 111.41
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: fsanet>40
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:mediapipe>25
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 114.53
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: mediapipe>25
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:mediapipe>30
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 114.53
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: mediapipe>30
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:mediapipe>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 114.53
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: mediapipe>40
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:whenet>25
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 124.82
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: whenet>25
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:whenet>30
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 124.82
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: whenet>30
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:whenet>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 124.82
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: whenet>40
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:sixdrepnet360>30
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 167.62
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: sixdrepnet360>30
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:sixdrepnet360>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 167.62
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: sixdrepnet360>40
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+ddfa+insight3d68]+mirror+guard:hopenet>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9395
+  f_beta_w: 0.9385
+  f1: 0.921
+  precision: 0.9522
+  fp: 12
+  fp_severe: 1
+  near: 27
+  recall: 0.8918
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.31
+  mae_pitch: 6.03
+  mae_roll: 2.73
+  mae_cone: 3.14
+  ms: 171.91
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: hopenet>40
+  se_gap: null
+- name: ensemble:median[sixdrepnet+insight3d68+mediapipe]@shift-1.5+guard:fsanet>40
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9396
+  f_beta_w: 0.9385
+  f1: 0.8929
+  precision: 0.9736
+  fp: 6
+  fp_severe: 1
+  near: 18
+  recall: 0.8246
+  uncertain: 0.001
+  failures: 0
+  mae_yaw: 3.45
+  mae_pitch: 7.02
+  mae_roll: 5.56
+  mae_cone: 3.21
+  ms: 42.73
+  margin: 0.0
+  max_spread: null
+  shift: -1.5
+  mirror: false
+  guard: fsanet>40
+  se_gap: null
+- name: ensemble:median_cone[ddfa+insight3d68+mediapipe]+mirror@shift-1.5
+  kind: ensemble
+  score: 0.9385
+  f_beta: 0.9396
+  f_beta_w: 0.9385
+  f1: 0.8929
+  precision: 0.9736
+  fp: 6
+  fp_severe: 1
+  near: 19
+  recall: 0.8246
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.45
+  mae_pitch: 7.97
+  mae_roll: 5.41
+  mae_cone: 3.22
+  ms: 46.67
+  margin: 0.0
+  max_spread: null
+  shift: -1.5
+  mirror: true
+  guard: null
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+insight3d68+mediapipe]+mirror@shift-1.5
+  kind: ensemble
+  score: 0.9375
+  f_beta: 0.9386
+  f_beta_w: 0.9375
+  f1: 0.8907
+  precision: 0.9735
+  fp: 6
+  fp_severe: 1
+  near: 15
+  recall: 0.8209
+  uncertain: 0.0
+  failures: 0
+  mae_yaw: 3.48
+  mae_pitch: 6.25
+  mae_roll: 5.45
+  mae_cone: 3.05
+  ms: 111.82
+  margin: 0.0
+  max_spread: null
+  shift: -1.5
+  mirror: true
+  guard: null
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:fsanet>25
+  kind: ensemble
+  score: 0.9375
+  f_beta: 0.9385
+  f_beta_w: 0.9375
+  f1: 0.9098
+  precision: 0.9587
+  fp: 10
+  fp_severe: 1
+  near: 27
   recall: 0.8657
   uncertain: 0.001
   failures: 0
-  mae_yaw: 2.94
-  mae_pitch: 4.35
-  mae_roll: 2.74
-  mae_cone: 3.16
-  ms: 66.72
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 169.0
   margin: 0.0
   max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: fsanet>25
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:fsanet>30
+  kind: ensemble
+  score: 0.9375
+  f_beta: 0.9385
+  f_beta_w: 0.9375
+  f1: 0.9098
+  precision: 0.9587
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8657
+  uncertain: 0.001
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 169.0
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
+  guard: fsanet>30
+  se_gap: null
+- name: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]+mirror+guard:sixdrepnet360>25
+  kind: ensemble
+  score: 0.9375
+  f_beta: 0.9385
+  f_beta_w: 0.9375
+  f1: 0.9098
+  precision: 0.9587
+  fp: 10
+  fp_severe: 1
+  near: 27
+  recall: 0.8657
+  uncertain: 0.001
+  failures: 0
+  mae_yaw: 3.11
+  mae_pitch: 5.51
+  mae_roll: 2.64
+  mae_cone: 3.07
+  ms: 225.2
+  margin: 0.0
+  max_spread: null
+  shift: 0.0
+  mirror: true
   guard: sixdrepnet360>25
-  se_gap: 0.96
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]+guard:mediapipe>25
-  kind: ensemble
-  score: 0.8537
-  f_beta: 0.8585
-  f_beta_w: 0.8537
-  f1: 0.8707
-  precision: 0.8505
-  fp_severe: 1
-  recall: 0.8918
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 33.46
-  margin: 0.0
-  max_spread: null
-  guard: mediapipe>25
-  se_gap: 0.89
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]+guard:mediapipe>30
-  kind: ensemble
-  score: 0.8537
-  f_beta: 0.8585
-  f_beta_w: 0.8537
-  f1: 0.8707
-  precision: 0.8505
-  fp_severe: 1
-  recall: 0.8918
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 33.46
-  margin: 0.0
-  max_spread: null
-  guard: mediapipe>30
-  se_gap: 0.89
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]+guard:mediapipe>40
-  kind: ensemble
-  score: 0.8537
-  f_beta: 0.8585
-  f_beta_w: 0.8537
-  f1: 0.8707
-  precision: 0.8505
-  fp_severe: 1
-  recall: 0.8918
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 33.46
-  margin: 0.0
-  max_spread: null
-  guard: mediapipe>40
-  se_gap: 0.89
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]+guard:whenet>25
-  kind: ensemble
-  score: 0.8537
-  f_beta: 0.8585
-  f_beta_w: 0.8537
-  f1: 0.8707
-  precision: 0.8505
-  fp_severe: 1
-  recall: 0.8918
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 36.02
-  margin: 0.0
-  max_spread: null
-  guard: whenet>25
-  se_gap: 0.89
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]+guard:whenet>30
-  kind: ensemble
-  score: 0.8537
-  f_beta: 0.8585
-  f_beta_w: 0.8537
-  f1: 0.8707
-  precision: 0.8505
-  fp_severe: 1
-  recall: 0.8918
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 36.02
-  margin: 0.0
-  max_spread: null
-  guard: whenet>30
-  se_gap: 0.89
-- name: ensemble:median[sixdrepnet360_lp+ddfa+insight3d68]+guard:whenet>40
-  kind: ensemble
-  score: 0.8537
-  f_beta: 0.8585
-  f_beta_w: 0.8537
-  f1: 0.8707
-  precision: 0.8505
-  fp_severe: 1
-  recall: 0.8918
-  uncertain: 0.0
-  failures: 0
-  mae_yaw: 2.88
-  mae_pitch: 4.44
-  mae_roll: 2.74
-  mae_cone: 3.15
-  ms: 36.02
-  margin: 0.0
-  max_spread: null
-  guard: whenet>40
-  se_gap: 0.89
+  se_gap: null

@@ -156,7 +156,7 @@ def _write_jpeg(path: str, image: np.ndarray) -> None:
 def _face_dict(face: FaceItem, verdict: str, reason: Optional[str]) -> dict:
     x, y, w, h = face.box
     return {"x": x, "y": y, "w": w, "h": h, "det_score": face.det_score, "face_id": face.index,
-            "reject_reason": reason if verdict == REJECT else None, "decision": verdict}
+            "landmarks": face.landmarks5, "reject_reason": reason if verdict == REJECT else None, "decision": verdict}
 
 
 def write_outputs(items: list[ImageItem], out: str, cfg, requested: set[str], order: Sequence[str],

@@ -53,9 +53,9 @@ def env(dataset, tmp_path, monkeypatch):
     backends.BACKENDS.pop("fake_score", None)
 
 
-def _filter(margin=2.0):
+def _filter(margin=2.0, uncertain="ask"):
     return PoseFilter(choice_backend="fake_score", ensemble=None, rules=ConeRules(15, 15, margin), conventions={},
-                      fallback=[], use_fallback=False, log=lambda _m: None)
+                      fallback=[], use_fallback=False, uncertain=uncertain, log=lambda _m: None)
 
 
 def _query(sql, params=()):
@@ -98,6 +98,22 @@ def test_pose_stage_rejects_out_of_cone_flags_uncertain_and_manual_label_wins(en
     adb.close()
     run()
     assert _query("SELECT reject_reason FROM faces WHERE face_id = ?", (faces[0.93]["face_id"],))[0]["reject_reason"] is None
+
+
+def test_uncertain_is_rejected_without_a_question_by_default(env):
+    """«Не уверен» по умолчанию — отказ «не анфас» без вопроса в «Разметке»; подробность — в итоге позы."""
+    for i, (score, size) in enumerate(((0.95, (320, 240)), (0.92, (330, 250)))):
+        env.world.add(size, [FakeFace(BOX, i, score=score)])
+        store_image(env.repo, f"p{i}", png_bytes(photo_like(size[0], size[1], i + 1)))
+    pose_fakes.BY_SCORE.update({0.95: (2.0, 1.0, 0.0, 0.9), 0.92: (15.5, 0.0, 0.0, 0.9)})
+    run_analysis(AnalysisConfig(), detector=env.detector, embedder=env.embedder, now=env.clock, log=lambda _m: None,
+                 attribute_models={}, pose_filter=_filter(uncertain="reject"))
+    faces = {round(f["det_score"], 2): f for f in _query("SELECT * FROM faces")}
+    assert faces[0.95]["reject_reason"] is None
+    assert faces[0.92]["reject_reason"] == "pose_not_frontal"
+    dec = _query("SELECT decision, reason FROM face_pose_decision WHERE face_id = ?", (faces[0.92]["face_id"],))[0]
+    assert (dec["decision"], dec["reason"]) == ("reject", "pose_uncertain")
+    assert not _query("SELECT * FROM review_flags WHERE status = 'open' AND attribute_or_check = 'head_pose'")
 
 
 def test_pose_filter_off_leaves_faces_alone(env):

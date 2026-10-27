@@ -202,7 +202,7 @@ def _table_exists(conn: sqlite3.Connection, name: str, schema: str = "main") -> 
 
 
 _FACES_SQL = """
-    SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.det_score, f.detector,
+    SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.landmarks_json, f.det_score, f.detector,
            f.detector_version, f.embedder, f.reject_reason, a.path AS a_path, a.width AS img_w,
            a.height AS img_h, a.source_kind, a.image_id AS a_image_id, a.alpha_share,
            {quality}, fp.person_id, COALESCE(fp.is_best, 0) AS is_best,

@@ -1,9 +1,15 @@
-"""Ансамбли оценщиков позы: медиана, взвешенное среднее, «согласие».
+"""Ансамбли оценщиков позы: медиана, медиана по конусу, взвешенное среднее, «согласие».
 
 Ансамбль сводит ответы участников по одному лицу в одну оценку (``PoseEstimate``)
 с полем ``spread`` — наибольшим углом между направлениями лица у участников. Решение
 (keep / reject / uncertain) принимает ``cone.decide``: у режима «согласие» в правилах
 заданы ``max_spread`` (спорят сильнее — uncertain) и ``margin`` (полоса у границы конуса).
+
+Медиана по осям (``median``) может собрать позу, которой не видел ни один участник:
+yaw 20° у одного и pitch 20° у другого дают итог около 0°. Медиана по конусу
+(``median_cone``) берёт целиком ответ участника со средним по величине конусом — для
+нечётного числа участников это голосование большинства «анфас / не анфас» при любом
+пороге; при чётном берётся верхняя из двух средних (осторожнее).
 
 Веса взвешенного среднего подбираются на валидации (``selector``): обратные
 среднеквадратичные ошибки участника по каждой оси.
@@ -22,9 +28,10 @@ from .cone import angle_between
 from .types import PoseEstimate
 
 MEDIAN = "median"
+MEDIAN_CONE = "median_cone"
 WEIGHTED = "weighted"
 AGREEMENT = "agreement"
-MODES = (MEDIAN, WEIGHTED, AGREEMENT)
+MODES = (MEDIAN, MEDIAN_CONE, WEIGHTED, AGREEMENT)
 
 
 @dataclass
@@ -86,6 +93,10 @@ def combine(spec: EnsembleSpec, estimates: dict[str, PoseEstimate]) -> PoseEstim
         roll_pairs = [(e.roll, x[2]) for e, x in zip(got, w, strict=True)
                       if e.roll is not None and math.isfinite(e.roll)]
         roll = _weighted([r for r, _ in roll_pairs], [x for _, x in roll_pairs]) if roll_pairs else None
+    elif how == MEDIAN_CONE:
+        middle = sorted(got, key=lambda e: e.cone)[len(got) // 2]
+        yaw, pitch = middle.yaw, middle.pitch
+        roll = float(np.median(rolls)) if rolls else None  # наклон конус не меняет — по оси
     else:
         yaw = float(np.median([e.yaw for e in got]))
         pitch = float(np.median([e.pitch for e in got]))

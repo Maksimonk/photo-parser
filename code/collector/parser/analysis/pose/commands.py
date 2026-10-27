@@ -1,9 +1,12 @@
 """Команды ``python -m scraper pose …``: замер, автовыбор, итоговый отчёт, текущий выбор.
 
 * ``pose bench [--split val|test] [--backends a,b]`` — таблица метрик оценщиков;
-* ``pose select`` — замер на валидации, выбор, запись ``configs/pose_selected.yaml``;
+* ``pose select`` — замер на валидации, выбор, запись ``configs/pose_selected.yaml``; если
+  есть база анализа — с проверкой на ваших фото без разметки (``--no-real`` — без неё);
 * ``pose report`` — отложенный тест: выбранный вариант, все оценщики и ансамбли
   выбора (метрики только для отчёта, на тесте ничего не подбирается);
+* ``pose check`` — проверка на ваших фото без разметки: меняется ли решение от отражения
+  и поворота кадра, насколько оценщики согласны (база — только чтение);
 * ``pose show`` — что выбрано сейчас и как будет работать фильтр.
 """
 
@@ -12,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from typing import Callable, Optional, Sequence
 
 
@@ -24,15 +28,22 @@ def register(subparsers) -> None:
     for name, help_text in (("bench", "метрики каждого оценщика на наборе"),
                             ("select", "замер на валидации и выбор → configs/pose_selected.yaml"),
                             ("report", "итог на отложенном тесте (только для отчёта)"),
+                            ("check", "проверка на ваших фото без разметки: устойчивость решения и согласие"),
                             ("show", "текущий выбор и настройки фильтра")):
         p = sub.add_parser(name, help=help_text)
         if name != "show":
-            p.add_argument("--backends", default=None, help="через запятую (по умолчанию все)")
+            p.add_argument("--backends", default=None,
+                           help="через запятую (по умолчанию все; у check — оценщики фильтра, all — все)")
             p.add_argument("--limit", type=int, default=None, help="не больше N лиц (для быстрой проверки)")
             p.add_argument("--json", action="store_true")
         if name == "bench":
             p.add_argument("--split", choices=("val", "test"), default="val")
-        if name == "report":
+        if name == "select":
+            p.add_argument("--no-real", action="store_true",
+                           help="не смотреть на ваши фото (только AFLW2000-3D)")
+            p.add_argument("--real-limit", type=int, default=None,
+                           help="ваших лиц для проверки устойчивости (по умолчанию 500)")
+        if name in ("report", "check"):
             p.add_argument("--out", default=None, help="куда записать markdown-отчёт")
         p.set_defaults(func=cmd_pose)
 
@@ -50,11 +61,30 @@ def _table(rows: Sequence[dict], cols: Sequence[str]) -> str:
     return "\n".join([head, sep] + ["| " + " | ".join(fmt(r.get(c)) for c in cols) + " |" for r in rows])
 
 
-COLS = ("name", "score", "f_beta_w", "f_beta", "f1", "precision", "recall", "fp_severe", "uncertain", "failures",
-        "mae_yaw", "mae_pitch", "mae_roll", "mae_cone", "ms")
+COLS = ("name", "score", "f_beta_w", "f_beta", "f1", "precision", "recall", "fp", "fp_severe", "near", "uncertain",
+        "failures", "mae_yaw", "mae_pitch", "mae_roll", "mae_cone", "ms")
 
 
-def _prepare(args, split: str, log: Callable[[str], None]):
+def objective_from(cfg):
+    """Цель выбора из настроек: допуск у порога; «не уверен» → отказ — штрафа за uncertain нет."""
+    from .cone import UNCERTAIN_REJECT
+    from .selector import Objective
+
+    reject = getattr(cfg, "pose_uncertain", UNCERTAIN_REJECT) == UNCERTAIN_REJECT
+    return Objective(uncertain_penalty=0.0 if reject else 0.2, tolerance=float(cfg.pose_tolerance))
+
+
+def grid_from(cfg) -> dict:
+    """Перебор правил: при отказе «не уверен» полоса у порога равна сдвигу вниз — перебираются сдвиги;
+    при вопросе человеку — полосы (как раньше)."""
+    from .cone import UNCERTAIN_REJECT
+
+    if getattr(cfg, "pose_uncertain", UNCERTAIN_REJECT) == UNCERTAIN_REJECT:
+        return {"margins": (0.0,), "shifts": (-3.0, -1.5, 0.0, 1.5, 3.0)}
+    return {"margins": (0.0, 1.5, 3.0), "shifts": (0.0,)}
+
+
+def _prepare(args, split: str, log: Callable[[str], None], *, mirror: bool = False):
     from . import backends
     from .benchmark import Detector, detect_samples, find_aflw2000, load_aflw2000, run_backend
 
@@ -69,9 +99,11 @@ def _prepare(args, split: str, log: Callable[[str], None]):
     detector = Detector(log=log)
     faces = detect_samples(samples, "aflw2000", detector, log=log)
     records = {n: run_backend(n, samples, faces, "aflw2000", detector.tag, log=log) for n in names}
+    mirrors = {n: run_backend(n, samples, faces, "aflw2000", detector.tag, mirror=True, log=log)
+               for n in names} if mirror else None
     fallback = sum(1 for f in faces.values() if f.fallback)
     log(f"[*] поза: {split}: лиц {len(samples)}, детектор не нашёл {fallback} (рамка из разметки)")
-    return samples, records, faces
+    return samples, records, faces, mirrors
 
 
 def cmd_pose(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
@@ -83,29 +115,39 @@ def cmd_pose(args: argparse.Namespace, *, out: Callable[[str], None] = print) ->
     rules = ConeRules(cfg.pose_max_cone, cfg.pose_max_roll)
     if args.pose_command == "show":
         return _show(cfg, out)
+    if args.pose_command == "check":
+        return _check(args, cfg, out)
     sel = read_selection() or {}
-    objective = Objective.from_dict(sel.get("objective"))
     if args.pose_command == "bench":
-        samples, records, _ = _prepare(args, args.split, out)
+        objective = objective_from(cfg)
+        samples, records, _, _ = _prepare(args, args.split, out)
         if args.split == "test":
             out("[*] отложенный тест: только для отчёта — по этим цифрам ничего не подбирайте")
-        result = select(samples, records, rules=rules, objective=objective, log=lambda _m: None) \
+        result = select(samples, records, rules=rules, objective=objective, log=lambda _m: None, **grid_from(cfg)) \
             if args.split == "val" else None
         rows = _single_rows(samples, records, rules, objective, sel if args.split == "test" else None, result)
         out(json.dumps(rows, ensure_ascii=False, indent=1) if args.json else _table(rows, COLS))
         return 0
     if args.pose_command == "select":
-        samples, records, faces = _prepare(args, "val", out)
-        result = select(samples, records, rules=rules, objective=objective, log=out)
-        doc = to_document(result, rules=rules, objective=objective, dataset={
-            "name": "AFLW2000-3D", "split": "val", "faces": len(samples),
-            "detector_misses": sum(1 for s in samples if faces[s.sample_id].fallback)})
+        objective = objective_from(cfg)
+        samples, records, faces, mirrors = _prepare(args, "val", out, mirror=True)
+        real = None if args.no_real else _real_set(args, list(records), out)
+        result = select(samples, records, rules=rules, objective=objective, mirrors=mirrors, real=real,
+                        policy=cfg.pose_uncertain, log=out, **grid_from(cfg))
+        dataset = {"name": "AFLW2000-3D", "split": "val", "faces": len(samples),
+                   "detector_misses": sum(1 for s in samples if faces[s.sample_id].fallback)}
+        if real is not None:
+            from .real import face_sample_id
+
+            dataset["real_faces"] = real.n
+            dataset["real_sample"] = face_sample_id(real.keys)
+        doc = to_document(result, rules=rules, objective=objective, dataset=dataset)
         path = write_selection(doc)
         out(_table(doc["ranking"][:15], COLS))
         out(f"[+] записано: {path}")
         return 0
     if args.pose_command == "report":
-        return _report(args, cfg, rules, objective, sel, out)
+        return _report(args, cfg, rules, Objective.from_dict(sel.get("objective")), sel, out)
     return 2
 
 
@@ -123,7 +165,7 @@ def _single_rows(samples, records, rules, objective, selection: Optional[dict], 
     for name, recs in records.items():
         conv = conventions.get(name, Convention())
         ests = [recs[s.sample_id].estimate(conv) for s in samples]
-        m = evaluate(samples, ests, rules, beta=objective.beta)
+        m = evaluate(samples, ests, rules, beta=objective.beta, tolerance=objective.tolerance)
         rows.append(Candidate(name, "single", name, None, rules, m, objective.score(m)).row())
     rows.sort(key=lambda r: -r["score"])
     return rows
@@ -135,28 +177,42 @@ def _report(args, cfg, rules, objective, sel: dict, out) -> int:
 
     from .benchmark import evaluate
     from .ensemble import EnsembleSpec, combine
+    from .mirror import merge, unmirror
     from .selector import Candidate
     from .types import Convention
 
     if not sel:
         out("[!] выбора нет: сначала python -m scraper pose select")
         return 1
-    samples, records, faces = _prepare(args, "test", out)
-    conv = {k: Convention.from_dict(v) for k, v in (sel.get("conventions") or {}).items()}
-    est = {n: [r[s.sample_id].estimate(conv.get(n, Convention())) for s in samples] for n, r in records.items()}
-    rows = _single_rows(samples, records, rules, objective, sel, None)
     choice = sel["choice"]
+    samples, records, faces, mirrors = _prepare(args, "test", out, mirror=bool(choice.get("mirror")))
+    conv = {k: Convention.from_dict(v) for k, v in (sel.get("conventions") or {}).items()}
+
+    def ests(recs: dict, name: str) -> list:
+        return [recs[s.sample_id].estimate(conv.get(name, Convention())) for s in samples]
+
+    est = {n: ests(r, n) for n, r in records.items()}
+    if mirrors:
+        est = {n: [merge(d, unmirror(m)) for d, m in zip(e, ests(mirrors[n], n), strict=True)]
+               for n, e in est.items()}
+    rows = _single_rows(samples, records, rules, objective, sel, None)
     crules = replace(rules, margin=float(choice["rules"].get("margin") or 0.0),
-                     max_spread=choice["rules"].get("max_spread"))
+                     max_spread=choice["rules"].get("max_spread"), shift=float(choice["rules"].get("shift") or 0.0))
     if choice["kind"] == "single":
         chosen = est[choice["backend"]]
     else:
         spec = EnsembleSpec.from_dict(choice["ensemble"])
         chosen = [combine(spec, {n: est[n][i] for n in spec.members if n in est}) for i in range(len(samples))]
-    m = evaluate(samples, chosen, crules, beta=objective.beta)
-    best = Candidate(f"ВЫБРАН: {choice['name']}", choice["kind"], None, None, crules, m, objective.score(m)).row()
+    guard = choice.get("guard") or {}
+    if guard.get("backend") in est:
+        crules = replace(crules, guard_max=float(guard["max_cone"]))
+        chosen = [replace(e, guard_cone=est[guard["backend"]][i].cone) for i, e in enumerate(chosen)]
+    m = evaluate(samples, chosen, crules, beta=objective.beta, tolerance=objective.tolerance)
+    best = Candidate(f"ВЫБРАН: {choice['name']}", choice["kind"], None, None, crules, m, objective.score(m),
+                     mirror=bool(choice.get("mirror"))).row()
     text = [f"Отложенный тест AFLW2000-3D: лиц {len(samples)}, детектор не нашёл "
-            f"{sum(1 for s in samples if faces[s.sample_id].fallback)}; конус ≤ {rules.max_cone:g}°",
+            f"{sum(1 for s in samples if faces[s.sample_id].fallback)}; конус ≤ {rules.max_cone:g}° "
+            f"(допуск {objective.tolerance:g}°: лицо за порогом не дальше — не ошибка)",
             "", _table([best] + rows, COLS)]
     report = "\n".join(text)
     out(report)
@@ -167,15 +223,80 @@ def _report(args, cfg, rules, objective, sel: dict, out) -> int:
     return 0
 
 
+def _real_set(args, names: list[str], out):
+    """Ответы оценщиков на ваших лицах (база анализа — только чтение); базы или лиц нет — None."""
+    from ... import config as base_config
+    from ...db.connection import DatabaseError
+    from .real import LIMIT, collect, load_faces
+
+    path = base_config.analysis_db_path()
+    if not os.path.isfile(path):
+        out("[*] поза: базы анализа нет — выбор только по AFLW2000-3D")
+        return None
+    try:
+        faces = load_faces(path, base_config.data_dir(), limit=args.real_limit or LIMIT)
+    except DatabaseError as exc:
+        out(f"[!] поза: ваши фото не прочитать ({exc}) — выбор только по AFLW2000-3D")
+        return None
+    if not faces:
+        out("[*] поза: в базе нет лиц, судьбу которых решает поза — выбор только по AFLW2000-3D")
+        return None
+    return collect(faces, names, log=out)
+
+
+CHECK_LIMIT = 500  # лиц в проверке без разметки по умолчанию
+
+
+def _check(args, cfg, out) -> int:
+    """Проверка фильтра на лицах из базы анализа (только чтение) — см. ``pose.check``."""
+    from ... import config as base_config
+    from . import backends
+    from .check import report, run_check
+    from .real import load_faces
+    from .runtime import PoseFilter
+
+    path = base_config.analysis_db_path()
+    if not os.path.isfile(path):
+        out(f"[!] нет базы анализа: {path}")
+        return 1
+    flt = PoseFilter.from_config(cfg, log=out)
+    names = [*flt.primary, *((flt.guard,) if flt.guard else ())]
+    if args.backends:
+        names = backends.names() if args.backends.strip() == "all" else [n.strip() for n in args.backends.split(",")]
+    unknown = [n for n in names if n not in backends.BACKENDS]
+    if unknown:
+        out(f"[!] нет оценщиков: {', '.join(unknown)}; есть {', '.join(backends.BACKENDS)}")
+        return 2
+    faces = load_faces(path, base_config.data_dir(), limit=args.limit or CHECK_LIMIT)
+    if not faces:
+        out("[!] лиц нет: сначала python -m scraper analyze")
+        return 1
+    out(f"[*] поза: проверка без разметки на {len(faces)} лицах; оценщики: {', '.join(names)}")
+    result = run_check(flt, faces, names, log=out)
+    if args.json:
+        out(json.dumps(result, ensure_ascii=False, indent=1))
+        return 0
+    text = report(result)
+    out(text)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+        out(f"[+] записано: {args.out}")
+    return 0
+
+
 def _show(cfg, out) -> int:
     from .runtime import PoseFilter
     from .selector import read_selection, selection_path
 
     sel = read_selection()
     f = PoseFilter.from_config(cfg, selection=sel or {}, log=lambda _m: None)
-    out(f"Фильтр позы: {'включён' if cfg.pose_filter else 'выключен'} · конус ≤ {f.rules.max_cone:g}° · "
+    out(f"Фильтр позы: {'включён' if cfg.pose_filter else 'выключен'} · конус ≤ {f.rules.max_cone:g}° "
+        f"(порог решения {f.rules.threshold:g}°) · "
         f"наклон ≤ {f.rules.max_roll if f.rules.max_roll is not None else '—'}° · полоса ±{f.rules.margin:g}° · "
-        f"расхождение ≤ {f.rules.max_spread if f.rules.max_spread is not None else '—'}°")
+        f"расхождение ≤ {f.rules.max_spread if f.rules.max_spread is not None else '—'}° · "
+        f"отражение: {'да' if f.mirror else 'нет'} · «не уверен»: "
+        f"{'отказ' if f.uncertain == 'reject' else 'вопрос в «Разметке»'}")
     out(f"Источник: {f.source}")
     out(f"Оценщики: {', '.join(f.primary) or '—'}; запасные: {', '.join(f.fallback_order) or '—'}")
     if sel:

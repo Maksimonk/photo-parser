@@ -103,6 +103,13 @@ class AnalysisConfig:
     # полоса у границы конуса и порог расхождения ансамбля (uncertain); None — как в выборе
     pose_margin: Optional[float] = None
     pose_max_spread: Optional[float] = None
+    pose_shift: Optional[float] = None  # сдвиг порога решения, градусы; None — как в выборе
+    # «не уверен» (оценщики спорят, у границы, позу не оценить): reject — отказ без человека
+    # (фильтр пропускает только подтверждённый анфас), ask — вопрос в «Разметке»
+    pose_uncertain: str = "reject"
+    # допуск для выбора (`pose select`): лицо за порогом не дальше стольких градусов —
+    # не ошибка (15° — граница примерная)
+    pose_tolerance: float = 3.0
     pose_fallback: bool = True  # выбранный не ответил — следующий по рейтингу
     pose_min_confidence: float = 0.0  # ниже — считать, что не ответил (и взять запасной)
     weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
@@ -144,6 +151,8 @@ class AnalysisConfig:
     face_crop_face_height: float = 0.6  # id: лицо — не больше этой доли высоты кадра
     face_crop_aspect: float = 0.75  # id: ширина / высота кадра (3:4)
     face_crop_tight_margin: float = 0.15  # tight: поле вокруг головы целиком (доля её размера)
+    # выпрямить кроп по линии глаз (5 точек детектора), если повёрнутый кадр целиком внутри фото
+    face_crop_level: bool = True
     # не используется (оба режима больше не дорисовывают края); оставлено, чтобы старые
     # analysis_settings.json не давали предупреждений
     face_crop_padding: str = "replicate"
@@ -266,7 +275,7 @@ def export_dir() -> str:
     )
 
 
-_OPTIONAL_FLOATS = frozenset({"pose_max_roll", "pose_margin", "pose_max_spread"})
+_OPTIONAL_FLOATS = frozenset({"pose_max_roll", "pose_margin", "pose_max_spread", "pose_shift"})
 
 
 def _coerce(name: str, default: Any, value: Any) -> Any:
@@ -287,7 +296,8 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
         if not isinstance(items, list):
             raise ValueError(f"{name}: ожидался список")
         return [str(item).strip() for item in items if str(item).strip()]
-    choices = {"face_crop_mode": ("id", "tight"), "face_crop_padding": ("replicate", "white")}
+    choices = {"face_crop_mode": ("id", "tight"), "face_crop_padding": ("replicate", "white"),
+               "pose_uncertain": ("reject", "ask")}
     if name in choices:
         if str(value) not in choices[name]:
             raise ValueError(f"{name}: {', '.join(choices[name])}")

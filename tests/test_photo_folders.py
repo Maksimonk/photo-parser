@@ -52,6 +52,38 @@ def test_crop_near_edge_is_shifted_and_big_face_takes_whole_photo():
     assert tight.shape[0] > 300
 
 
+def test_crop_is_levelled_by_the_eye_line_only_when_it_fits():
+    from parser.analysis.folders import eye_angle, face_crop
+
+    img = np.zeros((600, 600, 3), np.uint8)
+    # «глаза» — две точки, линия наклонена на 10° по часовой (правый на снимке ниже)
+    ex, ey = 260.0, 280.0
+    dx, dy = 80 * np.cos(np.radians(10)), 80 * np.sin(np.radians(10))
+    pts = [[ex, ey], [ex + dx, ey + dy], [300, 320], [270, 350], [330, 350]]
+    for x, y in pts[:2]:
+        cv2.circle(img, (int(round(x)), int(round(y))), 6, (255, 255, 255), -1)
+    face = {"x": 240, "y": 240, "w": 120, "h": 140, "landmarks_json": json.dumps(pts)}
+    assert eye_angle(face) == pytest.approx(10, abs=1e-6)
+    assert eye_angle({"landmarks": None}) is None and eye_angle({"landmarks_json": "oops"}) is None
+    flat, _ = face_crop(img, face, CropSettings(level=False))
+    level, _ = face_crop(img, face, CropSettings())
+    assert level.shape == flat.shape and not np.array_equal(level, flat)
+
+    def eye_rows(crop):
+        ys, xs = np.nonzero(crop[:, :, 0] > 128)
+        left, right = ys[xs < crop.shape[1] / 2], ys[xs >= crop.shape[1] / 2]
+        return left.mean(), right.mean()
+
+    lf, rf = eye_rows(flat)
+    ll, rl = eye_rows(level)
+    assert rf - lf > 10 and abs(rl - ll) < 1.5  # после выпрямления глаза на одной высоте
+    # лицо у края: повёрнутый кадр вышел бы за фото — без выпрямления (края не дорисовываются)
+    edge = {**face, "x": 0, "y": 240}
+    a, _ = face_crop(img, edge, CropSettings(level=False))
+    b, _ = face_crop(img, edge, CropSettings())
+    assert np.array_equal(a, b)
+
+
 def _png(w=320, h=240):
     buf = io.BytesIO()
     from PIL import Image

@@ -25,8 +25,10 @@ from parser.analysis.pose.cone import (  # noqa: E402
     angle_between,
     cone_angle,
     decide,
+    resolve,
 )
-from parser.analysis.pose.ensemble import AGREEMENT, MEDIAN, WEIGHTED, EnsembleSpec, combine  # noqa: E402
+from parser.analysis.pose.ensemble import AGREEMENT, MEDIAN, MEDIAN_CONE, WEIGHTED, EnsembleSpec, combine  # noqa: E402
+from parser.analysis.pose.mirror import merge, mirror_input, unmirror  # noqa: E402
 from parser.analysis.pose.runtime import PoseFilter  # noqa: E402
 from parser.analysis.pose.selector import (  # noqa: E402
     Objective,
@@ -90,6 +92,18 @@ def test_decide_reasons():
     assert decide(None, 0, 0, rules) .reason == REASON_UNKNOWN
     assert decide(0, 0, 40, ConeRules(max_roll=None)).decision == KEEP  # roll не проверяется
     assert ConeRules.from_dict(rules.to_dict()) == rules
+
+
+def test_shift_moves_the_decision_threshold_and_uncertain_policy():
+    assert decide(16, 0, 0, ConeRules()).decision == REJECT
+    assert decide(16, 0, 0, ConeRules(shift=1.5)).decision == KEEP  # порог решения 16.5°
+    assert decide(14, 0, 0, ConeRules(shift=-1.5)).decision == REJECT
+    rules = ConeRules(shift=-1.5, margin=1)
+    assert ConeRules.from_dict(rules.to_dict()) == rules and rules.threshold == 13.5
+    unsure = decide(0, 0, 0, ConeRules(max_spread=5), spread=9)
+    assert resolve(unsure, "ask") == unsure
+    assert (resolve(unsure, "reject").decision, resolve(unsure, "reject").reason) == (REJECT, REASON_UNCERTAIN)
+    assert resolve(decide(0, 0, 0, ConeRules()), "reject").decision == KEEP
 
 
 def test_convention_variants():
@@ -173,9 +187,41 @@ def test_ensembles():
     agree = EnsembleSpec(AGREEMENT, ("a", "b", "c"))
     e = combine(agree, ests)
     assert decide(e.yaw, e.pitch, e.roll, ConeRules(max_spread=12), spread=e.spread).decision == UNCERTAIN
+    vote = combine(EnsembleSpec(MEDIAN_CONE, ("a", "b", "c")), ests)
+    assert vote.yaw == 10 and vote.spread == pytest.approx(30)
     lonely = combine(EnsembleSpec(MEDIAN, ("a", "x")), {"a": ests["a"], "x": PoseEstimate.failed("x", "no")})
     assert not lonely.ok  # ответил один из двух при min_members = 2
     assert EnsembleSpec.from_dict(agree.to_dict()).name == agree.name
+
+
+def test_median_cone_never_invents_a_frontal_pose():
+    """Двое из трёх видят поворот 20° (один — по yaw, другой — по pitch): медиана по осям даёт
+    0° («анфас», которого не видел никто), медиана по конусу — 20° (большинство)."""
+    ests = {"a": _est("a", 20, 0), "b": _est("b", 0, 20), "c": _est("c", 0, 0)}
+    axes = combine(EnsembleSpec(MEDIAN, ("a", "b", "c")), ests)
+    vote = combine(EnsembleSpec(MEDIAN_CONE, ("a", "b", "c")), ests)
+    assert axes.cone == pytest.approx(0) and vote.cone == pytest.approx(20)
+    assert decide(vote.yaw, vote.pitch, vote.roll, ConeRules()).decision == REJECT
+    pair = combine(EnsembleSpec(MEDIAN_CONE, ("a", "c")), ests)
+    assert pair.cone == pytest.approx(20)  # чётное число — верхняя из средних (осторожнее)
+
+
+def test_mirror_input_and_merge():
+    img = np.zeros((50, 100, 3), np.uint8)
+    img[:, :10] = 255
+    lm = np.array([[30, 20], [50, 20], [40, 30], [32, 40], [48, 40]], np.float64)
+    m = mirror_input(PoseInput(img, (10, 5, 40, 40), lm))
+    assert m.box == (50, 5, 40, 40) and m.bgr[0, -1, 0] == 255 and m.bgr[0, 0, 0] == 0
+    # порядок «как на снимке»: первый глаз — снова левый на снимке
+    assert m.landmarks5.tolist() == [[50, 20], [70, 20], [60, 30], [52, 40], [68, 40]]
+    back = unmirror(PoseEstimate("x", -6.0, 4.0, -3.0, 0.9, 1.0))
+    assert (back.yaw, back.pitch, back.roll) == (6.0, 4.0, 3.0)
+    close = merge(PoseEstimate("x", 10.0, 2.0, 1.0, 0.8, 1.0), PoseEstimate("x", 14.0, 4.0, 3.0, 0.6, 2.0))
+    assert (close.yaw, close.pitch, close.roll) == (12.0, 3.0, 2.0) and close.runtime_ms == 3.0
+    far = merge(PoseEstimate("x", 5.0, 0.0, 0.0, 0.8, 1.0), PoseEstimate("x", 30.0, 0.0, 0.0, 0.6, 1.0))
+    assert far.yaw == 30.0 and far.spread == pytest.approx(25)  # расходятся — берётся осторожный ответ
+    one = merge(PoseEstimate.failed("x", "no"), PoseEstimate("x", 3.0, 0.0, 0.0, 0.6, 1.0))
+    assert one.ok and one.yaw == 3.0
 
 
 # --- метрики и автовыбор ------------------------------------------------------------------------
@@ -200,6 +246,19 @@ def test_metrics_counts_uncertain_and_failures_as_not_accepted():
     # s0 keep✓, s1 сбой (в конусе → fn), s2 keep при истинных 30° → fp, s3 у границы → uncertain (fn)
     assert (m.tp, m.fp, m.fn, m.failures) == (1, 1, 2, 1) and m.uncertain == pytest.approx(0.25)
     assert m.precision == 0.5 and m.recall == pytest.approx(1 / 3)
+
+
+def test_tolerance_band_is_neither_an_error_nor_a_miss():
+    samples = _samples(4)
+    for s, (y, p) in zip(samples, ((10, 0), (16.5, 0), (25, 0), (17, 0)), strict=True):
+        s.yaw, s.pitch = y, p
+    ests = [_est("x", 10, 0), _est("x", 14, 0), _est("x", 14, 0), _est("x", 30, 0)]
+    strict = evaluate(samples, ests, ConeRules())
+    assert (strict.tp, strict.fp, strict.fn, strict.near) == (1, 2, 0, 0)
+    loose = evaluate(samples, ests, ConeRules(), tolerance=3)
+    # 16.5° принято — не ошибка (нейтральная полоса), 17° отклонено — не пропуск
+    assert (loose.tp, loose.fp, loose.fn, loose.near) == (1, 1, 0, 1)
+    assert loose.precision == 0.5
 
 
 def test_split_is_stable():
@@ -262,6 +321,140 @@ def test_runtime_uses_selection_override_and_fallback(fakes):
     assert out.decision.decision == KEEP
     all_f = PoseFilter.from_config(cfg, override="all", selection=selection, log=lambda _m: None)
     assert "fake_c" in all_f.extra and "fake_c" in all_f.evaluate(_inp()).estimates
+
+
+def test_selector_tries_the_mirror_pass_and_writes_it(tmp_path):
+    """Ответы по отражению с независимым шумом: варианты с зеркалом есть в рейтинге, выбор записывает флаг."""
+    samples = _samples(300, seed=5)
+    rng = np.random.default_rng(9)
+    records, mirrors = {"a": {}, "b": {}}, {"a": {}, "b": {}}
+    for s in samples:
+        for n, noise in (("a", 4.0), ("b", 6.0)):
+            records[n][s.sample_id] = Record(s.sample_id, n, s.yaw + rng.normal(0, noise), s.pitch + rng.normal(0, noise),
+                                             s.roll, 0.9, 1.0, None)
+            # отражённый кадр: yaw и roll с другим знаком
+            mirrors[n][s.sample_id] = Record(s.sample_id, n, -s.yaw + rng.normal(0, noise),
+                                             s.pitch + rng.normal(0, noise), -s.roll, 0.9, 1.0, None)
+    rules = ConeRules(max_cone=15, max_roll=15)
+    result = select(samples, records, rules=rules, mirrors=mirrors, one_se=False, log=lambda _m: None)
+    names = [c.name for c in result.ranking]
+    assert any(c.mirror for c in result.ranking) and any("+mirror" in n for n in names)
+    best_plain = max(c.score for c in result.ranking if c.kind == "single" and not c.mirror and c.backend == "a")
+    best_mirror = max(c.score for c in result.ranking if c.kind == "single" and c.mirror and c.backend == "a")
+    assert best_mirror >= best_plain - 0.01  # усреднение с отражением шум не увеличивает
+    doc = to_document(result, rules=rules, objective=Objective(), dataset={"name": "synthetic"})
+    assert doc["choice"]["mirror"] == result.best.mirror and "shift" in doc["choice"]["rules"]
+    assert Objective.from_dict(doc["objective"]).tolerance == Objective().tolerance
+
+
+def test_runtime_mirror_pass_and_uncertain_policy(fakes):
+    """Выбор с отражением: подделка не видит картинку, поэтому её «отражённый» ответ расходится с
+    прямым (yaw меняет знак) — берётся осторожный; «не уверен» → отказ, при ask — вопрос."""
+    cfg = AnalysisConfig()
+    sel = {"choice": {"kind": "single", "name": "fake_a+mirror", "backend": "fake_a", "mirror": True,
+                      "rules": {"margin": 0, "shift": 0}}, "fallback": []}
+    fakes["fake_a"] = (2.0, 1.0, 0.0, 0.9)
+    f = PoseFilter.from_config(cfg, selection=sel, log=lambda _m: None)
+    assert f.mirror and "mirror1" in f.version()
+    out = f.evaluate(_inp())
+    assert out.final.yaw == pytest.approx(0.0) and out.decision.decision == KEEP  # 2° и −2°: среднее
+    fakes["fake_a"] = (12.0, 0.0, 0.0, 0.9)
+    assert f.evaluate(_inp()).final.spread == pytest.approx(24)
+    ens = {"choice": {"kind": "ensemble", "name": "e", "rules": {"margin": 0, "max_spread": 10},
+                      "ensemble": {"mode": "agreement", "members": ["fake_a", "fake_b"], "combine": "median_cone"}},
+           "fallback": []}
+    fakes.update({"fake_a": (0.0, 0.0, 0.0, 0.9), "fake_b": (30.0, 0.0, 0.0, 0.9)})
+    out = PoseFilter.from_config(cfg, selection=ens, log=lambda _m: None).evaluate(_inp())
+    assert (out.decision.decision, out.decision.reason) == (REJECT, REASON_UNCERTAIN)
+    cfg.pose_uncertain = "ask"
+    out = PoseFilter.from_config(cfg, selection=ens, log=lambda _m: None).evaluate(_inp())
+    assert out.decision.decision == UNCERTAIN
+
+
+def test_rotate_input_turns_the_frame_around_the_face():
+    from parser.analysis.pose.real import rotate_input
+
+    img = np.zeros((100, 100, 3), np.uint8)
+    lm = np.array([[40, 50], [60, 50], [50, 55], [44, 62], [56, 62]], np.float64)
+    r = rotate_input(PoseInput(img, (30, 30, 40, 40), lm), 90)
+    assert r.box == (30, 30, 40, 40) and r.bgr.shape == img.shape
+    eyes = r.landmarks5[1] - r.landmarks5[0]
+    assert abs(eyes[0]) < 1e-6 and abs(abs(eyes[1]) - 20) < 1e-6  # линия глаз стала вертикальной
+    assert np.allclose(np.linalg.norm(r.landmarks5[:2] - 50, axis=1), 10)  # центр лица на месте
+
+
+def test_check_counts_decisions_that_flip_on_a_mirror(tmp_path):
+    """Оценщик, который «видит» поворот по яркости половин: на отражении решение меняется — проверка это ловит."""
+    import cv2
+
+    from parser.analysis.pose.check import report, run_check
+    from parser.analysis.pose.real import Face
+
+    backends.register("fake_lb", "pose_fakes", "FakeLeftBright", "heuristic")
+    try:
+        img = np.zeros((120, 160, 3), np.uint8)
+        img[:, :80] = 200
+        path = tmp_path / "face.png"
+        cv2.imwrite(str(path), img)
+        flt = PoseFilter(choice_backend="fake_lb", ensemble=None, rules=ConeRules(), conventions={}, fallback=[],
+                         use_fallback=False, log=lambda _m: None)
+        faces = [Face(1, str(path), (50, 30, 60, 60), None, 0.9), Face(2, str(tmp_path / "nope.png"), (0, 0, 9, 9),
+                                                                         None, 0.9)]
+        result = run_check(flt, faces, ["fake_lb"], log=lambda _m: None)
+    finally:
+        backends.BACKENDS.pop("fake_lb", None)
+    d = result["filter"]
+    assert (d["faces"], d["unreadable"], d["keep"], d["flip_mirror"], d["flip_far"]) == (1, 1, 0, 1, 1)
+    row = result["backends"][0]
+    assert row["answered"] == "1/1" and row["mirror_med"] == pytest.approx(20) and row["rotate_med"] == 0
+    assert "решение меняется от отражения: 1" in report(result)
+
+
+def test_real_stability_counts_flips_away_from_the_border():
+    from parser.analysis.pose.real import VIEWS, stability
+
+    # лицо 0 — анфас везде; 1 — 30° прямо, 5° в повёрнутом кадре (неустойчиво); 2 — у границы (не в счёт)
+    cones = [{v: 5 for v in VIEWS}, {"direct": 30, "mirror": 30, "rot+": 5, "rot-": 30},
+             {"direct": 14, "mirror": 16, "rot+": 14, "rot-": 14}]
+    per_view = {"a": {v: [_est("a", c[v], 0) for c in cones] for v in VIEWS}}
+    st = stability(per_view, None, ConeRules())
+    assert (st.n, st.keep, st.unstable, st.failed) == (3, 2, 1, 0)
+    # ансамбль, где один участник молчит на лице 0: итог держится на двоих — «кто-то молчит»
+    per_view["b"] = {v: [PoseEstimate.failed("b", "no"), _est("b", 30, 0), _est("b", 14, 0)] for v in VIEWS}
+    per_view["c"] = {v: [_est("c", 5, 0), _est("c", 30, 0), _est("c", 14, 0)] for v in VIEWS}
+    st = stability(per_view, EnsembleSpec(MEDIAN_CONE, ("a", "b", "c")), ConeRules())
+    assert st.failed == 1 and st.keep == 2 and st.unstable == 0  # большинство держит лицо 1 за поворот
+
+
+def test_selector_drops_backends_silent_on_your_photos():
+    """На AFLW оценщик хорош, но на ваших фото молчит на половине лиц — в выбор он не попадает."""
+    from parser.analysis.pose.real import VIEWS, RealSet, _rid
+
+    samples = _samples(300, seed=21)
+    rng = np.random.default_rng(4)
+    records = {"silent": {}, "steady": {}}
+    for s in samples:
+        records["silent"][s.sample_id] = Record(s.sample_id, "silent", s.yaw + rng.normal(0, 1), s.pitch + rng.normal(0, 1),
+                                                s.roll, 0.9, 1.0, None)
+        records["steady"][s.sample_id] = Record(s.sample_id, "steady", s.yaw + rng.normal(0, 3),
+                                                s.pitch + rng.normal(0, 3), s.roll, 0.9, 1.0, None)
+    keys = [f"f{i}" for i in range(20)]
+    real = {"silent": {}, "steady": {}}
+    for i, k in enumerate(keys):
+        for v in VIEWS:
+            for m in (False, True):
+                real["steady"][_rid(k, v, m)] = Record(_rid(k, v, m), "steady", (-1 if m else 1) * 3.0, 0.0, 0.0, 0.9,
+                                                       1.0, None)
+                err = "no_pose" if i % 2 else None
+                real["silent"][_rid(k, v, m)] = Record(_rid(k, v, m), "silent", None if err else 3.0, None if err else 0.0,
+                                                       None, 0.9, 1.0, err)
+    logs: list[str] = []
+    result = select(samples, records, rules=ConeRules(), real=RealSet(keys, real), log=logs.append)
+    assert all("silent" not in c.name for c in result.ranking)
+    assert result.best.backend == "steady" and result.best.real is not None and result.best.real.failed == 0
+    assert any("silent 50%" in line for line in logs)
+    doc = to_document(result, rules=ConeRules(), objective=Objective(), dataset={"name": "synthetic"})
+    assert doc["choice"]["real"]["faces"] == 20
 
 
 def test_one_se_rule_prefers_simpler_indistinguishable_variant():

@@ -9,7 +9,10 @@
 3. файла выбора нет — медиана доступных оценщиков, страховка — эвристика по 5 точкам.
 
 Пороги конуса и наклона — из настроек анализа (``pose_max_cone``, ``pose_max_roll``);
-полоса у границы и порог расхождения — из выбора, если не заданы в настройках.
+полоса у границы, порог расхождения и сдвиг порога — из выбора, если не заданы в
+настройках; прогон по отражению лица — как в выборе. «Не уверен» по умолчанию — отказ
+(``pose_uncertain = reject``: фильтр пропускает только подтверждённый анфас, ручной
+работы нет); ``ask`` — вопрос «поворот головы» в «Разметке».
 Запасной путь: выбранный не ответил или уверенность ниже ``pose_min_confidence`` —
 следующий оценщик рейтинга (``fallback``).
 """
@@ -20,8 +23,9 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 from . import backends
-from .cone import ConeRules, Decision, decide, REASON_UNKNOWN, UNCERTAIN
+from .cone import UNCERTAIN_REJECT, ConeRules, Decision, decide, resolve, REASON_UNKNOWN, UNCERTAIN
 from .ensemble import MEDIAN, EnsembleSpec, combine
+from .mirror import merge, mirror_input, unmirror
 from .selector import read_selection
 from .types import Convention, PoseEstimate, PoseInput
 
@@ -51,8 +55,11 @@ class PoseFilter:
     def __init__(self, *, choice_backend: Optional[str], ensemble: Optional[EnsembleSpec], rules: ConeRules,
                  conventions: dict[str, Convention], fallback: list[str], extra: tuple[str, ...] = (),
                  min_confidence: float = 0.0, use_fallback: bool = True, source: str = "",
-                 guard: Optional[str] = None, log: Callable[[str], None] = print):
+                 guard: Optional[str] = None, mirror: bool = False, uncertain: str = UNCERTAIN_REJECT,
+                 log: Callable[[str], None] = print):
         self.choice_backend = choice_backend
+        self.mirror = mirror
+        self.uncertain = uncertain
         self.ensemble = ensemble
         self.rules = rules
         self.conventions = conventions
@@ -82,16 +89,18 @@ class PoseFilter:
         sel_rules = choice.get("rules") or {}
         margin = cfg.pose_margin if cfg.pose_margin is not None else float(sel_rules.get("margin") or 0.0)
         spread = cfg.pose_max_spread if cfg.pose_max_spread is not None else sel_rules.get("max_spread")
+        shift = cfg.pose_shift if cfg.pose_shift is not None else float(sel_rules.get("shift") or 0.0)
         guard = choice.get("guard") or {}
         rules = ConeRules(cfg.pose_max_cone, cfg.pose_max_roll, margin, spread,
-                          float(guard["max_cone"]) if guard.get("max_cone") is not None else None)
+                          float(guard["max_cone"]) if guard.get("max_cone") is not None else None, shift)
         conventions = {k: Convention.from_dict(v) for k, v in (sel.get("conventions") or {}).items()}
         fallback = list(sel.get("fallback") or [])
         if SAFETY_NET not in fallback:
             fallback.append(SAFETY_NET)
         common = dict(rules=rules, conventions=conventions, fallback=fallback,
                       min_confidence=cfg.pose_min_confidence, use_fallback=cfg.pose_fallback, log=log,
-                      guard=guard.get("backend"))
+                      guard=guard.get("backend"), mirror=bool(choice.get("mirror")),
+                      uncertain=getattr(cfg, "pose_uncertain", UNCERTAIN_REJECT))
         ensemble = EnsembleSpec.from_dict(choice["ensemble"]) if choice.get("ensemble") else None
         extra: tuple[str, ...] = ()
         if want == ALL:
@@ -115,6 +124,7 @@ class PoseFilter:
         if want not in backends.BACKENDS:
             raise ValueError(f"--pose-backend {want!r}: есть auto, ensemble, all, {', '.join(backends.BACKENDS)}")
         common["guard"] = None
+        common["mirror"] = False
         return cls(choice_backend=want, ensemble=None, source=f"задан вручную: {want}", **common)
 
     # --- работа ------------------------------------------------------------------------------
@@ -136,17 +146,29 @@ class PoseFilter:
     def version(self) -> str:
         """Версия фильтра (для кэша решений в базе): выбор + пороги + версии оценщиков."""
         parts = [self.name, f"cone{self.rules.max_cone:g}", f"roll{self.rules.max_roll}",
-                 f"m{self.rules.margin:g}", f"s{self.rules.max_spread}", f"g{self.guard}>{self.rules.guard_max}"]
+                 f"m{self.rules.margin:g}", f"s{self.rules.max_spread}", f"g{self.guard}>{self.rules.guard_max}",
+                 f"shift{self.rules.shift:g}", f"mirror{int(self.mirror)}", f"u:{self.uncertain}"]
         parts += [f"{n}={backends.BACKENDS[n].cls}" for n in self.primary if n in backends.BACKENDS]
         return "|".join(parts)
 
     def _ok(self, e: PoseEstimate) -> bool:
         return e.ok and e.confidence >= self.min_confidence
 
+    def _estimate(self, name: str, inp: PoseInput, mirrored: list) -> PoseEstimate:
+        """Ответ оценщика; с прогоном по отражению — сведённый с ним (отражение — одно на лицо)."""
+        backend = self._backend(name)
+        direct = backend.estimate(inp)
+        if not self.mirror:
+            return direct
+        if not mirrored:
+            mirrored.append(mirror_input(inp))
+        return merge(direct, unmirror(backend.estimate(mirrored[0])))
+
     def evaluate(self, inp: PoseInput) -> PoseOutcome:
         estimates: dict[str, PoseEstimate] = {}
+        mirrored: list[PoseInput] = []
         for name in (*self.primary, *((self.guard,) if self.guard else ()), *self.extra):
-            estimates[name] = self._backend(name).estimate(inp)
+            estimates[name] = self._estimate(name, inp, mirrored)
         used = self.name
         if self.ensemble is not None:
             final = combine(self.ensemble, {k: v for k, v in estimates.items() if self._ok(v)})
@@ -160,18 +182,19 @@ class PoseFilter:
                 if name in self.primary:
                     continue
                 if name not in estimates:
-                    estimates[name] = self._backend(name).estimate(inp)
+                    estimates[name] = self._estimate(name, inp, mirrored)
                 if self._ok(estimates[name]):
                     final, used, fell_back = estimates[name], f"{name} (запасной)", True
                     break
         if not final.ok:
-            return PoseOutcome(final, Decision(UNCERTAIN, REASON_UNKNOWN), estimates, used, fell_back)
+            return PoseOutcome(final, resolve(Decision(UNCERTAIN, REASON_UNKNOWN), self.uncertain), estimates,
+                               used, fell_back)
         guard = estimates.get(self.guard) if self.guard else None
         guard_cone = guard.cone if guard is not None and guard.ok and not fell_back else None
         if guard_cone is not None:
             final = replace(final, guard_cone=guard_cone)
         decision = decide(final.yaw, final.pitch, final.roll, self.rules, spread=final.spread, guard_cone=guard_cone)
-        return PoseOutcome(final, decision, estimates, used, fell_back)
+        return PoseOutcome(final, resolve(decision, self.uncertain), estimates, used, fell_back)
 
 
 def required_weights(cfg, *, selection: Optional[dict] = None, fallback_heads: int = 2) -> dict[str, list[str]]:
