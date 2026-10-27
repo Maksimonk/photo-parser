@@ -4,9 +4,13 @@
   телефона лежит на боку и детектор лиц его не находит.
 * У анимаций (GIF/WebP/APNG) берётся первый кадр.
 * CMYK / P / LA / RGBA / 16-битные режимы приводятся к RGB; прозрачность
-  заливается белым (как её показывает браузер на светлой странице).
+  заливается нейтральным серым ``ALPHA_FILL`` (снимок с удалённым фоном): белый
+  «осветлял» кадр и сбивал поправку на освещение у тона кожи, чёрный (так было в папках
+  и выгрузке через OpenCV) делал снимок тёмным. Доля прозрачного — ``Decoded.alpha_share``
+  (признак «фон удалён», ``analysis_images.alpha_share``).
 * AVIF Pillow 12 читает сам. HEIC — только если установлен ``pillow_heif``,
-  иначе ``decode_error``.
+  иначе ``decode_error``. Этим же чтением пользуются папки фото, zip-выгрузка и
+  миниатюры дашборда — картинка везде одна и та же (OpenCV не читает AVIF/GIF/HEIC).
 
 Разделение ошибок: файл пропал — ``MissingFileError`` (reject missing_file);
 байты не декодируются — ``DecodeError`` (reject decode_error, повтор не поможет);
@@ -17,7 +21,8 @@ from __future__ import annotations
 
 import io
 import warnings
-from typing import Optional
+from dataclasses import dataclass
+from typing import Callable, Optional, TypeVar
 
 from PIL import Image, ImageOps
 
@@ -30,6 +35,31 @@ try:  # HEIC/HEIF — опционально
     HEIF_AVAILABLE = True
 except Exception:  # noqa: BLE001
     HEIF_AVAILABLE = False
+
+
+T = TypeVar("T")
+
+# чем залита прозрачность при анализе и в кропах; сменили — поменять и метку: по ней
+# картинки, разобранные на старой заливке, досчитываются (``alpha.requeue_stale``)
+ALPHA_FILL = (128, 128, 128)
+ALPHA_FILL_TAG = "gray128"
+LEGACY_FILL_TAG = "white"  # заливка анализа до 2026-10-27 (папки и выгрузка — чёрный)
+TRANSPARENT_BELOW = 128  # пиксель с альфой ниже — «прозрачный» в доле alpha_share
+_ALPHA_MODES = ("RGBA", "LA", "PA", "RGBa", "La")
+
+
+@dataclass
+class Decoded:
+    """Картинка для анализа и доля прозрачного в ней."""
+
+    rgb: Image.Image
+    alpha_share: float = 0.0  # доля пикселей с альфой < TRANSPARENT_BELOW (0 — без прозрачности)
+    has_alpha: bool = False  # есть хоть один не непрозрачный пиксель (заливка влияет на картинку)
+
+    @property
+    def fill_tag(self) -> Optional[str]:
+        """Метка заливки для ``analysis_images.alpha_fill`` (None — заливать было нечего)."""
+        return ALPHA_FILL_TAG if self.has_alpha else None
 
 
 class DecodeError(Exception):
@@ -52,6 +82,30 @@ def read_bytes(path: str) -> bytes:
 
 def decode_rgb(body: bytes) -> Image.Image:
     """Байты → RGB ``Image`` с применённым EXIF-поворотом. Ошибка — ``DecodeError``."""
+    return decode(body).rgb
+
+
+def decode(body: bytes) -> Decoded:
+    """Байты → ``Decoded`` (RGB с залитой прозрачностью + доля прозрачного)."""
+    def make(frame: Image.Image) -> Decoded:
+        share, has_alpha = transparency(frame)
+        return Decoded(to_rgb(frame), share, has_alpha)
+
+    return _with_frame(body, make)
+
+
+def decode_rgba(body: bytes) -> Image.Image:
+    """Байты → RGBA ``Image`` с EXIF-поворотом, прозрачность как есть (выгрузка «с альфой»)."""
+    def make(frame: Image.Image) -> Image.Image:
+        if frame.mode in ("I;16", "I;16B", "I;16L", "I;16N", "I", "F"):
+            return _wide_to_rgb(frame).convert("RGBA")
+        return frame.convert("RGBA")
+
+    return _with_frame(body, make)
+
+
+def _with_frame(body: bytes, make: Callable[[Image.Image], T]) -> T:
+    """``make`` над первым кадром (загружен, повёрнут по EXIF). Ошибка — ``DecodeError``."""
     if not body:
         raise DecodeError("пустой файл")
     try:
@@ -63,7 +117,7 @@ def decode_rgb(body: bytes) -> Image.Image:
                 except EOFError:
                     pass
                 im.load()
-                return to_rgb(_oriented(im))
+                return make(_oriented(im))
     except DecodeError:
         raise
     except Image.DecompressionBombError as exc:
@@ -87,19 +141,51 @@ def load_rgb(path: str) -> Image.Image:
     return decode_rgb(read_bytes(path))
 
 
-def to_rgb(im: Image.Image) -> Image.Image:
-    """Любой режим Pillow → RGB (копия, исходник не трогаем)."""
+def load_bgr(path: str):
+    """Файл → BGR ``numpy`` (вместо ``cv2.imread``: AVIF, GIF, EXIF, прозрачность — как в анализе)."""
+    return to_bgr(load_rgb(path))
+
+
+def _carries_alpha(im: Image.Image) -> bool:
+    return im.mode in _ALPHA_MODES or (im.mode == "P" and "transparency" in im.info)
+
+
+def transparency(im: Image.Image) -> tuple[float, bool]:
+    """(доля пикселей с альфой < ``TRANSPARENT_BELOW``, есть ли не непрозрачные пиксели)."""
+    if not _carries_alpha(im):
+        return 0.0, False
+    hist = im.convert("RGBA").getchannel("A").histogram()
+    total = sum(hist) or 1
+    return sum(hist[:TRANSPARENT_BELOW]) / total, any(hist[:255])
+
+
+def measure_alpha(path: str) -> tuple[float, bool]:
+    """Доля прозрачного по файлу (без поворота и заливки): JPEG и прочие без альфы — сразу 0.
+
+    Ошибки чтения — ``MissingFileError`` / ``DecodeError``, как у ``decode``.
+    """
+    body = read_bytes(path)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Image.open(io.BytesIO(body)) as im:
+                if not _carries_alpha(im):
+                    return 0.0, False
+    except Exception as exc:  # noqa: BLE001 — любой сбой Pillow = файл не читается
+        raise DecodeError(f"{type(exc).__name__}: {exc}") from exc
+    return _with_frame(body, transparency)
+
+
+def to_rgb(im: Image.Image, fill: tuple[int, int, int] = ALPHA_FILL) -> Image.Image:
+    """Любой режим Pillow → RGB (копия, исходник не трогаем); прозрачность — на ``fill``."""
     mode = im.mode
     if mode == "RGB":
         return im.copy()
     if mode in ("I;16", "I;16B", "I;16L", "I;16N", "I", "F"):
         return _wide_to_rgb(im)
-    has_alpha = mode in ("RGBA", "LA", "PA", "RGBa", "La") or (
-        mode == "P" and "transparency" in im.info
-    )
-    if has_alpha:
+    if _carries_alpha(im):
         rgba = im.convert("RGBA")
-        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        background = Image.new("RGBA", rgba.size, (*fill, 255))
         background.alpha_composite(rgba)
         return background.convert("RGB")
     return im.convert("RGB")

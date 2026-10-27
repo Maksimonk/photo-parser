@@ -20,7 +20,9 @@
   оранжевая — отбраковано (причина подписана).
 
 Ложные срабатывания (``low_confidence``, ``not_face``) в ``faces`` не попадают, на ``annotated``
-видны оранжевыми. Папки — производные: пересобираются (``--rebuild``) или
+видны оранжевыми. Картинка читается тем же кодом, что в анализе (``decode``): AVIF, GIF,
+EXIF-поворот; прозрачный фон (фон удалён) — нейтральный серый, в ``raw/`` — исходник
+с прозрачностью. Папки — производные: пересобираются (``--rebuild``) или
 досчитываются при каждом анализе; удаляются только файлы, записанные сюда же
 (список — ``.manifest.json``). Исходные фото и базы не меняются.
 """
@@ -43,6 +45,7 @@ import numpy as np
 
 from ..db.connection import Database
 from .config import AnalysisConfig
+from .decode import ALPHA_FILL_TAG, DecodeError, MissingFileError, load_bgr
 from .quality import NOT_REAL_FACES
 
 FOLDERS = ("raw", "faces", "annotated")
@@ -278,6 +281,15 @@ def jpeg_bytes(image: np.ndarray, quality: int = 92) -> bytes:
     return buf.tobytes()
 
 
+def png_bytes(image: np.ndarray) -> bytes:
+    """BGR / BGRA → байты PNG (кроп с прозрачностью в выгрузке)."""
+    # сжатие 6 (по умолчанию у OpenCV 1): портрет с альфой в ~1,6 раза меньше, без потерь
+    ok, buf = cv2.imencode(".png", image, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+    if not ok:
+        raise ValueError("не удалось закодировать PNG")
+    return buf.tobytes()
+
+
 def _write_jpeg(path: str, image: np.ndarray, quality: int = 92) -> None:
     data = jpeg_bytes(image, quality)
     tmp = f"{path}.tmp-{os.getpid()}"
@@ -363,12 +375,15 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
 
     # --- лица и рамки: по картинкам анализа -----------------------------------------
     faces_by_sha: dict[str, list[dict[str, Any]]] = {}
+    from . import alpha
     from .layout import bucket_for_reason
     from .pose import store as pose_store
 
+    # прозрачность у картинок, разобранных до её замера: их кропы были на чёрном — пересобрать
+    alpha.backfill(adb, data_dir, log=log)
     for r in adb.query_all(
             "SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, a.path, "
-            "a.source_kind, a.video_sha256, a.frame_ms FROM faces f "
+            "a.source_kind, a.video_sha256, a.frame_ms, a.alpha_fill FROM faces f "
             "JOIN analysis_images a ON a.sha256 = f.sha256 ORDER BY f.sha256, f.x, f.face_id"):
         face = dict(r)
         # «под вопросом» — итог фильтра позы (ручная метка «поворот головы» сильнее)
@@ -394,13 +409,16 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         # ложные срабатывания (низкая уверенность детектора на технике, узорах) — не лица:
         # ни в faces/, ни рамкой на annotated/; номера — только настоящим лицам
         real = [f for f in faces if f["reject_reason"] not in FALSE_FACES]
+        # прозрачный снимок: заливка — в подписи (сменилась — файлы пересоберутся)
+        fill = f":{ALPHA_FILL_TAG}" if faces[0]["alpha_fill"] else ""
         sig_ann = json.dumps([(f["face_id"], round(f["x"]), round(f["y"]), round(f["w"]), round(f["h"]),
-                               f["reject_reason"], f["decision"]) for f in real])
+                               f["reject_reason"], f["decision"]) for f in real]) + fill
         good = list(enumerate(real, 1))
         ann_rel = f"{base}.jpg"
         if real:
             want_ann[ann_rel] = sig_ann  # без настоящих лиц фото с рамками не нужно (старое уберётся)
-        face_rels = {os.path.join(f["bucket"], f"{base}_face{n}.jpg"): f"{f['face_id']}:{crop_key}" for n, f in good}
+        face_rels = {os.path.join(f["bucket"], f"{base}_face{n}.jpg"): f"{f['face_id']}:{crop_key}{fill}"
+                     for n, f in good}
         want_faces.update(face_rels)
         need_ann = bool(real) and (redo_ann or ann_man.files.get(ann_rel) != sig_ann
                                    or not os.path.isfile(os.path.join(ann_root, ann_rel)))
@@ -408,9 +426,11 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
                       if redo_faces or face_man.files.get(rel) != sig or not os.path.isfile(os.path.join(face_root, rel))]
         if not need_ann and not need_faces:
             continue
-        bgr = cv2.imread(os.path.join(data_dir, faces[0]["path"] or ""), cv2.IMREAD_COLOR)
-        if bgr is None:
+        try:
+            bgr = load_bgr(os.path.join(data_dir, faces[0]["path"] or ""))
+        except (MissingFileError, DecodeError, OSError) as exc:
             stats["errors"] += 1
+            log(f"[!] photos: {faces[0]['path']}: не читается ({type(exc).__name__}: {exc})")
             continue
         if need_ann:
             dst = os.path.join(ann_root, ann_rel)

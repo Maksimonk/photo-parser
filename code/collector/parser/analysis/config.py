@@ -173,6 +173,8 @@ class AnalysisConfig:
 
     # --- export ----------------------------------------------------------
     export_jpeg_quality: int = 95
+    # «фон удалён»: доля прозрачных пикселей не меньше этой (столбец cutout, --cutouts)
+    cutout_min_share: float = 0.05
     face_crop_margin: float = 0.4  # поле вокруг рамки лица в _face.jpg, доля размера
 
     def to_dict(self) -> dict[str, Any]:

@@ -247,7 +247,7 @@ def test_analyze_json_stdout_stays_json_on_job_errors(dataset, tmp_path, monkeyp
     def broken_decoder(_body):
         raise RuntimeError("сбой декодера")
 
-    monkeypatch.setattr(pipeline, "decode_rgb", broken_decoder)
+    monkeypatch.setattr(pipeline, "decode", broken_decoder)
     assert main(["analyze", "--json", "--stage", "prefilter"]) == 0
     captured = capsys.readouterr()
     summary = json.loads(captured.out)

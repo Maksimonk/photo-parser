@@ -788,6 +788,15 @@ _POSE_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_pose_decision ON face_pose_decision(decision)",
 )
 
+# --- 014: прозрачность (снимки с удалённым фоном) --------------------------------------------
+# alpha_share — доля прозрачных пикселей (NULL — ещё не измерено; 0 — прозрачности нет);
+# alpha_fill — чем залита прозрачность при анализе (NULL — заливать нечего). Метка не
+# совпала с текущей (decode.ALPHA_FILL_TAG) — модели на этой картинке досчитываются.
+_ALPHA_SCHEMA = (
+    "ALTER TABLE analysis_images ADD COLUMN alpha_share REAL",
+    "ALTER TABLE analysis_images ADD COLUMN alpha_fill TEXT",
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -818,6 +827,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(10, "010_dups_all", _DUPS_ALL_SCHEMA),
     Migration(12, "012_attribute_probes", _PROBES_SCHEMA),
     Migration(13, "013_head_pose", _POSE_SCHEMA),
+    Migration(14, "014_alpha_cutouts", _ALPHA_SCHEMA),
 )
 
 

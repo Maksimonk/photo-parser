@@ -35,7 +35,8 @@ from ..errors import report
 from . import cluster as clustering
 from . import models
 from .config import AnalysisConfig, load_config, lock_path
-from .decode import DecodeError, MissingFileError, decode_rgb, dhash_image, read_bytes, to_bgr
+from . import alpha
+from .decode import Decoded, DecodeError, MissingFileError, decode, dhash_image, read_bytes, to_bgr
 from .dedup import NearDupIndex, decide
 from .detectors import Detection, FaceDetector, create_detector, detect_scaled, landmarks_from_list
 from .embedders import FaceEmbedder, create_embedder, from_blob, to_blob
@@ -490,15 +491,19 @@ class Pipeline:
         stats.done += 1
         stats.rejected[reason] += 1
 
-    def _load_image(self, job: Job, row: Any, stats: StageStats):
+    def _decode(self, job: Job, row: Any, stats: StageStats) -> Optional[Decoded]:
         """Декодировать картинку этапа; сбой файла — отбраковка и None."""
         try:
-            return decode_rgb(read_bytes(self._abs_path(row)))
+            return decode(read_bytes(self._abs_path(row)))
         except MissingFileError:
             self._reject_image(job, REASON_MISSING_FILE, stats)
         except DecodeError:
             self._reject_image(job, REASON_DECODE_ERROR, stats, decoded=0)
         return None
+
+    def _load_image(self, job: Job, row: Any, stats: StageStats):
+        decoded = self._decode(job, row, stats)
+        return decoded.rgb if decoded is not None else None
 
     def _upsert_legacy(self, image_id: Optional[int], **fields: Any) -> None:
         """Сводка по картинке (image_analysis): дашборд считает её строки."""
@@ -540,13 +545,16 @@ class Pipeline:
             self._complete(job)
             stats.done += 1
             return
-        image = self._load_image(job, row, stats)
-        if image is None:
+        decoded = self._decode(job, row, stats)
+        if decoded is None:
             return
+        image = decoded.rgb
         width, height = image.size
+        # прозрачность (фон удалён): доля и заливка, на которой идёт анализ
+        alpha_cols = {"alpha_share": round(decoded.alpha_share, 4), "alpha_fill": decoded.fill_tag}
         if min(width, height) < self.cfg.min_side:
             self._reject_image(
-                job, REASON_IMAGE_TOO_SMALL, stats, width=width, height=height, decoded=1
+                job, REASON_IMAGE_TOO_SMALL, stats, width=width, height=height, decoded=1, **alpha_cols
             )
             return
         phash = dhash_image(image)
@@ -564,20 +572,22 @@ class Pipeline:
                     """
                     UPDATE analysis_images
                        SET width = ?, height = ?, decoded = 1, phash = ?, near_dup_of = ?,
-                           status = 'rejected', reject_reason = ?, analyzed_at = ?
+                           status = 'rejected', reject_reason = ?, analyzed_at = ?,
+                           alpha_share = ?, alpha_fill = ?
                      WHERE sha256 = ?
                     """,
-                    (width, height, phash, decision.canonical, REASON_DUPLICATE, now, job.sha256),
+                    (width, height, phash, decision.canonical, REASON_DUPLICATE, now,
+                     alpha_cols["alpha_share"], alpha_cols["alpha_fill"], job.sha256),
                 )
             else:
                 self.db.execute(
                     """
                     UPDATE analysis_images
                        SET width = ?, height = ?, decoded = 1, phash = ?, near_dup_of = NULL,
-                           status = 'pending', reject_reason = NULL
+                           status = 'pending', reject_reason = NULL, alpha_share = ?, alpha_fill = ?
                      WHERE sha256 = ?
                     """,
-                    (width, height, phash, job.sha256),
+                    (width, height, phash, alpha_cols["alpha_share"], alpha_cols["alpha_fill"], job.sha256),
                 )
                 for old_key in decision.demote:
                     self._demote(old_key, job.sha256, now)
@@ -946,6 +956,8 @@ class Pipeline:
             stats.done += 1
             return
         computed = 0
+        # анализ шёл на старой заливке прозрачности — все модели заново (рамки лиц те же)
+        refill = alpha.is_stale(row["alpha_fill"])
         if self.attribute_models:
             image = self._load_image(job, row, stats)
             if image is None:
@@ -978,7 +990,7 @@ class Pipeline:
                         if self._not_face_after_gate(face, face_id, results):
                             not_faces.append(face_id)
                             break
-                    force = name in self.force_models
+                    force = name in self.force_models or refill
                     if not force and multimodel.has_predictions(self.db, face_id, name, model.version):
                         continue
                     try:
@@ -1010,6 +1022,8 @@ class Pipeline:
                     stats.faces[REASON_NOT_FACE] += 1
                 for face_id, _ in contexts:
                     multimodel.recompute_ensemble(self.db, face_id, rules, now)
+                if refill:
+                    self._mark_refilled(job.sha256)
                 if results or not_faces:
                     # новые ответы (в т.ч. моделей качества) — качество и лучший снимок пересчитать
                     self.queue.requeue_one(job.sha256, STAGE_QUALITY)
@@ -1027,10 +1041,17 @@ class Pipeline:
                 self.log(f"[!] зонды: {type(exc).__name__}: {exc}")
         else:
             with self.db.transaction():
+                if refill:
+                    self._mark_refilled(job.sha256)
                 self.queue.enqueue(job.sha256, STAGE_QUALITY)
                 self.queue.complete(job)
         stats.done += 1
         stats.faces["predictions"] += computed
+
+    def _mark_refilled(self, sha256: str) -> None:
+        """Модели картинки пересчитаны на текущей заливке прозрачности (внутри транзакции)."""
+        self.db.execute("UPDATE analysis_images SET alpha_fill = ? WHERE sha256 = ?",
+                        (alpha.ALPHA_FILL_TAG, sha256))
 
     # --- pose: поза головы и фильтр «анфас» ------------------------------------------------
 
@@ -1554,6 +1575,16 @@ def run_analysis(
                 rechecked = multimodel.recheck_detection_flags(db, now=now())
                 if rechecked:
                     note(f"флаги детекции по прежним правилам закрыты: {rechecked}")
+            if STAGE_ATTRIBUTES in stage_list:
+                # прозрачные снимки (фон удалён), разобранные на прежней заливке, — досчитать
+                measured = alpha.backfill(db, dataset_root, log=log)
+                if measured["transparent"]:
+                    note(f"прозрачность: у {measured['transparent']} из {measured['measured']} картинок фон удалён")
+                with db.transaction():
+                    refill = alpha.requeue_stale(db, queue)
+                if refill["faces"] or refill["redetect"]:
+                    note(f"прозрачность на серой заливке: досчитать модели на {refill['faces']} картинках, "
+                         f"детекцию — на {refill['redetect']}")
             if STAGE_ATTRIBUTES in stage_list and attr_models and not reanalyze:
                 # в профиль добавили модель (или обновили её версию) — досчитать её на старых
                 # картинках; уже посчитанные модели пропускаются по версии

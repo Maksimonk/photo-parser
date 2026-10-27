@@ -206,3 +206,43 @@ def test_cli_export_zip(world, monkeypatch):
     assert {r["face_id"] for r in _csv(zf, "faces.csv")} == {"3"}
     bad = parser.parse_args(["export", "--zip", "--attribute", "nonsense"])
     assert cli.cmd_export(bad, out=lines.append) == 2
+
+
+def _make_cutout(world):
+    """Снимок s2 — вырезанный портрет: PNG, левая половина прозрачная (фон удалён)."""
+    from PIL import Image
+
+    rgba = np.zeros((400, 600, 4), np.uint8)
+    rgba[:, :, :3] = 200
+    rgba[:, 300:, 3] = 255  # левая половина — альфа 0, под ней чёрное (как у mipt.ru)
+    rel = "collector/raw_all/s2.png"
+    Image.fromarray(rgba, "RGBA").save(os.path.join(world["data"], rel))
+    for path in (world["analysis"], world["collector"]):
+        db = initialize_analysis_database(path) if path == world["analysis"] else initialize_database(path)
+        table = "analysis_images" if path == world["analysis"] else "images"
+        with db.transaction():
+            db.execute(f"UPDATE {table} SET path = ? WHERE sha256 = 's2'", (rel,))
+        db.close()
+
+
+def test_cutouts_gray_fill_filter_and_keep_alpha(world):
+    _make_cutout(world)
+    _, zf = _run(world)
+    rows = {r["face_id"]: r for r in _csv(zf, "faces.csv")}
+    assert (rows["3"]["cutout"], rows["1"]["cutout"]) == ("1", "0")
+    assert float(rows["3"]["alpha_share"]) == pytest.approx(0.5) and rows["1"]["alpha_share"] == "0.0"
+    crop = cv2.imdecode(np.frombuffer(zf.read(rows["3"]["crop_file"]), np.uint8), cv2.IMREAD_COLOR)
+    assert np.abs(crop[5, 5].astype(int) - 128).max() <= 3  # прозрачное — серое, не чёрное
+    _, zf = _run(world, filters=ez.ExportFilters(cutouts="exclude"))
+    assert {r["face_id"] for r in _csv(zf, "faces.csv")} == {"1", "2"}
+    _, zf = _run(world, filters=ez.ExportFilters(cutouts="only"))
+    assert {r["face_id"] for r in _csv(zf, "faces.csv")} == {"3", "4"}
+    # --keep-alpha: кроп прозрачного снимка — PNG с альфой, обычного — JPEG как раньше
+    result, zf = _run(world, keep_alpha=True)
+    rows = {r["face_id"]: r for r in _csv(zf, "faces.csv")}
+    assert rows["3"]["crop_file"].endswith(".png") and rows["1"]["crop_file"].endswith(".jpg")
+    png = cv2.imdecode(np.frombuffer(zf.read(rows["3"]["crop_file"]), np.uint8), cv2.IMREAD_UNCHANGED)
+    assert png.shape[2] == 4 and png[5, 5, 3] == 0 and set(np.unique(png[:, :, 3])) == {0, 255}
+    assert result["manifest"]["crop"]["keep_alpha"] is True
+    assert ez.export_zip(AnalysisConfig(), filters=ez.ExportFilters(cutouts="maybe"), out_dir=world["out"],
+                         analysis_db=world["analysis"], **QUIET)["error"].startswith("--cutouts")

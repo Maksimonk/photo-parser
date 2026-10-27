@@ -10,11 +10,16 @@ from PIL import Image
 
 from parser import imageinfo
 from parser.analysis.decode import (
+    ALPHA_FILL,
+    ALPHA_FILL_TAG,
     DecodeError,
     MissingFileError,
+    decode,
     decode_rgb,
+    decode_rgba,
     dhash_image,
     load_rgb,
+    measure_alpha,
 )
 from parser.analysis.dedup import NearDupIndex, band_radius, decide, flip_masks
 
@@ -59,12 +64,43 @@ def test_modes_become_rgb(mode):
     assert decoded.mode == "RGB" and decoded.size == (40, 30)
 
 
-def test_transparent_pixels_become_white():
+def test_transparent_pixels_become_neutral_gray():
+    """Фон удалён — заливка нейтральным серым (не чёрным, как было в папках, и не белым)."""
     image = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
-    assert decode_rgb(encode(image, "PNG")).getpixel((5, 5)) == (255, 255, 255)
+    assert decode_rgb(encode(image, "PNG")).getpixel((5, 5)) == ALPHA_FILL == (128, 128, 128)
     palette = Image.new("P", (10, 10), 0)
     palette.info["transparency"] = 0
-    assert decode_rgb(encode(palette, "PNG", transparency=0)).getpixel((1, 1)) == (255, 255, 255)
+    assert decode_rgb(encode(palette, "PNG", transparency=0)).getpixel((1, 1)) == ALPHA_FILL
+
+
+def test_alpha_share_and_cutout_marks():
+    """Доля прозрачного: вырезанный портрет (как на mipt.ru), непрозрачный RGBA, JPEG."""
+    cutout = Image.new("RGBA", (20, 10), (200, 150, 120, 255))
+    cutout.paste((0, 0, 0, 0), (0, 0, 10, 10))  # левая половина — фон удалён
+    cutout.putpixel((15, 5), (200, 150, 120, 200))  # полупрозрачная кромка
+    got = decode(encode(cutout, "PNG"))
+    assert got.alpha_share == pytest.approx(0.5) and got.has_alpha and got.fill_tag == ALPHA_FILL_TAG
+    assert got.rgb.getpixel((2, 2)) == ALPHA_FILL and got.rgb.getpixel((18, 2)) == (200, 150, 120)
+    opaque = decode(encode(Image.new("RGBA", (8, 8), (1, 2, 3, 255)), "PNG"))
+    assert (opaque.alpha_share, opaque.has_alpha, opaque.fill_tag) == (0.0, False, None)
+    edge_only = decode(encode(Image.new("RGBA", (8, 8), (1, 2, 3, 200)), "PNG"))
+    assert edge_only.alpha_share == 0.0 and edge_only.has_alpha  # заливка влияет, но фон не удалён
+    jpeg = decode(encode(Image.new("RGB", (8, 8)), "JPEG"))
+    assert (jpeg.alpha_share, jpeg.has_alpha) == (0.0, False)
+    # «как есть» — прозрачность сохранена (выгрузка --keep-alpha)
+    assert decode_rgba(encode(cutout, "PNG")).getpixel((2, 2))[3] == 0
+
+
+def test_measure_alpha_by_file(tmp_path):
+    cutout = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    cutout.paste((9, 9, 9, 255), (0, 0, 10, 5))
+    png, jpg = tmp_path / "c.png", tmp_path / "p.jpg"
+    png.write_bytes(encode(cutout, "PNG"))
+    jpg.write_bytes(encode(Image.new("RGB", (10, 10)), "JPEG"))
+    assert measure_alpha(str(png)) == (pytest.approx(0.5), True)
+    assert measure_alpha(str(jpg)) == (0.0, False)
+    with pytest.raises(MissingFileError):
+        measure_alpha(str(tmp_path / "нет.png"))
 
 
 def test_animated_gif_uses_first_frame():

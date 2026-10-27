@@ -597,6 +597,11 @@ def _register_dups_and_zip(subparsers: Any, export: argparse.ArgumentParser) -> 
     export.add_argument("--include-sensitive", action="store_true",
                         help="zip: выгрузить и чувствительные признаки (тон кожи, цвет глаз, этничность)")
     export.add_argument("--xlsx", action="store_true", help="zip: ещё faces.xlsx (до 200 тыс. строк)")
+    export.add_argument("--cutouts", choices=("include", "exclude", "only"), default="include",
+                        help="zip: снимки с удалённым фоном (прозрачные): include — со всеми (по умолчанию), "
+                             "exclude — без них, only — только они")
+    export.add_argument("--keep-alpha", action="store_true",
+                        help="zip: кропы прозрачных снимков — PNG с прозрачностью (иначе JPEG на сером фоне)")
 
 
 def cmd_dups(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
@@ -656,12 +661,12 @@ def cmd_export_zip(args: argparse.Namespace, *, out: Callable[[str], None] = pri
     filters = ExportFilters(verified_only=args.verified_only, accepted_only=args.accepted_only,
                             no_open_flags=args.no_open_flags, domains=list(args.domain),
                             persons=list(args.person), attributes=attrs, min_quality=args.min_quality,
-                            include_sensitive=args.include_sensitive)
+                            include_sensitive=args.include_sensitive, cutouts=args.cutouts)
     collector_db, analysis_db = db_paths(args)
     try:
         result = export_zip(filters=filters, out_dir=args.out, analysis_db=analysis_db,
                             collector_db=collector_db, include_originals=args.include_originals,
-                            xlsx=args.xlsx, log=out)
+                            xlsx=args.xlsx, keep_alpha=args.keep_alpha, log=out)
     except AnalysisLockedError:
         out("[!] export: другая выгрузка в этот каталог ещё идёт — повторите позже")
         return 2

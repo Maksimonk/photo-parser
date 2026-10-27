@@ -293,9 +293,13 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
         db.close()
 
 
+# версия миниатюр в пути кэша: прозрачность теперь на сером (было: белый у лиц, чёрный у фото)
+THUMBS_DIR = os.path.join("thumbs", "v2")
+
+
 def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
     """Кроп лица с полем (JPEG ≤ 256 px), кэш на диске рядом с базой."""
-    cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), "thumbs")
+    cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), THUMBS_DIR)
     cached = os.path.join(cache_dir, f"{face_id}.jpg")
     if os.path.isfile(cached):
         with open(cached, "rb") as fh:
@@ -358,7 +362,7 @@ def image_thumbnail(sha256: str, ctx: Any) -> Optional[bytes]:
     """Миниатюра картинки целиком (JPEG ≤ 320 px) для вкладки «Фото», кэш на диске."""
     if not sha256.isalnum():
         return None
-    cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), "thumbs", "images")
+    cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), THUMBS_DIR, "images")
     cached = os.path.join(cache_dir, f"{sha256}.jpg")
     if os.path.isfile(cached):
         with open(cached, "rb") as fh:
@@ -368,10 +372,10 @@ def image_thumbnail(sha256: str, ctx: Any) -> Optional[bytes]:
         return None
     from io import BytesIO
 
-    from PIL import Image
+    from ..analysis.decode import decode_rgb
 
-    try:
-        image = Image.open(BytesIO(found[1])).convert("RGB")
+    try:  # как в анализе: AVIF, EXIF-поворот, прозрачность на сером
+        image = decode_rgb(found[1])
     except Exception:  # noqa: BLE001 — битый файл
         return None
     image.thumbnail((320, 320))

@@ -3,10 +3,13 @@
 Состав архива ``faces-export-<время>.zip``:
 
 * ``faces/<сайт>/<персона>_<face_id>.jpg`` — кроп «как на документы» (``folders.face_crop``,
-  параметры — ``CropSettings.from_config``; ключ и версия кода кропа — в манифесте);
+  параметры — ``CropSettings.from_config``; ключ и версия кода кропа — в манифесте).
+  Снимок с удалённым фоном (прозрачный PNG/WebP): фон — нейтральный серый, как в анализе;
+  ``--keep-alpha`` — кроп ``.png`` с прозрачностью как есть;
 * ``faces.csv`` — строка на лицо: откуда снимок, рамка, качество, персона, годно ли,
-  убрано ли дублем, открытые флаги и по каждому атрибуту действующее значение +
-  источник (вручную/модели) + уверенность;
+  убрано ли дублем, открытые флаги, доля прозрачного и «фон удалён» (``cutout``: доля ≥
+  ``cutout_min_share``; ``--cutouts exclude|only`` — без них / только они) и по каждому
+  атрибуту действующее значение + источник (вручную/модели) + уверенность;
 * ``attributes.csv`` / ``attributes.jsonl`` — то же «длинно»: строка на (лицо, атрибут) с
   моделями и их версиями, согласием, ручной меткой (кто, когда);
 * ``labels_history.csv`` — все ручные метки, включая заменённые; пустое значение = метка снята;
@@ -68,6 +71,10 @@ class ExportFilters:
     attributes: list[tuple[str, str]] = field(default_factory=list)  # (атрибут, значение)
     min_quality: Optional[float] = None
     include_sensitive: bool = False
+    cutouts: str = "include"  # снимки с удалённым фоном: include | exclude | only
+
+
+CUTOUT_MODES = ("include", "exclude", "only")
 
 
 def parse_attribute_filters(items: Iterable[str]) -> list[tuple[str, str]]:
@@ -197,7 +204,7 @@ def _table_exists(conn: sqlite3.Connection, name: str, schema: str = "main") -> 
 _FACES_SQL = """
     SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.det_score, f.detector,
            f.detector_version, f.embedder, f.reject_reason, a.path AS a_path, a.width AS img_w,
-           a.height AS img_h, a.source_kind, a.image_id AS a_image_id,
+           a.height AS img_h, a.source_kind, a.image_id AS a_image_id, a.alpha_share,
            {quality}, fp.person_id, COALESCE(fp.is_best, 0) AS is_best,
            (ex.face_id IS NOT NULL) AS excluded,
            (SELECT COUNT(*) FROM review_flags rf WHERE rf.face_id = f.face_id AND rf.status = 'open') AS open_flags
@@ -284,14 +291,19 @@ def _person_part(person_id: Any) -> str:
 def export_zip(cfg: Optional[AnalysisConfig] = None, *, filters: Optional[ExportFilters] = None,
                out_dir: Optional[str] = None, analysis_db: Optional[str] = None,
                collector_db: Optional[str] = None, data_dir: Optional[str] = None,
-               include_originals: bool = False, xlsx: bool = False,
+               include_originals: bool = False, xlsx: bool = False, keep_alpha: bool = False,
                log: Callable[[str], None] = print) -> dict[str, Any]:
-    """Собрать архив. Вернуть сводку (путь, число лиц, sha256 архива)."""
+    """Собрать архив. Вернуть сводку (путь, число лиц, sha256 архива).
+
+    ``keep_alpha`` — кропы снимков с прозрачностью в PNG с альфой (без заливки).
+    """
     from ..analysis_db import initialize_analysis_database
     from .lock import analysis_lock
 
     cfg = cfg or load_config(warn=log)
     filters = filters or ExportFilters()
+    if filters.cutouts not in CUTOUT_MODES:
+        return {"error": f"--cutouts {filters.cutouts!r}: есть {', '.join(CUTOUT_MODES)}"}
     root = os.path.abspath(out_dir or export_dir())
     analysis_path = analysis_db or base_config.analysis_db_path()
     collector_path = collector_db or base_config.db_path()
@@ -309,7 +321,8 @@ def export_zip(cfg: Optional[AnalysisConfig] = None, *, filters: Optional[Export
         archive = _Archive(part)
         try:
             summary = _write_all(conn, has_collector, archive, cfg, filters, dataset_root,
-                                 include_originals, xlsx, analysis_path, collector_path, log)
+                                 include_originals, xlsx, analysis_path, collector_path, log,
+                                 keep_alpha=keep_alpha)
             archive.close()
             os.replace(part, final)
         except BaseException:
@@ -339,10 +352,12 @@ def export_zip(cfg: Optional[AnalysisConfig] = None, *, filters: Optional[Export
 
 def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive, cfg: AnalysisConfig,
                filters: ExportFilters, dataset_root: str, include_originals: bool, xlsx: bool,
-               analysis_path: str, collector_path: str, log: Callable[[str], None]) -> dict[str, Any]:
-    import cv2
+               analysis_path: str, collector_path: str, log: Callable[[str], None], *,
+               keep_alpha: bool = False) -> dict[str, Any]:
+    import numpy as np
 
-    from .folders import CROP_CODE_VERSION, CropSettings, face_crop, jpeg_bytes, slug
+    from .decode import DecodeError, MissingFileError, decode, decode_rgba, measure_alpha, read_bytes, to_bgr
+    from .folders import CROP_CODE_VERSION, CropSettings, face_crop, jpeg_bytes, png_bytes, slug
 
     sensitive = sensitive_attributes()
     hidden = set() if filters.include_sensitive else set(sensitive)
@@ -356,13 +371,30 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
     if filters.domains:
         want = {d.lower().removeprefix("www.") for d in filters.domains}
         selected = [f for f in selected if (sources.get(f["sha256"]) or {}).get("domains", set()) & want]
+    fresh = _fresh_paths(conn, has_collector, sorted({f["sha256"] for f in selected}))
+    # фон удалён: доля прозрачного из базы; не мерили (разобрано до миграции 014) — по файлу
+    alpha_of: dict[str, Optional[float]] = {}
+    for f in selected:
+        sha = f["sha256"]
+        if sha in alpha_of:
+            continue
+        share = f["alpha_share"]
+        if share is None:
+            rel = fresh.get(sha) or f["a_path"] or ""
+            try:
+                share = measure_alpha(os.path.join(dataset_root, rel))[0] if rel else None
+            except (MissingFileError, DecodeError, OSError):
+                share = None
+        alpha_of[sha] = share
+    is_cutout = {sha: share is not None and share >= cfg.cutout_min_share for sha, share in alpha_of.items()}
+    if filters.cutouts != "include":
+        selected = [f for f in selected if is_cutout[f["sha256"]] == (filters.cutouts == "only")]
     ids = [int(f["face_id"]) for f in selected]
     log(f"[*] export --zip: отобрано лиц {len(ids)}")
     counts: dict[str, int] = {}
 
-    # 2) кропы (по снимку — одно чтение файла)
+    # 2) кропы (по снимку — одно чтение файла; тот же декодер, что в анализе)
     crop = CropSettings.from_config(cfg)
-    fresh = _fresh_paths(conn, has_collector, sorted({f["sha256"] for f in selected}))
     by_sha: dict[str, list[dict[str, Any]]] = {}
     for f in selected:
         by_sha.setdefault(f["sha256"], []).append(f)
@@ -370,7 +402,18 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
     crops = errors = 0
     for sha, faces in by_sha.items():
         rel = fresh.get(sha) or faces[0]["a_path"] or ""
-        bgr = cv2.imread(os.path.join(dataset_root, rel), cv2.IMREAD_COLOR) if rel else None
+        bgr, alpha_png = None, False
+        try:
+            if rel:
+                body = read_bytes(os.path.join(dataset_root, rel))
+                decoded = decode(body)
+                if keep_alpha and decoded.has_alpha:
+                    rgba = np.asarray(decode_rgba(body), dtype=np.uint8)
+                    bgr, alpha_png = np.ascontiguousarray(rgba[:, :, [2, 1, 0, 3]]), True
+                else:
+                    bgr = to_bgr(decoded.rgb)
+        except (MissingFileError, DecodeError, OSError):
+            bgr = None
         domain = slug((sources.get(sha) or {}).get("domain")) or ("video" if faces[0]["source_kind"] == "video_frame" else "_")
         for f in faces:
             if bgr is None:
@@ -378,8 +421,9 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                 errors += 1
                 continue
             image, share = face_crop(bgr, f, crop)
-            entry = f"faces/{domain}/{_person_part(f['person_id'])}_{f['face_id']}.jpg"
-            archive.put(entry, jpeg_bytes(image, cfg.export_jpeg_quality), stored=True)
+            entry = f"faces/{domain}/{_person_part(f['person_id'])}_{f['face_id']}.{'png' if alpha_png else 'jpg'}"
+            data = png_bytes(image) if alpha_png else jpeg_bytes(image, cfg.export_jpeg_quality)
+            archive.put(entry, data, stored=True)
             crop_info[int(f["face_id"])] = {"file": entry, "whole_photo": int(share is not None)}
             crops += 1
         if len(crop_info) % 2000 < len(faces):
@@ -393,7 +437,8 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
     face_cols = ["face_id", "image_id", "sha256", "domain", "source_url", "page_url", "page_title",
                  "x", "y", "w", "h", "image_width", "image_height", "det_score", "detector", "detector_version",
                  "embedder", "reject_reason", *[f"quality_{c}" for c in QUALITY_FIELDS], "person_id", "is_best",
-                 "accepted", "excluded", "open_flags", "crop_file", "crop_whole_photo", "crop_error"]
+                 "accepted", "excluded", "open_flags", "crop_file", "crop_whole_photo", "crop_error",
+                 "alpha_share", "cutout"]
     for a in attrs:
         face_cols += [a, f"{a}__source", f"{a}__confidence"]
     xlsx_rows: Optional[list[list[Any]]] = [] if xlsx and len(ids) <= XLSX_MAX_ROWS else None
@@ -420,7 +465,8 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                        f["detector"], f["detector_version"], f["embedder"], f["reject_reason"],
                        *[_r(f[f"q_{c}"]) for c in QUALITY_FIELDS], f["person_id"], int(f["is_best"] or 0),
                        accepted, int(bool(f["excluded"])), int(f["open_flags"] or 0), ci.get("file"),
-                       ci.get("whole_photo"), ci.get("error")]
+                       ci.get("whole_photo"), ci.get("error"), _r(alpha_of.get(f["sha256"])),
+                       int(is_cutout.get(f["sha256"], False))]
                 for a in attrs:
                     e = eff.get(fid, {}).get(a)
                     if e is None:
@@ -554,7 +600,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
 
     archive.put("LICENSES.md", _licenses(sensitive, filters.include_sensitive).encode("utf-8"))
     manifest = _manifest(conn, has_collector, cfg, filters, crop, CROP_CODE_VERSION, counts, archive.files,
-                         hidden, sensitive, analysis_path, collector_path, include_originals)
+                         hidden, sensitive, analysis_path, collector_path, include_originals, keep_alpha)
     archive.put("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
     return {"faces": len(ids), "crops": crops, "crop_errors": errors, "originals": originals,
             "counts": counts, "manifest": manifest}
@@ -600,7 +646,9 @@ def _git_commit() -> Optional[str]:
 def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig, filters: ExportFilters,
               crop: Any, crop_code: int, counts: dict[str, int], files: dict[str, dict[str, Any]],
               hidden: set[str], sensitive: frozenset[str], analysis_path: str, collector_path: str,
-              include_originals: bool) -> dict[str, Any]:
+              include_originals: bool, keep_alpha: bool = False) -> dict[str, Any]:
+    from .decode import ALPHA_FILL_TAG
+
     def one(sql: str) -> Any:
         row = conn.execute(sql).fetchone()
         return row[0] if row else None
@@ -635,7 +683,8 @@ def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig
         "accepted_definition": "reject_reason IS NULL AND лицо не в excluded_faces",
         "verified_definition": "текущая ручная метка со значением или ручное решение keep/drop по дублю",
         "crop": {**asdict(crop), "key": crop.key(), "code_version": crop_code,
-                 "jpeg_quality": cfg.export_jpeg_quality},
+                 "jpeg_quality": cfg.export_jpeg_quality, "alpha_fill": ALPHA_FILL_TAG, "keep_alpha": keep_alpha},
+        "cutout_definition": f"доля пикселей с альфой < 128 не меньше {cfg.cutout_min_share:g} (фон удалён)",
         "profile": cfg.profile,
         "models": {name: sorted(v) for name, v in sorted(models.items())},
         "rule_versions": [r[0] for r in conn.execute(

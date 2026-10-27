@@ -256,6 +256,11 @@ def run_analysis_menu() -> None:
             argv.append("--accepted-only")
         if _ask("Только проверенные вручную? y/n", "n").lower().startswith("y"):
             argv.append("--verified-only")
+        cutouts = _ask("Снимки с удалённым фоном (прозрачные): все / без них / только они? a/e/o", "a").lower()
+        if cutouts.startswith("e"):
+            argv += ["--cutouts", "exclude"]
+        elif cutouts.startswith("o"):
+            argv += ["--cutouts", "only"]
         run(*argv)
     elif choice == "10":
         from .dashboard import server as dashboard

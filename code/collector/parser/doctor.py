@@ -546,6 +546,21 @@ def judge_smoke(data: dict[str, Any], *, critical: Optional[set[str]] = None) ->
     return "ok", text, ""
 
 
+def check_formats(ctx: dict[str, Any]) -> tuple[str, str, str]:
+    """Какие форматы фото читает Pillow (анализ, папки, выгрузка читают только через него)."""
+    try:
+        from PIL import __version__ as pil_version, features
+    except ImportError:
+        return "fail", "нет Pillow", "python main.py --upgrade"
+    missing = [name.upper() for name in ("webp", "avif") if not features.check(name)]
+    heic = importlib.util.find_spec("pillow_heif") is not None
+    text = f"Pillow {pil_version}: " + ("WebP, AVIF" if not missing else f"не читает {', '.join(missing)}")
+    text += "; HEIC — " + ("да" if heic else "нет (pillow_heif не установлен, такие фото — decode_error)")
+    if missing:
+        return "warn", text + " — такие фото будут decode_error", "python main.py --upgrade --latest"
+    return "ok", text, ""
+
+
 # --- прогон -------------------------------------------------------------------------------
 
 CHECKS: tuple[tuple[str, str, bool], ...] = (
@@ -554,6 +569,7 @@ CHECKS: tuple[tuple[str, str, bool], ...] = (
     ("Библиотеки", "check_packages", False),
     ("pip check", "check_pip", False),
     ("Импорт модулей", "check_imports", False),
+    ("Форматы фото", "check_formats", False),
     ("Chromium", "check_chromium", True),
     ("Запись в data/", "check_write", False),
     ("Место на диске", "check_disk", False),
