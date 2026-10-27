@@ -55,6 +55,16 @@ def reviewer_of(headers: Any, body: Optional[dict] = None) -> str:
     return (name or "reviewer").strip()[:60]
 
 
+def _head_pad() -> dict[str, float]:
+    """Поля «голова целиком» вокруг рамки детектора — те же, что у data/photos (folders.HEAD_PAD)."""
+    try:
+        from ..analysis.folders import HEAD_PAD
+
+        return dict(HEAD_PAD)
+    except Exception:  # noqa: BLE001 — без OpenCV: значения по умолчанию
+        return {"top": 0.5, "side": 0.5, "bottom": 0.5}
+
+
 def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tuple[int, Any]]:
     """(код, объект для JSON) или None — маршрут не наш."""
     if not path.startswith("/api/review/"):
@@ -86,7 +96,8 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                          "today": review.reviewed_since(db, float(since)) if since else None,
                          "groups": {**face_groups.counts(db),
                                     "merge": len(face_groups.merge_candidates(db, limit=1000)["items"])},
-                         "attributes": attrs, "calibration": review.calibration_status(db)}
+                         "attributes": attrs, "calibration": review.calibration_status(db),
+                         "head_pad": _head_pad()}
         if route == "faces":
             filters = {k: _one(query, k) for k in (
                 "value", "value_min", "value_max", "source", "verified", "conf_min", "conf_max", "agree_min", "agree_max",
