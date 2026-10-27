@@ -1484,7 +1484,9 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
         n = loc.count()
     except Exception:  # noqa: BLE001
         return ig
-    saved = lambda: len(store.saved) if store is not None else 0
+    def saved() -> int:
+        return len(store.saved) if store is not None else 0
+
     limit = min(n, MAX_CAROUSELS)
     generic = 0
     for i in range(limit):

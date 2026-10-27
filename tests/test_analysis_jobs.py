@@ -222,7 +222,9 @@ def test_counts(adb, clock):
 
 
 def test_status_check_constraint(adb):
-    with pytest.raises(Exception):
+    from parser.db.connection import DatabaseError
+
+    with pytest.raises(DatabaseError):
         adb.execute(
             "INSERT INTO analysis_jobs (sha256, stage, status) VALUES ('x', 'detect', 'weird')"
         )

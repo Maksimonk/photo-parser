@@ -20,5 +20,7 @@ jobs:
         run: pip install -r requirements-dev.txt
       - name: Install Chromium for E2E
         run: python -m playwright install --with-deps chromium-headless-shell
+      - name: Lint
+        run: python -m ruff check code tests
       - name: Run tests
         run: python -m pytest -q -m "not slow"

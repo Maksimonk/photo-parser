@@ -206,7 +206,7 @@ def assign_image_faces(
     pairs: list[tuple[float, int, int]] = []
     if sims.size:
         rows, cols = np.nonzero(sims >= threshold)
-        pairs = [(float(sims[i, j]), int(i), int(j)) for i, j in zip(rows, cols)]
+        pairs = [(float(sims[i, j]), int(i), int(j)) for i, j in zip(rows, cols, strict=True)]
     pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
     chosen: dict[int, tuple[int, float]] = {}
     taken: set[int] = set()
@@ -489,7 +489,7 @@ def recluster_all(
     with db.transaction():
         db.execute("DELETE FROM face_person")
         kept: set[int] = set()
-        for items, person_id in zip(clusters, reuse):
+        for items, person_id in zip(clusters, reuse, strict=True):  # номер — на каждый кластер
             members = [vectors[i] for i in items]
             centroid = centroid_of(members)
             blob = to_blob(centroid) if centroid is not None else None
