@@ -1468,7 +1468,7 @@ def run_analysis(
                                       log=log).refilter_false_faces()
                 if refiltered:
                     note(f"ложные лица (not_face) по сохранённым данным: {refiltered}")
-                rechecked = multimodel.recheck_detection_flags(db, now=now)
+                rechecked = multimodel.recheck_detection_flags(db, now=now())
                 if rechecked:
                     note(f"флаги детекции по прежним правилам закрыты: {rechecked}")
             if STAGE_ATTRIBUTES in stage_list and attr_models and not reanalyze:

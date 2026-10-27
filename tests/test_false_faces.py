@@ -290,3 +290,24 @@ def test_old_detection_flags_are_rechecked_on_stored_boxes(tmp_path):
         assert mm.recheck_detection_flags(db, now=2.0) == 0
     finally:
         db.close()
+
+
+def test_analysis_run_rechecks_old_detection_flags(env):
+    """Перепроверка старых флагов при запуске анализа: время — число (раньше падало на самой функции)."""
+    add_photo(env, "good", (320, 240), 1, [FakeFace(GOOD_BOX, 0, score=0.95)])
+    run(env, {"fake_attr": FakeAttr()})
+    adb = initialize_analysis_database()
+    with adb.transaction():
+        adb.execute("INSERT INTO analysis_images (sha256, width, height, status) VALUES ('old', 1000, 600, 'done')")
+        adb.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, det_score, created_at) "
+                    "VALUES (900, 'old', 100, 100, 60, 60, 0.9, 0)")
+        for model in ("yunet", "scrfd"):
+            adb.execute("INSERT INTO face_detections (sha256, face_id, model_name, model_version, x, y, w, h, score, "
+                        "computed_at) VALUES ('old', 900, ?, 'v', 100, 100, 60, 60, 0.9, 0)", (model,))
+        adb.execute("INSERT INTO review_flags (face_id, attribute_or_check, reason, severity, details_json, status, "
+                    "created_at) VALUES (900, 'face_detection', 'detectors_disagree', 0.9, ?, 'open', 0)",
+                    (json.dumps({"text": "yunet: лицо 0.90, scrfd: лицо 0.90; mp_detector: лица нет"}),))
+    adb.close()
+    run(env, {"fake_attr": FakeAttr()})
+    [flag] = query("SELECT status, resolved_at FROM review_flags WHERE face_id = 900")
+    assert flag["status"] == "resolved" and isinstance(flag["resolved_at"], float)
