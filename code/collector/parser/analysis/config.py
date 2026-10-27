@@ -140,10 +140,10 @@ class AnalysisConfig:
     face_dup_min_similarity: float = 0.30  # косинус основного эмбеддера, ниже — не пара
     face_dup_phash: int = 8  # dHash ≤ — тот же снимок
     face_dup_clip: float = 0.96  # CLIP картинок ≥ — тот же снимок
-    # False (по умолчанию) — каждый дубль решает человек на странице «Дубли лиц»;
-    # True — уверенные (тот же снимок, все модели «тот же человек») худший скрывается
-    # сам, решение source=auto, откат одной кнопкой
-    face_dup_auto_remove: bool = False
+    # True (по умолчанию) — у уверенных дублей (тот же снимок, все модели «тот же человек»)
+    # худший скрывается сам: решение source=auto, откат одной кнопкой, файлы не трогаются;
+    # False — каждый дубль решает человек на странице «Дубли лиц»
+    face_dup_auto_remove: bool = True
 
     # --- папки для человека: data/photos/{raw,faces,annotated} (analysis/folders.py) ---
     photos_folders: bool = True  # досчитывать в конце каждого анализа

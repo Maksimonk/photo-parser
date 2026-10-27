@@ -278,6 +278,14 @@ def test_faiss_child_path_gives_same_pairs(tmp_path):
     assert out["numpy"] == out["faiss"]
 
 
+def test_confident_duplicates_are_hidden_without_a_person_by_default():
+    """По умолчанию решать дубли вручную не нужно: худший из уверенных скрывается сам (откат — кнопкой)."""
+    from parser.analysis.config import AnalysisConfig
+
+    assert da.DupSettings.from_config(AnalysisConfig()).auto_remove is True
+    assert da.DupSettings.from_config(AnalysisConfig(), auto_remove=False).auto_remove is False
+
+
 def test_cli_dups(tmp_path, monkeypatch):
     from parser.analysis import cli
 
