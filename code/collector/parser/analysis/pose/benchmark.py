@@ -1,4 +1,4 @@
-"""Замер оценщиков позы на размеченном наборе: AFLW2000-3D, валидация и отложенный тест.
+"""Замер оценщиков позы на размеченных наборах: AFLW2000-3D (валидация и отложенный тест) и BIWI.
 
 * Набор: ``<cache>/pose_gt/aflw2000/AFLW2000/*.jpg`` + ``*.mat`` (``Pose_Para``: pitch, yaw,
   roll в радианах; ``pt3d_68`` — 68 точек). По протоколу 3DDFA/HopeNet отбрасываются
@@ -13,6 +13,10 @@
   лица (``mirror``) — отдельный кэш ``<оценщик>~mirror``.
 * Соглашение осей разметки приводится к соглашению анализа автоматически — по
   геометрии её же 68 точек (нос/глаза/рот), а не на глаз.
+* BIWI Kinect Head Pose (``load_biwi``) — второй, независимый тест: поза с датчика
+  глубины (точнее подгонки 3D-модели по фото у AFLW), другие камера и люди. Только отчёт:
+  на нём ничего не подбирается. Углы считаются из матрицы поворота головы в осях RGB-камеры;
+  конус — угол между направлением лица и осью камеры (от выбора осей Эйлера не зависит).
 * Допуск (``tolerance``): 15° — граница примерная, лицо на пару градусов за ней ошибкой
   не считается. Лица с истинным конусом в (порог, порог + допуск] — нейтральные: их
   принятие не ошибка, отказ — не пропуск; в точность и полноту они не входят.
@@ -48,7 +52,7 @@ class Sample:
     pitch: float
     roll: float
     gt_box: tuple[float, float, float, float]
-    gt_landmarks5: np.ndarray
+    gt_landmarks5: Optional[np.ndarray]  # нет у BIWI
     split: str = VAL
 
     @property
@@ -153,6 +157,78 @@ def gt_convention(samples: Sequence[Sample]) -> Convention:
     return best
 
 
+# --- BIWI Kinect Head Pose -----------------------------------------------------------------------
+
+BIWI_FACE_MM = 150.0  # примерный размер рамки лица детектора на голове, мм (для сопоставления)
+
+
+def find_biwi(root: Optional[str] = None) -> Optional[str]:
+    """Папка BIWI (записи 01…24 с ``rgb.cal`` и кадрами), иначе ``None``."""
+    if root is None:
+        from ..datasets import dataset_dir
+
+        root = dataset_dir("biwi")
+    if os.path.isdir(root) and any(os.path.isfile(os.path.join(root, d, "rgb.cal")) for d in os.listdir(root)):
+        return root
+    return None
+
+
+def _floats(path: str) -> list[float]:
+    with open(path, encoding="utf-8") as fh:
+        return [float(v) for v in fh.read().split()]
+
+
+def biwi_direction(rotation: np.ndarray, sign: float = 1.0) -> np.ndarray:
+    """Направление лица (единичный вектор) в осях анализа (z — к камере) по матрице поворота
+    головы BIWI: ось z модели головы в осях камеры (камера смотрит вдоль +z), со знаком ``sign``."""
+    face = sign * rotation[:, 2]
+    return np.array([face[0], face[1], -face[2]])
+
+
+def load_biwi(folder: str, *, step: int = 10) -> list[Sample]:
+    """Кадры BIWI с позой (каждый ``step``-й по номеру): углы в соглашении анализа, рамка — проекция
+    центра головы. Все — ``TEST``: набор только для отчёта."""
+    samples: list[Sample] = []
+    raw: list[tuple[str, str, np.ndarray, tuple[float, float, float, float]]] = []
+    for record in sorted(d for d in os.listdir(folder) if d.isdigit()):
+        base = os.path.join(folder, record)
+        cal_path = os.path.join(base, "rgb.cal")
+        if not os.path.isfile(cal_path):
+            continue
+        cal = _floats(cal_path)
+        k = np.asarray(cal[:9]).reshape(3, 3)
+        r_cam = np.asarray(cal[13:22]).reshape(3, 3)  # глубина → RGB (после 4 коэффициентов дисторсии)
+        t_cam = np.asarray(cal[22:25])
+        for name in sorted(os.listdir(base)):
+            if not name.endswith("_pose.txt"):
+                continue
+            number = int(name.split("_")[1])
+            if number % step:
+                continue
+            image = os.path.join(base, name.replace("_pose.txt", "_rgb.png"))
+            if not os.path.isfile(image):
+                continue
+            pose = _floats(os.path.join(base, name))
+            rot = r_cam @ np.asarray(pose[:9]).reshape(3, 3)
+            center = r_cam @ np.asarray(pose[9:12]) + t_cam
+            if center[2] <= 0:
+                continue
+            u = k[0, 0] * center[0] / center[2] + k[0, 2]
+            v = k[1, 1] * center[1] / center[2] + k[1, 2]
+            side = k[0, 0] * BIWI_FACE_MM / center[2]
+            raw.append((f"biwi{record}_{number:05d}", image, rot, (u - side / 2, v - side / 2, side, side)))
+    # куда смотрит ось z модели головы — по самим данным: почти все кадры BIWI — лицом к камере
+    # (поворот до ±75°), значит знак, при котором направление «из лица» в среднем к камере, — верный
+    z = [biwi_direction(rot)[2] for _, _, rot, _ in raw]
+    sign = 1.0 if not z or float(np.median(z)) >= 0 else -1.0
+    for sid, image, rot, box in raw:
+        d = biwi_direction(rot, sign)
+        pitch = math.degrees(math.asin(max(-1.0, min(1.0, d[1]))))
+        yaw = math.degrees(math.atan2(-d[0], d[2]))
+        samples.append(Sample(sid, image, yaw, pitch, float("nan"), box, None, TEST))
+    return samples
+
+
 # --- вход для оценщиков: лицо, как его видит анализ ----------------------------------------------
 
 
@@ -186,7 +262,8 @@ def match_face(sample: Sample, detections: Sequence) -> FaceInput:
         return FaceInput((best.x, best.y, best.w, best.h), lm, float(best.score), False)
     x, y, w, h = sample.gt_box
     pad = 0.1 * max(w, h)  # рамка детектора обычно чуть шире облака точек
-    return FaceInput((x - pad, y - pad, w + 2 * pad, h + 2 * pad), sample.gt_landmarks5.tolist(), 1.0, True)
+    lm = sample.gt_landmarks5.tolist() if sample.gt_landmarks5 is not None else None
+    return FaceInput((x - pad, y - pad, w + 2 * pad, h + 2 * pad), lm, 1.0, True)
 
 
 # --- прогон и кэш --------------------------------------------------------------------------------

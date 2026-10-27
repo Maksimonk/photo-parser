@@ -11,3 +11,4 @@ insightface>=0.7.3         # обёртки и выравнивание; вес�
 mediapipe>=0.10.14         # Face Detector, Face Landmarker (478 точек, blendshapes, радужка)
 scikit-learn>=1.4          # кластеризация, метрики сравнения моделей
 faiss-cpu>=1.8             # индекс эмбеддингов по модели
+pyarrow>=14                # открытые наборы в parquet (CelebA, FairFace) для выбора моделей

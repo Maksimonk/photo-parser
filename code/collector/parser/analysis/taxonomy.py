@@ -25,6 +25,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -263,6 +266,37 @@ ADVISORY_WEIGHT = 0.5
 REVIEW_MIN_SEVERITY = 0.6
 
 
+_PUBLIC: dict[str, object] = {}
+
+
+def public_weights(path: Optional[str] = None) -> tuple[str, dict[str, dict[str, float]]]:
+    """Веса моделей по открытым наборам (``configs/attribute_weights.yaml``, пишет ``attributes
+    select``): (метка версии, {признак: {модель: вес}}); файла нет — ("", {})."""
+    if path is None:
+        from .config import project_root
+
+        path = os.environ.get("PHOTO_PARSER_ATTRIBUTE_WEIGHTS") or os.path.join(
+            project_root(), "configs", "attribute_weights.yaml")
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return "", {}
+    if _PUBLIC.get("key") != (path, mtime):
+        weights: dict[str, dict[str, float]] = {}
+        try:
+            import yaml
+
+            with open(path, encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh) or {}
+            weights = {str(a): {str(m): float(w) for m, w in (row or {}).items()}
+                       for a, row in (doc.get("weights") or {}).items()}
+        except Exception:  # noqa: BLE001 — битый файл: веса по умолчанию, анализ не падает
+            weights = {}
+        tag = ("pw" + hashlib.sha1(json.dumps(weights, sort_keys=True).encode()).hexdigest()[:8]) if weights else ""
+        _PUBLIC.update(key=(path, mtime), value=(tag, weights))
+    return _PUBLIC["value"]  # type: ignore[return-value]
+
+
 @dataclass
 class EnsembleRules:
     """Правила сведения (версия правил хранится с каждой строкой ансамбля)."""
@@ -278,15 +312,25 @@ class EnsembleRules:
     families: dict[str, str] = field(default_factory=lambda: dict(MODEL_FAMILIES))
     # зонды по эмбеддингам CLIP, обученные на ваших метках (analysis/probes.py): вес голоса
     probe_weight: float = 2.0
+    # веса по открытым наборам (public_weights) — в правила не сохраняются, читаются из файла;
+    # public_override — подставить свои (замер «как было / стало» в attr_bench)
+    use_public_weights: bool = True
+    public_override: Optional[dict[str, dict[str, float]]] = None
 
     def weight(self, attribute: str, model: str) -> float:
-        """Калибровка по меткам → вес по умолчанию для атрибута → вес модели → зонд → 1."""
+        """Калибровка по ручным меткам → вес по умолчанию для атрибута (решения аудита по вашим
+        данным: CLIP-B16 на возрасте и т. п.) → открытые наборы → вес модели → зонд → 1."""
         per_attr = self.attribute_weights.get(attribute, {})
         if model in per_attr:
             return float(per_attr[model])
         default = DEFAULT_ATTRIBUTE_WEIGHTS.get(attribute, {})
         if model in default:
             return float(default[model])
+        if self.use_public_weights:
+            source = self.public_override if self.public_override is not None else public_weights()[1]
+            public = source.get(attribute, {})
+            if model in public:
+                return float(public[model])
         if model in self.model_weights:
             return float(self.model_weights[model])
         if model.startswith(PROBE_PREFIX):

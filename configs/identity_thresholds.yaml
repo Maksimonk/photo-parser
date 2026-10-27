@@ -1,0 +1,42 @@
+# Порог «тот же человек» по эмбеддерам — пишет `python -m scraper identity select` (LFW).
+version: 1
+created: '2026-10-27T20:19:48Z'
+dataset:
+  name: LFW View 2
+  pairs: 6000
+  folds: 10
+  detector: yunet-2023mar/opencv-5.0.0+scrfd-det_10g/insightface-buffalo_l/in640+mp_detector_full-blaze_face_full_range/float16/1
+models:
+  arcface:
+    threshold: 0.2444
+    accuracy_cv: 0.9983
+    accuracy_cv_std: 0.002
+    far: 0.0
+    frr: 0.0027
+    threshold_far1: 0.1409
+    tar_at_far1: 0.9977
+    pairs: 6000
+    missing: 0
+    version: w600k_r50/insightface-buffalo_l
+  sface:
+    threshold: 0.3425
+    accuracy_cv: 0.9957
+    accuracy_cv_std: 0.0028
+    far: 0.002
+    frr: 0.0067
+    threshold_far1: 0.2939
+    tar_at_far1: 0.996
+    pairs: 6000
+    missing: 0
+    version: 2021dec/opencv-5.0.0
+  facenet:
+    threshold: 0.4144
+    accuracy_cv: 0.9923
+    accuracy_cv_std: 0.0037
+    far: 0.0063
+    frr: 0.008
+    threshold_far1: 0.3967
+    tar_at_far1: 0.9937
+    pairs: 6000
+    missing: 0
+    version: inception_resnet_v1/vggface2/facenet-pytorch

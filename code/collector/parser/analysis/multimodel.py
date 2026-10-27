@@ -563,11 +563,19 @@ def store_image_embedding(db: Database, sha256: str, image_id: Optional[int], mo
 
 
 def load_rules(db: Database) -> EnsembleRules:
-    """Последняя сохранённая версия правил (``calibrate``) или правила по умолчанию."""
+    """Последняя сохранённая версия правил (``calibrate``) или правила по умолчанию.
+
+    Метка весов по открытым наборам (``configs/attribute_weights.yaml``) — в версии правил:
+    сменился файл — строки ансамбля, посчитанные по прежним весам, пересчитаются сами.
+    """
+    from .taxonomy import public_weights
+
     row = db.query_one("SELECT rules_json FROM ensemble_rules ORDER BY created_at DESC LIMIT 1")
-    if row is None:
-        return EnsembleRules()
-    return EnsembleRules.from_dict(json.loads(row["rules_json"]))
+    rules = EnsembleRules() if row is None else EnsembleRules.from_dict(json.loads(row["rules_json"]))
+    base = "+".join(part for part in rules.version.split("+") if not part.startswith("pw"))
+    tag = public_weights()[0]
+    rules.version = f"{base}+{tag}" if tag else base
+    return rules
 
 
 # --- пересчёт по уже сохранённым данным (без повторного прогона моделей) ------------------

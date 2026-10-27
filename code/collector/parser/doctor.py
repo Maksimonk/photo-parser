@@ -561,6 +561,22 @@ def check_formats(ctx: dict[str, Any]) -> tuple[str, str, str]:
     return "ok", text, ""
 
 
+def check_datasets(ctx: dict[str, Any]) -> tuple[str, str, str]:
+    """Открытые размеченные наборы для выбора моделей (поза, признаки, «тот же человек»)."""
+    if not ctx["choice"]["analysis"]:
+        return "skip", "анализ не выбран", ""
+    try:
+        from parser.analysis import datasets
+    except ImportError as exc:
+        return "fail", f"пакет анализа не грузится: {exc}", "python main.py --upgrade"
+    rows = datasets.list_datasets()
+    missing = [r["name"] for r in rows if not r["ready"]]
+    if not missing:
+        return "ok", f"все {len(rows)} на месте ({', '.join(r['name'] for r in rows)})", ""
+    return ("warn", f"нет {', '.join(missing)} — выбор моделей по ним не запустится (анализ работает)",
+            "python main.py --upgrade (или python -m scraper datasets download)")
+
+
 # --- прогон -------------------------------------------------------------------------------
 
 CHECKS: tuple[tuple[str, str, bool], ...] = (
@@ -575,6 +591,7 @@ CHECKS: tuple[tuple[str, str, bool], ...] = (
     ("Место на диске", "check_disk", False),
     ("Базы данных", "check_databases", False),
     ("Веса моделей", "check_weights", False),
+    ("Наборы для выбора моделей", "check_datasets", False),
     ("FAISS", "check_faiss", True),
     ("Модели и пробное фото", "check_models_smoke", True),
 )

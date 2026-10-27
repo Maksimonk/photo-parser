@@ -154,7 +154,7 @@ def test_models_step_critical_weight_fails_optional_warns(dataset, monkeypatch):
 
 def fake_heavy(monkeypatch, **results):
     for name in ("check_chromium", "check_faiss", "check_models_smoke", "check_pip", "check_weights",
-                 "check_packages", "check_imports"):
+                 "check_packages", "check_imports", "check_datasets"):
         value = results.get(name, ("ok", "подменено", ""))
         monkeypatch.setattr(doctor, name, lambda ctx, value=value: value)
 

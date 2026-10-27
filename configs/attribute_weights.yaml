@@ -1,0 +1,486 @@
+# Веса моделей атрибутов по открытым наборам (CelebA, FairFace) — пишет
+# `python -m scraper attributes select`. Сильнее — ручная калибровка (calibrate) и решения
+# аудита по вашим данным (taxonomy.DEFAULT_ATTRIBUTE_WEIGHTS).
+version: 1
+created: '2026-10-27T21:00:13Z'
+datasets:
+  celeba: CelebA (valid → калибровка, test → проверка)
+  fairface: FairFace валидация (половины по хэшу)
+faces:
+  calibration: 1000
+  test: 1000
+detector: yunet-2023mar/opencv-5.0.0+scrfd-det_10g/insightface-buffalo_l/in640+mp_detector_full-blaze_face_full_range/float16/1
+profile: max
+weights:
+  gender:
+    clip_b16: 1.856
+    clip_b32: 1.876
+    fairface: 1.815
+    genderage: 1.472
+  glasses:
+    clip_b16: 0.05
+    clip_b32: 1.347
+    parsing_r18: 1.968
+    parsing_r34: 1.905
+  headwear:
+    clip_b16: 1.086
+    clip_b32: 1.748
+  facial_hair:
+    clip_b16: 0.647
+    clip_b32: 0.567
+  heavy_makeup_or_filter:
+    clip_b16: 0.92
+    clip_b32: 0.979
+  mouth:
+    clip_b16: 0.413
+    clip_b32: 0.826
+    landmark2d106: 0.117
+    mp_landmarker: 0.138
+  expression:
+    clip_b16: 1.275
+    clip_b32: 1.603
+    mp_landmarker: 1.796
+  age_group:
+    clip_b16: 0.544
+    clip_b32: 0.496
+    fairface: 1.416
+    genderage: 0.144
+  age_estimate:
+    clip_b16: 1.683
+    clip_b32: 1.895
+    fairface: 2.0
+    genderage: 0.626
+calibration:
+  gender:
+    clip_b16:
+      n: 1000
+      positives: 507
+      balanced_accuracy: 0.9641
+      tpr: 0.9546
+      tnr: 0.9736
+    clip_b32:
+      n: 1000
+      positives: 507
+      balanced_accuracy: 0.969
+      tpr: 0.9724
+      tnr: 0.9655
+    fairface:
+      n: 1000
+      positives: 507
+      balanced_accuracy: 0.9537
+      tpr: 0.9783
+      tnr: 0.929
+    genderage:
+      n: 1000
+      positives: 507
+      balanced_accuracy: 0.8681
+      tpr: 0.9329
+      tnr: 0.8032
+  glasses:
+    clip_b16:
+      n: 500
+      positives: 63
+      balanced_accuracy: 0.4612
+      tpr: 0.4762
+      tnr: 0.4462
+    clip_b32:
+      n: 500
+      positives: 63
+      balanced_accuracy: 0.8367
+      tpr: 0.6825
+      tnr: 0.9908
+    parsing_r18:
+      n: 500
+      positives: 63
+      balanced_accuracy: 0.9921
+      tpr: 0.9841
+      tnr: 1.0
+    parsing_r34:
+      n: 500
+      positives: 63
+      balanced_accuracy: 0.9762
+      tpr: 0.9524
+      tnr: 1.0
+  headwear:
+    clip_b16:
+      n: 500
+      positives: 15
+      balanced_accuracy: 0.7715
+      tpr: 0.8667
+      tnr: 0.6763
+    clip_b32:
+      n: 500
+      positives: 15
+      balanced_accuracy: 0.9371
+      tpr: 1.0
+      tnr: 0.8742
+  facial_hair:
+    clip_b16:
+      n: 500
+      positives: 110
+      balanced_accuracy: 0.6618
+      tpr: 0.4364
+      tnr: 0.8872
+    clip_b32:
+      n: 500
+      positives: 110
+      balanced_accuracy: 0.6417
+      tpr: 0.3091
+      tnr: 0.9744
+  heavy_makeup_or_filter:
+    clip_b16:
+      n: 500
+      positives: 153
+      balanced_accuracy: 0.7299
+      tpr: 0.8431
+      tnr: 0.6167
+    clip_b32:
+      n: 500
+      positives: 153
+      balanced_accuracy: 0.7447
+      tpr: 0.9477
+      tnr: 0.5418
+  mouth:
+    clip_b16:
+      n: 500
+      positives: 273
+      balanced_accuracy: 0.6032
+      tpr: 0.3077
+      tnr: 0.8987
+    clip_b32:
+      n: 500
+      positives: 273
+      balanced_accuracy: 0.7065
+      tpr: 0.5275
+      tnr: 0.8855
+    landmark2d106:
+      n: 500
+      positives: 273
+      balanced_accuracy: 0.5293
+      tpr: 0.0586
+      tnr: 1.0
+    mp_landmarker:
+      n: 499
+      positives: 272
+      balanced_accuracy: 0.5346
+      tpr: 0.0956
+      tnr: 0.9736
+  expression:
+    clip_b16:
+      n: 500
+      positives: 233
+      balanced_accuracy: 0.8187
+      tpr: 0.6824
+      tnr: 0.9551
+    clip_b32:
+      n: 500
+      positives: 233
+      balanced_accuracy: 0.9008
+      tpr: 0.8541
+      tnr: 0.9476
+    mp_landmarker:
+      n: 499
+      positives: 232
+      balanced_accuracy: 0.9491
+      tpr: 0.9655
+      tnr: 0.9326
+  age_group:
+    clip_b16:
+      n: 500
+      accuracy: 0.636
+    clip_b32:
+      n: 500
+      accuracy: 0.624
+    fairface:
+      n: 500
+      accuracy: 0.854
+    genderage:
+      n: 500
+      accuracy: 0.536
+  age_estimate:
+    clip_b16:
+      n: 500
+      mae_to_bin: 2.971
+      inside: 0.462
+    clip_b32:
+      n: 500
+      mae_to_bin: 2.639
+      inside: 0.534
+    fairface:
+      n: 500
+      mae_to_bin: 1.953
+      inside: 0.564
+    genderage:
+      n: 500
+      mae_to_bin: 7.99
+      inside: 0.268
+test_models:
+  gender:
+    clip_b16:
+      n: 1000
+      positives: 395
+      balanced_accuracy: 0.9285
+      tpr: 0.8835
+      tnr: 0.9736
+    clip_b32:
+      n: 1000
+      positives: 395
+      balanced_accuracy: 0.9379
+      tpr: 0.9089
+      tnr: 0.9669
+    fairface:
+      n: 1000
+      positives: 395
+      balanced_accuracy: 0.9301
+      tpr: 0.9165
+      tnr: 0.9438
+    genderage:
+      n: 1000
+      positives: 395
+      balanced_accuracy: 0.8646
+      tpr: 0.8962
+      tnr: 0.8331
+  glasses:
+    clip_b16:
+      n: 500
+      positives: 14
+      balanced_accuracy: 0.6364
+      tpr: 0.8571
+      tnr: 0.4156
+    clip_b32:
+      n: 500
+      positives: 14
+      balanced_accuracy: 0.9612
+      tpr: 0.9286
+      tnr: 0.9938
+    parsing_r18:
+      n: 500
+      positives: 14
+      balanced_accuracy: 1.0
+      tpr: 1.0
+      tnr: 1.0
+    parsing_r34:
+      n: 500
+      positives: 14
+      balanced_accuracy: 1.0
+      tpr: 1.0
+      tnr: 1.0
+  headwear:
+    clip_b16:
+      n: 500
+      positives: 11
+      balanced_accuracy: 0.7914
+      tpr: 1.0
+      tnr: 0.5828
+    clip_b32:
+      n: 500
+      positives: 11
+      balanced_accuracy: 0.8329
+      tpr: 0.9091
+      tnr: 0.7566
+  facial_hair:
+    clip_b16:
+      n: 500
+      positives: 63
+      balanced_accuracy: 0.6269
+      tpr: 0.2698
+      tnr: 0.984
+    clip_b32:
+      n: 500
+      positives: 63
+      balanced_accuracy: 0.5215
+      tpr: 0.0476
+      tnr: 0.9954
+  heavy_makeup_or_filter:
+    clip_b16:
+      n: 500
+      positives: 219
+      balanced_accuracy: 0.5907
+      tpr: 0.5479
+      tnr: 0.6335
+    clip_b32:
+      n: 500
+      positives: 219
+      balanced_accuracy: 0.6632
+      tpr: 0.7215
+      tnr: 0.605
+  mouth:
+    clip_b16:
+      n: 500
+      positives: 252
+      balanced_accuracy: 0.5649
+      tpr: 0.2024
+      tnr: 0.9274
+    clip_b32:
+      n: 500
+      positives: 252
+      balanced_accuracy: 0.7706
+      tpr: 0.6944
+      tnr: 0.8468
+    landmark2d106:
+      n: 500
+      positives: 252
+      balanced_accuracy: 0.504
+      tpr: 0.0079
+      tnr: 1.0
+    mp_landmarker:
+      n: 500
+      positives: 252
+      balanced_accuracy: 0.5158
+      tpr: 0.0357
+      tnr: 0.996
+  expression:
+    clip_b16:
+      n: 500
+      positives: 280
+      balanced_accuracy: 0.7627
+      tpr: 0.5571
+      tnr: 0.9682
+    clip_b32:
+      n: 500
+      positives: 280
+      balanced_accuracy: 0.8688
+      tpr: 0.8286
+      tnr: 0.9091
+    mp_landmarker:
+      n: 500
+      positives: 280
+      balanced_accuracy: 0.9063
+      tpr: 0.9536
+      tnr: 0.8591
+  age_group:
+    clip_b16:
+      n: 500
+      accuracy: 0.628
+    clip_b32:
+      n: 500
+      accuracy: 0.588
+    fairface:
+      n: 500
+      accuracy: 0.842
+    genderage:
+      n: 500
+      accuracy: 0.534
+  age_estimate:
+    clip_b16:
+      n: 500
+      mae_to_bin: 3.017
+      inside: 0.428
+    clip_b32:
+      n: 500
+      mae_to_bin: 2.797
+      inside: 0.464
+    fairface:
+      n: 500
+      mae_to_bin: 2.111
+      inside: 0.542
+    genderage:
+      n: 500
+      mae_to_bin: 7.991
+      inside: 0.278
+test_ensemble:
+  before:
+    glasses:
+      n: 495
+      positives: 10
+      balanced_accuracy: 1.0
+      tpr: 1.0
+      tnr: 1.0
+    facial_hair:
+      n: 496
+      positives: 62
+      balanced_accuracy: 0.5565
+      tpr: 0.1129
+      tnr: 1.0
+    heavy_makeup_or_filter:
+      n: 295
+      positives: 118
+      balanced_accuracy: 0.6893
+      tpr: 0.7119
+      tnr: 0.6667
+    mouth:
+      n: 492
+      positives: 247
+      balanced_accuracy: 0.504
+      tpr: 0.0081
+      tnr: 1.0
+    expression:
+      n: 449
+      positives: 270
+      balanced_accuracy: 0.9359
+      tpr: 0.9556
+      tnr: 0.9162
+    gender:
+      n: 826
+      positives: 319
+      balanced_accuracy: 0.9841
+      tpr: 0.9781
+      tnr: 0.9901
+    age_estimate:
+      n: 491
+      mae_to_bin: 2.096
+      inside: 0.5438
+    age_group:
+      n: 179
+      accuracy: 0.905
+  after:
+    glasses:
+      n: 498
+      positives: 12
+      balanced_accuracy: 1.0
+      tpr: 1.0
+      tnr: 1.0
+    facial_hair:
+      n: 495
+      positives: 62
+      balanced_accuracy: 0.5565
+      tpr: 0.1129
+      tnr: 1.0
+    heavy_makeup_or_filter:
+      n: 294
+      positives: 116
+      balanced_accuracy: 0.6935
+      tpr: 0.7241
+      tnr: 0.6629
+    mouth:
+      n: 378
+      positives: 144
+      balanced_accuracy: 0.5152
+      tpr: 0.0347
+      tnr: 0.9957
+    expression:
+      n: 453
+      positives: 269
+      balanced_accuracy: 0.9342
+      tpr: 0.9554
+      tnr: 0.913
+    gender:
+      n: 829
+      positives: 320
+      balanced_accuracy: 0.9836
+      tpr: 0.975
+      tnr: 0.9921
+    age_estimate:
+      n: 491
+      mae_to_bin: 2.086
+      inside: 0.5295
+    age_group:
+      n: 216
+      accuracy: 0.9259
+blur:
+  labelled_blurry:
+    calibration: 29
+    test: 31
+  faces:
+    calibration: 500
+    test: 500
+  current:
+    threshold: 12.0
+    test_balanced_accuracy: 0.5
+    test_flagged_sharp: 0.0
+    test_caught_blurry: 0.0
+  selected:
+    threshold: 45.4
+    test_balanced_accuracy: 0.5584
+    test_flagged_sharp: 0.3348
+    test_caught_blurry: 0.4516

@@ -156,7 +156,8 @@ def test_finish_migrates_and_checks(tmp_path, monkeypatch):
                               upgrade_backup=str(tmp_path / "b"), upgrade_from="abc")
     code = upgrade.finish(args, report)
     names = [s.name for s in report.steps]
-    assert names == ["1. Проверки", "6. Миграции баз", "7. Модели анализа", "8. Проверка"]
+    assert names == ["1. Проверки", "6. Миграции баз", "7. Модели анализа", "7б. Наборы для выбора моделей",
+                     "8. Проверка"]
     assert report.steps[1].status == "ok" and "миграций" in report.steps[1].detail
     assert code == 0 and os.path.isfile(config.db_path()) and os.path.isfile(config.analysis_db_path())
     # второй раз — схемы уже последние

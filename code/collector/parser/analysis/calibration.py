@@ -22,7 +22,7 @@ from typing import Any, Optional
 
 from ..db.connection import Database
 from . import multimodel
-from .taxonomy import ATTRIBUTES, LOGIC_VERSION, UNABLE, EnsembleRules
+from .taxonomy import ATTRIBUTES, LOGIC_VERSION, UNABLE, EnsembleRules, public_weights
 
 MIN_LABELS = 50
 # да/нет (глаза, пирсинг, татуировка…) — классов два, точность модели видна по меньшему
@@ -298,6 +298,9 @@ def calibrate(db: Database, *, min_labels: int = MIN_LABELS, now: Optional[float
     prefix = "auto" if source == "auto" else "calibrated"
     rules.version = f"{prefix}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}"
     rules.version += f"+{LOGIC_VERSION}"  # версия логики кода — в имени правил
+    public_tag = public_weights()[0]
+    if public_tag:
+        rules.version += f"+{public_tag}"  # веса по открытым наборам — как в load_rules
     labels_now = db.query_one("SELECT COUNT(*) AS n FROM manual_labels WHERE superseded_by IS NULL "
                               "AND value IS NOT NULL")
     with db.transaction():

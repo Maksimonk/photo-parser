@@ -3,8 +3,8 @@
 * ``pose bench [--split val|test] [--backends a,b]`` — таблица метрик оценщиков;
 * ``pose select`` — замер на валидации, выбор, запись ``configs/pose_selected.yaml``; если
   есть база анализа — с проверкой на ваших фото без разметки (``--no-real`` — без неё);
-* ``pose report`` — отложенный тест: выбранный вариант, все оценщики и ансамбли
-  выбора (метрики только для отчёта, на тесте ничего не подбирается);
+* ``pose report`` — отложенный тест AFLW2000-3D и независимый тест BIWI: выбранный вариант
+  и все оценщики (метрики только для отчёта, на тестах ничего не подбирается);
 * ``pose check`` — проверка на ваших фото без разметки: меняется ли решение от отражения
   и поворота кадра, насколько оценщики согласны (база — только чтение);
 * ``pose show`` — что выбрано сейчас и как будет работать фильтр.
@@ -38,6 +38,9 @@ def register(subparsers) -> None:
             p.add_argument("--json", action="store_true")
         if name == "bench":
             p.add_argument("--split", choices=("val", "test"), default="val")
+        if name in ("bench", "report"):
+            p.add_argument("--dataset", choices=("aflw2000", "biwi", "all"), default="aflw2000" if name == "bench"
+                           else "all", help="набор: AFLW2000-3D, BIWI (только тест) или оба")
         if name == "select":
             p.add_argument("--no-real", action="store_true",
                            help="не смотреть на ваши фото (только AFLW2000-3D)")
@@ -84,25 +87,30 @@ def grid_from(cfg) -> dict:
     return {"margins": (0.0, 1.5, 3.0), "shifts": (0.0,)}
 
 
-def _prepare(args, split: str, log: Callable[[str], None], *, mirror: bool = False):
+def _prepare(args, split: str, log: Callable[[str], None], *, mirror: bool = False, dataset: str = "aflw2000"):
     from . import backends
-    from .benchmark import Detector, detect_samples, find_aflw2000, load_aflw2000, run_backend
+    from .benchmark import Detector, detect_samples, find_aflw2000, find_biwi, load_aflw2000, load_biwi, run_backend
 
-    folder = find_aflw2000()
-    if folder is None:
-        raise SystemExit("[!] нет набора AFLW2000-3D: распакуйте AFLW2000-3D.zip в "
-                         "<.cache>/pose_gt/aflw2000/ (см. README, раздел «Поза головы»)")
-    samples = [s for s in load_aflw2000(folder) if s.split == split]
+    if dataset == "biwi":
+        folder = find_biwi()
+        if folder is None:
+            raise SystemExit("[!] нет набора BIWI: python -m scraper datasets download biwi")
+        samples = load_biwi(folder)  # весь набор — тест
+    else:
+        folder = find_aflw2000()
+        if folder is None:
+            raise SystemExit("[!] нет набора AFLW2000-3D: python -m scraper datasets download aflw2000")
+        samples = [s for s in load_aflw2000(folder) if s.split == split]
     if args.limit:
         samples = samples[: args.limit]
     names = [n.strip() for n in args.backends.split(",")] if args.backends else backends.names()
     detector = Detector(log=log)
-    faces = detect_samples(samples, "aflw2000", detector, log=log)
-    records = {n: run_backend(n, samples, faces, "aflw2000", detector.tag, log=log) for n in names}
-    mirrors = {n: run_backend(n, samples, faces, "aflw2000", detector.tag, mirror=True, log=log)
+    faces = detect_samples(samples, dataset, detector, log=log)
+    records = {n: run_backend(n, samples, faces, dataset, detector.tag, log=log) for n in names}
+    mirrors = {n: run_backend(n, samples, faces, dataset, detector.tag, mirror=True, log=log)
                for n in names} if mirror else None
     fallback = sum(1 for f in faces.values() if f.fallback)
-    log(f"[*] поза: {split}: лиц {len(samples)}, детектор не нашёл {fallback} (рамка из разметки)")
+    log(f"[*] поза: {dataset} {split}: лиц {len(samples)}, детектор не нашёл {fallback} (рамка из разметки)")
     return samples, records, faces, mirrors
 
 
@@ -120,12 +128,14 @@ def cmd_pose(args: argparse.Namespace, *, out: Callable[[str], None] = print) ->
     sel = read_selection() or {}
     if args.pose_command == "bench":
         objective = objective_from(cfg)
-        samples, records, _, _ = _prepare(args, args.split, out)
-        if args.split == "test":
+        dataset = "biwi" if args.dataset == "biwi" else "aflw2000"
+        split = "test" if dataset == "biwi" else args.split
+        samples, records, _, _ = _prepare(args, split, out, dataset=dataset)
+        if split == "test":
             out("[*] отложенный тест: только для отчёта — по этим цифрам ничего не подбирайте")
         result = select(samples, records, rules=rules, objective=objective, log=lambda _m: None, **grid_from(cfg)) \
-            if args.split == "val" else None
-        rows = _single_rows(samples, records, rules, objective, sel if args.split == "test" else None, result)
+            if split == "val" else None
+        rows = _single_rows(samples, records, rules, objective, sel if split == "test" else None, result)
         out(json.dumps(rows, ensure_ascii=False, indent=1) if args.json else _table(rows, COLS))
         return 0
     if args.pose_command == "select":
@@ -172,7 +182,69 @@ def _single_rows(samples, records, rules, objective, selection: Optional[dict], 
 
 
 def _report(args, cfg, rules, objective, sel: dict, out) -> int:
-    """Отложенный тест: выбранный вариант (как в файле выбора) + каждый оценщик (его соглашение из выбора)."""
+    """Отложенный тест AFLW2000-3D и независимый тест BIWI: выбранный вариант (как в файле выбора)
+    и каждый оценщик (его соглашение осей из выбора). Ничего не подбирается."""
+    from .benchmark import find_biwi
+
+    if not sel:
+        out("[!] выбора нет: сначала python -m scraper pose select")
+        return 1
+    parts = []
+    if args.dataset in ("aflw2000", "all"):
+        parts.append(_report_one(args, rules, objective, sel, "aflw2000", out))
+    if args.dataset == "biwi" or (args.dataset == "all" and find_biwi() is not None):
+        parts.append(_report_one(args, rules, objective, sel, "biwi", out))
+    elif args.dataset == "all":
+        out("[*] BIWI нет — только AFLW2000-3D (python -m scraper datasets download biwi)")
+    report = "\n\n".join(parts)
+    out(report)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(report + "\n")
+        out(f"[+] записано: {args.out}")
+    return 0
+
+
+def align_signs(samples, estimates) -> list[str]:
+    """Знаки осей разметки — по ответам оценщика (только направление осей: на конус не влияет).
+
+    У BIWI оси камеры и знаки углов из матрицы поворота не описаны однозначно; для MAE yaw/pitch
+    знак разметки берётся тот, с которым согласно большинство лиц с заметным поворотом. Это
+    сверка осей разметки, а не подгонка оценщика: решение «анфас / нет» от знаков не зависит.
+    """
+    flipped = []
+    for axis in ("yaw", "pitch"):
+        agree = total = 0
+        for s, e in zip(samples, estimates, strict=True):
+            truth, guess = getattr(s, axis), getattr(e, axis) if e.ok else None
+            if guess is None or abs(truth) < 10 or abs(guess) < 5:
+                continue
+            total += 1
+            agree += int((truth > 0) == (guess > 0))
+        if total and agree < total / 2:
+            for s in samples:
+                setattr(s, axis, -getattr(s, axis))
+            flipped.append(axis)
+    return flipped
+
+
+def frame_offset(samples, estimates: dict) -> tuple[float, float]:
+    """Сдвиг «нуля» разметки относительно оси камеры: медиана ошибок yaw и pitch всех оценщиков вместе
+    (лица до 40° от камеры). Один сдвиг на весь набор — поправка системы отсчёта разметки, а не
+    подгонка: у BIWI «ноль» задан шаблоном головы, а не направлением в камеру, и смещение у всех
+    семейств оценщиков одно и то же."""
+    dy, dp = [], []
+    for ests in estimates.values():
+        for s, e in zip(samples, ests, strict=True):
+            if e.ok and s.cone < 40:
+                dy.append(e.yaw - s.yaw)
+                dp.append(e.pitch - s.pitch)
+    import numpy as np
+
+    return (float(np.median(dy)), float(np.median(dp))) if dy else (0.0, 0.0)
+
+
+def _report_one(args, rules, objective, sel: dict, dataset: str, out) -> str:
     from dataclasses import replace
 
     from .benchmark import evaluate
@@ -181,11 +253,9 @@ def _report(args, cfg, rules, objective, sel: dict, out) -> int:
     from .selector import Candidate
     from .types import Convention
 
-    if not sel:
-        out("[!] выбора нет: сначала python -m scraper pose select")
-        return 1
     choice = sel["choice"]
-    samples, records, faces, mirrors = _prepare(args, "test", out, mirror=bool(choice.get("mirror")))
+    samples, records, faces, mirrors = _prepare(args, "test", out, mirror=bool(choice.get("mirror")),
+                                                dataset=dataset)
     conv = {k: Convention.from_dict(v) for k, v in (sel.get("conventions") or {}).items()}
 
     def ests(recs: dict, name: str) -> list:
@@ -195,7 +265,6 @@ def _report(args, cfg, rules, objective, sel: dict, out) -> int:
     if mirrors:
         est = {n: [merge(d, unmirror(m)) for d, m in zip(e, ests(mirrors[n], n), strict=True)]
                for n, e in est.items()}
-    rows = _single_rows(samples, records, rules, objective, sel, None)
     crules = replace(rules, margin=float(choice["rules"].get("margin") or 0.0),
                      max_spread=choice["rules"].get("max_spread"), shift=float(choice["rules"].get("shift") or 0.0))
     if choice["kind"] == "single":
@@ -207,20 +276,31 @@ def _report(args, cfg, rules, objective, sel: dict, out) -> int:
     if guard.get("backend") in est:
         crules = replace(crules, guard_max=float(guard["max_cone"]))
         chosen = [replace(e, guard_cone=est[guard["backend"]][i].cone) for i, e in enumerate(chosen)]
+    note, extra = "", []
+    if dataset == "biwi":
+        flipped = align_signs(samples, chosen)
+        note = f"; знаки осей разметки сверены по выбранному варианту{' (перевёрнуты: ' + ', '.join(flipped) + ')' if flipped else ''}"
+        raw = evaluate(samples, chosen, crules, beta=objective.beta, tolerance=objective.tolerance)
+        extra.append(Candidate(f"ВЫБРАН, разметка как есть: {choice['name']}", choice["kind"], None, None, crules, raw,
+                               objective.score(raw), mirror=bool(choice.get("mirror"))).row())
+        plain = {n: ests(r, n) for n, r in records.items()}
+        off_y, off_p = frame_offset(samples, plain)
+        for s in samples:
+            s.yaw, s.pitch = s.yaw + off_y, s.pitch + off_p
+        note += (f"; «ноль» разметки BIWI сдвинут на yaw {off_y:+.1f}°, pitch {off_p:+.1f}° — медиана ошибок всех "
+                 f"{len(plain)} оценщиков (система отсчёта шаблона головы, а не ось камеры); строка «как есть» — без сдвига")
+    rows = _single_rows(samples, records, rules, objective, sel, None)
     m = evaluate(samples, chosen, crules, beta=objective.beta, tolerance=objective.tolerance)
     best = Candidate(f"ВЫБРАН: {choice['name']}", choice["kind"], None, None, crules, m, objective.score(m),
                      mirror=bool(choice.get("mirror"))).row()
-    text = [f"Отложенный тест AFLW2000-3D: лиц {len(samples)}, детектор не нашёл "
-            f"{sum(1 for s in samples if faces[s.sample_id].fallback)}; конус ≤ {rules.max_cone:g}° "
-            f"(допуск {objective.tolerance:g}°: лицо за порогом не дальше — не ошибка)",
-            "", _table([best] + rows, COLS)]
-    report = "\n".join(text)
-    out(report)
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            fh.write(report + "\n")
-        out(f"[+] записано: {args.out}")
-    return 0
+    title = "Отложенный тест AFLW2000-3D" if dataset == "aflw2000" else \
+        "Независимый тест BIWI Kinect (поза с датчика глубины)"
+    inside = sum(1 for s in samples if s.cone <= rules.max_cone)
+    return "\n".join([
+        f"{title}: лиц {len(samples)} (в конусе {inside}), детектор не нашёл "
+        f"{sum(1 for s in samples if faces[s.sample_id].fallback)}; конус ≤ {rules.max_cone:g}° "
+        f"(допуск {objective.tolerance:g}°: лицо за порогом не дальше — не ошибка){note}",
+        "", _table([best] + extra + rows, COLS)])
 
 
 def _real_set(args, names: list[str], out):

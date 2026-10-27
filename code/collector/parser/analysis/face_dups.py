@@ -30,10 +30,9 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 
 from ..db.connection import Database
-from . import knn
+from . import identity, knn
 from .embedders import from_blob
 
-IDENTITY_THRESHOLDS = {"sface": 0.363, "arcface": 0.30, "facenet": 0.50}
 DECISIONS = ("keep_a", "keep_b", "keep_both", "drop_both", "not_same_person", "undone")
 
 
@@ -181,7 +180,8 @@ def _measure(fa: Any, fb: Any, va: np.ndarray, vb: np.ndarray, primary: str,
     for model, vecs in per_model.items():
         if ida in vecs and idb in vecs and vecs[ida].size == vecs[idb].size:
             sims[model] = float(vecs[ida] @ vecs[idb])
-    verdicts = [sim >= IDENTITY_THRESHOLDS.get(m, 0.4) for m, sim in sims.items()]
+    limits = identity.thresholds()  # по LFW (configs/identity_thresholds.yaml), иначе прежние
+    verdicts = [sim >= limits.get(m, identity.FALLBACK) for m, sim in sims.items()]
     agree = all(verdicts)
     phash = _hamming(fa["phash"], fb["phash"])
     clip_sims = [float(clip[(fa["sha256"], m)] @ clip[(fb["sha256"], m)])

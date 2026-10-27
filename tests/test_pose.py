@@ -261,6 +261,40 @@ def test_tolerance_band_is_neither_an_error_nor_a_miss():
     assert loose.precision == 0.5
 
 
+def test_load_biwi_reads_rotation_and_projects_the_head(tmp_path):
+    import cv2
+
+    from parser.analysis.pose.benchmark import find_biwi, load_biwi
+
+    rec = tmp_path / "01"
+    rec.mkdir()
+    (rec / "rgb.cal").write_text("500 0 320\n0 500 240\n0 0 1\n\n0 0 0 0\n\n1 0 0\n0 1 0\n0 0 1\n\n0 0 0\n\n640 480\n")
+    a = math.radians(30)
+    for number, rot in ((10, np.eye(3)), (15, np.eye(3)),
+                        (20, np.array([[math.cos(a), 0, math.sin(a)], [0, 1, 0], [-math.sin(a), 0, math.cos(a)]]))):
+        body = "\n".join(" ".join(f"{v:.6f}" for v in row) for row in rot) + "\n\n0 0 1000\n"
+        (rec / f"frame_{number:05d}_pose.txt").write_text(body)
+        cv2.imwrite(str(rec / f"frame_{number:05d}_rgb.png"), np.zeros((480, 640, 3), np.uint8))
+    assert find_biwi(str(tmp_path)) == str(tmp_path)
+    samples = load_biwi(str(tmp_path), step=10)
+    assert [s.sample_id for s in samples] == ["biwi01_00010", "biwi01_00020"]  # 15 — не кратен шагу
+    assert samples[0].cone == pytest.approx(0, abs=1e-6) and samples[1].cone == pytest.approx(30, abs=1e-3)
+    x, y, w, h = samples[0].gt_box
+    assert (x + w / 2, y + h / 2) == pytest.approx((320, 240)) and w == pytest.approx(75)
+    assert samples[0].split == "test" and samples[0].gt_landmarks5 is None
+
+
+def test_align_signs_follows_the_estimator():
+    from parser.analysis.pose.commands import align_signs
+
+    samples = _samples(6)
+    for s, (y, p) in zip(samples, ((20, 12), (-25, -15), (30, 20), (-20, 14), (15, -12), (2, 1)), strict=True):
+        s.yaw, s.pitch = y, p
+    ests = [_est("x", -s.yaw, s.pitch) for s in samples]  # у оценщика yaw с другим знаком
+    assert align_signs(samples, ests) == ["yaw"]
+    assert [s.yaw for s in samples][:2] == [-20, 25]
+
+
 def test_split_is_stable():
     assert split_of("image00002") == split_of("image00002")
     shares = [split_of(f"image{i:05d}") for i in range(2000)]

@@ -199,6 +199,38 @@ def register(subparsers: Any) -> None:
     models.add_argument("name", nargs="?", default=None, help="yunet | sface (по умолчанию все)")
     models.set_defaults(func=cmd_models)
 
+    datasets = subparsers.add_parser(
+        "datasets",
+        help="открытые размеченные наборы для выбора моделей: list | download [имя…]",
+        description="AFLW2000-3D и BIWI (поза), LFW (тот же человек), FairFace (возраст), CelebA (признаки) — "
+                    "вместо ручной разметки. Кладутся в .cache (в git не попадают); sha256 сверяется.",
+    )
+    datasets.add_argument("action", choices=("list", "download"))
+    datasets.add_argument("names", nargs="*", help="aflw2000 | biwi | lfw | fairface | celeba (по умолчанию все)")
+    datasets.add_argument("--force", action="store_true", help="скачать заново, даже если набор на месте")
+    datasets.set_defaults(func=cmd_datasets)
+
+    ident = subparsers.add_parser(
+        "identity",
+        help="порог «тот же человек» у эмбеддеров по парам LFW: select | show",
+        description="Протокол LFW (6000 пар, 10 частей): порог с наибольшей точностью, точность — "
+                    "перекрёстной проверкой; итог — configs/identity_thresholds.yaml (его читают анализ и дубли).",
+    )
+    ident.add_argument("action", choices=("select", "show"))
+    ident.add_argument("--models", default=None, help="эмбеддеры через запятую (по умолчанию — профиля)")
+    ident.set_defaults(func=cmd_identity)
+
+    attrs = subparsers.add_parser(
+        "attributes",
+        help="веса моделей признаков по CelebA и FairFace (вместо ручных меток): select | show",
+        description="Модели признаков на размеченных лицах CelebA и FairFace: точность каждой → вес в ансамбле "
+                    "(configs/attribute_weights.yaml); проверка — на отдельной части, «как было» против «стало». "
+                    "Ручная калибровка (calibrate) сильнее этих весов.",
+    )
+    attrs.add_argument("action", choices=("select", "show"))
+    attrs.add_argument("--limit", type=int, default=1500, metavar="N", help="лиц на часть набора (по умолчанию 1500)")
+    attrs.set_defaults(func=cmd_attributes)
+
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
@@ -558,6 +590,67 @@ def cmd_models(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
             out(f"[!] {exc}")
             code = 1
     return code
+
+
+def cmd_datasets(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    from . import datasets
+
+    if args.action == "list":
+        for row in datasets.list_datasets():
+            mark = "есть" if row["ready"] else "нет "
+            out(f"  [{mark}] {row['name']:<9} {row['size'] / 1e6:>6.0f} МБ  {row['title']} — {row['purpose']}")
+            out(f"         {row['license']}; {row['path']}")
+        return 0
+    code = 0
+    for name in args.names or list(datasets.REGISTRY):
+        try:
+            datasets.download_dataset(name, force=args.force, log=out)
+        except datasets.DatasetError as exc:
+            out(f"[!] {exc}")
+            code = 1
+    return code
+
+
+def cmd_identity(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    from . import datasets, identity
+
+    if args.action == "show":
+        out(f"[*] пороги «тот же человек» ({identity.selection_path()}):")
+        for name, value in sorted(identity.thresholds().items()):
+            out(f"  {name:<8} {value:.3f}" + ("" if value != identity.DEFAULT_THRESHOLDS.get(name) else " (прежний)"))
+        return 0
+    if not datasets.is_ready("lfw"):
+        out("[!] нет набора LFW: python -m scraper datasets download lfw")
+        return 1
+    names = [n.strip() for n in args.models.split(",")] if args.models else None
+    doc = identity.run(datasets.dataset_dir("lfw"), names=names, log=out)
+    if not doc["models"]:
+        out("[!] ни одна модель не дала эмбеддингов на LFW")
+        return 1
+    out(f"[+] записано: {identity.write_selection(doc)}")
+    return 0
+
+
+def cmd_attributes(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    from . import attr_bench
+    from .taxonomy import public_weights
+
+    if args.action == "show":
+        tag, weights = public_weights()
+        if not weights:
+            out(f"[*] весов по открытым наборам нет ({attr_bench.selection_path()}): python -m scraper attributes select")
+            return 0
+        out(f"[*] веса по открытым наборам ({tag}):")
+        for attr, row in sorted(weights.items()):
+            out(f"  {attr}: " + ", ".join(f"{m} {w:g}" for m, w in sorted(row.items(), key=lambda kv: -kv[1])))
+        return 0
+    try:
+        doc = attr_bench.run(limit=args.limit, log=out)
+    except RuntimeError as exc:
+        out(f"[!] {exc}")
+        return 1
+    out(f"[+] записано: {attr_bench.write_selection(doc)}")
+    return 0
 
 
 # --- этап 6: дубли по всей базе и выгрузка в zip -----------------------------------------

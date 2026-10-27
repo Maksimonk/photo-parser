@@ -137,8 +137,9 @@ FSA-Net, WHENet pitch > 0 — голова вверх): приведены к с
 **Набор для замера:** AFLW2000-3D — `http://www.cbsr.ia.ac.cn/users/xiangyuzhu/projects/3DDFA/Database/AFLW2000-3D.zip`
 не отвечает; копия `https://web.archive.org/web/20230320064003id_/…/AFLW2000-3D.zip`
 (87 413 900 байт, sha256 `252bc352…e2d8`). Лицензия не указана, производная от AFLW —
-только академическое использование; в git не кладётся (`.cache/pose_gt/`). BIWI доступен
-только после входа (Kaggle) — не использован. Важно: имя файла 6DRepNet
+только академическое использование; в git не кладётся (`.cache/pose_gt/`). Качает
+`python -m scraper datasets download aflw2000` (и `--upgrade`). BIWI — второй тест, см. ниже
+«Открытые наборы». Важно: имя файла 6DRepNet
 `…_300W_LP_AFLW2000.pth` — протокол «обучение 300W-LP, тест AFLW2000» (AFLW2000 в обучении
 не было), но авторы, вероятно, выбирали контрольную точку по AFLW2000 — его цифры на нашем
 тесте могут быть чуть оптимистичны.
@@ -146,6 +147,22 @@ FSA-Net, WHENet pitch > 0 — голова вверх): приведены к с
 Не взяты: официальный FSA-Net (Keras/TensorFlow), img2pose (CC BY-NC, Google Drive),
 TokenHPE (Google Drive), DirectMHP (GPL-3.0, детектор целого кадра), 6DRepNet от PINTO
 (архив 5 ГБ, равен официальному `.pth`).
+
+## Открытые наборы (`analysis/datasets.py`)
+
+Для выбора и подстройки моделей вместо ручной разметки; в git не кладутся (`.cache/`), sha256
+каждого файла закреплён в реестре, качает `--upgrade` (шаг 7б) или `python -m scraper datasets download`.
+
+| набор | откуда | размер | sha256 | лицензия |
+|---|---|---|---|---|
+| AFLW2000-3D | web.archive.org (копия cbsr.ia.ac.cn) | 87 МБ | `252bc352…e2d8` | только академическое использование |
+| BIWI Kinect Head Pose | Hugging Face `ZihanWang1029/BIWI` — копия оригинального архива ETH (data.vision.ee.ethz.ch отвечает 403): записи 01…24, 15 678 кадров, файлы и списки совпадают с оригиналом | 2 × ≈3 ГБ | `f5c8ec5d…dc6f`, `60628453…2ae4` | некоммерческие исследования, ссылка на Fanelli et al. (IJCV 2013) |
+| LFW (+ pairs.txt, View 2) | figshare (те же файлы, что берёт scikit-learn) | 181 МБ | `055f7d9c…36c0`, `ea42330c…1592` | исследования |
+| FairFace, валидация, поле 0.25 | Hugging Face `HuggingFaceM4/FairFace` | 63 МБ | `d0cfac28…a137` | CC BY 4.0 |
+| CelebA, valid и test (по одному файлу из трёх) | Hugging Face `flwrlabs/celeba` | 2 × 390 МБ | `d4bbce4b…05db`, `c22a47cd…d44a` | некоммерческие исследования (CUHK) |
+
+Из BIWI берётся каждый 5-й кадр (RGB, поза, калибровка), глубина не распаковывается. Метки
+этничности FairFace не читаются.
 
 ## Что не взято и почему
 

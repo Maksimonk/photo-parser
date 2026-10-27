@@ -40,7 +40,7 @@ from .decode import Decoded, DecodeError, MissingFileError, decode, dhash_image,
 from .dedup import NearDupIndex, decide
 from .detectors import Detection, FaceDetector, create_detector, detect_scaled, landmarks_from_list
 from .embedders import FaceEmbedder, create_embedder, from_blob, to_blob
-from . import multimodel
+from . import identity, multimodel
 from .zoo.base import FaceContext
 from .jobs import (
     STAGE_VIDEO,
@@ -82,9 +82,8 @@ ALL_STAGES = (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_POSE, STAGE_ATTR
 FRAMES_DIRNAME = os.path.join("analysis", "video_frames")  # от корня датасета
 SOURCE_VIDEO_FRAME = "video_frame"
 
-# «тот же человек» по модели: средний косинус к лицам персоны (ниже — «другой»).
-# SFace — порог OpenCV; ArcFace/FaceNet — типичные пороги верификации (ANALYSIS.md).
-IDENTITY_THRESHOLDS = {"sface": 0.363, "arcface": 0.30, "facenet": 0.50}
+# «тот же человек» по модели: средний косинус к лицам персоны (ниже — «другой»); пороги —
+# по парам LFW (identity.py, configs/identity_thresholds.yaml), без файла — прежние значения
 IDENTITY_MARGIN = 0.05
 
 IMAGE_PENDING = "pending"
@@ -1337,7 +1336,7 @@ class Pipeline:
         now = self.now()
         applied: list[tuple[Optional[int], int, np.ndarray]] = []
         with self.db.transaction():
-            for assignment, vector in zip(plan, vectors):
+            for assignment, vector in zip(plan, vectors, strict=True):  # по назначению на лицо
                 if assignment.person_id is None:
                     cursor = self.db.execute(
                         "INSERT INTO persons (centroid, n_faces, created_at, updated_at) "
@@ -1399,7 +1398,7 @@ class Pipeline:
             if not sims:
                 continue
             sim = sum(sims) / len(sims)
-            thr = IDENTITY_THRESHOLDS.get(model.name, 0.4)
+            thr = identity.threshold(model.name)
             verdict = ("same" if sim >= thr + IDENTITY_MARGIN
                        else "different" if sim <= thr - IDENTITY_MARGIN else "unsure")
             verdicts[model.name] = (sim, verdict)

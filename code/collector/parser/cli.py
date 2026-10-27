@@ -47,7 +47,7 @@ EXIT_PROBLEMS = 1
 
 # все команды анализа: если пакет анализа не грузится, они всё равно есть и объясняют, что ставить
 ANALYSIS_COMMANDS = ("analyze", "reanalyze", "export", "photos", "compare-models", "calibrate",
-                     "models", "dups", "train", "pose", "samples")
+                     "models", "datasets", "identity", "attributes", "dups", "train", "pose", "samples")
 
 
 def _bootstrap() -> None:

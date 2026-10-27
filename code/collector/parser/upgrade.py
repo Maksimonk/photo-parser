@@ -505,6 +505,37 @@ def update_models(report: Report) -> tuple[str, str]:
     return "ok", text + ("" if fetched else " — все на месте, sha256 сходится")
 
 
+def update_datasets(report: Report) -> tuple[str, str]:
+    """Открытые размеченные наборы (``analysis/datasets.py``): докачать недостающие, sha256 сверяется.
+
+    Нужны для выбора моделей вместо ручной разметки (``pose select``, ``calibrate`` по наборам);
+    анализ без них работает — поэтому сбой загрузки — ``warn``, а не ``fail``.
+    """
+    from .install_state import resolve_choice
+
+    if not resolve_choice()["analysis"]:
+        return "skip", "анализ не выбран (--without analysis) — наборы не нужны"
+    if importlib.util.find_spec("cv2") is None:
+        return "fail", "библиотеки анализа не установлены (нет OpenCV): python main.py --upgrade"
+    from .analysis import datasets
+
+    fetched, failed = [], []
+    for name in datasets.REGISTRY:
+        if datasets.is_ready(name):
+            continue
+        try:
+            datasets.download_dataset(name, log=report.line)
+            fetched.append(name)
+        except (datasets.DatasetError, OSError) as exc:
+            failed.append((name, str(exc)))
+    text = f"наборов {len(datasets.REGISTRY)}, скачано {len(fetched)}"
+    if failed:
+        for name, why in failed:
+            report.line(f"     ✗ {name}: {why}")
+        return "warn", text + f"; не скачались {', '.join(n for n, _ in failed)} (анализ работает и без них)"
+    return "ok", text + ("" if fetched else " — все на месте")
+
+
 def run_doctor(report: Report) -> tuple[str, str]:
     """Последний шаг — самопроверка (как ``python -m scraper doctor``)."""
     from .doctor import EXIT_DEGRADED as DOC_DEGRADED, EXIT_FAILED as DOC_FAILED
@@ -557,6 +588,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-deps", action="store_true", help="не ставить библиотеки")
     ap.add_argument("--skip-browser", action="store_true", help="не ставить Chromium для Playwright")
     ap.add_argument("--skip-models", action="store_true", help="не проверять и не качать модели анализа")
+    ap.add_argument("--skip-datasets", action="store_true",
+                    help="не качать открытые наборы для выбора моделей (BIWI, CelebA и др., ≈7 ГБ)")
     ap.add_argument("--skip-doctor", action="store_true",
                     help="вместо полной самопроверки — только импорт модулей (быстрее)")
     ap.add_argument("--latest", action="store_true",
@@ -649,6 +682,8 @@ def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str =
            "--upgrade-backup", holder.get("backup", ""), "--upgrade-from", old_commit]
     if args.skip_models:
         cmd.append("--skip-models")
+    if getattr(args, "skip_datasets", False):
+        cmd.append("--skip-datasets")
     if args.skip_doctor:
         cmd.append("--skip-doctor")
     for step in report.steps:
@@ -668,6 +703,10 @@ def finish(args: argparse.Namespace, report: Report) -> int:
         report.steps.append(Step("7. Модели анализа", "skip", "--skip-models"))
     else:
         report.run("7. Модели анализа", lambda: update_models(report))
+    if args.skip_models or getattr(args, "skip_datasets", False):
+        report.steps.append(Step("7б. Наборы для выбора моделей", "skip", "--skip-datasets"))
+    else:
+        report.run("7б. Наборы для выбора моделей", lambda: update_datasets(report))
     if getattr(args, "skip_doctor", False):
         report.run("8. Проверка", lambda: self_check(report))
     else:
