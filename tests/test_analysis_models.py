@@ -234,10 +234,12 @@ def test_video_frames_with_faces_become_images_and_one_person(dataset, zoo_model
     assert len(faces) == 2 and len({f["person_id"] for f in faces}) == 1
     adb = initialize_analysis_database()
     try:
-        # портрет и его отражение CLIP считает тем же снимком — группа «уверенная»
+        # портрет и его отражение CLIP считает тем же снимком — группа «уверенная»; по умолчанию
+        # худший из уверенных скрывается сам (face_dup_auto_remove) — группа в «Скрыто автоматически»
         groups = face_groups.list_groups(adb, section="manual")["items"] + \
             face_groups.list_groups(adb, section="confident")["items"]
-        assert len(groups) == 1 and groups[0]["size"] == 2
+        auto = face_groups.list_groups(adb, section="auto")["items"]
+        assert groups == [] and len(auto) == 1 and auto[0]["size"] == 2
     finally:
         adb.close()
     again = run_analysis(cfg, stages=("prefilter",), log=lambda _m: None)
