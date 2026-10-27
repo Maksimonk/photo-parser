@@ -303,6 +303,16 @@ def profile_weights(profile: Optional[str] = None) -> tuple[str, list[dict[str, 
                                            "models": []})
             item["critical"] = item["critical"] or entry.task in ("detect", "embed")
             item["models"].append(name)
+    # фильтр позы «анфас»: выбранные оценщики, страховка и запасные (configs/pose_selected.yaml)
+    try:
+        from .analysis.pose.runtime import required_weights
+
+        for weight, users in required_weights(cfg).items():
+            item = out.setdefault(weight, {"name": weight, "critical": False,
+                                           "library": bool(models.get_spec(weight).library), "models": []})
+            item["models"] += [f"pose:{u}" for u in users]
+    except Exception:  # noqa: BLE001 — без фильтра позы список весов профиля всё равно нужен
+        pass
     return chosen, sorted(out.values(), key=lambda w: w["name"])
 
 

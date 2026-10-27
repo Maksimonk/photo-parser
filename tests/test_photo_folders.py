@@ -89,7 +89,8 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     raw = sorted(os.listdir(os.path.join(out, "raw", "example.com")))
     assert raw[0] == f"{team.image_id:06d}_Сборная_2026.png"  # подпись в имени, «/» убран
     # кроп-исходник: фото целиком и флаг «Нужна проверка»
-    whole = cv2.imread(os.path.join(out, "faces", "example.com", f"{close.image_id:06d}_closeup_face1.jpg"))
+    # раскладка по решению: годные — faces/accepted/<домен>/
+    whole = cv2.imread(os.path.join(out, "faces", "accepted", "example.com", f"{close.image_id:06d}_closeup_face1.jpg"))
     assert whole.shape[:2] == (120, 100)
     flag = adb.query_one("SELECT * FROM review_flags WHERE attribute_or_check = 'face_crop'")
     assert flag["reason"] == "face_fills_frame" and flag["status"] == "open" and "92 %" in flag["details_json"]
@@ -98,10 +99,12 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     assert stats["whole_photo"] == 0
     assert adb.query_one("SELECT status FROM review_flags WHERE attribute_or_check = 'face_crop'")["status"] == "resolved"
     sync()
-    faces_dir = os.path.join(out, "faces", "example.com")
+    faces_dir = os.path.join(out, "faces", "accepted", "example.com")
+    blurry_dir = os.path.join(out, "faces", "rejected", "blurry", "example.com")
     names = sorted(n for n in os.listdir(faces_dir) if "Сборная" in n)
-    # 4 рамки, ложное (low_confidence) — не лицо: 3 файла, по одному на человека
-    assert names == [f"{team.image_id:06d}_Сборная_2026_face{n}.jpg" for n in (1, 2, 3)]
+    # 4 рамки, ложное (low_confidence) — не лицо: 3 файла, по одному на человека; размытое — в rejected/blurry
+    assert names == [f"{team.image_id:06d}_Сборная_2026_face{n}.jpg" for n in (1, 2)]
+    assert os.listdir(blurry_dir) == [f"{team.image_id:06d}_Сборная_2026_face3.jpg"]
     face = cv2.imread(os.path.join(faces_dir, names[0]))
     assert abs(face.shape[0] - 50 / 0.6) <= 2 and abs(face.shape[1] / face.shape[0] - 0.75) < 0.03
     ann = cv2.imread(os.path.join(out, "annotated", "example.com", f"{team.image_id:06d}_Сборная_2026.jpg"))
@@ -118,7 +121,8 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     adb.execute("DELETE FROM faces WHERE x = 220")
     stats = sync(crop=CropSettings(mode="tight"))
     assert stats["removed"] == 1 and stats["annotated"] == 1  # файл лица 3 убран, рамки перерисованы
-    assert "мой.jpg" in os.listdir(faces_dir) and len(os.listdir(faces_dir)) == 4
+    assert "мой.jpg" in os.listdir(faces_dir) and len(os.listdir(faces_dir)) == 4  # 2 лица + крупный план + чужой
+    assert os.listdir(blurry_dir) == []
     manifest = json.load(open(os.path.join(out, "faces", ".manifest.json"), encoding="utf-8"))
     assert "мой.jpg" not in str(manifest)
     adb.close()

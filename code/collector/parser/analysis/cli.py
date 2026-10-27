@@ -73,6 +73,14 @@ def register(subparsers: Any) -> None:
     )
     analyze.add_argument("--profile", choices=("fast", "balanced", "max"), default=None,
                          help="набор моделей (по умолчанию из настроек: max)")
+    analyze.add_argument("--only", default=None, metavar="F1,F2",
+                         help="только эти функции: dedup, detect, pose, attributes, quality, embed, cluster, best "
+                              "(в порядке анализа; например --only pose,quality)")
+    analyze.add_argument("--skip", default=None, metavar="F1,F2",
+                         help="все функции, кроме этих (например --skip dedup — без поиска почти-дублей)")
+    analyze.add_argument("--pose-backend", default=None, metavar="ИМЯ",
+                         help="поза: auto (выбор pose select), ensemble, имя оценщика (ddfa, mediapipe, "
+                              "sixdrepnet360_lp…) или all (все рядом — для сравнения)")
     analyze.add_argument("--follow", action="store_true",
                          help="следить за сбором: проходить по новым фото, пока он идёт, затем "
                               "последний проход и выход (так сбор запускает фоновый анализ)")
@@ -103,6 +111,26 @@ def register(subparsers: Any) -> None:
     export.add_argument("--out", default=None, metavar="DIR", help="каталог выгрузки")
     export.set_defaults(func=cmd_export)
     _register_dups_and_zip(subparsers, export)
+    from .pose.commands import register as register_pose
+
+    register_pose(subparsers)
+    samples = subparsers.add_parser(
+        "samples", help="прогнать фото из test_samples/input (весь анализ или выбранные функции) без базы",
+        description="Фото из папки (по умолчанию test_samples/input/<подпапки>) → test_samples/output/<время>/: "
+                    "та же раскладка, что у настоящего разбора (faces/accepted|uncertain|rejected/<причина>), "
+                    "report.csv, report.html, отладочные картинки с осями позы каждого оценщика.")
+    samples.add_argument("--input", default=None, metavar="DIR", help="папка с фото (по умолчанию test_samples/input)")
+    samples.add_argument("--out", default=None, metavar="DIR", help="куда (по умолчанию test_samples/output/<время>)")
+    samples.add_argument("--only", default=None, metavar="F1,F2",
+                         help="только эти функции: dedup, detect, pose, quality, attributes (зависимости — сами)")
+    samples.add_argument("--skip", default=None, metavar="F1,F2", help="все, кроме этих")
+    samples.add_argument("--pose-backend", default=None, metavar="ИМЯ",
+                         help="auto | ensemble | all (все оценщики рядом) | имя оценщика")
+    samples.add_argument("--detect-backend", default=None, metavar="ИМЯ",
+                         help="consensus (по умолчанию: все детекторы профиля) или один: yunet, scrfd, mp_detector_full")
+    samples.add_argument("--attribute-models", default=None, metavar="M1,M2", help="модели признаков (по умолчанию профиль)")
+    samples.add_argument("--profile", choices=("fast", "balanced", "max"), default=None)
+    samples.set_defaults(func=cmd_samples)
 
     photos = subparsers.add_parser(
         "photos",
@@ -211,8 +239,15 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
     if getattr(args, "follow", False):
         return _follow(args, run_analysis, AnalysisLockedError, collector_db, analysis_db, human)
     try:
+        stages, cfg_override = analysis_stages(args)
+    except ValueError as exc:
+        human(f"[!] {exc}")
+        return 2
+    try:
         summary = run_analysis(
-            stages=(args.stage,),
+            cfg=cfg_override,
+            stages=stages,
+            pose_backend=getattr(args, "pose_backend", None),
             limit=args.limit,
             reanalyze=bool(getattr(args, "reanalyze", False)),
             force_models=getattr(args, "model", None),
@@ -237,6 +272,44 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
     else:
         out(f"[+] персон: {summary.get('persons', 0)}; задания: {summary.get('jobs', {})}")
     return 0
+
+
+# функции анализа (--only/--skip) → этапы очереди; dedup — проверка почти-дублей этапа prefilter
+FEATURE_STAGES = {"dedup": ("prefilter",), "detect": ("video", "prefilter", "detect"), "pose": ("pose",),
+                  "attributes": ("attributes",), "quality": ("quality",), "embed": ("embed",),
+                  "cluster": ("cluster",), "best": ("best",)}
+
+
+def analysis_stages(args: argparse.Namespace) -> tuple[tuple[str, ...], Optional[Any]]:
+    """--stage / --only / --skip → (этапы, изменённые настройки или None).
+
+    ``--skip dedup`` оставляет этап prefilter (он регистрирует картинки), но выключает поиск
+    почти-дублей; ``--only`` без ``detect`` идёт по уже найденным лицам.
+    """
+    only = [x.strip() for x in (getattr(args, "only", None) or "").split(",") if x.strip()]
+    skip = [x.strip() for x in (getattr(args, "skip", None) or "").split(",") if x.strip()]
+    for name in (*only, *skip):
+        if name not in FEATURE_STAGES:
+            raise ValueError(f"нет функции {name!r}; есть: {', '.join(FEATURE_STAGES)}")
+    if not only and not skip:
+        return (args.stage,), None
+    if only and getattr(args, "stage", "all") not in (None, "all"):
+        raise ValueError("--stage и --only вместе не нужны: укажите что-то одно")
+    wanted = set(only or FEATURE_STAGES) - set(skip)
+    stages: list[str] = []
+    for name in FEATURE_STAGES:
+        if name in wanted:
+            stages += [st for st in FEATURE_STAGES[name] if st not in stages]
+    cfg = None
+    if "dedup" in skip or (only and "dedup" not in only and "prefilter" in stages):
+        import dataclasses as _dc
+
+        from .config import load_config
+
+        cfg = _dc.replace(load_config(warn=lambda _m: None), phash_threshold=-1)
+    if not stages:
+        raise ValueError("после --skip не осталось ни одной функции")
+    return tuple(stages), cfg
 
 
 def _background_priority() -> None:
@@ -382,6 +455,27 @@ def cmd_calibrate(args: argparse.Namespace, *, out: Callable[[str], None] = prin
     for attr, why in result.get("skipped", {}).items():
         out(f"[*] {attr}: {why}")
     out(f"[*] {result.get('message') or 'правила: ' + result['rule_version']}")
+    return 0
+
+
+def cmd_samples(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    try:
+        from . import samples
+        from .features import parse_list
+    except ImportError as exc:
+        out(f"{_MISSING_DEPS} ({exc})")
+        return 1
+    folder = args.input or os.path.join(samples.samples_root(), "input")
+    if not os.path.isdir(folder):
+        out(f"[!] нет папки {folder}: положите фото в test_samples/input/<подпапка>/")
+        return 1
+    try:
+        samples.run(folder, args.out or samples.default_output(), only=parse_list(args.only),
+                    skip=parse_list(args.skip), pose_backend=args.pose_backend, detect_backend=args.detect_backend,
+                    attribute_models=parse_list(args.attribute_models) or None, profile=args.profile, log=out)
+    except ValueError as exc:
+        out(f"[!] {exc}")
+        return 2
     return 0
 
 

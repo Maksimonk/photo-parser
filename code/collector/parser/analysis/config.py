@@ -90,6 +90,21 @@ class AnalysisConfig:
     max_yaw: float = 45.0  # градусы: больше — extreme_pose
     max_pitch: float = 35.0
     margin_fraction: float = 0.25  # желаемое поле вокруг лица, доля размера лица
+
+    # --- фильтр позы «анфас» (analysis/pose) -----------------------------------------
+    # лицо годно, если направление лица в конусе вокруг оси камеры:
+    # cos θ = cos(yaw)·cos(pitch) ≤ pose_max_cone (не отдельные пороги по осям)
+    pose_filter: bool = True
+    pose_max_cone: float = 15.0  # градусы
+    pose_max_roll: Optional[float] = 15.0  # наклон в плоскости кадра; None — не проверять
+    # auto — выбранное `python -m scraper pose select` (configs/pose_selected.yaml);
+    # имя оценщика (mediapipe, ddfa, sixdrepnet…) или ensemble — переопределить выбор
+    pose_backend: str = "auto"
+    # полоса у границы конуса и порог расхождения ансамбля (uncertain); None — как в выборе
+    pose_margin: Optional[float] = None
+    pose_max_spread: Optional[float] = None
+    pose_fallback: bool = True  # выбранный не ответил — следующий по рейтингу
+    pose_min_confidence: float = 0.0  # ниже — считать, что не ответил (и взять запасной)
     weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
 
     # --- cluster ---------------------------------------------------------
@@ -249,8 +264,13 @@ def export_dir() -> str:
     )
 
 
+_OPTIONAL_FLOATS = frozenset({"pose_max_roll", "pose_margin", "pose_max_spread"})
+
+
 def _coerce(name: str, default: Any, value: Any) -> Any:
     """Привести значение из JSON к типу значения по умолчанию."""
+    if name in _OPTIONAL_FLOATS:  # число или null («не проверять» / «как в выборе»)
+        return None if value is None or value == "" else float(value)
     if isinstance(default, bool):
         if isinstance(value, str):
             return value.strip().lower() in ("1", "true", "yes", "on")
@@ -270,6 +290,8 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
         if str(value) not in choices[name]:
             raise ValueError(f"{name}: {', '.join(choices[name])}")
         return str(value)
+    if name == "pose_backend":
+        return str(value).strip() or "auto"
     if name == "profile":
         from .zoo.registry import PROFILES
 

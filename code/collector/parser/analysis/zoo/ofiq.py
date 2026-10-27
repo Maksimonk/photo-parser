@@ -113,7 +113,7 @@ ROLL_MAX_YAW = 30.0  # при повороте сильнее крен этой 
 
 class OfiqHeadPose:
     name = "ofiq_pose"
-    version = "3ddfa_v2-mb1/ofiq-crop/v1"
+    version = "3ddfa_v2-mb1/ofiq-crop/v2-pitch"
     attributes = ("yaw", "pitch", "roll", "head_pose")
 
     def __init__(self, model_path: str):
@@ -139,7 +139,8 @@ class OfiqHeadPose:
         # в «pitch», а наклон — в «yaw» (замер: корреляция с MediaPipe −0.99 и −0.55 на 18
         # лицах — групповое фото InsightFace, портреты, их отражения); знаки — по
         # отражённому и повёрнутому кадру (тест test_ofiq_models)
-        yaw, pitch, roll = -ofiq_pitch, -ofiq_yaw, -ofiq_roll
+        # знак pitch — по замеру на AFLW2000-3D (analysis/pose): у −yaw OFIQ он был обратный
+        yaw, pitch, roll = -ofiq_pitch, ofiq_yaw, -ofiq_roll
         out = [Prediction.numeric("yaw", yaw, 0.8), Prediction.numeric("pitch", pitch, 0.7)]
         out.append(Prediction.numeric("roll", roll, 0.8) if abs(yaw) <= ROLL_MAX_YAW
                    else Prediction("roll", null_reason="pose"))

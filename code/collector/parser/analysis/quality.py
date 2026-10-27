@@ -47,6 +47,9 @@ REASON_NOT_FACE = "not_face"
 REASON_LOW_CONFIDENCE = "low_confidence"
 REASON_TOO_SMALL = "too_small"
 REASON_EXTREME_POSE = "extreme_pose"
+# фильтр позы «анфас» (analysis/pose): направление лица вне конуса / голова завалена набок
+REASON_POSE_NOT_FRONTAL = "pose_not_frontal"
+REASON_POSE_TILTED = "pose_tilted"
 REASON_BLURRY = "blurry"
 # файл исчез из коллектора (строки стали deleted): лицо выходит из персон
 REASON_SOURCE_DELETED = "source_deleted"
@@ -59,6 +62,8 @@ REJECT_SEVERITY = (
     REASON_LOW_CONFIDENCE,
     REASON_TOO_SMALL,
     REASON_EXTREME_POSE,
+    REASON_POSE_NOT_FRONTAL,
+    REASON_POSE_TILTED,
     REASON_BLURRY,
 )
 

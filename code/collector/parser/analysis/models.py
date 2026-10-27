@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import os
@@ -85,6 +86,18 @@ def _buffalo(name: str, member: str, sha: str, size: int, task: str, description
         description=description, task=task, license=_INSIGHTFACE_LICENSE,
         non_commercial=True, archive_sha256=_BUFFALO_L_SHA, member=member,
     )
+
+
+_POSE_300WLP = "веса обучены на 300W-LP (только исследования)"
+_WHENET_TAR = "https://s3.ap-northeast-2.wasabisys.com/pinto-model-zoo/106_WHENet/resources.tar.gz"
+
+
+def _pose(name: str, url: str, sha: str, size: int, filename: str, description: str, license: str, *,
+          torch_pickle: bool = False, archive_sha256: str = "", member: str = "") -> ModelSpec:
+    """Веса оценщиков позы головы (analysis/pose): sha256 закреплены по скачанным 2026-10-27."""
+    return ModelSpec(name=name, url=url, sha256=sha, filename=f"pose/{filename}", size=size,
+                     description=description, task="pose", license=license, non_commercial=True,
+                     torch_pickle=torch_pickle, archive_sha256=archive_sha256, member=member)
 
 
 REGISTRY: dict[str, ModelSpec] = {
@@ -288,6 +301,46 @@ REGISTRY: dict[str, ModelSpec] = {
         description="эмбеддинги FaceNet InceptionResnetV1 (VGGFace2), 512 чисел",
         library="facenet", library_args=("vggface2",),
     ),
+    "pose_sixdrepnet": _pose(
+        "pose_sixdrepnet", "https://cloud.ovgu.de/s/Q67RnLDy6JKLRWm/download/6DRepNet_300W_LP_AFLW2000.pth",
+        "9bdcd0e072df0d21e92288b40ea1d1b3cf7173c44728ab9c45c4d673f361e018", 157_315_191,
+        "6drepnet/6DRepNet_300W_LP_AFLW2000.pth", "6DRepNet (RepVGG-B1g2): поза головы, 6D-поворот",
+        f"MIT (код); {_POSE_300WLP}", torch_pickle=True),
+    "pose_6drepnet360": _pose(
+        "pose_6drepnet360",
+        "https://cloud.ovgu.de/s/TewGC9TDLGgKkmS/download/6DRepNet360_Full-Rotation_300W_LP+Panoptic.pth",
+        "3ee08f1e04b8d452a6c4a40926a6f38051894ae6d0aaa6d191fe6d8bc6e4f9c6", 94_397_849,
+        "6drepnet360/6DRepNet360_Full-Rotation_300W_LP+Panoptic.pth",
+        "6DRepNet360 (ResNet-50): поза головы на полный круг", f"MIT (код); {_POSE_300WLP} + CMU Panoptic",
+        torch_pickle=True),
+    "pose_6drepnet360_lp": _pose(
+        "pose_6drepnet360_lp", "https://cloud.ovgu.de/s/wWCitDxp9t79xkP/download/6DRepNet360_300W_LP.pth",
+        "f4af3f74ed7dc4919c8db0af8911731c93b7780df44a268a561b45ab8265a536", 94_395_273,
+        "6drepnet360/6DRepNet360_300W_LP.pth", "6DRepNet360 (ResNet-50), обучение только 300W-LP",
+        f"MIT (код); {_POSE_300WLP}", torch_pickle=True),
+    "pose_whenet": _pose(
+        "pose_whenet", _WHENET_TAR, "7e5dc9dd52836b2029a599e74134f1a0f03e416db3e40e932f69609adb0238ad",
+        17_315_434, "whenet/whenet_224x224.onnx", "WHENet (EfficientNet): поза головы, бины yaw/pitch/roll",
+        f"BSD-3-Clause (код, Huawei); {_POSE_300WLP} + CMU Panoptic",
+        archive_sha256="9e0bc44a539612fbc0922a0eb5a520ecc358a70083ea11288d4a4de8e862b125",
+        member="saved_model_224x224/model_float32.onnx"),
+    "pose_hopenet": _pose(
+        "pose_hopenet", "https://huggingface.co/public-data/Hopenet/resolve/main/models/hopenet_robust_alpha1.pkl",
+        "8bdbf401f65f0904cf92bc2d97575cb49dbb82414629e6622a8925ba96d8b456", 95_972_383,
+        "hopenet/hopenet_robust_alpha1.pkl", "HopeNet (ResNet-50): поза головы, бины 3°",
+        f"Apache-2.0 (код); {_POSE_300WLP}", torch_pickle=True),
+    "pose_fsanet_1x1": _pose(
+        "pose_fsanet_1x1",
+        "https://github.com/omasaht/headpose-fsanet-pytorch/raw/master/pretrained/fsanet-1x1-iter-688590.onnx",
+        "d85e90cb4b9d3a87e81bbfdcfcd130cbe0e175407042e439a570aa396c44eda6", 1_247_488,
+        "fsanet/fsanet-1x1-iter-688590.onnx", "FSA-Net (1×1): поза головы, лёгкая регрессия 64×64",
+        f"MIT (код, переобучение на PyTorch); {_POSE_300WLP}"),
+    "pose_fsanet_var": _pose(
+        "pose_fsanet_var",
+        "https://github.com/omasaht/headpose-fsanet-pytorch/raw/master/pretrained/fsanet-var-iter-688590.onnx",
+        "2877b1db98e3dc66468e90df8db4a21059facd1c3f107af91c6d4fe6476a03e1", 1_246_963,
+        "fsanet/fsanet-var-iter-688590.onnx", "FSA-Net (var): поза головы, лёгкая регрессия 64×64",
+        f"MIT (код, переобучение на PyTorch); {_POSE_300WLP}"),
 }
 
 
@@ -502,19 +555,41 @@ def _fetch_verified(url: str, sha256: str, target: str, *, timeout: float,
     return size
 
 
+@contextlib.contextmanager
+def _open_member(archive: str, member: str):
+    """Член архива на чтение: zip или tar(.gz). Пишем только в свой файл — пути из архива не используются."""
+    import tarfile
+    import zipfile
+
+    if archive.endswith((".tar.gz", ".tgz", ".tar")):
+        with tarfile.open(archive) as tf:
+            info = tf.getmember(member)
+            if not info.isfile():
+                raise ModelError(f"{member}: не обычный файл в архиве")
+            src = tf.extractfile(info)
+            if src is None:
+                raise ModelError(f"{member}: не прочитать из архива")
+            with src:
+                yield src
+        return
+    with zipfile.ZipFile(archive) as zf, zf.open(member) as src:
+        yield src
+
+
 def _download_member(spec: ModelSpec, target_dir: str, *, timeout: float, force: bool,
                      fetch: Optional[Callable[[str, float], IO[bytes]]],
                      log: Callable[[str], None]) -> str:
-    """Член архива (buffalo_l.zip): архив сверяется целиком, член — своим sha256."""
-    import zipfile
-
+    """Член архива (buffalo_l.zip, tar.gz PINTO): архив сверяется целиком, член — своим sha256."""
     target = os.path.join(target_dir, spec.filename)
     if not force and os.path.isfile(target) and file_sha256(target) == spec.sha256:
         log(f"[=] модель {spec.name} уже на месте: {target}")
         return target
     downloads = os.path.join(target_dir, "_downloads")
     os.makedirs(downloads, exist_ok=True)
-    archive = os.path.join(downloads, os.path.basename(spec.url))
+    name = os.path.basename(spec.url)
+    if name in ("resources.tar.gz", "resources.zip"):  # у PINTO все архивы зовутся одинаково
+        name = f"{spec.name}_{name}"
+    archive = os.path.join(downloads, name)
     if not (os.path.isfile(archive) and file_sha256(archive) == spec.archive_sha256):
         _fetch_any(dataclasses.replace(spec, torch_pickle=False), (spec.url, *spec.mirrors),
                    spec.archive_sha256, archive, timeout=max(timeout, 600.0), fetch=fetch,
@@ -523,7 +598,7 @@ def _download_member(spec: ModelSpec, target_dir: str, *, timeout: float, force:
     part = f"{target}.part-{os.getpid()}"
     digest = hashlib.sha256()
     try:
-        with zipfile.ZipFile(archive) as zf, zf.open(spec.member) as src, open(part, "wb") as out:
+        with _open_member(archive, spec.member) as src, open(part, "wb") as out:
             while True:
                 chunk = src.read(_CHUNK)
                 if not chunk:

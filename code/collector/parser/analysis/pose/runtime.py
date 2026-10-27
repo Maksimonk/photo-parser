@@ -1,0 +1,192 @@
+"""Фильтр позы в работе: выбранный вариант (или заданный вручную) → оценка и решение по лицу.
+
+Источник выбора, по старшинству:
+
+1. ``--pose-backend`` / настройка ``pose_backend``: имя оценщика, ``ensemble``
+   (ансамбль из выбора) или ``all`` (все оценщики рядом — для сравнения; решение —
+   по выбранному варианту);
+2. ``auto`` (по умолчанию) — ``configs/pose_selected.yaml`` (``python -m scraper pose select``);
+3. файла выбора нет — медиана доступных оценщиков, страховка — эвристика по 5 точкам.
+
+Пороги конуса и наклона — из настроек анализа (``pose_max_cone``, ``pose_max_roll``);
+полоса у границы и порог расхождения — из выбора, если не заданы в настройках.
+Запасной путь: выбранный не ответил или уверенность ниже ``pose_min_confidence`` —
+следующий оценщик рейтинга (``fallback``).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Callable, Optional
+
+from . import backends
+from .cone import ConeRules, Decision, decide, REASON_UNKNOWN, UNCERTAIN
+from .ensemble import MEDIAN, EnsembleSpec, combine
+from .selector import read_selection
+from .types import Convention, PoseEstimate, PoseInput
+
+ALL = "all"
+AUTO = "auto"
+ENSEMBLE = "ensemble"
+SAFETY_NET = "heuristic5"  # всегда есть (нужны только 5 точек детектора)
+
+
+@dataclass
+class PoseOutcome:
+    """Итог по лицу: ответы оценщиков, итоговая оценка, решение."""
+
+    final: PoseEstimate
+    decision: Decision
+    estimates: dict[str, PoseEstimate] = field(default_factory=dict)
+    used: str = ""  # что дало итог: имя оценщика / ансамбля (с пометкой fallback)
+    fallback: bool = False
+
+    def to_dict(self) -> dict:
+        return {"final": self.final.to_dict(), "decision": self.decision.decision,
+                "reason": self.decision.reason, "used": self.used, "fallback": self.fallback,
+                "estimates": {k: v.to_dict() for k, v in self.estimates.items()}}
+
+
+class PoseFilter:
+    def __init__(self, *, choice_backend: Optional[str], ensemble: Optional[EnsembleSpec], rules: ConeRules,
+                 conventions: dict[str, Convention], fallback: list[str], extra: tuple[str, ...] = (),
+                 min_confidence: float = 0.0, use_fallback: bool = True, source: str = "",
+                 guard: Optional[str] = None, log: Callable[[str], None] = print):
+        self.choice_backend = choice_backend
+        self.ensemble = ensemble
+        self.rules = rules
+        self.conventions = conventions
+        self.fallback_order = [n for n in fallback if n in backends.BACKENDS]
+        self.min_confidence = min_confidence
+        self.use_fallback = use_fallback
+        self.source = source
+        self.log = log
+        names = list(ensemble.members) if ensemble else [choice_backend] if choice_backend else []
+        self.primary = tuple(n for n in names if n)
+        # страховка (независимый оценщик): только при выборе auto/ensemble — заданному вручную не мешает
+        self.guard = guard if guard in backends.BACKENDS and guard not in self.primary else None
+        if self.guard is None:
+            self.rules = replace(self.rules, guard_max=None)
+        self.extra = tuple(n for n in extra if n not in self.primary and n != self.guard)
+        self._backends: dict[str, backends.PoseBackend] = {}
+
+    # --- создание ----------------------------------------------------------------------------
+
+    @classmethod
+    def from_config(cls, cfg, *, override: Optional[str] = None, selection: Optional[dict] = None,
+                    log: Callable[[str], None] = print) -> "PoseFilter":
+        """Собрать фильтр из настроек анализа и файла выбора (``override`` — ``--pose-backend``)."""
+        sel = selection if selection is not None else (read_selection() or {})
+        want = (override or getattr(cfg, "pose_backend", AUTO) or AUTO).strip()
+        choice = sel.get("choice") or {}
+        sel_rules = choice.get("rules") or {}
+        margin = cfg.pose_margin if cfg.pose_margin is not None else float(sel_rules.get("margin") or 0.0)
+        spread = cfg.pose_max_spread if cfg.pose_max_spread is not None else sel_rules.get("max_spread")
+        guard = choice.get("guard") or {}
+        rules = ConeRules(cfg.pose_max_cone, cfg.pose_max_roll, margin, spread,
+                          float(guard["max_cone"]) if guard.get("max_cone") is not None else None)
+        conventions = {k: Convention.from_dict(v) for k, v in (sel.get("conventions") or {}).items()}
+        fallback = list(sel.get("fallback") or [])
+        if SAFETY_NET not in fallback:
+            fallback.append(SAFETY_NET)
+        common = dict(rules=rules, conventions=conventions, fallback=fallback,
+                      min_confidence=cfg.pose_min_confidence, use_fallback=cfg.pose_fallback, log=log,
+                      guard=guard.get("backend"))
+        ensemble = EnsembleSpec.from_dict(choice["ensemble"]) if choice.get("ensemble") else None
+        extra: tuple[str, ...] = ()
+        if want == ALL:
+            extra = tuple(backends.names())
+            want = AUTO
+        if want == AUTO:
+            if choice.get("kind") == "single" and choice.get("backend"):
+                return cls(choice_backend=choice["backend"], ensemble=None, extra=extra,
+                           source=f"выбор: {choice.get('name')}", **common)
+            if ensemble is not None:
+                return cls(choice_backend=None, ensemble=ensemble, extra=extra,
+                           source=f"выбор: {choice.get('name')}", **common)
+            # выбора нет: медиана того, что даёт результат без сети и с ней (что загрузится)
+            spec = EnsembleSpec(MEDIAN, ("mediapipe", "ddfa", "insight3d68"), min_members=1)
+            return cls(choice_backend=None, ensemble=spec, extra=extra,
+                       source="выбора нет (python -m scraper pose select): медиана mediapipe/ddfa/insight3d68",
+                       **common)
+        if want == ENSEMBLE:
+            spec = ensemble or EnsembleSpec(MEDIAN, ("mediapipe", "ddfa", "insight3d68"), min_members=1)
+            return cls(choice_backend=None, ensemble=spec, source=f"ансамбль: {spec.name}", **common)
+        if want not in backends.BACKENDS:
+            raise ValueError(f"--pose-backend {want!r}: есть auto, ensemble, all, {', '.join(backends.BACKENDS)}")
+        common["guard"] = None
+        return cls(choice_backend=want, ensemble=None, source=f"задан вручную: {want}", **common)
+
+    # --- работа ------------------------------------------------------------------------------
+
+    def _backend(self, name: str) -> backends.PoseBackend:
+        if name not in self._backends:
+            b = backends.create(name)
+            b.convention = self.conventions.get(name, b.convention)
+            problem = b.ensure_loaded()
+            if problem:
+                self.log(f"[!] поза: оценщик {name} недоступен: {problem}")
+            self._backends[name] = b
+        return self._backends[name]
+
+    @property
+    def name(self) -> str:
+        return self.ensemble.name if self.ensemble else (self.choice_backend or "")
+
+    def version(self) -> str:
+        """Версия фильтра (для кэша решений в базе): выбор + пороги + версии оценщиков."""
+        parts = [self.name, f"cone{self.rules.max_cone:g}", f"roll{self.rules.max_roll}",
+                 f"m{self.rules.margin:g}", f"s{self.rules.max_spread}", f"g{self.guard}>{self.rules.guard_max}"]
+        parts += [f"{n}={backends.BACKENDS[n].cls}" for n in self.primary if n in backends.BACKENDS]
+        return "|".join(parts)
+
+    def _ok(self, e: PoseEstimate) -> bool:
+        return e.ok and e.confidence >= self.min_confidence
+
+    def evaluate(self, inp: PoseInput) -> PoseOutcome:
+        estimates: dict[str, PoseEstimate] = {}
+        for name in (*self.primary, *((self.guard,) if self.guard else ()), *self.extra):
+            estimates[name] = self._backend(name).estimate(inp)
+        used = self.name
+        if self.ensemble is not None:
+            final = combine(self.ensemble, {k: v for k, v in estimates.items() if self._ok(v)})
+        else:
+            final = estimates.get(self.choice_backend) or PoseEstimate.failed(used, "not_run")
+            if not self._ok(final) and final.ok:
+                final = replace(final, error=f"уверенность {final.confidence:.2f} < {self.min_confidence:g}")
+        fell_back = False
+        if not final.ok and self.use_fallback:
+            for name in self.fallback_order:
+                if name in self.primary:
+                    continue
+                if name not in estimates:
+                    estimates[name] = self._backend(name).estimate(inp)
+                if self._ok(estimates[name]):
+                    final, used, fell_back = estimates[name], f"{name} (запасной)", True
+                    break
+        if not final.ok:
+            return PoseOutcome(final, Decision(UNCERTAIN, REASON_UNKNOWN), estimates, used, fell_back)
+        guard = estimates.get(self.guard) if self.guard else None
+        guard_cone = guard.cone if guard is not None and guard.ok and not fell_back else None
+        if guard_cone is not None:
+            final = replace(final, guard_cone=guard_cone)
+        decision = decide(final.yaw, final.pitch, final.roll, self.rules, spread=final.spread, guard_cone=guard_cone)
+        return PoseOutcome(final, decision, estimates, used, fell_back)
+
+
+def required_weights(cfg, *, selection: Optional[dict] = None, fallback_heads: int = 2) -> dict[str, list[str]]:
+    """Веса, нужные фильтру позы: выбранные оценщики, страховка и первые запасные → {вес: [оценщики]}.
+
+    Их качает ``--upgrade`` / проверяет ``doctor`` (весь каталог — ``models download``).
+    """
+    if not getattr(cfg, "pose_filter", True):
+        return {}
+    flt = PoseFilter.from_config(cfg, selection=selection if selection is not None else (read_selection() or {}),
+                                 log=lambda _m: None)
+    names = [*flt.primary, *((flt.guard,) if flt.guard else ())]
+    names += [n for n in flt.fallback_order if n not in names][:fallback_heads]
+    out: dict[str, list[str]] = {}
+    for name in names:
+        for weight in backends.create(name).weights:
+            out.setdefault(weight, []).append(name)
+    return out

@@ -284,16 +284,22 @@ def close_rejected_flags(db: Database, now: float) -> int:
     return int(cursor.rowcount or 0)
 
 
+# причины, которые ведёт не ансамбль, а отдельный этап (фильтр позы — у вопроса «поворот головы»):
+# пересчёт ансамбля их не закрывает
+EXTERNAL_REASONS = frozenset({"pose_uncertain"})
+
+
 def sync_flags(db: Database, *, face_id: Optional[int], check: str, flags: Sequence[FlagSpec],
                details: Any, now: float, person_id: Optional[int] = None,
-               pair: Optional[Sequence[int]] = None) -> int:
+               pair: Optional[Sequence[int]] = None, reasons: Optional[Sequence[str]] = None) -> int:
     """Привести открытые флаги (лицо, проверка) к текущему пересчёту. Вернуть новых.
 
     Ручная метка по этому атрибуту есть — новых флагов нет, открытые закрываются
     как ``manual``. Лицо отбраковано (ложное, мелкое, дубль…) — новых флагов нет,
     открытые закрываются как ``pipeline:rejected``. Флаг с той же причиной
     обновляется (не дублируется); причины, которых больше нет, закрываются как
-    ``pipeline:recompute``. Ничего не удаляется.
+    ``pipeline:recompute``. Ничего не удаляется. ``reasons`` — какие причины ведёт этот
+    вызов (остальные у этой проверки не трогаются); по умолчанию — все, кроме ``EXTERNAL_REASONS``.
     """
     if face_id is not None and is_rejected(db, face_id):
         db.execute(
@@ -319,6 +325,9 @@ def sync_flags(db: Database, *, face_id: Optional[int], check: str, flags: Seque
         where += "face_pair_json IS ?"
         params.append(pair_json)
     existing = {r["reason"]: r for r in db.query_all(f"SELECT * FROM review_flags WHERE {where}", params)}
+    managed = set(reasons) if reasons else None
+    existing = {k: v for k, v in existing.items()
+                if (k in managed if managed is not None else k not in EXTERNAL_REASONS)}
     created = 0
     seen = set()
     for flag in flags:

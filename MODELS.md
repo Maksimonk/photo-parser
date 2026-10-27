@@ -109,6 +109,44 @@ python -m scraper models list          # что скачано
 * **BlazeFace full range** — файл Google (`…/blaze_face_full_range/float16/1/`), sha256
   закреплён по загрузке; на портрете в 8 % высоты кадра находит лицо, ближний план — нет.
 
+## Оценщики позы головы (`analysis/pose`)
+
+Веса — в `models/pose/…`, sha256 закреплены по загрузке 2026-10-27, все качаются обычным
+`python -m scraper models download` (только нужные выбору — `--upgrade`). Все обучены на
+**300W-LP** (синтетика из 300W) — веса только для исследований, даже где код MIT/Apache.
+
+| оценщик | веса (источник) | код | вход | выход |
+|---|---|---|---|---|
+| `sixdrepnet` | 6DRepNet RepVGG-B1g2, `cloud.ovgu.de` (адрес из пакета `sixdrepnet`) | MIT | рамка +20 %, 224, ImageNet | 6D → матрица → Эйлер |
+| `sixdrepnet360` | 6DRepNet360 ResNet-50, 300W-LP + CMU Panoptic, `cloud.ovgu.de` | MIT | так же | так же |
+| `sixdrepnet360_lp` | 6DRepNet360, только 300W-LP, `cloud.ovgu.de` | MIT | так же | так же |
+| `whenet` | WHENet, ONNX из архива PINTO model zoo №106 (член `saved_model_224x224/model_float32.onnx`) | BSD-3 (Huawei) | рамка головы (+25 % по бокам, +40 % сверху), 224 | бины: yaw 3° на ±180°, pitch/roll ±99° |
+| `hopenet` | HopeNet robust_alpha1, копия на Hugging Face `public-data/Hopenet` | Apache-2.0 | +40/40/20 %, 224 | бины 3° (66) |
+| `fsanet` | FSA-Net 1×1 и var (переобучение на PyTorch, `omasaht/headpose-fsanet-pytorch`) | MIT | +60 %, 64×64, BGR | регрессия, среднее двух |
+| `ddfa` | 3DDFA_V2 из архива OFIQ (см. выше) | MIT | кроп OFIQ, 120 | параметры 3DMM |
+| `insight3d68`, `insight68_pnp` | InsightFace 1k3d68 (buffalo_l) | MIT; веса некоммерческие | рамка ×1.5, 192 | 68 точек 3D → аффинная подгонка / solvePnP |
+| `mediapipe` | Face Landmarker (Google) | Apache-2.0 | кроп +50 % | матрица поворота |
+
+Оси и знаки у моделей разные (у PINTO-WHENet выходы идут как yaw, roll, pitch; у HopeNet,
+FSA-Net, WHENet pitch > 0 — голова вверх): приведены к соглашению анализа в коде и
+проверены на AFLW2000-3D — подбор по 48 вариантам осей на валидации совпал с родными.
+**Найдено попутно:** у `mp_landmarker` и `ofiq_pose` в ансамбле признаков знак pitch был
+обратным документированному (отражение кадра, которым проверяли соглашение, pitch не
+меняет) — исправлено (версии моделей подняты, ответы пересчитаются).
+
+**Набор для замера:** AFLW2000-3D — `http://www.cbsr.ia.ac.cn/users/xiangyuzhu/projects/3DDFA/Database/AFLW2000-3D.zip`
+не отвечает; копия `https://web.archive.org/web/20230320064003id_/…/AFLW2000-3D.zip`
+(87 413 900 байт, sha256 `252bc352…e2d8`). Лицензия не указана, производная от AFLW —
+только академическое использование; в git не кладётся (`.cache/pose_gt/`). BIWI доступен
+только после входа (Kaggle) — не использован. Важно: имя файла 6DRepNet
+`…_300W_LP_AFLW2000.pth` — протокол «обучение 300W-LP, тест AFLW2000» (AFLW2000 в обучении
+не было), но авторы, вероятно, выбирали контрольную точку по AFLW2000 — его цифры на нашем
+тесте могут быть чуть оптимистичны.
+
+Не взяты: официальный FSA-Net (Keras/TensorFlow), img2pose (CC BY-NC, Google Drive),
+TokenHPE (Google Drive), DirectMHP (GPL-3.0, детектор целого кадра), 6DRepNet от PINTO
+(архив 5 ГБ, равен официальному `.pth`).
+
 ## Что не взято и почему
 
 * **OFIQ целиком** (C++-библиотека: ещё ~20 мер ISO 29794-5) — отдельная сборка; из

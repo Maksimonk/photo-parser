@@ -749,6 +749,45 @@ _PROBES_SCHEMA = (
     """,
 )
 
+# --- 013: поза головы (analysis/pose) -------------------------------------------------------
+# face_pose — ответ каждого оценщика по лицу (последний прогон фильтра); face_pose_decision —
+# итог фильтра «анфас» (конус вокруг оси камеры): keep / reject / uncertain и чем посчитан.
+_POSE_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS face_pose (
+        face_id     INTEGER NOT NULL,
+        backend     TEXT    NOT NULL,
+        yaw         REAL,
+        pitch       REAL,
+        roll        REAL,
+        cone        REAL,                  -- угол направления лица к оси камеры, градусы
+        confidence  REAL,
+        runtime_ms  REAL,
+        error       TEXT,
+        computed_at REAL    NOT NULL,
+        PRIMARY KEY (face_id, backend)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS face_pose_decision (
+        face_id        INTEGER PRIMARY KEY,
+        filter_version TEXT    NOT NULL,   -- выбор + пороги + оценщики (сменился — пересчёт)
+        used           TEXT,               -- чем посчитан итог (оценщик / ансамбль / запасной)
+        fallback       INTEGER NOT NULL DEFAULT 0,
+        yaw            REAL,
+        pitch          REAL,
+        roll           REAL,
+        cone           REAL,
+        spread         REAL,
+        confidence     REAL,
+        decision       TEXT    NOT NULL CHECK (decision IN ('keep', 'reject', 'uncertain')),
+        reason         TEXT,
+        computed_at    REAL    NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_pose_decision ON face_pose_decision(decision)",
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -778,6 +817,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(9, "009_data_hygiene", run=_data_hygiene),
     Migration(10, "010_dups_all", _DUPS_ALL_SCHEMA),
     Migration(12, "012_attribute_probes", _PROBES_SCHEMA),
+    Migration(13, "013_head_pose", _POSE_SCHEMA),
 )
 
 

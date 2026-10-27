@@ -6,16 +6,18 @@
   содержимое, с понятными именами (служебное хранилище ``collector/raw_all`` — по
   хэшам). На APFS файл — клон (места не занимает, правка копии оригинал не меняет),
   иначе обычная копия;
-* ``faces/<домен>/<номер>_<подпись>_face<N>.jpg`` — каждое лицо отдельным снимком: на
-  командном фото 10 лиц — 10 файлов. Кроп «как на документы» (``face_crop_mode = id``):
+* ``faces/<решение>/<домен>/<номер>_<подпись>_face<N>.jpg`` — каждое лицо отдельным снимком
+  (на командном фото 10 лиц — 10 файлов), разложено по решению (``layout.py``):
+  ``accepted`` — годные, ``uncertain`` — нужен взгляд человека (поза у границы конуса или
+  оценщики спорят), ``rejected/<причина>`` — отбракованные (мелкое, размыто, не анфас…). Кроп «как на документы» (``face_crop_mode = id``):
   лицо занимает не больше ``face_crop_face_height`` высоты кадра (по умолчанию 60 %),
   кадр ``face_crop_aspect`` (3:4), над лицом запас под волосы. Лицо и так больше порога
   (исходник уже обрезан по лицу) — берётся фото целиком, а лицо уходит в «Нужна
   проверка» (``face_fills_frame``); не хватает только ширины — кадр по ширине исходника.
   ``tight`` — голова целиком с полем ``face_crop_tight_margin``, без дорисовки (у края фото кадр обрезается);
 * ``annotated/<домен>/<номер>_<подпись>.jpg`` — фото с лицами: рамка и номер каждого
-  лица, уверенность детектора в процентах; зелёная — годное лицо, оранжевая —
-  отбраковано (причина подписана).
+  лица, уверенность детектора в процентах; зелёная — годное лицо, жёлтая — под вопросом,
+  оранжевая — отбраковано (причина подписана).
 
 Ложные срабатывания (``low_confidence``, ``not_face``) в ``faces`` не попадают, на ``annotated``
 видны оранжевыми. Папки — производные: пересобираются (``--rebuild``) или
@@ -129,7 +131,7 @@ def cut(bgr: np.ndarray, box: tuple[int, int, int, int], padding: str = "replica
     return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_REPLICATE)
 
 
-ANNOTATE_VERSION = "annotated-v6-not-face"
+ANNOTATE_VERSION = "annotated-v7-pose"
 FACE_CROP_CHECK = "face_crop"  # проверка в review_flags: лицо не уложить в долю кадра
 
 
@@ -161,7 +163,15 @@ def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings) -> tuple[n
 
 # короткие подписи причин отказа (полные — в базе и в разделе «Разметка»)
 _SHORT_REASON = {"blurry": "blur", "extreme_pose": "pose", "low_confidence": "low", "not_face": "not face", "too_small": "small",
-                 "not_photo": "not photo", "duplicate": "dup", "low_quality": "quality"}
+                 "not_photo": "not photo", "duplicate": "dup", "low_quality": "quality",
+                 "pose_not_frontal": "not frontal", "pose_tilted": "tilted", "pose_uncertain": "pose?"}
+_GREEN, _YELLOW, _ORANGE = (60, 200, 60), (0, 210, 255), (0, 150, 255)
+
+
+def _face_color(f: dict[str, Any]) -> tuple[int, int, int]:
+    if f["reject_reason"] is not None:
+        return _ORANGE
+    return _YELLOW if f.get("decision") == "uncertain" else _GREEN
 
 
 def _overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
@@ -186,17 +196,17 @@ def annotate(bgr: np.ndarray, faces: list[dict[str, Any]]) -> np.ndarray:
     pad = max(2, round(scale * 4))
     boxes = [head_box(f["x"], f["y"], f["w"], f["h"], w, h) for f in faces]
     for f, box in zip(faces, boxes, strict=True):
-        color = (60, 200, 60) if f["reject_reason"] is None else (0, 150, 255)
-        cv2.rectangle(out, box[:2], box[2:], color, thick, cv2.LINE_AA)
+        cv2.rectangle(out, box[:2], box[2:], _face_color(f), thick, cv2.LINE_AA)
     placed: list[tuple[int, int, int, int]] = []
     overlay = out.copy()
     labels = []
     for n, (f, box) in enumerate(zip(faces, boxes, strict=True), 1):
-        ok = f["reject_reason"] is None
-        color = (60, 200, 60) if ok else (0, 150, 255)
+        color = _face_color(f)
         label = f"#{n} {round(100 * float(f['det_score'] or 0))}%"
-        if not ok:
+        if f["reject_reason"] is not None:
             label += f" {_SHORT_REASON.get(f['reject_reason'], f['reject_reason'])}"
+        elif f.get("decision") == "uncertain":
+            label += " pose?"
         (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, text_thick)
         lw, lh = tw + 2 * pad, th + base + 2 * pad
         x0, y0, x1, y1 = box
@@ -353,11 +363,18 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
 
     # --- лица и рамки: по картинкам анализа -----------------------------------------
     faces_by_sha: dict[str, list[dict[str, Any]]] = {}
+    from .layout import bucket_for_reason
+    from .pose import store as pose_store
+
     for r in adb.query_all(
             "SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, a.path, "
             "a.source_kind, a.video_sha256, a.frame_ms FROM faces f "
             "JOIN analysis_images a ON a.sha256 = f.sha256 ORDER BY f.sha256, f.x, f.face_id"):
-        faces_by_sha.setdefault(r["sha256"], []).append(dict(r))
+        face = dict(r)
+        # «под вопросом» — итог фильтра позы (ручная метка «поворот головы» сильнее)
+        face["decision"] = pose_store.effective(adb, int(face["face_id"]))[0] if face["reject_reason"] is None else "reject"
+        face["bucket"] = bucket_for_reason(face["reject_reason"], face["decision"])
+        faces_by_sha.setdefault(r["sha256"], []).append(face)
     face_root, ann_root = os.path.join(out_dir, "faces"), os.path.join(out_dir, "annotated")
     face_man, ann_man = _Manifest(face_root), _Manifest(ann_root)
     crop_key = crop.key()
@@ -378,12 +395,12 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         # ни в faces/, ни рамкой на annotated/; номера — только настоящим лицам
         real = [f for f in faces if f["reject_reason"] not in FALSE_FACES]
         sig_ann = json.dumps([(f["face_id"], round(f["x"]), round(f["y"]), round(f["w"]), round(f["h"]),
-                               f["reject_reason"]) for f in real])
+                               f["reject_reason"], f["decision"]) for f in real])
         good = list(enumerate(real, 1))
         ann_rel = f"{base}.jpg"
         if real:
             want_ann[ann_rel] = sig_ann  # без настоящих лиц фото с рамками не нужно (старое уберётся)
-        face_rels = {f"{base}_face{n}.jpg": f"{f['face_id']}:{crop_key}" for n, f in good}
+        face_rels = {os.path.join(f["bucket"], f"{base}_face{n}.jpg"): f"{f['face_id']}:{crop_key}" for n, f in good}
         want_faces.update(face_rels)
         need_ann = bool(real) and (redo_ann or ann_man.files.get(ann_rel) != sig_ann
                                    or not os.path.isfile(os.path.join(ann_root, ann_rel)))
@@ -401,7 +418,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
             _write_jpeg(dst, annotate(bgr, real))
             ann_man.files[ann_rel] = sig_ann
             stats["annotated"] += 1
-        by_rel = {f"{base}_face{n}.jpg": f for n, f in good}
+        by_rel = {os.path.join(f["bucket"], f"{base}_face{n}.jpg"): f for n, f in good}
         for rel in need_faces:
             dst = os.path.join(face_root, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)

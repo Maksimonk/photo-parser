@@ -35,3 +35,6 @@ BACKLOG.md
 MORNING_REPORT.md
 NIGHT_LOG.md
 LLM_INTEGRATION_PROPOSALS.md
+
+# прогоны по папке test_samples — результаты локально (исходные фото — в input/)
+test_samples/output/

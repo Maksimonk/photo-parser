@@ -44,6 +44,7 @@ from .zoo.base import FaceContext
 from .jobs import (
     STAGE_VIDEO,
     STAGE_ATTRIBUTES,
+    STAGE_POSE,
     SKIP_DUPLICATE,
     SKIP_NO_MODEL,
     STAGE_CLUSTER,
@@ -63,6 +64,7 @@ from .quality import (
     REASON_NOT_PHOTO,
     REASON_TOO_SMALL,
     REASON_NOT_FACE,
+    NOT_REAL_FACES,
     assess_face,
     false_face_reason,
     looks_not_photo,
@@ -74,7 +76,7 @@ from .quality import (
 from .source import CollectorUnavailableError, iter_videos, iter_work_units, open_collector_readonly
 
 STAGE_BEST = "best"
-ALL_STAGES = (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_ATTRIBUTES, STAGE_QUALITY,
+ALL_STAGES = (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_POSE, STAGE_ATTRIBUTES, STAGE_QUALITY,
               STAGE_EMBED, STAGE_CLUSTER, STAGE_BEST)
 FRAMES_DIRNAME = os.path.join("analysis", "video_frames")  # от корня датасета
 SOURCE_VIDEO_FRAME = "video_frame"
@@ -153,6 +155,30 @@ def _detection_from_row(row: Any) -> Detection:
     )
 
 
+
+def relevance_reason(cfg: AnalysisConfig, det: Detection, bgr: np.ndarray,
+                     members: Optional[dict[str, Detection]] = None, detectors: int = 1) -> Optional[str]:
+    """Фильтр «лицо по делу»: уверенность, размер относительно кадра, не рисунок, не лицо.
+
+    ``members`` — рамки детекторов, нашедших лицо (консенсус), ``detectors`` — сколько
+    детекторов работало: лицо одного из нескольких без уверенности — ``not_face``.
+    Отдельная функция — её же зовёт запуск по одной функции (``features.detect``).
+    """
+    height, width = bgr.shape[:2]
+    min_face = max(float(cfg.min_face_px), cfg.min_face_fraction * min(width, height))
+    reasons = []
+    if det.score < cfg.min_det_score:
+        reasons.append(REASON_LOW_CONFIDENCE)
+    if min(det.w, det.h) < min_face:
+        reasons.append(REASON_TOO_SMALL)
+    if looks_not_photo(bgr, det, cfg):
+        reasons.append(REASON_NOT_PHOTO)
+    reasons.append(false_face_reason(
+        cfg, found=len(members) if members else None, detectors=detectors,
+        best_score=max((d.score for d in members.values()), default=None) if members else None,
+        landmarks=det.landmarks, box_w=det.w))
+    return most_severe(*reasons)
+
 class Pipeline:
     """Обработчики этапов поверх одной открытой analysis.sqlite."""
 
@@ -174,6 +200,7 @@ class Pipeline:
         attribute_models: Optional[dict[str, Any]] = None,
         rules: Optional[Any] = None,
         force_models: Optional[Iterable[str]] = None,
+        pose_filter: Optional[Any] = None,
     ):
         self.db = db
         self.cfg = cfg
@@ -194,6 +221,7 @@ class Pipeline:
         self.log = log
         self._dup_index: Optional[NearDupIndex] = None
         self._person_index: Optional[clustering.PersonIndex] = None
+        self.pose_filter = pose_filter  # analysis/pose: None — создаётся по настройкам при первом лице
 
     # --- синхронизация с коллектором ------------------------------------------------
 
@@ -383,6 +411,7 @@ class Pipeline:
             STAGE_VIDEO: self._video,
             STAGE_PREFILTER: self._prefilter,
             STAGE_DETECT: self._detect,
+            STAGE_POSE: self._pose,
             STAGE_ATTRIBUTES: self._attributes,
             STAGE_QUALITY: self._quality,
             STAGE_EMBED: self._embed,
@@ -604,25 +633,7 @@ class Pipeline:
     def _relevance_reason(self, det: Detection, bgr: np.ndarray,
                           members: Optional[dict[str, Detection]] = None,
                           detectors: int = 1) -> Optional[str]:
-        """Фильтр «лицо по делу»: уверенность, размер относительно кадра, не рисунок, не лицо.
-
-        ``members`` — рамки детекторов, нашедших лицо (консенсус), ``detectors`` — сколько
-        детекторов работало: лицо одного из нескольких без уверенности — ``not_face``.
-        """
-        height, width = bgr.shape[:2]
-        min_face = max(float(self.cfg.min_face_px), self.cfg.min_face_fraction * min(width, height))
-        reasons = []
-        if det.score < self.cfg.min_det_score:
-            reasons.append(REASON_LOW_CONFIDENCE)
-        if min(det.w, det.h) < min_face:
-            reasons.append(REASON_TOO_SMALL)
-        if looks_not_photo(bgr, det, self.cfg):
-            reasons.append(REASON_NOT_PHOTO)
-        reasons.append(false_face_reason(
-            self.cfg, found=len(members) if members else None, detectors=detectors,
-            best_score=max((d.score for d in members.values()), default=None) if members else None,
-            landmarks=det.landmarks, box_w=det.w))
-        return most_severe(*reasons)
+        return relevance_reason(self.cfg, det, bgr, members, detectors)
 
     def _detect(self, job: Job, stats: StageStats) -> None:
         assert self.detector is not None
@@ -742,6 +753,7 @@ class Pipeline:
                 ),
             )
             if faces:
+                self.queue.enqueue(job.sha256, STAGE_POSE)
                 self.queue.enqueue(job.sha256, STAGE_ATTRIBUTES)
             self.queue.complete(job)
         stats.done += 1
@@ -1020,6 +1032,54 @@ class Pipeline:
         stats.done += 1
         stats.faces["predictions"] += computed
 
+    # --- pose: поза головы и фильтр «анфас» ------------------------------------------------
+
+    def _get_pose_filter(self):
+        if self.pose_filter is None:
+            from .pose.runtime import PoseFilter
+
+            self.pose_filter = PoseFilter.from_config(self.cfg, log=self.log)
+            self.log(f"[*] поза: {self.pose_filter.source}")
+        return self.pose_filter
+
+    def _pose(self, job: Job, stats: StageStats) -> None:
+        """Оценщики позы по каждому лицу (кроме ложных) → ``face_pose`` / ``face_pose_decision``.
+
+        Решение применяет этап качества (отказ ``pose_not_frontal`` / ``pose_tilted``,
+        «под вопросом» — вопрос человеку); поэтому после позы качество пересчитывается.
+        """
+        from .pose import store as pose_store
+        from .pose.types import PoseInput
+
+        row = self._image_row(job.sha256)
+        faces = [f for f in self._faces(job.sha256) if f["reject_reason"] not in NOT_REAL_FACES]
+        if row is None or row["status"] == IMAGE_REJECTED or not faces or not self.cfg.pose_filter:
+            self._complete(job)
+            stats.done += 1
+            return
+        image = self._load_image(job, row, stats)
+        if image is None:
+            return
+        bgr = to_bgr(image)
+        flt = self._get_pose_filter()
+        version = flt.version()
+        results = []
+        for face in faces:
+            det = _detection_from_row(face)
+            out = flt.evaluate(PoseInput(bgr, (det.x, det.y, det.w, det.h), det.landmarks, det.score))
+            results.append((int(face["face_id"]), out))
+            stats.faces[out.decision.reason or "pose_ok"] += 1
+        now = self.now()
+        with self.db.transaction():
+            for face_id, out in results:
+                pose_store.store_outcome(self.db, face_id, out, version, now)
+            # решение применяет качество: если оно уже было — пересчитать
+            if self.db.query_one("SELECT 1 AS x FROM analysis_jobs WHERE sha256 = ? AND stage = ?",
+                                 (job.sha256, STAGE_QUALITY)):
+                self.queue.requeue_one(job.sha256, STAGE_QUALITY)
+            self.queue.complete(job)
+        stats.done += 1
+
     # --- quality ---------------------------------------------------------------------
 
     def _faces(self, sha256: str) -> list[Any]:
@@ -1050,13 +1110,26 @@ class Pipeline:
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         fiqa = self._model_quality([int(f["face_id"]) for f in faces])
         results = []
+        from .pose import store as pose_store
+
+        pose_flags: list[tuple[int, Optional[dict]]] = []  # лицо → итог позы «под вопросом» (или None)
         for face in faces:
             det = _detection_from_row(face)
             quality = assess_face(bgr, det, self.cfg, gray=gray)
             if int(face["face_id"]) in fiqa:
                 components = {**quality.components(), "fiqa": fiqa[int(face["face_id"])]}
                 quality.total = weighted_total(components, self.cfg.normalized_weights())
-            reason = most_severe(face["reject_reason"], quality_reject_reason(quality, det, self.cfg))
+            # причины фильтра позы пересчитываются каждый раз (выбор/пороги могли смениться)
+            previous = None if face["reject_reason"] in pose_store.POSE_REASONS else face["reject_reason"]
+            pose_reason, pose_uncertain = None, None
+            if self.cfg.pose_filter and face["reject_reason"] not in NOT_REAL_FACES:
+                decision, why = pose_store.effective(self.db, int(face["face_id"]))
+                if decision == "reject":
+                    pose_reason = why
+                elif decision == "uncertain":
+                    pose_uncertain = pose_store.decision_of(self.db, int(face["face_id"]))
+            reason = most_severe(previous, quality_reject_reason(quality, det, self.cfg), pose_reason)
+            pose_flags.append((int(face["face_id"]), pose_uncertain if reason is None else None))
             results.append((face, quality, reason))
         now = self.now()
         weights = weights_json(self.cfg)
@@ -1112,6 +1185,12 @@ class Pipeline:
                 if reason is not None:
                     # отбракованное лицо: открытые флаги закрыть — решать по нему нечего
                     multimodel.close_face_flags(self.db, int(face["face_id"]), now)
+            for face_id, uncertain in pose_flags:
+                from .ensemble import FlagSpec
+
+                flags = [FlagSpec("pose_uncertain", 0.7, pose_store.flag_text(uncertain))] if uncertain else []
+                multimodel.sync_flags(self.db, face_id=face_id, check=pose_store.POSE_CHECK, flags=flags,
+                                      details=uncertain or {}, now=now, reasons=("pose_uncertain",))
             if row["image_id"] is not None:
                 # люди на снимке — годные лица (ложные срабатывания, мелкие и т. п. не в счёт)
                 people = sum(1 for _, _, reason in results if reason is None)
@@ -1372,6 +1451,8 @@ def run_analysis(
     now: Callable[[], float] = time.time,
     log: Callable[[str], None] = print,
     use_lock: bool = True,
+    pose_backend: Optional[str] = None,
+    pose_filter: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Прогнать этапы анализа и вернуть сводку (словарь, пригодный для JSON).
 
@@ -1379,6 +1460,8 @@ def run_analysis(
     не переданы — создаются по ``detector_choice`` и весам в ``models_dir()``.
     ``limit`` — сколько заданий максимум взять на каждом этапе.
     Модели качаются только при ``download_models=True``.
+    ``pose_backend`` — оценщик позы вместо выбранного (``--pose-backend``); ``pose_filter`` —
+    готовый фильтр (тесты).
     """
     # копия: флаги CLI не должны менять объект настроек вызывающего
     cfg = dataclasses.replace(cfg) if cfg is not None else load_config(warn=log)
@@ -1478,6 +1561,18 @@ def run_analysis(
                     db, {name: m.version for name, m in attr_models.items()})
                 if missing:
                     note(f"новые/обновлённые модели атрибутов: досчитать на {queue.requeue(missing, STAGE_ATTRIBUTES)} картинках")
+            flt = pose_filter
+            if STAGE_POSE in stage_list and cfg.pose_filter:
+                from .pose import store as pose_store
+                from .pose.runtime import PoseFilter
+
+                if flt is None:
+                    flt = PoseFilter.from_config(cfg, override=pose_backend, log=log)
+                    note(f"поза: {flt.source}")
+                # базы до этапа позы и смена выбора/порогов — досчитать позу по сохранённым лицам
+                missing = pose_store.images_missing_pose(db, flt.version())
+                if missing:
+                    note(f"поза головы: досчитать на {queue.requeue(missing, STAGE_POSE)} картинках")
             if reanalyze:
                 # пересчитать этап заново; ответы моделей — новой строкой (версия модели),
                 # ручные метки и решения не трогаются никогда
@@ -1499,6 +1594,7 @@ def run_analysis(
                 embedders=extra_embedders or None,
                 attribute_models=attr_models,
                 force_models=force_models,
+                pose_filter=flt,
             )
             if any(st in stage_list for st in (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
                                                  STAGE_EMBED)) and not os.path.isdir(dataset_root):

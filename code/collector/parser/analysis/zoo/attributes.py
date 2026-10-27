@@ -327,7 +327,8 @@ EYE_COLOR_MIN_IOD = 60.0  # px между глазами: мельче раду�
 class MediaPipeLandmarker:
     name = "mp_landmarker"
     # /eyecolor-v1: + цвет радужки (чувствительный атрибут, appearance.eye_color)
-    version = "face_landmarker/float16/1/eyecolor-v1"
+    # /pitch-v2: знак pitch исправлен по замеру на AFLW2000-3D (голова опущена — pitch > 0)
+    version = "face_landmarker/float16/1/eyecolor-v1/pitch-v2"
     attributes = ("yaw", "pitch", "roll", "head_pose", "eyes", "mouth", "expression",
                   "gaze_at_camera", "eye_openness", "mouth_openness", "eye_color")
 
@@ -358,7 +359,8 @@ class MediaPipeLandmarker:
         yaw = pitch = roll = None
         if result.facial_transformation_matrixes:
             y, p, r = rotation_to_euler(np.asarray(result.facial_transformation_matrixes[0]))
-            yaw, pitch, roll = -y, -p, -r
+            # pitch без смены знака: замер на AFLW2000-3D (analysis/pose) — у −p знак был обратный
+            yaw, pitch, roll = -y, p, -r
         out += _pose_predictions(yaw, pitch, roll, confidence=0.85)
         blink = (shapes.get("eyeBlinkLeft", 0.0) + shapes.get("eyeBlinkRight", 0.0)) / 2.0
         out.append(Prediction.numeric("eye_openness", 1.0 - blink, 0.7))
