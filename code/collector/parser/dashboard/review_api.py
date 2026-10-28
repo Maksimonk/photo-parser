@@ -199,9 +199,12 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             from ..analysis import photo_base
 
             after = _one(query, "after")
-            return 200, photo_base.rows(db, ctx.db_path, kind=_one(query, "kind", "all"),
-                                        after=int(after) if after else None,
-                                        limit=min(500, int(_one(query, "limit", 100))))
+            res = photo_base.rows(db, ctx.db_path, kind=_one(query, "kind", "all"),
+                                  after=int(after) if after else None,
+                                  limit=min(500, int(_one(query, "limit", 100))))
+            path = photo_base.file_path()  # копия «на всякий случай» — Excel/photos.xlsx
+            res["file"] = {"path": path, "updated_at": os.path.getmtime(path) if os.path.isfile(path) else None}
+            return 200, res
         if route.startswith("pose/"):
             from ..analysis.pose import explain
 
@@ -311,6 +314,19 @@ def photos_csv(query: dict[str, list[str]], ctx: Any) -> Optional[Any]:
             db.close()
 
     return chunks()
+
+
+def photos_xlsx(query: dict[str, list[str]], ctx: Any) -> Optional[bytes]:
+    """Вся база фото (выбранный вид) — файл Excel."""
+    from ..analysis import photo_base
+
+    db = _db(ctx.analysis_path)
+    if db is None:
+        return None
+    try:
+        return photo_base.table_xlsx(db, ctx.db_path, kind=_one(query, "kind", "all"))
+    finally:
+        db.close()
 
 
 def export_file(name: str) -> Optional[str]:

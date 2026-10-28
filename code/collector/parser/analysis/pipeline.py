@@ -1718,6 +1718,14 @@ def run_analysis(
                     log(f"[+] папки {photos_dir()}: {summary['folders']}")
                 except Exception as exc:  # noqa: BLE001 — папки не роняют анализ
                     note(f"папки фото не обновлены: {type(exc).__name__}: {exc}")
+            if use_zoo and os.environ.get("PHOTO_PARSER_PHOTO_BASE_FILE", "1") != "0":
+                # общая база фото «на всякий случай» — Excel/photos.xlsx (только если что-то поменялось)
+                from . import photo_base
+
+                try:
+                    photo_base.write_file(db, collector_path, log=log)
+                except Exception as exc:  # noqa: BLE001 — файл не роняет анализ
+                    note(f"Excel/photos.xlsx не обновлён: {type(exc).__name__}: {exc}")
             summary["jobs"] = queue.counts()
             row = db.query_one("SELECT COUNT(*) AS n FROM persons WHERE n_faces > 0")
             summary["persons"] = int(row["n"]) if row else 0

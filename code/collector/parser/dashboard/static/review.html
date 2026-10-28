@@ -184,6 +184,7 @@
   <button data-tab="dups">Дубли и люди<span class="badge" id="dupsBadge"></span></button>
   <button data-tab="verify">Быстрая проверка по признаку</button>
   <button data-tab="photos">Фото</button>
+  <button data-tab="base" title="Каждая собранная картинка: сайт и страница, размер, что показал анализ; выгрузка в Excel">База фото</button>
 </nav>
 <main>
   <section class="panel active" id="found">
@@ -267,14 +268,24 @@
   </section>
 
   <section class="panel" id="photos">
-    <div class="bar"><span class="groups" id="pView" style="margin:0"><button class="btn active" data-v="grid">Плитки</button><button class="btn" data-v="table" title="Каждая собранная картинка (в том числе не скачанные и ещё не разобранные): откуда, размер, что показал анализ">Таблица — вся база фото</button></span>
-      <a class="btn" id="pCsv" href="/api/review/photos.csv" style="text-decoration:none;color:inherit" title="Вся база фото (выбранный вид) — открывается в Excel">Таблица в Excel</a>
+    <div class="bar"><button class="btn" id="pToBase" title="Каждая собранная картинка таблицей: откуда, размер, что показал анализ; выгрузка в Excel">Вся база фото — таблица →</button>
       <label title="Разбор поворота головы поверх фото (стрелки оценщиков, их кадры и точки)"><input type="checkbox" id="pPose"> показывать анализ поворота</label></div>
     <div class="groups" id="pKinds"></div>
     <div class="bar hint">Клик по фото — открыть: рамки найденных лиц и кнопка «Добавить лицо вручную», если модели кого-то не нашли.
       <span class="legend">Рамки: <span><i style="border-color:#16a34a"></i>годное лицо</span><span><i style="border-color:#f59e0b"></i>отбраковано (наведите — причина)</span><span><i style="border-color:#7c3aed"></i>добавлено вручную</span><span><span class="pending">ожидает анализа</span> — модели ещё не посчитали</span></span></div>
     <div class="grid photos" id="pGrid"></div>
     <div class="actions"><button class="btn" id="pMore">Ещё фото →</button></div>
+  </section>
+
+  <section class="panel" id="base">
+    <div class="bar"><b>База фото</b> — каждая собранная картинка, в том числе не скачанные и ещё не разобранные: сайт и страница,
+      размер, что показал анализ (лиц, годных, лучший поворот головы). Клик по строке — фото с рамками лиц.</div>
+    <div class="bar"><a class="btn primary" id="bXlsx" href="/api/review/photos.xlsx" style="text-decoration:none" title="Выбранный вид — файл Excel (.xlsx)">Скачать Excel</a>
+      <a class="btn" id="bCsv" href="/api/review/photos.csv" style="text-decoration:none;color:inherit" title="Выбранный вид — CSV (UTF-8, «;»)">CSV</a>
+      <span class="hint" id="bFile"></span></div>
+    <div class="groups" id="bKinds"></div>
+    <div id="bTable"></div>
+    <div class="actions"><button class="btn" id="bMore">Ещё →</button></div>
   </section>
 
   <section class="panel" id="dev">
@@ -402,6 +413,7 @@ function showTab(name) {
   if (name === "dups") loadPairs(true);
   if (name === "dev") loadModels();
   if (name === "photos") loadPhotos(true);
+  if (name === "base") loadBase(true);
   if (name === "verify" && !V.loaded) loadFaces(true);
 }
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -1403,7 +1415,7 @@ function flagsTable(flags) {
 }
 
 // ============================ «Фото»: найденные лица и добавление вручную ================================
-const P = {kind: "all", next: null, items: [], view: "grid", tkind: "all"};
+const P = {kind: "all", next: null, items: []};
 const P_KINDS = {all: "все", no_face: "модели лиц не нашли", with_faces: "с лицами", manual: "добавлены вручную"};
 function photoTable(items) {
   const head = ["", "№", "сайт · страница", "размер", "формат", "скачивание", "анализ", "лиц", "годных", "лучший поворот"];
@@ -1419,27 +1431,30 @@ function photoTable(items) {
   }).join("");
   return `<div class="ftablewrap"><table class="ftable"><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr>${rows}</table></div>`;
 }
-async function loadPhotoTable(reset) {
-  const q = new URLSearchParams({kind: P.tkind, limit: 100});
-  if (!reset && P.next) q.set("after", P.next);
+// ============================ «База фото»: каждая собранная картинка ==================================
+const B = {kind: "all", next: null, items: [], seq: 0};
+async function loadBase(reset) {
+  const seq = ++B.seq, q = new URLSearchParams({kind: B.kind, limit: 200});
+  if (!reset && B.next) q.set("after", B.next);
   const data = await getJSON("/api/review/photos?" + q);
-  P.items = reset ? data.items : P.items.concat(data.items); P.next = data.next;
-  $("#pKinds").innerHTML = Object.entries(data.kinds).map(([k, t]) =>
-    `<button class="btn ${P.tkind === k ? "active" : ""}" data-k="${k}">${esc(t)} (${data.counts[k] ?? 0})</button>`).join("");
-  $("#pKinds").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { P.tkind = b.dataset.k; loadPhotos(true); }));
-  $("#pCsv").href = "/api/review/photos.csv?" + new URLSearchParams({kind: P.tkind});
-  $("#pGrid").classList.remove("grid", "photos");
-  $("#pGrid").innerHTML = P.items.length ? photoTable(P.items) : '<div class="empty">Здесь пусто.</div>';
-  $("#pGrid").querySelectorAll("tr[data-src]").forEach((tr) => tr.addEventListener("click", (e) => {
+  if (seq !== B.seq) return;
+  B.items = reset ? data.items : B.items.concat(data.items); B.next = data.next;
+  $("#bKinds").innerHTML = Object.entries(data.kinds).map(([k, t]) =>
+    `<button class="btn ${B.kind === k ? "active" : ""}" data-k="${k}">${esc(t)} (${data.counts[k] ?? 0})</button>`).join("");
+  $("#bKinds").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { B.kind = b.dataset.k; writeState({bKind: B.kind === "all" ? "" : B.kind}); loadBase(true); }));
+  const kind = new URLSearchParams({kind: B.kind});
+  $("#bXlsx").href = "/api/review/photos.xlsx?" + kind; $("#bCsv").href = "/api/review/photos.csv?" + kind;
+  const f = data.file || {};
+  $("#bFile").textContent = f.path ? `Вся база лежит и файлом: ${f.path} — ${f.updated_at ? "обновлён " + new Date(f.updated_at * 1000).toLocaleString("ru-RU") + ", " : "появится после анализа, "}переписывается сам после каждого анализа.` : "";
+  $("#bTable").innerHTML = B.items.length ? photoTable(B.items) : '<div class="empty">Здесь пусто.</div>';
+  $("#bTable").querySelectorAll("tr[data-src]").forEach((tr) => tr.addEventListener("click", (e) => {
     if (e.target.closest("a")) return;
     if (tr.dataset.sha) openPhoto(tr.dataset.sha, {pose: $("#pPose").checked}); else window.open(tr.dataset.src, "_blank", "noopener");
   }));
-  $("#pMore").hidden = !P.next;
+  $("#bMore").hidden = !B.next;
 }
+$("#bMore").addEventListener("click", () => loadBase(false));
 async function loadPhotos(reset) {
-  if (P.view === "table") return loadPhotoTable(reset);
-  $("#pGrid").classList.add("grid", "photos");
-  $("#pCsv").href = "/api/review/photos.csv?" + new URLSearchParams({kind: "all"});
   const q = new URLSearchParams({kind: P.kind, limit: 60});
   if (!reset && P.next) q.set("after", P.next);
   const data = await getJSON("/api/review/images?" + q);
@@ -1455,11 +1470,7 @@ async function loadPhotos(reset) {
   $("#pMore").hidden = !P.next;
 }
 $("#pMore").addEventListener("click", () => loadPhotos(false));
-$("#pView").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
-  P.view = b.dataset.v; P.next = null;
-  $("#pView").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
-  writeState({pView: P.view === "grid" ? "" : P.view}); loadPhotos(true);
-}));
+$("#pToBase").addEventListener("click", () => showTab("base"));
 $("#pPose").checked = lsGet("poseView") === "1";
 $("#pPose").addEventListener("change", (e) => { POSE.on = e.target.checked; lsSet("poseView", POSE.on ? "1" : "0"); });
 
@@ -1897,8 +1908,9 @@ document.addEventListener("keydown", (e) => {
     if (st.qRejected === "1") $("#qRejected").checked = true;
     if (st.qCheck) { $("#qCheck").value = st.qCheck; $("#qMore").open = true; }
     restoreFoundState(st);
-    if (st.pView === "table") { P.view = "table"; $("#pView").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.v === "table")); }
-    const tab = ["found", "label", "dups", "verify", "photos", "dev"].includes(st.tab) ? st.tab : "found";
+    if (st.bKind) B.kind = st.bKind;
+    if (st.pView === "table" && st.tab === "photos") st.tab = "base";  // прежняя ссылка на таблицу во «Фото»
+    const tab = ["found", "label", "dups", "verify", "photos", "base", "dev"].includes(st.tab) ? st.tab : "found";
     showTab(tab);
     setInterval(() => loadSummary().catch(() => {}), 30000);
   } catch (e) { toast("Ошибка загрузки: " + e.message, true); }

@@ -457,6 +457,20 @@ def cmd_photos(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
                          out_dir=args.out, log=out)
     from .config import photos_dir
 
+    from ..analysis_db import initialize_analysis_database
+    from . import photo_base
+
+    from .. import config as base_config
+
+    adb = initialize_analysis_database(analysis_db or base_config.analysis_db_path())
+    try:
+        base = photo_base.write_file(adb, collector_db or base_config.db_path())
+    except Exception as exc:  # noqa: BLE001
+        base = {"error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        adb.close()
+    out(f"[+] база фото: {base['path']} ({base['rows']} строк)" if "path" in base
+        else f"[!] база фото (Excel/photos.xlsx) не записана: {base['error']}")
     out(f"[+] {args.out or photos_dir()}: новых исходников {result['raw']}, лиц {result['faces']}, "
         f"фото с рамками {result['annotated']}; убрано устаревших {result['removed']}"
         + (f"; ошибок {result['errors']}" if result["errors"] else ""))
