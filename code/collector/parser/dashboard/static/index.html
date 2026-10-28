@@ -52,6 +52,7 @@
     nav .review-link { margin-left: auto; padding: 8px 12px; color: var(--link); text-decoration: none; font-weight: 600; }
     nav .review-link span { background: var(--bad); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; margin-left: 4px; }
     nav .review-link span:empty { display: none; }
+    nav .review-link span.ok-badge { background: var(--ok, #0b7a2b); }
     main { padding: 14px 16px 36px; }
     .panel { display: none; }
     .panel.active { display: block; }
@@ -210,7 +211,8 @@
     <button data-tab="runs">Прогоны</button>
     <button data-tab="blocklist">Запреты</button>
     <button data-tab="blocked">Попытки запретов</button>
-    <a class="review-link" href="/review" title="Разметка лиц: разметить, дубли и люди, фото">Разметка<span id="reviewBadge"></span></a>
+    <a class="review-link" href="/review#tab=found" title="Все найденные лица со всеми параметрами: поворот головы, признаки, сайт; поиск и выгрузка">Лица<span id="foundBadge" class="ok-badge"></span></a>
+    <a class="review-link" style="margin-left:0" href="/review#tab=label" title="Разметка лиц: вопросы моделей, дубли и люди, фото">Разметка<span id="reviewBadge"></span></a>
     <a class="review-link" style="margin-left:0" href="/db" title="Таблицы обеих баз: колонки с описаниями, строки, выгрузка CSV">Базы данных</a>
   </nav>
   <main>
@@ -1081,6 +1083,7 @@ async function refreshReviewBadge() {
     const faces = d.queue ? (d.queue.faces || 0) : (d.open_flags || 0);
     const n = faces + (d.groups ? (d.groups.manual || 0) + (d.groups.confident || 0) : 0);
     document.getElementById("reviewBadge").textContent = n ? String(n) : "";
+    document.getElementById("foundBadge").textContent = d.found ? String(d.found) : "";
   } catch (e) { /* анализ ещё не запускался */ }
 }
 refreshReviewBadge(); setInterval(refreshReviewBadge, 30000);

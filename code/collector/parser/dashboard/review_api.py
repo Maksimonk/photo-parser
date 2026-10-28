@@ -98,6 +98,7 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                          "groups": {**face_groups.counts(db),
                                     "merge": len(face_groups.merge_candidates(db, limit=1000)["items"])},
                          "attributes": attrs, "calibration": review.calibration_status(db),
+                         "found": _found_count(db),
                          "head_pad": _head_pad()}
         if route == "faces":
             filters = {k: _one(query, k) for k in (
@@ -183,6 +184,14 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
         db.close()
 
 
+def _found_count(db: Database) -> int:
+    """Годные лица — как вкладка «Найдено» по умолчанию (значок «Лица» на дашборде)."""
+    row = db.query_one(
+        "SELECT COUNT(*) AS n FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected' "
+        "WHERE f.reject_reason IS NULL AND f.face_id NOT IN (SELECT face_id FROM excluded_faces)")
+    return int(row["n"]) if row else 0
+
+
 def _analysis_config() -> Any:
     from ..analysis.config import load_config
 
@@ -213,6 +222,25 @@ def export_search(db: Database, params: dict[str, Any], ctx: Any) -> tuple[int, 
     name = os.path.basename(result["path"])
     return 200, {"faces": result["faces"], "crops": result.get("crops"), "path": result["path"],
                  "bytes": result["bytes"], "download": f"/export/{name}" if EXPORT_NAME.match(name) else None}
+
+
+def search_csv(query: dict[str, list[str]], ctx: Any) -> Optional[Any]:
+    """Таблица найденного в CSV (поток); база закрывается, когда поток дочитан."""
+    from ..analysis import search
+
+    db = _db(ctx.analysis_path)
+    if db is None:
+        return None
+    params = {k: v[0] for k, v in query.items() if v}
+
+    def chunks() -> Any:
+        try:
+            yield from search.table_csv(db, search.Query.from_params(params), _analysis_config(),
+                                        sort=params.get("sort", "quality"), collector_path=ctx.db_path)
+        finally:
+            db.close()
+
+    return chunks()
 
 
 def export_file(name: str) -> Optional[str]:

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from ..db.connection import Database
 from .config import AnalysisConfig
@@ -420,6 +420,47 @@ def _low_quality(row: dict[str, Any], cfg: AnalysisConfig) -> bool:
 
     fq, fq_min = row.get("face_quality"), quality_threshold(cfg)
     return fq is not None and fq_min is not None and fq < fq_min
+
+
+# --- таблица в Excel ---------------------------------------------------------------------------
+
+
+CSV_LIMIT = 200_000
+
+
+def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality",
+              collector_path: Optional[str] = None) -> Iterator[bytes]:
+    """Найденное — таблицей CSV (UTF-8 с BOM, чтобы Excel открыл кириллицу): все параметры лица."""
+    import csv
+    import io
+
+    from .taxonomy import ATTRIBUTE_LABELS, value_labels
+
+    res = search(db, q, cfg, sort=sort, limit=CSV_LIMIT, collector_path=collector_path)
+    head = ["лицо №", "статус", "почему не в годных", "поворот от камеры, °",
+            "влево (+) / вправо (−), °", "вниз (+) / вверх (−), °", "наклон набок, °",
+            "px между глазами", "качество 0–1", "качество лица 0–100",
+            *[ATTRIBUTE_LABELS.get(a, a) for a in FILTER_ATTRS], "сайт", "человек", "фото №"]
+    status_ru = {"good": "годно", "near": "почти анфас", "rejected": "не годно"}
+    labels = {a: value_labels(a) for a in FILTER_ATTRS}
+
+    def num(v: Any, d: int = 1) -> Any:
+        return "" if v is None else round(float(v), d)
+
+    buf = io.StringIO()
+    out = csv.writer(buf, delimiter=";")  # «;» — Excel с русскими настройками делит столбцы сам
+    out.writerow(head)
+    yield ("\ufeff" + buf.getvalue()).encode("utf-8")
+    for it in res["items"]:
+        buf.seek(0)
+        buf.truncate()
+        attrs = it.get("attributes") or {}
+        out.writerow([it["face_id"], status_ru.get(it["status"], it["status"]), it.get("why") or "",
+                      num(it.get("cone")), num(it.get("yaw")), num(it.get("pitch")), num(it.get("roll")),
+                      num(it.get("inter_eye_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
+                      *[labels[a].get(attrs[a], attrs[a]) if a in attrs else "" for a in FILTER_ATTRS],
+                      it.get("domain") or "", it.get("person_id") or "", it.get("image_id") or ""])
+        yield buf.getvalue().encode("utf-8")
 
 
 # --- для выгрузки: лица в пределах поворота -------------------------------------------------

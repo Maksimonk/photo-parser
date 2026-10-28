@@ -89,3 +89,8 @@ def test_search_route_and_export_guards(ctx):
     assert status == 400 and "ничего не найдено" in out["error"]
     assert review_api.export_file("../../etc/passwd") is None
     assert review_api.export_file("faces-export-20260101-000000.zip") is None  # нет такого файла
+
+
+def test_summary_counts_found_faces(ctx):
+    assert review_api.handle_get("/api/review/summary", {}, ctx)[1]["found"] == 1
+    assert b"".join(review_api.search_csv({}, ctx)).decode("utf-8-sig").count("\n") == 2

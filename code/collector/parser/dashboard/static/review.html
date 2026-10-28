@@ -144,6 +144,13 @@
     .ftile .fbtns button { font-size: 11px; padding: 1px 6px; }
     .ftile .val { position: static; background: #333; }
     .fattrs { display: contents; }
+    table.ftable { width: 100%; background: var(--paper); font-family: inherit; }
+    table.ftable td, table.ftable th { padding: 3px 6px; white-space: nowrap; }
+    table.ftable td.why { white-space: normal; min-width: 220px; color: var(--bad); }
+    table.ftable td.why.near { color: var(--warn); }
+    table.ftable img { width: 48px; height: 48px; object-fit: cover; cursor: pointer; display: block; }
+    table.ftable td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .ftablewrap { overflow-x: auto; }
     @media (max-width: 860px) { .detail, .qcard { grid-template-columns: 1fr; } .card { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -182,8 +189,10 @@
     </div>
     <div class="bar">
       <span class="progress" id="fCount"></span>
+      <span class="groups" id="fView" style="margin:0"><button class="btn active" data-v="grid">Плитки</button><button class="btn" data-v="table" title="Все параметры лица в одной строке: поворот головы по осям, качество, признаки, сайт">Таблица</button></span>
       <span class="hint" id="fHint">Клик по лицу — карточка. «Не анфас» / «Это анфас» — поправить фильтр (сразу, без анализа; <kbd>Z</kbd> — отменить).</span>
-      <button class="btn primary" id="fExport" style="margin-left:auto">Выгрузить найденное (zip)</button>
+      <a class="btn" id="fCsv" style="margin-left:auto;text-decoration:none;color:inherit" href="#" title="Вся найденная выборка таблицей — открывается в Excel">Таблица в Excel</a>
+      <button class="btn primary" id="fExport">Выгрузить найденное (zip)</button>
     </div>
     <div class="grid" id="fGrid"></div>
     <div class="actions"><button class="btn" id="fNext">Ещё →</button></div>
@@ -422,7 +431,7 @@ function drawBox(wrap, img, b, color, label, extra = "") {
 }
 
 // ============================ «Найдено»: годные лица, поиск и выгрузка ===========================================
-const F = {status: "good", items: [], next: null, loaded: false, data: null, seq: 0};
+const F = {status: "good", items: [], next: null, loaded: false, data: null, seq: 0, view: "grid"};
 const F_STATUS = {good: "Годные", rejected: "Отклонённые", all: "Все"};
 const F_ATTRS = ["gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes"];
 const F_MAIN = new Set(["gender", "age_group", "glasses"]);  // на виду; остальные — в «Ещё фильтры»
@@ -491,6 +500,28 @@ function renderFoundStatus(data) {
   $("#fAngleBox").hidden = F.status !== "good";
   $("#fReasonBox").hidden = F.status === "good";
 }
+function turnWords(it) {
+  // yaw > 0 — нос к левому краю кадра, pitch > 0 — голова опущена (как в анализе)
+  const side = (v, plus, minus) => v == null ? "—" : Math.abs(v) < 1 ? "0°" : `${Math.round(Math.abs(v))}° ${v > 0 ? plus : minus}`;
+  return {yaw: side(it.yaw, "влево", "вправо"), pitch: side(it.pitch, "вниз", "вверх"),
+          roll: it.roll == null ? "—" : `${Math.round(Math.abs(it.roll))}°`};
+}
+function foundTable(items) {
+  const STATUS = {good: "годно", near: "почти анфас", rejected: "не годно"};
+  const head = ["", "№", "статус / почему", "поворот от камеры", "влево/вправо", "вверх/вниз", "наклон набок",
+    "px между глазами", "качество", ...F_ATTRS.filter((a) => attrSpec(a)).map((a) => aru(a)), "сайт", "человек"];
+  const rows = items.map((it) => {
+    const a = it.attributes || {}, t = turnWords(it);
+    return `<tr data-id="${it.face_id}"><td><img loading="lazy" src="/face/${it.face_id}.jpg" alt=""></td><td>${it.face_id}</td>
+      <td class="why ${it.status === "near" ? "near" : ""}">${it.status === "good" ? '<span class="ok">годно</span>' : esc(`${STATUS[it.status] || ""}: ${it.why || ""}`)}</td>
+      <td class="num"><b>${it.cone != null ? Math.round(it.cone) + "°" : "—"}</b></td><td>${t.yaw}</td><td>${t.pitch}</td><td class="num">${t.roll}</td>
+      <td class="num">${it.inter_eye_px != null ? Math.round(it.inter_eye_px) : "—"}</td>
+      <td>${esc(qualityWord(it.quality) || "—")}${it.face_quality != null ? ` <span class="muted">${Math.round(it.face_quality)}/100</span>` : ""}</td>
+      ${F_ATTRS.filter((x) => attrSpec(x)).map((x) => `<td>${a[x] ? esc(vru(x, a[x])) : '<span class="muted">—</span>'}</td>`).join("")}
+      <td>${esc(it.domain || "—")}</td><td>${it.person_id ?? "—"}</td></tr>`;
+  }).join("");
+  return `<div class="ftablewrap"><table class="ftable"><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr>${rows}</table></div>`;
+}
 function foundTile(it) {
   const a = it.attributes || {};
   const who = [a.gender ? vru("gender", a.gender) : null, a.age_group ? vru("age_group", a.age_group) : null].filter(Boolean).join(", ");
@@ -524,13 +555,21 @@ async function loadFound(reset) {
     const loose = F.status === "good" && +fval("#fAngle") > data.settings.max_cone;
     const nearN = loose ? F.items.filter((x) => x.status === "near").length : 0;
     $("#fCount").textContent = `Найдено лиц: ${data.total}, людей: ${data.persons}` + (loose ? ` (из них «почти анфас» на странице: ${nearN})` : "");
-    $("#fGrid").innerHTML = F.items.length ? F.items.map(foundTile).join("")
+    $("#fGrid").classList.toggle("grid", F.view === "grid");
+    $("#fCsv").href = "/api/review/search.csv?" + new URLSearchParams({...foundParams(), sort: $("#fSort").value});
+    $("#fGrid").innerHTML = F.items.length ? (F.view === "table" ? foundTable(F.items) : F.items.map(foundTile).join(""))
       : `<div class="empty">${F.status === "good" ? "Годных лиц с такими условиями нет. Ослабьте фильтры: поворот головы, признаки, сайт." : "Здесь пусто."}</div>`;
     $("#fNext").hidden = !F.next;
     $("#fExport").disabled = !data.total;
   } catch (e) { toast("Поиск: " + e.message, true); }
 }
+$("#fView").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+  F.view = b.dataset.v; $("#fView").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+  writeState({fView: F.view === "grid" ? "" : F.view}); loadFound(true);
+}));
 $("#fGrid").addEventListener("click", async (e) => {
+  const row = e.target.closest("tr[data-id]");
+  if (row) { openFace(+row.dataset.id, F.items.map((x) => x.face_id)); return; }
   const tile = e.target.closest(".ftile"); if (!tile) return;
   const id = +tile.dataset.id;
   const btn = e.target.closest("button[data-pose]");
@@ -573,6 +612,7 @@ $("#fExport").addEventListener("click", async () => {
 });
 function restoreFoundState(st) {
   if (st.fStatus && F_STATUS[st.fStatus]) F.status = st.fStatus;
+  if (st.fView === "table") { F.view = "table"; $("#fView").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.v === "table")); }
   const want = (sel, v) => { if (v) { $(sel).dataset.want = v; } };
   want("#fAngle", st.fAngle); want("#fReason", st.fReason); want("#fDomain", st.fDomain);
   if (st.fSort) $("#fSort").value = st.fSort;
@@ -1434,6 +1474,10 @@ const HELP = `<div style="display:flex;justify-content:space-between"><h3>Как
   <p><b>Найдено</b> — результат: годные лица в анфас. Фильтры — пол, возраст, очки, сайт; <b>поворот головы</b>: анализ берёт лица
   до 15°, здесь можно строже (10°, 12°) или мягче (18°, 20° — ещё и «почти анфас», отклонённые только поворотом). Под отклонёнными —
   почему, с числами. «Не анфас» / «Это анфас» поправляет фильтр сразу; <kbd>Z</kbd> — отменить. «Выгрузить найденное» — zip с кропами и таблицами.</p>
+  <p><b>Как проверить поворот лица.</b> На плитке в углу — угол от камеры (0° — смотрит прямо в объектив). «Таблица» — по осям:
+  влево/вправо, вверх/вниз (по кадру, как видит зритель) и наклон набок; сортировка «сначала самые прямые». Порог можно сдвинуть
+  селектором «Поворот головы до». Карточка лица (клик) — тот же угол и почему лицо не в годных. «Все» + «Таблица» — общая база
+  всех лиц со всеми параметрами; «Таблица в Excel» — она же файлом.</p>
   <p><b>Разметить</b> — вопросы моделей: одно лицо за раз, все вопросы по нему сразу. Слева — исходное фото с рамкой (это лицо),
   кроп, сайт и страница, человек. Справа — вопросы: модели предлагают ответ (он подсвечен и уже выбран), вы соглашаетесь или выбираете другой.
   <kbd>Enter</kbd> сохраняет все ответы по лицу и открывает следующее.</p>

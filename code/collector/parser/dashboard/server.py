@@ -1045,6 +1045,16 @@ def _make_handler(ctx: _DashboardContext):
                     return
                 self._send(200, "image/jpeg", body)
                 return
+            if path == "/api/review/search.csv":
+                from . import review_api
+
+                chunks = review_api.search_csv(query, ctx)
+                if chunks is None:
+                    self._send_error(404, "анализ ещё не запускался")
+                    return
+                self._send_stream("text/csv; charset=utf-8", chunks, {
+                    "Content-Disposition": 'attachment; filename="faces.csv"'})
+                return
             if path.startswith("/export/"):
                 from . import review_api
 

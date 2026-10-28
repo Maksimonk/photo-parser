@@ -162,3 +162,12 @@ def test_face_card_gets_angle_and_reason(adb):
     assert card["found"]["status"] == "rejected" and card["found"]["direction"] == "вправо"
     assert card["found"]["why"] == "голова повёрнута на 25° (вправо), допустимо до 15°"
     assert review.face_detail(adb, 1)["found"]["status"] == "good"
+
+
+def test_table_csv_has_every_face_with_turn_axes(adb):
+    raw = b"".join(search.table_csv(adb, search.Query(status="all"), CFG)).decode("utf-8-sig")
+    lines = raw.strip().splitlines()
+    assert lines[0].startswith("лицо №;статус;почему не в годных;поворот от камеры")
+    row6 = next(x for x in lines[1:] if x.startswith("6;")).split(";")
+    assert row6[1] == "не годно" and row6[3] == "25.0" and row6[4] == "-25.0"
+    assert len(lines) - 1 == len(ids(adb, status="all"))
