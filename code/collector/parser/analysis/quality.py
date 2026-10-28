@@ -51,6 +51,9 @@ REASON_EXTREME_POSE = "extreme_pose"
 REASON_POSE_NOT_FRONTAL = "pose_not_frontal"
 REASON_POSE_TILTED = "pose_tilted"
 REASON_BLURRY = "blurry"
+# обученная оценка качества (face_quality, 0–100) ниже порога: маска, перекрытие, сильное
+# размытие, не живое лицо — для фото «как на документы» не годится (порог — quality_bench)
+REASON_LOW_QUALITY = "low_quality"
 # файл исчез из коллектора (строки стали deleted): лицо выходит из персон
 REASON_SOURCE_DELETED = "source_deleted"
 
@@ -65,6 +68,7 @@ REJECT_SEVERITY = (
     REASON_POSE_NOT_FRONTAL,
     REASON_POSE_TILTED,
     REASON_BLURRY,
+    REASON_LOW_QUALITY,
 )
 
 # эти лица не участвуют в кластеризации: по ним личность не определить надёжно

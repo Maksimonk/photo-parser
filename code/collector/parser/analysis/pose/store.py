@@ -92,25 +92,31 @@ def apply_manual(db: Database, face_id: int, cfg=None) -> Optional[str]:
     тяжести и могло быть скрыто ею); более тяжёлые причины (мелкое, ложное, дубль) — как были.
     Вернуть новую причину.
     """
-    from ..quality import REASON_BLURRY, most_severe
+    from ..quality import REASON_BLURRY, REASON_LOW_QUALITY, most_severe
+    from ..quality_bench import threshold as quality_threshold
 
-    row = db.query_one("SELECT f.reject_reason, q.sharpness FROM faces f LEFT JOIN face_quality q "
-                       "ON q.face_id = f.face_id WHERE f.face_id = ?", (face_id,))
+    row = db.query_one("SELECT f.reject_reason, q.sharpness, e.value_num AS face_quality FROM faces f "
+                       "LEFT JOIN face_quality q ON q.face_id = f.face_id "
+                       "LEFT JOIN face_attribute_ensemble e ON e.face_id = f.face_id AND e.attribute = 'face_quality' "
+                       "WHERE f.face_id = ?", (face_id,))
     if row is None:
         return None
     current = row["reject_reason"]
-    if current not in (None, REASON_CONE, REASON_ROLL, REASON_BLURRY) or row["sharpness"] is None:
+    if current not in (None, REASON_CONE, REASON_ROLL, REASON_BLURRY, REASON_LOW_QUALITY) or row["sharpness"] is None:
         return current  # тяжелее позы — метка позы ничего не меняет; качество не считали — ждём анализ
     if cfg is None:
         from ..config import load_config
 
         cfg = load_config(warn=lambda _m: None)
     blurry = REASON_BLURRY if row["sharpness"] < cfg.blur_min_sharpness else None
+    fq_min = quality_threshold(cfg)
+    low = (REASON_LOW_QUALITY if fq_min is not None and row["face_quality"] is not None
+           and row["face_quality"] < fq_min else None)
     pose_reason = None
     if cfg.pose_filter:
         decision, why = effective(db, face_id)
         pose_reason = why if decision == REJECT else None
-    new = most_severe(pose_reason, blurry)
+    new = most_severe(pose_reason, blurry, low)
     if new != current:
         db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (new, face_id))
         if new is not None:

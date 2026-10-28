@@ -31,9 +31,10 @@ def _isolated_paths(tmp_path, monkeypatch):
     # сторож сети в тестах не стучится наружу (свои тесты — в test_netguard с подменой)
     monkeypatch.setenv("PHOTO_PARSER_NETGUARD", "0")
     # выборы по открытым наборам (configs/*.yaml) — данные, а не логика: тесты от них не зависят
-    # (свои тесты — test_attr_bench, test_identity, с явными файлами)
+    # (свои тесты — test_attr_bench, test_identity, test_quality_bench, с явными файлами)
     monkeypatch.setenv("PHOTO_PARSER_ATTRIBUTE_WEIGHTS", str(tmp_path / "absent-attribute-weights.yaml"))
     monkeypatch.setenv("PHOTO_PARSER_IDENTITY_THRESHOLDS", str(tmp_path / "absent-identity-thresholds.yaml"))
+    monkeypatch.setenv("PHOTO_PARSER_QUALITY_THRESHOLDS", str(tmp_path / "absent-quality-thresholds.yaml"))
 
 
 def _skip_or_fail(reason: str) -> None:

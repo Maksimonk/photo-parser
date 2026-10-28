@@ -1,0 +1,178 @@
+# Порог качества лица (face_quality, 0–100) — пишет `python -m scraper quality select` (LFW, FairFace, синтетические порчи).
+version: 1
+created: '2026-10-28T07:54:28Z'
+datasets:
+  lfw: LFW (части — по людям)
+  fairface: FairFace валидация (половины по хэшу)
+faces:
+  all: 1600
+  frontal: 778
+detector: yunet-2023mar/opencv-5.0.0+scrfd-det_10g/insightface-buffalo_l/in640+mp_detector_full-blaze_face_full_range/float16/1
+pose_filter: ensemble:median_cone[sixdrepnet360_lp+sixdrepnet+insight3d68]
+policy:
+  max_clean_rejected: 0.03
+  variants:
+    clean:
+      label: ok
+      text: исходное
+    blur_1:
+      label: mild
+      text: лёгкое размытие (σ = 2 % расстояния между глазами)
+    blur_2:
+      label: bad
+      text: размытие (σ = 4.5 %)
+    blur_3:
+      label: bad
+      text: сильное размытие (σ = 8 %)
+    jpeg_30:
+      label: mild
+      text: JPEG, качество 30
+    jpeg_6:
+      label: bad
+      text: JPEG, качество 6 (квадраты)
+    noise:
+      label: bad
+      text: шум (σ = 28 из 255)
+    mask:
+      label: bad
+      text: медицинская маска
+    sunglasses:
+      label: bad
+      text: тёмные очки
+    hand:
+      label: bad
+      text: ладонь закрывает треть лица
+face_quality_min: 14.0
+selection:
+  threshold: 14.0
+  calibration:
+    clean_faces: 394
+    clean_rejected: 0.0279
+    caught:
+      blur_1: 0.0533
+      blur_2: 0.3553
+      blur_3: 0.9797
+      jpeg_30: 0.0482
+      jpeg_6: 0.6574
+      noise: 0.3553
+      mask: 0.8629
+      sunglasses: 0.1929
+      hand: 0.8173
+    caught_bad_mean: 0.603
+  test:
+    clean_faces: 384
+    clean_rejected: 0.0469
+    caught:
+      blur_1: 0.0755
+      blur_2: 0.3203
+      blur_3: 0.987
+      jpeg_30: 0.0599
+      jpeg_6: 0.7083
+      noise: 0.3438
+      mask: 0.862
+      sunglasses: 0.2083
+      hand: 0.8464
+    caught_bad_mean: 0.6109
+groups:
+  dataset:
+    fairface:
+      rejected: 0.0993
+      faces: 151
+    lfw:
+      rejected: 0.0129
+      faces: 233
+  gender:
+    female:
+      rejected: 0.087
+      faces: 69
+    male:
+      rejected: 0.1098
+      faces: 82
+  age:
+    0-2:
+      rejected: 0.3333
+      faces: 6
+    10-19:
+      rejected: 0.0
+      faces: 10
+    20-29:
+      rejected: 0.0938
+      faces: 32
+    3-9:
+      rejected: 0.0
+      faces: 22
+    30-39:
+      rejected: 0.1143
+      faces: 35
+    40-49:
+      rejected: 0.1429
+      faces: 21
+    50-59:
+      rejected: 0.0556
+      faces: 18
+    60-69:
+      rejected: 0.5
+      faces: 4
+    70-100:
+      rejected: 0.0
+      faces: 3
+blur_rule:
+  current:
+    threshold: 12.0
+    test:
+      clean_faces: 384
+      clean_rejected: 0.0104
+      caught:
+        blur_1: 0.0365
+        blur_2: 0.7318
+        blur_3: 0.9974
+        jpeg_30: 0.0078
+        jpeg_6: 0.0
+        noise: 0.0
+        mask: 0.0
+        sunglasses: 0.0
+        hand: 0.0026
+      caught_bad_mean: 0.2474
+  same_frr:
+    threshold: 20.5
+    calibration:
+      clean_faces: 394
+      clean_rejected: 0.0279
+      caught:
+        blur_1: 0.2538
+        blur_2: 0.9721
+        blur_3: 1.0
+        jpeg_30: 0.0305
+        jpeg_6: 0.0127
+        noise: 0.0
+        mask: 0.0431
+        sunglasses: 0.0025
+        hand: 0.0685
+      caught_bad_mean: 0.2998
+    test:
+      clean_faces: 384
+      clean_rejected: 0.0469
+      caught:
+        blur_1: 0.2526
+        blur_2: 0.9818
+        blur_3: 1.0
+        jpeg_30: 0.0469
+        jpeg_6: 0.013
+        noise: 0.0026
+        mask: 0.0495
+        sunglasses: 0.0026
+        hand: 0.0677
+      caught_bad_mean: 0.3025
+models:
+  crfiqa_l:
+    clean_median: 42.0
+    clean_rejected: 0.026
+    caught_bad_mean: 0.4278
+  crfiqa_s:
+    clean_median: 34.0
+    clean_rejected: 0.0703
+    caught_bad_mean: 0.5937
+  magface:
+    clean_median: 43.0
+    clean_rejected: 0.099
+    caught_bad_mean: 0.7593

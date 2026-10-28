@@ -175,6 +175,7 @@
       <label>Сайт <select id="fDomain"><option value="">все</option></select></label>
       <label>Порядок <select id="fSort"><option value="quality">сначала лучшее качество</option><option value="frontal">сначала самые прямые</option><option value="size">сначала крупные</option><option value="date">сначала новые</option></select></label>
       <details id="fMoreBox"><summary>Ещё фильтры</summary><div>
+        <span class="fattrs" id="fAttrsMore"></span>
         <label title="расстояние между центрами глаз на исходном фото">Лицо не мельче <select id="fEye"><option value="">любое</option><option value="30">30 px между глазами</option><option value="45">45 px</option><option value="60">60 px</option><option value="90">90 px</option></select></label>
         <label>Качество <select id="fQuality"><option value="">любое</option><option value="0.4">среднее и выше</option><option value="0.6">высокое</option></select></label>
       </div></details>
@@ -276,7 +277,7 @@ const qualityWord = (q) => word(q, 0.6, 0.4, ["высокое", "среднее"
 const certaintyWord = (c) => word(c, 0.8, 0.6, ["высоко", "средне", "низко"]);
 const importanceWord = (s) => word(s, 0.75, 0.5, ["высокая", "средняя", "низкая"]);
 const certaintyDots = (c) => word(c, 0.8, 0.6, ["●●●", "●●○", "●○○"]);
-const REJECT_RU = {too_small: "слишком мелкое", blurry: "размыто", duplicate: "дубль снимка", extreme_pose: "сильный поворот головы",
+const REJECT_RU = {too_small: "слишком мелкое", blurry: "размыто", low_quality: "низкое качество лица (маска, перекрытие, размытие)", duplicate: "дубль снимка", extreme_pose: "сильный поворот головы",
   low_confidence: "неуверенное срабатывание (возможно, не лицо)", not_photo: "не фото", not_face: "не лицо",
   manual_removed: "убрано вручную", no_face: "лиц не найдено", rejected: "отбраковано"};
 const rejectRu = (r) => r ? (REJECT_RU[r] || r) : null;
@@ -424,8 +425,9 @@ function drawBox(wrap, img, b, color, label, extra = "") {
 const F = {status: "good", items: [], next: null, loaded: false, data: null, seq: 0};
 const F_STATUS = {good: "Годные", rejected: "Отклонённые", all: "Все"};
 const F_ATTRS = ["gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes"];
+const F_MAIN = new Set(["gender", "age_group", "glasses"]);  // на виду; остальные — в «Ещё фильтры»
 const F_REASON_RU = {pose_not_frontal: "поворот головы", pose_uncertain: "поворот: оценщики спорят", pose_tilted: "голова наклонена набок",
-  too_small: "мелкое лицо", blurry: "размыто", extreme_pose: "сильный поворот (по точкам)", duplicate: "повтор картинки",
+  too_small: "мелкое лицо", blurry: "размыто", low_quality: "низкое качество (маска, перекрытие…)", extreme_pose: "сильный поворот (по точкам)", duplicate: "повтор картинки",
   dup_hidden: "скрыто как дубль", user_dropped: "вы убрали (не выгружать)", low_confidence: "детектор не уверен (обычно не лицо)", not_face: "не лицо", not_photo: "не фото",
   manual_removed: "убрано вручную", source_deleted: "файл удалён"};
 // значение списка; до первого ответа сервера вариантов ещё нет — тогда желаемое из адреса (#…)
@@ -454,8 +456,11 @@ function fillFoundControls(data) {
   angle.value = cur; delete angle.dataset.want;
   const box = $("#fAttrs");
   if (!box.children.length) {
-    box.innerHTML = F_ATTRS.filter((a) => attrSpec(a)).map((a) => `<label>${esc(aru(a))} <select id="fa_${a}" data-attr="${a}"></select></label>`).join("");
-    box.querySelectorAll("select").forEach((el) => {
+    const sel = (a) => `<label>${esc(aru(a))} <select id="fa_${a}" data-attr="${a}"></select></label>`;
+    box.innerHTML = F_ATTRS.filter((a) => attrSpec(a) && F_MAIN.has(a)).map(sel).join("");
+    $("#fAttrsMore").innerHTML = F_ATTRS.filter((a) => attrSpec(a) && !F_MAIN.has(a)).map(sel).join("");
+    if (Object.keys(F.wantAttrs || {}).some((a) => !F_MAIN.has(a))) $("#fMoreBox").open = true;
+    document.querySelectorAll("#fAttrs select, #fAttrsMore select").forEach((el) => {
       if ((F.wantAttrs || {})[el.dataset.attr]) el.dataset.want = F.wantAttrs[el.dataset.attr];
       el.addEventListener("change", () => loadFound(true));
     });

@@ -82,6 +82,9 @@ class AnalysisConfig:
     # размытие σ=1 ≈24, σ=2 ≈8, σ=3 ≈3.5; лицо 36 px резкий ≈31)
     sharpness_scale: float = 20.0
     blur_min_sharpness: float = 12.0  # ниже — blurry (отсекает размытие от σ≈2)
+    # обученная оценка качества лица (face_quality, 0–100) ниже — low_quality; None — порог из
+    # `python -m scraper quality select` (configs/quality_thresholds.yaml), 0 — не проверять
+    min_face_quality: Optional[float] = None
     # geometric — отношения по осям (по умолчанию); pnp — cv2.solvePnP (SQPnP)
     pose_method: str = "geometric"
     pose_sigma_yaw: float = 20.0  # градусы: ширина гауссова спада pose_score
@@ -275,7 +278,7 @@ def export_dir() -> str:
     )
 
 
-_OPTIONAL_FLOATS = frozenset({"pose_max_roll", "pose_margin", "pose_max_spread", "pose_shift"})
+_OPTIONAL_FLOATS = frozenset({"pose_max_roll", "pose_margin", "pose_max_spread", "pose_shift", "min_face_quality"})
 
 
 def _coerce(name: str, default: Any, value: Any) -> Any:

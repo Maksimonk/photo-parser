@@ -62,6 +62,7 @@ from .quality import (
     REASON_SOURCE_DELETED,
     REASON_DUPLICATE,
     REASON_LOW_CONFIDENCE,
+    REASON_LOW_QUALITY,
     REASON_NOT_PHOTO,
     REASON_TOO_SMALL,
     REASON_NOT_FACE,
@@ -947,6 +948,30 @@ class Pipeline:
                 clustering.update_best_shots(self.db, now)
         return changed
 
+    def refilter_low_quality(self) -> int:
+        """Порог качества лица сменился (или появился): картинки, где он меняет судьбу лица, — на этап качества.
+
+        Решает сохранённая оценка ``face_quality``; сам этап качества пересчитает причину, число
+        людей на снимке и лучший кадр. Вернуть, сколько картинок поставлено.
+        """
+        from . import quality_bench
+
+        fq_min = quality_bench.threshold(self.cfg)
+        rows = self.db.query_all(
+            "SELECT DISTINCT f.sha256, f.reject_reason, e.value_num FROM faces f "
+            "JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected' "
+            "LEFT JOIN face_attribute_ensemble e ON e.face_id = f.face_id AND e.attribute = 'face_quality' "
+            "WHERE f.reject_reason IS NULL OR f.reject_reason = ?", (REASON_LOW_QUALITY,))
+        stale = set()
+        for r in rows:
+            low = fq_min is not None and r["value_num"] is not None and float(r["value_num"]) < fq_min
+            if low != (r["reject_reason"] == REASON_LOW_QUALITY):
+                stale.add(r["sha256"])
+        with self.db.transaction():
+            for sha in sorted(stale):
+                self.queue.requeue_one(sha, STAGE_QUALITY)
+        return len(stale)
+
     def _attributes(self, job: Job, stats: StageStats) -> None:
         row = self._image_row(job.sha256)
         faces = self._faces(job.sha256)
@@ -1130,7 +1155,10 @@ class Pipeline:
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         fiqa = self._model_quality([int(f["face_id"]) for f in faces])
         results = []
+        from . import quality_bench
         from .pose import store as pose_store
+
+        fq_min = quality_bench.threshold(self.cfg)  # порог «непригодно» (0–100) или None
 
         pose_flags: list[tuple[int, Optional[dict]]] = []  # лицо → итог позы «под вопросом» (или None)
         for face in faces:
@@ -1139,8 +1167,9 @@ class Pipeline:
             if int(face["face_id"]) in fiqa:
                 components = {**quality.components(), "fiqa": fiqa[int(face["face_id"])]}
                 quality.total = weighted_total(components, self.cfg.normalized_weights())
-            # причины фильтра позы пересчитываются каждый раз (выбор/пороги могли смениться)
-            previous = None if face["reject_reason"] in pose_store.POSE_REASONS else face["reject_reason"]
+            # причины фильтра позы и порога качества пересчитываются каждый раз (выбор/пороги могли смениться)
+            previous = (None if face["reject_reason"] in pose_store.POSE_REASONS
+                        or face["reject_reason"] == REASON_LOW_QUALITY else face["reject_reason"])
             pose_reason, pose_uncertain = None, None
             if self.cfg.pose_filter and face["reject_reason"] not in NOT_REAL_FACES:
                 decision, why = pose_store.effective(self.db, int(face["face_id"]))
@@ -1148,7 +1177,9 @@ class Pipeline:
                     pose_reason = why
                 elif decision == "uncertain":
                     pose_uncertain = pose_store.decision_of(self.db, int(face["face_id"]))
-            reason = most_severe(previous, quality_reject_reason(quality, det, self.cfg), pose_reason)
+            fq = fiqa.get(int(face["face_id"]))
+            low = REASON_LOW_QUALITY if fq_min is not None and fq is not None and fq * 100.0 < fq_min else None
+            reason = most_severe(previous, quality_reject_reason(quality, det, self.cfg), pose_reason, low)
             pose_flags.append((int(face["face_id"]), pose_uncertain if reason is None else None))
             results.append((face, quality, reason))
         now = self.now()
@@ -1571,6 +1602,10 @@ def run_analysis(
                                       log=log).refilter_false_faces()
                 if refiltered:
                     note(f"ложные лица (not_face) по сохранённым данным: {refiltered}")
+                requeued = Pipeline(db, cfg, queue, data_dir=dataset_root, now=now,
+                                    log=log).refilter_low_quality()
+                if requeued:
+                    note(f"порог качества лица: пересчитать годность на {requeued} картинках")
                 rechecked = multimodel.recheck_detection_flags(db, now=now())
                 if rechecked:
                     note(f"флаги детекции по прежним правилам закрыты: {rechecked}")

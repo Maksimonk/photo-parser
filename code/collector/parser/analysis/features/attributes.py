@@ -2,6 +2,7 @@
 
 Без базы: ответы моделей сводятся тем же ``ensemble.combine`` (правила по умолчанию).
 Решение: reject ``not_face``, если по разбору лица видно меньше порога (как в анализе),
+``low_quality`` — обученная оценка качества (``face_quality``) ниже порога (quality_bench),
 иначе функция ничего не решает (значения — в отчёт). ``--attribute-models a,b`` —
 только эти модели; по умолчанию — профиль.
 """
@@ -58,6 +59,11 @@ class AttributesFeature(Feature):
             visible = values.get("visible_pct")
             if isinstance(visible, (int, float)) and visible < self.ctx.cfg.not_face_visible_pct:
                 return FeatureResult(self.name, "+".join(self.models), values, REJECT, "not_face")
+            from ..quality_bench import threshold as quality_threshold
+
+            fq, fq_min = values.get("face_quality"), quality_threshold(self.ctx.cfg)
+            if fq_min is not None and isinstance(fq, (int, float)) and fq < fq_min:
+                return FeatureResult(self.name, "+".join(self.models), values, REJECT, "low_quality")
             return FeatureResult(self.name, "+".join(self.models), values, None, None)
 
         res = self.timed(work)

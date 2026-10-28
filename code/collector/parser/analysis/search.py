@@ -23,8 +23,8 @@ from typing import Any, Optional
 from ..db.connection import Database
 from .config import AnalysisConfig
 from .quality import (NOT_REAL_FACES, REASON_BLURRY, REASON_DUPLICATE, REASON_EXTREME_POSE, REASON_LOW_CONFIDENCE,
-                      REASON_MANUAL_REMOVED, REASON_NOT_FACE, REASON_NOT_PHOTO, REASON_POSE_NOT_FRONTAL,
-                      REASON_POSE_TILTED, REASON_SOURCE_DELETED, REASON_TOO_SMALL)
+                      REASON_LOW_QUALITY, REASON_MANUAL_REMOVED, REASON_NOT_FACE, REASON_NOT_PHOTO,
+                      REASON_POSE_NOT_FRONTAL, REASON_POSE_TILTED, REASON_SOURCE_DELETED, REASON_TOO_SMALL)
 from .taxonomy import UNABLE
 
 # признаки для фильтров: только наблюдаемые (чувствительные — тон кожи, этничность — нет)
@@ -96,19 +96,24 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
     """Все лица (кроме лиц на отбракованных картинках) с позой, качеством и статусом поиска.
 
     ``st``: good — годно и не скрыто дублем; near — отклонено только поворотом (наклон и
-    резкость в норме, ручной метки «не анфас» нет); rejected — остальное.
+    резкость и оценка качества в норме, ручной метки «не анфас» нет); rejected — остальное.
     """
+    from .quality_bench import threshold as quality_threshold
+
     roll = cfg.pose_max_roll
     roll_ok = "1" if roll is None else "(d.roll IS NULL OR ABS(d.roll) <= ?)"
     params: list[Any] = [] if roll is None else [float(roll)]
     params.append(float(cfg.blur_min_sharpness))
+    fq_min = quality_threshold(cfg)
+    fq_ok = "1" if fq_min is None else "(fq.value_num IS NULL OR fq.value_num >= ?)"
+    params += [] if fq_min is None else [float(fq_min)]
     manual_not = ", ".join("?" * len(_MANUAL_NOT_FRONTAL))
     params += list(_MANUAL_NOT_FRONTAL)
     domain = "ci.domain" if joined else "NULL"
     collector_join = "LEFT JOIN col.images ci ON ci.image_id = f.image_id" if joined else ""
     sql = f"""
         SELECT f.face_id, f.sha256, f.image_id, f.w, f.h, f.det_score, f.reject_reason, f.detector,
-               q.total AS quality, q.sharpness, q.inter_eye_px,
+               q.total AS quality, q.sharpness, q.inter_eye_px, fq.value_num AS face_quality,
                d.cone, d.yaw, d.pitch, d.roll, d.spread, d.reason AS pose_reason,
                ml.value AS manual_pose, (ex.face_id IS NOT NULL) AS dup_hidden,
                EXISTS (SELECT 1 FROM face_dup_face_decisions fd WHERE fd.face_id = f.face_id
@@ -119,7 +124,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
                  WHEN ex.face_id IS NOT NULL THEN 'rejected'
                  WHEN f.reject_reason IS NULL THEN 'good'
                  WHEN f.reject_reason = '{REASON_POSE_NOT_FRONTAL}' AND d.cone IS NOT NULL AND {roll_ok}
-                      AND (q.sharpness IS NULL OR q.sharpness >= ?)
+                      AND (q.sharpness IS NULL OR q.sharpness >= ?) AND {fq_ok}
                       AND COALESCE(ml.value, '') NOT IN ({manual_not}) THEN 'near'
                  ELSE 'rejected'
                END AS st
@@ -127,6 +132,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
           JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected'
           LEFT JOIN face_quality q ON q.face_id = f.face_id
           LEFT JOIN face_pose_decision d ON d.face_id = f.face_id
+          LEFT JOIN face_attribute_ensemble fq ON fq.face_id = f.face_id AND fq.attribute = 'face_quality'
           LEFT JOIN (SELECT face_id, value FROM manual_labels
                       WHERE attribute = 'head_pose' AND superseded_by IS NULL) ml ON ml.face_id = f.face_id
           LEFT JOIN (SELECT DISTINCT face_id FROM excluded_faces) ex ON ex.face_id = f.face_id
@@ -374,6 +380,8 @@ def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
         roll = row.get("roll")
         if cfg.pose_max_roll is not None and roll is not None and abs(roll) > cfg.pose_max_roll:
             text += f"; наклонена набок на {_deg(roll, cfg.pose_max_roll)}"
+        if _low_quality(row, cfg):
+            text += "; ещё и низкое качество лица"
         return text
     if reason == REASON_POSE_TILTED:
         roll = row.get("roll")
@@ -385,6 +393,12 @@ def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
             return f"мелкое лицо: {eye:.0f} px между глазами, нужно от {cfg.min_inter_eye_px:.0f}"
         side = min(row.get("w") or 0, row.get("h") or 0)
         return f"мелкое лицо: {side:.0f} px — меньше {cfg.min_face_px} px или 5 % кадра"
+    if reason == REASON_LOW_QUALITY:
+        from .quality_bench import threshold as quality_threshold
+
+        fq, fq_min = row.get("face_quality"), quality_threshold(cfg)
+        detail = f": {fq:.0f} из 100, нужно от {fq_min:g}" if fq is not None and fq_min is not None else ""
+        return f"низкое качество лица{detail} — маска, перекрытие, сильное размытие или не живое лицо"
     if reason == REASON_BLURRY:
         sharp = row.get("sharpness")
         return (f"размыто: резкость {sharp:.0f}, нужно от {cfg.blur_min_sharpness:.0f}"
@@ -399,6 +413,13 @@ def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
         REASON_MANUAL_REMOVED: "убрано вручную",
     }
     return texts.get(reason, reason)
+
+
+def _low_quality(row: dict[str, Any], cfg: AnalysisConfig) -> bool:
+    from .quality_bench import threshold as quality_threshold
+
+    fq, fq_min = row.get("face_quality"), quality_threshold(cfg)
+    return fq is not None and fq_min is not None and fq < fq_min
 
 
 # --- для выгрузки: лица в пределах поворота -------------------------------------------------

@@ -102,7 +102,13 @@ def _analysis() -> dict[str, Any]:
             pass
         out["jobs"] = jobs
         out["faces"] = _scalar(conn, "SELECT COUNT(*) FROM faces")
-        out["faces_kept"] = _scalar(conn, "SELECT COUNT(*) FROM faces WHERE reject_reason IS NULL")
+        # как вкладка «Найдено»: годные, не скрытые дублем, на неотбракованных картинках
+        out["faces_kept"] = _scalar(
+            conn, "SELECT COUNT(*) FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 "
+                  "AND a.status != 'rejected' WHERE f.reject_reason IS NULL "
+                  "AND f.face_id NOT IN (SELECT face_id FROM excluded_faces)")
+        if out["faces_kept"] is None:  # база старой схемы (нет решений по дублям)
+            out["faces_kept"] = _scalar(conn, "SELECT COUNT(*) FROM faces WHERE reject_reason IS NULL")
         out["persons"] = _scalar(conn, "SELECT COUNT(*) FROM persons")
         # как очередь «Разметить» по умолчанию: важные вопросы по годным лицам
         try:
@@ -200,7 +206,8 @@ def render(data: dict[str, Any]) -> str:
             lines.append(f"   {a['db']}")
         else:
             lines.append(f"   задания: {_jobs_line(a.get('jobs') or {})}")
-            lines.append(f"   лиц {a.get('faces')}, годных {a.get('faces_kept')}, людей {a.get('persons')}")
+            lines.append(f"   лиц {a.get('faces')}, годных в анфас {a.get('faces_kept')} (вкладка «Найдено» в «Разметке»), "
+                         f"людей {a.get('persons')}")
             lines.append(f"Разметка: важных вопросов {a.get('review_open_flags')} "
                          f"по {a.get('review_open_faces')} лицам; ручных меток {a.get('manual_labels')}")
     m = data.get("models", {})

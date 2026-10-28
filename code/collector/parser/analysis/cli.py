@@ -231,6 +231,17 @@ def register(subparsers: Any) -> None:
     attrs.add_argument("--limit", type=int, default=1500, metavar="N", help="лиц на часть набора (по умолчанию 1500)")
     attrs.set_defaults(func=cmd_attributes)
 
+    qual = subparsers.add_parser(
+        "quality",
+        help="порог «непригодно» по оценке качества лица — на синтетических порчах LFW и FairFace: select | show",
+        description="Чистые лица в анфас портятся (размытие, JPEG, шум, маска, тёмные очки, ладонь); порог — "
+                    "наибольший, при котором чистых отсекается не больше 3 %; проверка — на отдельной части. "
+                    "Итог — configs/quality_thresholds.yaml (этап качества: ниже порога — low_quality).",
+    )
+    qual.add_argument("action", choices=("select", "show"))
+    qual.add_argument("--limit", type=int, default=600, metavar="N", help="лиц на часть набора (по умолчанию 600)")
+    qual.set_defaults(func=cmd_quality)
+
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
@@ -650,6 +661,24 @@ def cmd_attributes(args: argparse.Namespace, *, out: Callable[[str], None] = pri
         out(f"[!] {exc}")
         return 1
     out(f"[+] записано: {attr_bench.write_selection(doc)}")
+    return 0
+
+
+def cmd_quality(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    from . import quality_bench
+    from .config import load_config
+
+    if args.action == "show":
+        current = quality_bench.threshold(load_config(warn=lambda _m: None))
+        out(f"[*] порог качества лица: {current:g} из 100 (ниже — low_quality)" if current is not None
+            else f"[*] порога качества нет ({quality_bench.selection_path()}): python -m scraper quality select")
+        return 0
+    try:
+        doc = quality_bench.run(limit=args.limit, log=out)
+    except RuntimeError as exc:
+        out(f"[!] {exc}")
+        return 1
+    out(f"[+] записано: {quality_bench.write_selection(doc)}")
     return 0
 
 
