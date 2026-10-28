@@ -605,14 +605,14 @@ def _with_live_run_counts(
         run_id = int(item.get("run_id") or 0)
     except (TypeError, ValueError):
         return item
+    from ..db.repository import effective_run
+
     live = by_run.get(run_id)
-    if not live:
-        return item
-    if item.get("status") == "running":
+    if live and item.get("status") == "running":
         item["saved"] = live["saved"]
         item["skipped_duplicates"] = live["duplicates"]
         item["capture_errors"] = max(int(item.get("capture_errors") or 0), live["failed"])
-    return item
+    return effective_run(item)
 
 
 def _collect_runs(db_path: str) -> list[dict[str, Any]]:

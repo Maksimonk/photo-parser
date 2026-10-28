@@ -575,6 +575,36 @@ class ImageRepository:
         }
 
 
+ORPHAN_REASON = "владелец процесса не найден (kill/сбой)"
+
+
+def run_orphaned(row: Any, *, current_pid: Optional[int] = None) -> bool:
+    """Строка ``running`` без живого владельца: процесс этого компьютера умер или (другой
+    компьютер, общий диск) heartbeat старше часа. Только проверка — база не меняется."""
+    import os
+    import socket
+
+    get = row.get if isinstance(row, dict) else (lambda k: row[k] if k in row.keys() else None)
+    if get("status") != "running":
+        return False
+    pid, row_host, beat = get("pid"), get("host"), get("heartbeat_at")
+    if row_host and row_host != socket.gethostname():
+        return beat is None or _now() - float(beat) >= 3600
+    # свой pid — тоже «без владельца»: этот процесс строку не ведёт (она от прежнего с тем же pid)
+    current_pid = os.getpid() if current_pid is None else current_pid
+    return not (pid and int(pid) != current_pid and _pid_alive(int(pid)))
+
+
+def effective_run(row: dict) -> dict:
+    """Для показа (дашборд, ``status``): оборванный прогон, ещё записанный как ``running``, —
+    ``interrupted`` с причиной. Записывает это в базу ``reconcile_stale`` при следующем сборе."""
+    # владелец неизвестен (старая строка без pid/heartbeat) — не гадаем, показываем как есть
+    if (row.get("pid") or row.get("heartbeat_at")) and run_orphaned(row):
+        row = {**row, "status": "interrupted",
+               "stop_reason": row.get("stop_reason") or f"{ORPHAN_REASON}; в базе пока running"}
+    return row
+
+
 def _pid_alive(pid: int) -> bool:
     import os
 
@@ -675,25 +705,13 @@ class RunRepository:
         текущий процесс. Строки с другого хоста трогаем, только если heartbeat
         старше часа (общий диск между машинами).
         """
-        import os
-        import socket
-
-        host = socket.gethostname()
         stale: list[int] = []
         for row in self.db.query_all("SELECT * FROM runs WHERE status = 'running'"):
             run_id = int(row["run_id"])
             if current_run is not None and run_id == current_run:
                 continue
-            keys = row.keys()
-            pid = row["pid"] if "pid" in keys else None
-            row_host = row["host"] if "host" in keys else None
-            beat = row["heartbeat_at"] if "heartbeat_at" in keys else None
-            if row_host and row_host != host:
-                if beat is not None and _now() - float(beat) < 3600:
-                    continue
-            elif pid and int(pid) != os.getpid() and _pid_alive(int(pid)):
-                continue
-            stale.append(run_id)
+            if run_orphaned(row):
+                stale.append(run_id)
         for run_id in stale:
             counts = self.db.query_one(
                 """
@@ -708,11 +726,11 @@ class RunRepository:
                 """
                 UPDATE runs
                    SET status = 'interrupted', finished_at = COALESCE(finished_at, ?),
-                       stop_reason = COALESCE(stop_reason, 'владелец процесса не найден (kill/сбой)'),
+                       stop_reason = COALESCE(stop_reason, ?),
                        saved = ?, skipped_duplicates = ?, capture_errors = ?
                  WHERE run_id = ?
                 """,
-                (utcnow(), int(counts["saved"] or 0), int(counts["dups"] or 0),
+                (utcnow(), ORPHAN_REASON, int(counts["saved"] or 0), int(counts["dups"] or 0),
                  int(counts["failed"] or 0), run_id),
             )
             activity_log("run_interrupted", f"run_id={run_id}", "сверка после рестарта", level="warn")

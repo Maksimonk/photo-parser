@@ -25,6 +25,7 @@ from typing import Any, Optional
 
 from . import config
 from .activity import log as activity_log
+from .db.repository import effective_run
 from .db import (
     LATEST_VERSION,
     Database,
@@ -359,10 +360,11 @@ def status(db: Database) -> dict[str, Any]:
                 "SELECT * FROM sites WHERE backoff_until > ? ORDER BY backoff_until", (time.time(),)
             )
         ],
+        # оборванный прогон (процесса нет, в базе ещё running) — показываем interrupted
         "runs": [
             {k: row[k] for k in ("run_id", "status", "url", "started_at", "finished_at",
                                  "saved", "stop_reason", "stats_json")}
-            for row in db.query_all("SELECT * FROM runs ORDER BY run_id DESC LIMIT 5")
+            for row in (effective_run(dict(r)) for r in db.query_all("SELECT * FROM runs ORDER BY run_id DESC LIMIT 5"))
         ],
     }
     try:

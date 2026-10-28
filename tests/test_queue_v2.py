@@ -359,3 +359,25 @@ def test_exclusive_claim_and_busy_domains(db):
 def test_run_ids_are_allocated_atomically(db):
     runs = RunRepository(db)
     assert [runs.allocate(), runs.allocate(), runs.allocate()] == [1, 2, 3]
+
+
+def test_orphaned_run_is_shown_interrupted_without_writing(tmp_path):
+    """Прогон оборвался, нового сбора не было: дашборд и status показывают interrupted, база не меняется."""
+    import socket
+
+    from parser.db import initialize_database
+    from parser.db.repository import effective_run, run_orphaned
+
+    db = initialize_database(str(tmp_path / "c.sqlite"))
+    with db.transaction():
+        db.execute("INSERT INTO runs (run_id, status, started_at, pid, host, heartbeat_at) "
+                   "VALUES (10, 'running', 'x', 999999, ?, 0)", (socket.gethostname(),))
+    row = dict(db.query_one("SELECT * FROM runs WHERE run_id = 10"))
+    assert run_orphaned(row)
+    shown = effective_run(row)
+    assert shown["status"] == "interrupted" and "в базе пока running" in shown["stop_reason"]
+    assert db.query_one("SELECT status FROM runs WHERE run_id = 10")["status"] == "running"
+    import os
+    alive = {**row, "pid": os.getppid()}  # живой процесс — прогон идёт
+    assert not run_orphaned(alive) and effective_run(alive)["status"] == "running"
+    db.close()
