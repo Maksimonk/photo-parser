@@ -156,6 +156,8 @@
     .posebar label { display: flex; gap: 4px; align-items: center; }
     .posecard { background: var(--paper); border: 1px solid var(--line); padding: 8px 10px; margin-top: 8px; }
     .posecard .sum { margin: 4px 0; }
+    .box-overlay.posesel { border-width: 4px; box-shadow: 0 0 0 2px #fff; }
+    .box-overlay.posedim { opacity: .45; }
     table.posetab { width: 100%; font-family: inherit; margin: 6px 0; }
     table.posetab td, table.posetab th { padding: 3px 6px; vertical-align: top; }
     table.posetab td.num { white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -747,7 +749,7 @@ function renderQueue() {
   if (it._faces) renderFacesLine(it); else refreshQueueFaces();
   $("#qCrop").addEventListener("click", () => openFace(it.face_id));
   $("#qOpen").addEventListener("click", () => openFace(it.face_id));
-  $("#qPhoto").addEventListener("click", () => openPhoto(it.sha256));
+  $("#qPhoto").addEventListener("click", () => openPhoto(it.sha256, {face: it.face_id}));
   $("#qSave").addEventListener("click", submitFace);
   $("#qSkip").addEventListener("click", skipFace);
   $("#qBad").addEventListener("click", photoNotSuitable);
@@ -1304,8 +1306,8 @@ async function openFace(faceId, ids) {
   $("#closeModal").addEventListener("click", closeModal);
   if ($("#fPrev")) $("#fPrev").addEventListener("click", () => faceStep(-1));
   if ($("#fNext")) $("#fNext").addEventListener("click", () => faceStep(1));
-  $("#openPhoto").addEventListener("click", () => openPhoto(d.sha256));
-  $("#openPose").addEventListener("click", () => openPhoto(d.sha256, {pose: true}));
+  $("#openPhoto").addEventListener("click", () => openPhoto(d.sha256, {face: d.face_id}));
+  $("#openPose").addEventListener("click", () => openPhoto(d.sha256, {pose: true, face: d.face_id}));
   if ($("#removeManual")) $("#removeManual").addEventListener("click", async () => {
     try { await post("face/remove", {face_id: d.face_id}); toast("Лицо убрано"); openPhoto(d.sha256); }
     catch (e) { toast(e.message, true); }
@@ -1512,7 +1514,15 @@ const POSE_COLORS = {sixdrepnet360_lp: "#e11d48", sixdrepnet: "#2563eb", insight
   ddfa: "#ea580c", insight68_pnp: "#0891b2", heuristic5: "#a16207", pnp5: "#64748b", sixdrepnet360: "#db2777",
   whenet: "#4f46e5", hopenet: "#059669", fsanet: "#b45309"};
 const poseColor = (n) => POSE_COLORS[n] || "#334155";
-const POSE = {on: lsGet("poseView") === "1", pair: lsGet("posePair") === "1", extra: false, data: {}, off: {}, token: null};
+const POSE = {on: lsGet("poseView") === "1", pair: lsGet("posePair") === "1", extra: false, data: {}, off: {}, token: null, face: null};
+// Сетка MediaPipe (478 точек) — только контуры: овал до ушей, глаза, брови, нос, губы (иначе точки закрывают лицо).
+const MESH_LINES = [
+  [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10],
+  [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246, 33],
+  [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466, 263],
+  [70, 63, 105, 66, 107], [336, 296, 334, 293, 300],
+  [168, 6, 197, 195, 5, 4, 1], [98, 97, 2, 326, 327],
+  [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185, 61]];
 const FALSE_FACE = ["low_confidence", "not_face", "manual_removed"];
 const POSE_FINAL = "__final";
 
@@ -1556,7 +1566,9 @@ function poseVisible(faceId, name) {
 function drawPose(img, wrap) {
   wrap.querySelectorAll(".pose-svg").forEach((n) => n.remove());
   if (!POSE.on || !img.naturalWidth) return;
-  const W = img.naturalWidth, H = img.naturalHeight, sw = Math.max(1.5, W / 450), fs = Math.max(11, W / 55);
+  // размеры — в пикселях снимка; k — сколько экранных пикселей в одном (мелкий снимок растянут — нижние пороги экранные)
+  const W = img.naturalWidth, H = img.naturalHeight, k = (img.clientWidth || W) / W;
+  const SW = Math.max(1.5 / k, W / 450), FS = Math.max(11 / k, W / 55);
   let defs = "", body = "";
   const marker = (c) => {
     const id = "ar" + c.slice(1);
@@ -1572,6 +1584,7 @@ function drawPose(img, wrap) {
   const label = (x, y, text, size, bold) => `<text x="${x}" y="${y}" fill="#fff" stroke="#000" stroke-width="${size / 10}" paint-order="stroke" font-size="${size}" ${bold ? 'font-weight="700"' : ""}>${esc(text)}</text>`;
   Object.values(POSE.data).forEach((face) => {
     const [bx, by, bw, bh] = face.box, lm = face.landmarks5;
+    const sw = Math.min(SW, Math.max(.8 / k, bh / 60)), fs = Math.min(FS, Math.max(10 / k, bh / 6));  // мелкое лицо — тоньше и мельче
     const nose = lm && lm[2] ? lm[2] : [bx + bw / 2, by + bh * 0.55];
     const L = bh * 1.15, thr = (face.filter && face.filter.threshold) || 15;
     const r = (deg) => L * Math.sin(deg * Math.PI / 180);
@@ -1588,12 +1601,17 @@ function drawPose(img, wrap) {
         body += `<rect x="${x0}" y="${y0}" width="${x1 - x0}" height="${y1 - y0}" fill="none" stroke="${c}" stroke-width="${sw * .8}" stroke-dasharray="${sw * 3},${sw * 2}"/>`;
       }
       if (seen.points) {
-        const pts = seen.points, dot = seen.points_kind === "5" ? sw * 2 : pts.length > 100 ? Math.max(1.2, sw * .7) : sw * .9;
-        if (seen.points_kind === "68") {  // контур лица от уха до уха, брови, нос, глаза, рот — линиями
-          const poly = (a, b, close) => `<polyline points="${pts.slice(a, b).map((p) => p.join(",")).join(" ")}${close ? " " + pts[a].join(",") : ""}" fill="none" stroke="${c}" stroke-width="${sw * .7}" opacity=".9"/>`;
+        const pts = seen.points, thin = Math.max(.6 / k, bh / 260);  // толщина — от размера лица
+        const line = (list) => `<polyline points="${list.filter(Boolean).map((p) => p.join(",")).join(" ")}" fill="none" stroke="${c}" stroke-width="${thin}" opacity=".85"/>`;
+        if (pts.length >= 468) {  // сетка MediaPipe — контурами, без 478 точек
+          body += MESH_LINES.map((idx) => line(idx.map((i) => pts[i]))).join("");
+        } else if (pts.length === 68) {  // контур лица от уха до уха, брови, нос, глаза, рот — линиями и мелкими точками
+          const poly = (a, b, close) => line(pts.slice(a, b).concat(close ? [pts[a]] : []));
           body += poly(0, 17) + poly(17, 22) + poly(22, 27) + poly(27, 31) + poly(31, 36) + poly(36, 42, 1) + poly(42, 48, 1) + poly(48, 60, 1);
+          pts.forEach((p) => { body += `<circle cx="${p[0]}" cy="${p[1]}" r="${thin * 1.2}" fill="${c}" opacity=".9"/>`; });
+        } else {
+          pts.forEach((p) => { body += `<circle cx="${p[0]}" cy="${p[1]}" r="${Math.max(thin * 2.5, sw)}" fill="${c}" opacity=".95"/>`; });
         }
-        pts.forEach((p) => { body += `<circle cx="${p[0]}" cy="${p[1]}" r="${dot}" fill="${c}" opacity="${pts.length > 100 ? .75 : .95}"/>`; });
       }
       if (POSE.pair && live && live.mirrored) {
         body += arrow(nose[0], nose[1], live.direct, L, c, sw * .8);
@@ -1620,7 +1638,8 @@ function drawPose(img, wrap) {
 
 function posePanel() {
   const faces = Object.values(POSE.data);
-  if (!faces.length) return '<div class="hint">На фото нет лиц для разбора поворота.</div>';
+  if (POSE.face == null) return '<div class="hint">Выберите лицо для разбора поворота: клик по его рамке на фото или кнопка с номером выше.</div>';
+  if (!faces.length) return `<div class="hint">У лица №${POSE.face} нет оценки поворота (лицо ещё не разобрано или это не лицо).</div>`;
   return faces.map((face) => {
     const live = face.live, thr = face.filter.threshold, fin = live ? live.final : face.decision;
     const keep = (live ? live.decision : face.decision.decision) === "keep";
@@ -1652,7 +1671,7 @@ function posePanel() {
       : "Выравнивание кропа ещё не считалось (посчитается при следующем анализе или python -m scraper photos).";
     const waitLive = face.live_error ? `<div class="bad">Живой разбор не удался: ${esc(face.live_error)}</div>`
       : !live ? '<div class="hint">Что видел каждый оценщик — считаю (модели прогоняются заново; первый раз до ~10 с)…</div>' : "";
-    return `<div class="posecard"><b>Лицо №${face.face_id}</b> — итог фильтра: ${verdict} · ${status}
+    return `<div class="posecard"><b>Лицо №${face.face_id}</b> <button class="btn" data-card="${face.face_id}">карточка лица</button> — итог фильтра: ${verdict} · ${status}
       ${face.decision.manual_pose ? ` · <span class="pending">ваша метка: ${esc(vru("head_pose", face.decision.manual_pose))}</span>` : ""}
       <div class="sum">${order}${face.filter.mirror ? " Каждый оценщик смотрит лицо и его зеркальное отражение (поворот меняет знак): близкие ответы усредняются, далёкие — берётся осторожный." : ""}</div>
       <div class="sum">${level}</div>${waitLive}
@@ -1661,33 +1680,48 @@ function posePanel() {
   }).join("");
 }
 
+function poseFaces(d) { return d.faces.filter((f) => !FALSE_FACE.includes(f.reject_reason) && !f.pending); }
+function poseFaceBar(d) {  // кнопки выбора лица — когда на фото их несколько
+  const box = $("#poseFaces"), real = poseFaces(d);
+  if (!box) return;
+  box.innerHTML = POSE.on && real.length > 1 ? "лицо: " + real.map((f) =>
+    `<button class="btn ${POSE.face === f.face_id ? "active" : ""}" data-pface="${f.face_id}">№${f.face_id}</button>`).join(" ") : "";
+}
+// Разбор — только для выбранного лица: модели прогоняются заново, лишние лица — лишние секунды и каша на фото.
 async function loadPose(d, img, wrap) {
-  const token = POSE.token = d.sha256 + (POSE.extra ? "+" : "") + Date.now();
+  const token = POSE.token = d.sha256 + (POSE.extra ? "+" : "") + POSE.face + Date.now();
   POSE.data = {};
-  const box = $("#posePanel");
+  const box = $("#posePanel"), real = poseFaces(d);
+  if (POSE.face == null && real.length === 1) POSE.face = real[0].face_id;
+  poseFaceBar(d); markPoseFace(wrap);
   if (!POSE.on) { box.innerHTML = ""; drawPose(img, wrap); return; }
-  box.innerHTML = '<div class="hint">Разбор поворота: загружаю…</div>';
-  const real = d.faces.filter((f) => !FALSE_FACE.includes(f.reject_reason));
   const paint = () => { if (POSE.token !== token) return; drawPose(img, wrap); box.innerHTML = posePanel(); };
-  for (const f of real) {
-    try { POSE.data[f.face_id] = await getJSON(`/api/review/pose/${f.face_id}`); } catch (e) { /* лицо без позы — пропуск */ }
-  }
+  const id = POSE.face;
+  if (id == null) { paint(); return; }
+  box.innerHTML = `<div class="hint">Разбор поворота лица №${id}: загружаю…</div>`;
+  try { POSE.data[id] = await getJSON(`/api/review/pose/${id}`); } catch (e) { /* лицо без позы */ }
   paint();
-  for (const f of real) {  // живой разбор: кадры и точки оценщиков (по одному лицу — модели под замком)
-    if (POSE.token !== token || !POSE.data[f.face_id]) continue;
-    try {
-      const full = await getJSON(`/api/review/pose/${f.face_id}?live=1${POSE.extra ? "&extra=1" : ""}`);
-      if (POSE.token !== token) return;
-      POSE.data[f.face_id] = full;
-    } catch (e) { if (POSE.data[f.face_id]) POSE.data[f.face_id].live_error = e.message; }
-    paint();
-  }
+  if (POSE.token !== token || !POSE.data[id]) return;
+  try {  // живой разбор: кадры и точки оценщиков
+    const full = await getJSON(`/api/review/pose/${id}?live=1${POSE.extra ? "&extra=1" : ""}`);
+    if (POSE.token !== token) return;
+    POSE.data[id] = full;
+  } catch (e) { if (POSE.data[id]) POSE.data[id].live_error = e.message; }
+  paint();
+}
+function markPoseFace(wrap) {  // выбранное лицо — толстой рамкой, остальные — бледнее
+  wrap.querySelectorAll(".box-overlay.clickable").forEach((n) => {
+    const sel = POSE.on && POSE.face != null && +n.dataset.id === POSE.face;
+    n.classList.toggle("posesel", sel);
+    n.classList.toggle("posedim", POSE.on && POSE.face != null && !sel);
+  });
 }
 
 async function openPhoto(sha, opts = {}) {
   const d = await getJSON("/api/review/image/" + sha);
   if (opts.pose) { POSE.on = true; lsSet("poseView", "1"); }
   POSE.off = {}; POSE.extra = false;
+  POSE.face = opts.face != null && d.faces.some((f) => f.face_id === opts.face) ? opts.face : null;
   $("#modalBox").dataset.face = "";
   $("#modalBox").innerHTML = `
     <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><b>Фото №${d.image_id ?? "—"}</b>
@@ -1696,8 +1730,9 @@ async function openPhoto(sha, opts = {}) {
     <div class="posebar"><label title="Как фильтр «анфас» посчитал поворот головы: стрелки оценщиков, их кадры и точки, итог"><input type="checkbox" id="poseToggle" ${POSE.on ? "checked" : ""}> <b>Показывать анализ поворота</b></label>
       <label title="Тонкая сплошная — ответ по исходному лицу, тонкая пунктирная — по зеркальному отражению"><input type="checkbox" id="posePair" ${POSE.pair ? "checked" : ""}> прямой и зеркальный ответы</label>
       <label title="Остальные оценщики (в решении не участвуют) — для сравнения"><input type="checkbox" id="poseExtra"> все 12 оценщиков</label>
+      <span id="poseFaces"></span>
       <span class="hint">стрелка — куда смотрит нос; конец внутри пунктирного круга — в пределах порога (15°), точечный круг — 8°</span></div>
-    <div class="muted" id="drawHint">Лиц на фото: ${d.faces.length}. Клик по рамке — карточка лица.
+    <div class="muted" id="drawHint">Лиц на фото: ${d.faces.length}. Клик по рамке — карточка лица (при включённом разборе поворота — выбор лица для разбора).
       <span class="legend"><span><i style="border-color:#16a34a"></i>годное</span><span><i style="border-color:#f59e0b"></i>отбраковано</span><span><i style="border-color:#7c3aed"></i>вручную</span></span></div>
     <div class="imgwrap" id="pwrap" style="margin-top:8px"><img id="porig" src="/orig/${d.sha256}" draggable="false"></div>
     <div id="posePanel"></div>
@@ -1716,7 +1751,12 @@ async function openPhoto(sha, opts = {}) {
       const label = `№${f.face_id}${f.manual ? " вручную" : ""}${f.pending ? " · ожидает анализа" : ""}`, b = headBox(f, img);
       wrap.insertAdjacentHTML("beforeend", `<div class="box-overlay clickable" title="${esc(faceTitle(f))}" data-id="${f.face_id}" style="left:${b.x * k}px;top:${b.y * k}px;width:${b.w * k}px;height:${b.h * k}px;border-color:${color}"><span style="background:${color}">${esc(label)}</span></div>`);
     });
-    wrap.querySelectorAll(".box-overlay.clickable").forEach((n) => n.addEventListener("click", () => openFace(+n.dataset.id, d.faces.map((f) => f.face_id))));
+    wrap.querySelectorAll(".box-overlay.clickable").forEach((n) => n.addEventListener("click", () => {
+      const id = +n.dataset.id;
+      if (POSE.on && poseFaces(d).some((f) => f.face_id === id)) { if (POSE.face !== id) { POSE.face = id; loadPose(d, img, wrap); } return; }
+      openFace(id, d.faces.map((f) => f.face_id));
+    }));
+    markPoseFace(wrap);
     drawer.paint();
     drawPose(img, wrap);
   };
@@ -1731,6 +1771,13 @@ async function openPhoto(sha, opts = {}) {
   });
   $("#posePair").addEventListener("change", (e) => { POSE.pair = e.target.checked; lsSet("posePair", POSE.pair ? "1" : "0"); drawPose(img, wrap); });
   $("#poseExtra").addEventListener("change", (e) => { POSE.extra = e.target.checked; if (POSE.on) loadPose(d, img, wrap); });
+  $("#poseFaces").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-pface]"); if (!b) return;
+    POSE.face = +b.dataset.pface; loadPose(d, img, wrap);
+  });
+  $("#posePanel").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-card]"); if (b) openFace(+b.dataset.card, d.faces.map((f) => f.face_id));
+  });
   $("#posePanel").addEventListener("change", (e) => {
     const cb = e.target.closest("input[data-est]"); if (!cb) return;
     (POSE.off[cb.dataset.face] = POSE.off[cb.dataset.face] || {})[cb.dataset.est] = !cb.checked;
