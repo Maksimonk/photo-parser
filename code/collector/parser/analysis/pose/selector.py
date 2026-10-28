@@ -233,6 +233,18 @@ def select(samples: Sequence[Sample], records: dict[str, dict[str, Record]], *, 
     for team in itertools.combinations(usable[:5], 3):
         if team not in teams:
             teams.append(team)
+    # четвёрки и пятёрки из лучших семи, где голосуют обе породы: сети по кропу лица и модели
+    # по точкам (глаза, нос, рот, контур лица до ушей) — ошибаются они по-разному
+    from . import backends as _backends
+
+    def mixed(team: tuple[str, ...]) -> bool:
+        fams = {_backends.BACKENDS[n].family if n in _backends.BACKENDS else "other" for n in team}
+        return "deep" in fams and bool(fams & {"landmark", "heuristic"})
+
+    for k in (4, 5):
+        for team in itertools.combinations(usable[:7], k):
+            if team not in teams and mixed(team):
+                teams.append(team)
     grid = dict(margins=margins, shifts=shifts, spreads=spreads, guards=guards)
     candidates = _candidates(val, estimates, singles, usable, teams, base0, objective, mirror=False, **grid)
     if mirrors:
@@ -423,7 +435,7 @@ def one_se_choice(candidates: list[Candidate], objective: Objective, *, top: int
 def selection_path() -> str:
     from ..config import project_root
 
-    return os.path.join(project_root(), "configs", "pose_selected.yaml")
+    return os.environ.get("PHOTO_PARSER_POSE_SELECTED") or os.path.join(project_root(), "configs", "pose_selected.yaml")
 
 
 def to_document(result: SelectionResult, *, rules: ConeRules, objective: Objective, dataset: dict,
