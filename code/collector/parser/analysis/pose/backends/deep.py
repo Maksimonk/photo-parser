@@ -54,6 +54,7 @@ def expanded_crop(inp: PoseInput, *, left: float, top: float, right: float, bott
     x1, y1 = int(round(x + w + right * w)), int(round(y + h + bottom * h))
     if x1 - x0 < 8 or y1 - y0 < 8:
         raise PoseFailure("face_too_small")
+    inp.note(crop=[x0, y0, x1, y1], crop_text="кроп головы, которым сеть обучена")
     H, W = inp.bgr.shape[:2]
     pad = max(0, -x0, -y0, x1 - W, y1 - H)
     img = inp.bgr

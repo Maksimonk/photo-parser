@@ -67,14 +67,19 @@ class MediaPipeMesh(PoseBackend):
 
         from ...zoo.base import rotation_to_euler
 
-        crop, _ = face_context(inp).crop(margin=0.5, square=True)
+        crop, (cx0, cy0) = face_context(inp).crop(margin=0.5, square=True)
         if crop.size == 0 or min(crop.shape[:2]) < 24:
             raise PoseFailure("face_too_small")
+        ch, cw = crop.shape[:2]
+        inp.note(crop=[cx0, cy0, cx0 + cw, cy0 + ch], crop_text="кроп лица +50 %")
         image = mp.Image(image_format=mp.ImageFormat.SRGB,
                          data=np.ascontiguousarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
         result = self._net.detect(image)
         if not result.facial_transformation_matrixes:
             raise PoseFailure("landmarker_no_face")
+        if result.face_landmarks:
+            inp.note(points=[[round(cx0 + p.x * cw, 1), round(cy0 + p.y * ch, 1)] for p in result.face_landmarks[0]],
+                     points_text="478 точек сетки лица MediaPipe (овал до ушей, глаза, рот); по ним подгоняется 3D-модель")
         y, p, r = rotation_to_euler(np.asarray(result.facial_transformation_matrixes[0]))
         # знаки yaw/roll — как в зоопарке; pitch — без смены знака (замер на AFLW2000: у -p знак обратный)
         return -y, p, -r, 0.85
@@ -98,8 +103,11 @@ def _insight_points(net, inp: PoseInput) -> tuple[np.ndarray, Any]:
     from ...zoo.attributes import _insight_face
 
     face = _insight_face(face_context(inp))
-    pred = net.get(inp.bgr, face)
-    return np.asarray(pred, dtype=np.float64), face
+    pred = np.asarray(net.get(inp.bgr, face), dtype=np.float64)
+    if np.all(np.isfinite(pred[:, :2])):
+        inp.note(points=[[round(float(x), 1), round(float(y), 1)] for x, y in pred[:, :2]], points_kind="68",
+                 points_text="68 точек InsightFace: контур лица от уха до уха, брови, глаза, нос, рот")
+    return pred, face
 
 
 class Insight3D68(PoseBackend):
@@ -183,6 +191,10 @@ class Ddfa(PoseBackend):
         self._net = _shared("ofiq_pose", path, lambda: OfiqHeadPose(path))
 
     def _predict(self, inp: PoseInput) -> Optional[tuple[float, float, float, float]]:
+        x, y, w, h = inp.box  # кадр как у OFIQ (ddfa_crop): квадрат от 0.44 высоты над центром до 0.51 под ним
+        top, bottom = int(y + h / 2.0 - 0.44 * h), int(y + h / 2.0 + 0.51 * h)
+        left = int(x + w / 2.0 - (bottom - top) / 2.0)
+        inp.note(crop=[left, top, left + bottom - top, bottom], crop_text="кроп OFIQ → 120×120, параметры 3D-модели лица")
         angles = self._net.angles(face_context(inp))
         if angles is None:
             raise PoseFailure("face_too_small")

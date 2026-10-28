@@ -84,6 +84,34 @@ def test_crop_is_levelled_by_the_eye_line_only_when_it_fits():
     assert np.array_equal(a, b)
 
 
+def test_level_votes_and_edge_frame_is_shifted_not_painted():
+    """Наклон — медиана голосов (глаза + оценщики позы); у края кадр сдвигается/сужается, края не рисуются."""
+    from parser.analysis.pose import level as lv
+
+    pts = [[100, 100], [100 + 80 * np.cos(np.radians(9)), 100 + 80 * np.sin(np.radians(9))], [140, 140],
+           [110, 170], [170, 170]]
+    lvl = lv.measure(json.dumps(pts), {"sixdrepnet": 8.4, "sixdrepnet360_lp": 8.7, "insight3d68": 40.0, "bad": 90.0})
+    assert set(lvl.votes) == {"глаза", "sixdrepnet", "sixdrepnet360_lp", "insight3d68"}  # 90° — сбой, не голос
+    assert lvl.measured == pytest.approx(8.85, abs=0.01) and lvl.wanted == lvl.measured
+    assert lv.measure(None, {}).measured is None and lv.measure(None, {"a": 0.5}).wanted is None
+    # повёрнутое лицо: глаза ровные, а наклон головы в 3D у оценщиков большой — по линии глаз
+    flat = [[100, 100], [180, 100], [140, 140], [110, 170], [170, 170]]
+    turned = lv.measure(flat, {"a": 12.5, "b": 15.0, "c": 2.9})
+    assert turned.measured == 0.0 and "по линии глаз" in turned.rule and turned.wanted is None
+    # голова у верхнего края: кадр «как на документы» с поворотом вышел бы за фото
+    img = (np.random.default_rng(0).random((500, 400, 3)) * 255).astype(np.uint8)
+    face = (150.0, 50.0, 100.0, 120.0)
+    box = (110, 0, 290, 240)
+    fitted = lv.fit_rotated(box, face, 9.0, 400, 500)
+    assert fitted not in (None, box)  # сдвинут (или сужен), но лицо целиком, с полем
+    assert fitted[0] <= 150 - 12 and fitted[1] <= 50 - 12 and fitted[2] >= 250 + 12 and fitted[3] >= 170 + 12
+    out, rotated, note = lv.cut(img, box, face, lv.Level(9.0, {"глаза": 9.0}))
+    assert rotated == 9.0 and "выпрямлено" in note and "сдвинут" in note
+    assert out.shape[:2] == (fitted[3] - fitted[1], fitted[2] - fitted[0])
+    _, rotated, note = lv.cut(img, (0, 0, 120, 160), (0.0, 0.0, 100.0, 120.0), lv.Level(9.0, {}))
+    assert rotated == 0.0 and "не помещается" in note  # лицо в самом углу — как есть
+
+
 def _png(w=320, h=240):
     buf = io.BytesIO()
     from PIL import Image
@@ -117,7 +145,7 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     sync = lambda **kw: folders.sync(adb, data_dir=config.data_dir(), collector_path=config.db_path(),  # noqa: E731
                                      out_dir=out, crop=kw.pop("crop", CropSettings()), log=lambda _m: None, **kw)
     stats = sync()
-    assert stats == {"raw": 2, "faces": 4, "annotated": 2, "removed": 0, "errors": 0, "whole_photo": 1}
+    assert stats == {"raw": 2, "faces": 4, "annotated": 2, "removed": 0, "errors": 0, "whole_photo": 1, "leveled": 0}
     raw = sorted(os.listdir(os.path.join(out, "raw", "example.com")))
     assert raw[0] == f"{team.image_id:06d}_Сборная_2026.png"  # подпись в имени, «/» убран
     # кроп-исходник: фото целиком и флаг «Нужна проверка»
@@ -142,7 +170,7 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     ann = cv2.imread(os.path.join(out, "annotated", "example.com", f"{team.image_id:06d}_Сборная_2026.jpg"))
     assert ann.shape[:2] == (240, 320)
     # повторный запуск — ничего нового
-    assert sync() == {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "whole_photo": 0}
+    assert sync() == {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "whole_photo": 0, "leveled": 0}
     # другие параметры кропа — лица пересобраны, остальное нет
     stats = sync(crop=CropSettings(mode="tight"))
     assert stats["faces"] == 4 and stats["raw"] == 0 and stats["annotated"] == 0

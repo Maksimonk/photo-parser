@@ -60,3 +60,15 @@ class FakeLeftBright(Fake):
         w = inp.bgr.shape[1]
         left, right = float(inp.bgr[:, : w // 2].mean()), float(inp.bgr[:, w // 2:].mean())
         return (20.0 if left > right else 0.0), 0.0, 0.0, 0.9
+
+
+class FakeNoting(Fake):
+    """Как ``Fake``, но записывает, что видел (кадр и 5 точек) — для разбора позы во вкладке «Фото»."""
+
+    name = "fake_note"
+
+    def _predict(self, inp):
+        x, y, w, h = inp.box
+        inp.note(crop=[int(x), int(y), int(x + w), int(y + h)], crop_text="рамка лица",
+                 points=[[float(px), float(py)] for px, py in inp.landmarks5], points_kind="5")
+        return super()._predict(inp)

@@ -104,6 +104,7 @@ def start_dashboard(
         thread.start()
         _write_lock(pid=os.getpid(), port=bound, db_path=db_path)
         _start_autocalibrate(analysis_path)
+        _start_domains_checker(db_path)
         handle = DashboardHandle(
             url=f"http://{HOST}:{bound}/",
             port=bound,
@@ -118,6 +119,17 @@ def start_dashboard(
 
 
 _autocal = None
+_domains = None
+
+
+def _start_domains_checker(db_path: str) -> None:
+    """Сверка Excel/domains.xlsx с базой раз в 5 минут, пока работает дашборд (domains_file.py)."""
+    global _domains
+    if _domains is not None or os.environ.get("PHOTO_PARSER_DOMAINS_FILE", "1") == "0":
+        return
+    from .. import domains_file
+
+    _domains = domains_file.Checker(db_path).start()
 
 
 def _start_autocalibrate(analysis_path: str) -> None:
@@ -1044,6 +1056,16 @@ def _make_handler(ctx: _DashboardContext):
                     self._send_error(404, "not found")
                     return
                 self._send(200, "image/jpeg", body)
+                return
+            if path == "/api/review/photos.csv":
+                from . import review_api
+
+                chunks = review_api.photos_csv(query, ctx)
+                if chunks is None:
+                    self._send_error(404, "анализ ещё не запускался")
+                    return
+                self._send_stream("text/csv; charset=utf-8", chunks, {
+                    "Content-Disposition": 'attachment; filename="photos.csv"'})
                 return
             if path == "/api/review/search.csv":
                 from . import review_api

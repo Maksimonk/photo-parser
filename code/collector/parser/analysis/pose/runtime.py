@@ -154,21 +154,32 @@ class PoseFilter:
     def _ok(self, e: PoseEstimate) -> bool:
         return e.ok and e.confidence >= self.min_confidence
 
-    def _estimate(self, name: str, inp: PoseInput, mirrored: list) -> PoseEstimate:
-        """Ответ оценщика; с прогоном по отражению — сведённый с ним (отражение — одно на лицо)."""
+    def _estimate(self, name: str, inp: PoseInput, mirrored: list,
+                  trace: Optional[dict] = None) -> PoseEstimate:
+        """Ответ оценщика; с прогоном по отражению — сведённый с ним (отражение — одно на лицо).
+
+        ``trace`` — для разбора позы: прямой ответ, ответ по отражению и сведённый.
+        """
         backend = self._backend(name)
         direct = backend.estimate(inp)
         if not self.mirror:
+            if trace is not None:
+                trace[name] = {"direct": direct}
             return direct
         if not mirrored:
             mirrored.append(mirror_input(inp))
-        return merge(direct, unmirror(backend.estimate(mirrored[0])))
+        back = unmirror(backend.estimate(mirrored[0]))
+        merged = merge(direct, back)
+        if trace is not None:
+            trace[name] = {"direct": direct, "mirrored": back, "merged": merged}
+            trace["_mirror_input"] = mirrored[0]
+        return merged
 
-    def evaluate(self, inp: PoseInput) -> PoseOutcome:
+    def evaluate(self, inp: PoseInput, *, trace: Optional[dict] = None) -> PoseOutcome:
         estimates: dict[str, PoseEstimate] = {}
         mirrored: list[PoseInput] = []
         for name in (*self.primary, *((self.guard,) if self.guard else ()), *self.extra):
-            estimates[name] = self._estimate(name, inp, mirrored)
+            estimates[name] = self._estimate(name, inp, mirrored, trace)
         used = self.name
         if self.ensemble is not None:
             final = combine(self.ensemble, {k: v for k, v in estimates.items() if self._ok(v)})
@@ -182,7 +193,7 @@ class PoseFilter:
                 if name in self.primary:
                     continue
                 if name not in estimates:
-                    estimates[name] = self._estimate(name, inp, mirrored)
+                    estimates[name] = self._estimate(name, inp, mirrored, trace)
                 if self._ok(estimates[name]):
                     final, used, fell_back = estimates[name], f"{name} (запасной)", True
                     break

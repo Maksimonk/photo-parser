@@ -23,6 +23,8 @@ def _points(inp: PoseInput) -> np.ndarray:
         raise PoseFailure("no_landmarks")
     if float(np.hypot(*(pts[1] - pts[0]))) < 2.0:
         raise PoseFailure("face_too_small")
+    inp.note(points=[[round(float(x), 1), round(float(y), 1)] for x, y in pts[:5]], points_kind="5",
+             points_text="5 точек детектора: глаза, кончик носа, углы рта")
     return pts
 
 

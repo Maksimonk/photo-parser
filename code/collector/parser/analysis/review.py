@@ -863,6 +863,8 @@ def face_detail(db: Database, face_id: int, collector_path: Optional[str] = None
     from .search import face_status
 
     out["found"] = face_status(db, face_id, load_config(warn=lambda _m: None))  # поворот и «почему» словами
+    lvl = db.query_one("SELECT measured, rotated, note FROM face_level WHERE face_id = ?", (face_id,))
+    out["level"] = dict(lvl) if lvl else None  # наклон набок и выравнивание кропа
     return out
 
 

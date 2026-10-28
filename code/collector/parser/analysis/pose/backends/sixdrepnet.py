@@ -123,6 +123,7 @@ def _prepare(inp: PoseInput) -> np.ndarray:
     # как в demo.py: по x — 0.2·высоты рамки, по y — 0.2·ширины (у лиц рамки почти квадратные)
     x0, x1 = x0 - int(_PAD * bh), x1 + int(_PAD * bh)
     y0, y1 = y0 - int(_PAD * bw), y1 + int(_PAD * bw)
+    inp.note(crop=[x0, y0, x1, y1], crop_text="кроп лица +20 % → 224×224")
     crop = _crop_black(inp.bgr, x0, y0, x1, y1)
     rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
     # Resize(224) по короткой стороне, затем CenterCrop(224)

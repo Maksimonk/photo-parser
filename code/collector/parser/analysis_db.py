@@ -797,6 +797,22 @@ _ALPHA_SCHEMA = (
     "ALTER TABLE analysis_images ADD COLUMN alpha_fill TEXT",
 )
 
+# --- 015: выравнивание лица к 0° (pose/level.py) ---------------------------------------------
+# measured — наклон головы набок (медиана голосов: линия глаз, наклон по каждому оценщику позы);
+# rotated — на сколько повёрнут кроп в data/photos/faces и выгрузке (0 — не поворачивали), note — почему.
+_LEVEL_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS face_level (
+        face_id     INTEGER PRIMARY KEY,
+        measured    REAL,
+        votes_json  TEXT,
+        rotated     REAL    NOT NULL DEFAULT 0,
+        note        TEXT,
+        computed_at REAL    NOT NULL
+    )
+    """,
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -828,6 +844,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(12, "012_attribute_probes", _PROBES_SCHEMA),
     Migration(13, "013_head_pose", _POSE_SCHEMA),
     Migration(14, "014_alpha_cutouts", _ALPHA_SCHEMA),
+    Migration(15, "015_face_level", _LEVEL_SCHEMA),
 )
 
 

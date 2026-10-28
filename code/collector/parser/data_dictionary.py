@@ -659,6 +659,15 @@ _ANALYSIS: dict[str, dict[str, Any]] = {
         "reason": _c("pose_not_frontal / pose_tilted / pose_uncertain / pose_unknown"),
         "computed_at": _c("Посчитано", E),
     },
+    "face_level": {
+        "_": "Выравнивание лица к 0°: наклон головы набок и на сколько повёрнут кроп (исходник не меняется).",
+        "face_id": _c("Лицо"),
+        "measured": _c("Наклон головы (медиана голосов): > 0 — по часовой", "deg"),
+        "votes_json": _c("Голоса: линия глаз по 5 точкам и наклон по каждому оценщику позы", J),
+        "rotated": _c("На сколько повёрнут кроп в папке лиц и выгрузке (0 — не поворачивали)", "deg"),
+        "note": _c("Пояснение: выпрямлено / почему не повёрнут"),
+        "computed_at": _c("Посчитано", E),
+    },
     "face_dup_face_decisions": {
         "_": "Решения по лицам внутри групп дублей (keep / drop / undone).",
         "id": _c("Номер решения"),
@@ -781,7 +790,7 @@ TIME_COLUMNS: dict[str, dict[str, str]] = {
         "analysis_videos": "processed_at", "manual_faces": "created_at",
         "image_dup_clusters": "computed_at", "dup_scan_state": "updated_at",
         "face_clip_embeddings": "created_at", "probe_models": "trained_at", "probe_runs": "started_at",
-        "face_pose": "computed_at", "face_pose_decision": "computed_at",
+        "face_pose": "computed_at", "face_pose_decision": "computed_at", "face_level": "computed_at",
         "schema_migrations": "applied_at",
     },
 }

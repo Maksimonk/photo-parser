@@ -6,6 +6,8 @@
   параметры — ``CropSettings.from_config``; ключ и версия кода кропа — в манифесте).
   Снимок с удалённым фоном (прозрачный PNG/WebP): фон — нейтральный серый, как в анализе;
   ``--keep-alpha`` — кроп ``.png`` с прозрачностью как есть;
+* кропы выровнены к 0° (``pose/level.py``); ``head_tilt`` — измеренный наклон головы набок,
+  ``crop_rotated`` — на сколько повёрнут кроп, ``crop_rotation_note`` — почему так;
 * ``faces.csv`` — строка на лицо: откуда снимок, рамка, поворот головы по фильтру «анфас»
   (``pose_cone`` — угол от оси камеры, ``pose_yaw/pitch/roll``, решение), качество, персона, годно ли,
   убрано ли дублем, открытые флаги, доля прозрачного и «фон удалён» (``cutout``: доля ≥
@@ -414,7 +416,10 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
     log(f"[*] export --zip: отобрано лиц {len(ids)}")
     counts: dict[str, int] = {}
 
-    # 2) кропы (по снимку — одно чтение файла; тот же декодер, что в анализе)
+    # 2) кропы (по снимку — одно чтение файла; тот же декодер, что в анализе), выровненные к 0°
+    from .pose import level as lv
+
+    lv.attach(lambda sql, p: conn.execute(sql, p).fetchall(), selected)
     crop = CropSettings.from_config(cfg)
     by_sha: dict[str, list[dict[str, Any]]] = {}
     for f in selected:
@@ -445,7 +450,9 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
             entry = f"faces/{domain}/{_person_part(f['person_id'])}_{f['face_id']}.{'png' if alpha_png else 'jpg'}"
             data = png_bytes(image) if alpha_png else jpeg_bytes(image, cfg.export_jpeg_quality)
             archive.put(entry, data, stored=True)
-            crop_info[int(f["face_id"])] = {"file": entry, "whole_photo": int(share is not None)}
+            rotated, note = f.get("level_done") or (0.0, "кадр — фото целиком (лицо крупнее порога)")
+            crop_info[int(f["face_id"])] = {"file": entry, "whole_photo": int(share is not None),
+                                            "rotated": round(rotated, 2), "level_note": note}
             crops += 1
         if len(crop_info) % 2000 < len(faces):
             log(f"[*] export --zip: кропов {crops}/{len(ids)}")
@@ -460,6 +467,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                  "embedder", "reject_reason", *POSE_COLUMNS, *[f"quality_{c}" for c in QUALITY_FIELDS],
                  "person_id", "is_best",
                  "accepted", "excluded", "open_flags", "crop_file", "crop_whole_photo", "crop_error",
+                 "head_tilt", "crop_rotated", "crop_rotation_note",
                  "alpha_share", "cutout"]
     for a in attrs:
         face_cols += [a, f"{a}__source", f"{a}__confidence"]
@@ -488,7 +496,8 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                        *[_r(f[c]) if isinstance(f[c], float) else f[c] for c in POSE_COLUMNS],
                        *[_r(f[f"q_{c}"]) for c in QUALITY_FIELDS], f["person_id"], int(f["is_best"] or 0),
                        accepted, int(bool(f["excluded"])), int(f["open_flags"] or 0), ci.get("file"),
-                       ci.get("whole_photo"), ci.get("error"), _r(alpha_of.get(f["sha256"])),
+                       ci.get("whole_photo"), ci.get("error"),
+                       f["level"].measured if f.get("level") else None, ci.get("rotated"), ci.get("level_note"), _r(alpha_of.get(f["sha256"])),
                        int(is_cutout.get(f["sha256"], False))]
                 for a in attrs:
                     e = eff.get(fid, {}).get(a)

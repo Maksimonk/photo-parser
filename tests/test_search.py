@@ -70,7 +70,14 @@ def test_strictness_narrows_and_loosens_the_cone(adb):
     # «не уверен» (оценщики спорят) — тоже отказ одним поворотом: при смягчении берётся по оценке
     assert ids(adb, max_cone=18) == [1, 2, 3, 9]
     assert ids(adb, max_cone=25) == [1, 2, 3, 6, 9]
-    assert ids(adb, max_cone="any") == [1, 2]
+    # «все»: поворот не важен — годные и отклонённые только поворотом
+    assert ids(adb, angle="any") == ids(adb, max_cone="any") == [1, 2, 3, 6, 9]
+    assert ids(adb, angle="8") == [1]
+    # «больше 8° / 15°» — разбор того, что отсёк поворот (годные и «почти анфас»)
+    assert ids(adb, angle="gt8") == [2, 3, 6, 9] and ids(adb, angle=">15") == [3, 6]
+    # у отклонённых угол — просто условие на конус
+    assert ids(adb, status="rejected", angle="gt15") == [3, 4, 5, 6]
+    assert ids(adb, status="all", angle="8") == [1, 8, 10, 11]
     res = search.search(adb, search.Query.from_params({"max_cone": "18"}), CFG)
     assert {i["face_id"]: i["status"] for i in res["items"]} == {1: "good", 2: "good", 3: "near", 9: "near"}
     assert res["total"] == 4

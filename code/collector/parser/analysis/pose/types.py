@@ -31,6 +31,15 @@ class PoseInput:
         h, w = self.bgr.shape[:2]
         return w, h
 
+    def note(self, **info: Any) -> None:
+        """Для разбора позы во вкладке «Фото»: что видел текущий оценщик (кадр, точки).
+
+        Решения не меняет: пишет в ``cache["explain"][оценщик]`` (оценщика ставит ``estimate``).
+        """
+        who = self.cache.get("_who")
+        if who:
+            self.cache.setdefault("explain", {}).setdefault(who, {}).update(info)
+
     def square_crop(self, scale: float, *, shift_y: float = 0.0) -> tuple[np.ndarray, tuple[int, int, int, int]]:
         """Квадрат со стороной ``scale × max(w, h)`` рамки вокруг её центра (сдвиг — доля высоты).
 

@@ -151,6 +151,17 @@
     table.ftable img { width: 48px; height: 48px; object-fit: cover; cursor: pointer; display: block; }
     table.ftable td.num { text-align: right; font-variant-numeric: tabular-nums; }
     .ftablewrap { overflow-x: auto; }
+    /* разбор поворота головы (окно фото) */
+    .posebar { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+    .posebar label { display: flex; gap: 4px; align-items: center; }
+    .posecard { background: var(--paper); border: 1px solid var(--line); padding: 8px 10px; margin-top: 8px; }
+    .posecard .sum { margin: 4px 0; }
+    table.posetab { width: 100%; font-family: inherit; margin: 6px 0; }
+    table.posetab td, table.posetab th { padding: 3px 6px; vertical-align: top; }
+    table.posetab td.num { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    table.posetab tr.off { opacity: .45; }
+    .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; vertical-align: middle; margin-left: 4px; }
+    .pose-svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
     @media (max-width: 860px) { .detail, .qcard { grid-template-columns: 1fr; } .card { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -176,7 +187,7 @@
   <section class="panel active" id="found">
     <div class="groups" id="fStatus"></div>
     <div class="bar">
-      <label id="fAngleBox" title="Фильтр анализа берёт лица с поворотом головы до 15°. Строже — только самые прямые; мягче — ещё и «почти анфас»: отклонённые только поворотом (наклон и резкость в норме)">Поворот головы до <select id="fAngle"></select></label>
+      <label id="fAngleBox" title="Поворот головы (угол от камеры). Анализ берёт лица до 15°. «Все» и «больше 8° / 15°» у годных — ещё и отклонённые только поворотом: видно, что отсёк фильтр">Поворот головы <select id="fAngle"></select></label>
       <label id="fReasonBox" hidden>Почему отклонено <select id="fReason"></select></label>
       <span class="fattrs" id="fAttrs"></span>
       <label>Сайт <select id="fDomain"><option value="">все</option></select></label>
@@ -254,6 +265,9 @@
   </section>
 
   <section class="panel" id="photos">
+    <div class="bar"><span class="groups" id="pView" style="margin:0"><button class="btn active" data-v="grid">Плитки</button><button class="btn" data-v="table" title="Каждая собранная картинка (в том числе не скачанные и ещё не разобранные): откуда, размер, что показал анализ">Таблица — вся база фото</button></span>
+      <a class="btn" id="pCsv" href="/api/review/photos.csv" style="text-decoration:none;color:inherit" title="Вся база фото (выбранный вид) — открывается в Excel">Таблица в Excel</a>
+      <label title="Разбор поворота головы поверх фото (стрелки оценщиков, их кадры и точки)"><input type="checkbox" id="pPose"> показывать анализ поворота</label></div>
     <div class="groups" id="pKinds"></div>
     <div class="bar hint">Клик по фото — открыть: рамки найденных лиц и кнопка «Добавить лицо вручную», если модели кого-то не нашли.
       <span class="legend">Рамки: <span><i style="border-color:#16a34a"></i>годное лицо</span><span><i style="border-color:#f59e0b"></i>отбраковано (наведите — причина)</span><span><i style="border-color:#7c3aed"></i>добавлено вручную</span><span><span class="pending">ожидает анализа</span> — модели ещё не посчитали</span></span></div>
@@ -278,6 +292,9 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmt = (v, d = 2) => (v === null || v === undefined || v === "") ? "—" : (typeof v === "number" ? v.toFixed(d) : esc(v));
 let SUMMARY = null;
+// настройки вида в этом браузере (может не быть: приватный режим)
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* без хранилища — только на этот раз */ } };
 const undoStack = [];  // «Быстрая проверка»: {face_id, attribute} или {batch: ключ отмены}
 
 // --- слова вместо чисел -------------------------------------------------------------------------
@@ -443,7 +460,7 @@ const F_REASON_RU = {pose_not_frontal: "поворот головы", pose_uncer
 const fval = (sel) => { const el = $(sel); return el ? (el.value || el.dataset.want || "") : ""; };
 function foundParams() {
   const p = {status: F.status};
-  if (F.status === "good" && fval("#fAngle")) p.max_cone = fval("#fAngle");
+  if (fval("#fAngle")) p.angle = fval("#fAngle");
   if (F.status !== "good" && fval("#fReason")) p.reason = fval("#fReason");
   F_ATTRS.forEach((a) => { const v = $("#fa_" + a) ? fval("#fa_" + a) : (F.wantAttrs || {})[a]; if (v) p["a_" + a] = v; });
   if (fval("#fDomain")) p.domain = fval("#fDomain");
@@ -460,9 +477,11 @@ function saveFoundState() {
 function fillFoundControls(data) {
   const st = data.settings;
   const angle = $("#fAngle"), cur = angle.value || angle.dataset.want || "";
-  angle.innerHTML = `<option value="">${st.max_cone}° (как в анализе)</option>` + st.angles.filter((a) => a !== st.max_cone).map((a) =>
-    `<option value="${a}">${a}° — ${a < st.max_cone ? "строже" : "мягче: и «почти анфас»"}</option>`).join("") + '<option value="any">не важно</option>';
-  angle.value = cur; delete angle.dataset.want;
+  // у отклонённых и у всех «как в анализе» не значит ничего — там это «любой поворот»
+  angle.innerHTML = st.angles.filter(([v]) => F.status === "good" || v !== "any").map(([v, t]) =>
+    `<option value="${v}">${esc(F.status !== "good" && v === "" ? "любой поворот" : t)}</option>`).join("");
+  angle.value = [...angle.options].some((o) => o.value === cur) ? cur : "";
+  delete angle.dataset.want;
   const box = $("#fAttrs");
   if (!box.children.length) {
     const sel = (a) => `<label>${esc(aru(a))} <select id="fa_${a}" data-attr="${a}"></select></label>`;
@@ -497,7 +516,7 @@ function renderFoundStatus(data) {
   $("#fStatus").innerHTML = Object.entries(F_STATUS).map(([k, t]) =>
     `<button class="btn ${F.status === k ? "active" : ""}" data-s="${k}">${esc(t)}${k === F.status ? ` (${data.total})` : k === "rejected" ? ` (${rejected})` : ""}</button>`).join("");
   $("#fStatus").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { F.status = b.dataset.s; loadFound(true); }));
-  $("#fAngleBox").hidden = F.status !== "good";
+
   $("#fReasonBox").hidden = F.status === "good";
 }
 function turnWords(it) {
@@ -552,7 +571,7 @@ async function loadFound(reset) {
     F.data = data; F.loaded = true;
     F.items = reset ? data.items : F.items.concat(data.items); F.next = data.next;
     fillFoundControls(data); renderFoundStatus(data);
-    const loose = F.status === "good" && +fval("#fAngle") > data.settings.max_cone;
+    const loose = F.status === "good" && ["any", "gt8", "gt15"].includes(fval("#fAngle"));
     const nearN = loose ? F.items.filter((x) => x.status === "near").length : 0;
     $("#fCount").textContent = `Найдено лиц: ${data.total}, людей: ${data.persons}` + (loose ? ` (из них «почти анфас» на странице: ${nearN})` : "");
     $("#fGrid").classList.toggle("grid", F.view === "grid");
@@ -1231,12 +1250,18 @@ async function openFace(faceId, ids) {
   const sensitive = (n) => !!(attrSpec(n) || {}).sensitive;
   const rowOf = ([name, a]) => {
     const models = (a.models || []).map((m) => `${esc(m.model)}: ${esc(vru(name, m.value) ?? (m.value_num !== null ? fmt(m.value_num, 1) : (m.null_reason || "—")))} ${m.confidence !== null ? fmt(m.confidence) : ""}`).join("<br>");
-    const ens = a.ensemble ? `${esc(vru(name, a.ensemble.value) ?? fmt(a.ensemble.value_num, 1))} <span class="muted">${a.ensemble.confidence != null ? `уверены: ${certaintyWord(a.ensemble.confidence)}` : ""}</span>` : "—";
+    let ens = a.ensemble ? `${esc(vru(name, a.ensemble.value) ?? fmt(a.ensemble.value_num, 1))} <span class="muted">${a.ensemble.confidence != null ? `уверены: ${certaintyWord(a.ensemble.confidence)}` : ""}</span>` : "—";
+    // поворот головы решает фильтр «анфас» (оценщики позы), а не модели признаков — показываем его
+    if (name === "head_pose" && d.found && d.found.cone != null) {
+      ens = `фильтр «анфас»: <b>${d.found.status === "good" || d.found.cone <= d.found.max_cone ? "анфас" : "не анфас"}</b> <span class="muted">${Math.round(d.found.cone)}° при пороге ${d.found.max_cone}°</span>`;
+    }
     const control = a.kind === "categorical" ? `<select data-attr="${esc(name)}"><option value="">— как у моделей</option>${(a.values || []).map((v) => `<option value="${esc(v)}" ${a.manual === v ? "selected" : ""}>${esc(vru(name, v))}</option>`).join("")}</select>`
       : a.kind === "numeric" ? `<input type="text" inputmode="decimal" data-attr="${esc(name)}" value="${esc(a.manual ?? "")}" placeholder="число или пусто" style="width:110px">` : "";
     const hist = (a.history || []).map((h) => `${new Date(h.created_at * 1000).toLocaleString()} ${esc(h.reviewer || "")}: ${esc(vru(name, h.value) ?? "снято")}`).join("<br>");
     // признаки вне таксономии сайта (сырые шкалы моделей) — только в «Подробнее (модели)»
-    return `<tr class="${attrSpec(name) ? "" : "devcol"}"><td><b>${esc(aru(name))}</b></td><td class="devcol">${models}</td><td>${ens}</td><td>${control}${hist ? `<details class="more"><summary>история</summary><div class="muted">${hist}</div></details>` : ""}</td></tr>`;
+    // углы моделей признаков (не фильтра) — только под «Подробнее (модели)»: решает фильтр «анфас»
+    const devOnly = !attrSpec(name) || ["yaw", "pitch", "roll"].includes(name);
+    return `<tr class="${devOnly ? "devcol" : ""}"><td><b>${esc(aru(name))}</b></td><td class="devcol">${models}</td><td>${ens}</td><td>${control}${hist ? `<details class="more"><summary>история</summary><div class="muted">${hist}</div></details>` : ""}</td></tr>`;
   };
   const byName = (a, b) => aru(a[0]).localeCompare(aru(b[0]), "ru");
   const entries = Object.entries(d.attributes).sort(byName);
@@ -1257,10 +1282,10 @@ async function openFace(faceId, ids) {
     ${d.excluded ? '<div class="bad">Не выгружается (файл остаётся) — решение по дублям или «не лицо»</div>' : ""}
     <div class="detail ${showDev() ? "" : "hide-dev"}" id="faceDetail"><div><div class="imgwrap" id="imgwrap"><img id="orig" src="/orig/${d.sha256}"></div>
       <div class="muted devcol">рамки моделей: ${boxes.map((b) => `<span style="color:${b.color}">${esc(b.model_name)} ${fmt(b.score)}</span>`).join(" · ") || "только общая"}</div>
-      <div>${d.found && d.found.cone != null ? `поворот головы: <b>${Math.round(d.found.cone)}°</b>${d.found.direction ? ` (${esc(d.found.direction)})` : ""} при пороге ${d.found.max_cone}° · ` : ""}качество: <b>${esc(qualityWord(d.quality) || "ещё не посчитано")}</b> ·
+      <div>${d.found && d.found.cone != null ? `поворот головы: <b>${Math.round(d.found.cone)}°</b>${d.found.direction ? ` (${esc(d.found.direction)})` : ""} при пороге ${d.found.max_cone}° · ` : ""}${d.level && d.level.measured != null ? `наклон набок ${d.level.measured > 0 ? "+" : ""}${d.level.measured.toFixed(1)}°${d.level.rotated ? " — кроп выпрямлен" : ""} · ` : ""}качество: <b>${esc(qualityWord(d.quality) || "ещё не посчитано")}</b> ·
         ${d.found && d.found.status !== "good" ? `<span class="bad">не в годных: ${esc(d.found.why || rej || "")}</span>` : rej ? `<span class="bad">отбраковано: ${esc(rej)}</span>` : "годное лицо"}</div>
       ${d.flags.length ? `<div><b>Вопросы по лицу</b>${flagsTable(d.flags)}</div>` : ""}
-      <div class="actions"><button class="btn" id="openPhoto">Всё фото / добавить лицо</button>
+      <div class="actions"><button class="btn" id="openPhoto">Всё фото / добавить лицо</button> <button class="btn" id="openPose" title="Фото с разбором: как оценщики посчитали поворот головы">Разбор поворота</button>
         ${d.detector === "manual" && d.reject_reason !== "manual_removed" ? '<button class="btn" id="removeManual">Убрать это лицо (добавлено вручную)</button>' : ""}</div></div>
     <div><table><tr><th>признак</th><th class="devcol">модели</th><th>предложение моделей</th><th>ваша метка</th></tr>${rows}</table>
       ${extra ? `<details class="more" style="margin-top:8px"><summary>Дополнительные признаки (для обучения)</summary>
@@ -1280,6 +1305,7 @@ async function openFace(faceId, ids) {
   if ($("#fPrev")) $("#fPrev").addEventListener("click", () => faceStep(-1));
   if ($("#fNext")) $("#fNext").addEventListener("click", () => faceStep(1));
   $("#openPhoto").addEventListener("click", () => openPhoto(d.sha256));
+  $("#openPose").addEventListener("click", () => openPhoto(d.sha256, {pose: true}));
   if ($("#removeManual")) $("#removeManual").addEventListener("click", async () => {
     try { await post("face/remove", {face_id: d.face_id}); toast("Лицо убрано"); openPhoto(d.sha256); }
     catch (e) { toast(e.message, true); }
@@ -1364,9 +1390,43 @@ function flagsTable(flags) {
 }
 
 // ============================ «Фото»: найденные лица и добавление вручную ================================
-const P = {kind: "all", next: null, items: []};
+const P = {kind: "all", next: null, items: [], view: "grid", tkind: "all"};
 const P_KINDS = {all: "все", no_face: "модели лиц не нашли", with_faces: "с лицами", manual: "добавлены вручную"};
+function photoTable(items) {
+  const head = ["", "№", "сайт · страница", "размер", "формат", "скачивание", "анализ", "лиц", "годных", "лучший поворот"];
+  const rows = items.map((it) => {
+    const analyzed = it.a_status != null;
+    const thumb = analyzed ? `<img loading="lazy" src="/thumb/${it.sha256}.jpg" alt="">` : "";
+    const page = it.page_url ? `<a href="${esc(it.page_url)}" target="_blank" rel="noopener noreferrer" title="${esc(it.page_url)}">${esc(it.page_title || it.page_url)}</a>` : "—";
+    return `<tr data-sha="${analyzed ? esc(it.sha256) : ""}" data-src="${esc(it.source_url)}"><td>${thumb}</td><td>${it.image_id}</td>
+      <td><b>${esc(it.page_domain || "—")}</b><br><span class="hint">${page}</span></td>
+      <td class="num">${it.width && it.height ? `${it.width}×${it.height}` : "—"}</td><td>${esc(it.format || "—")}</td>
+      <td>${esc(it.download)}</td><td>${esc(it.analysis)}</td><td class="num">${it.faces || 0}</td><td class="num">${it.good || 0}</td>
+      <td class="num">${it.best_cone != null ? Math.round(it.best_cone) + "°" : "—"}</td></tr>`;
+  }).join("");
+  return `<div class="ftablewrap"><table class="ftable"><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr>${rows}</table></div>`;
+}
+async function loadPhotoTable(reset) {
+  const q = new URLSearchParams({kind: P.tkind, limit: 100});
+  if (!reset && P.next) q.set("after", P.next);
+  const data = await getJSON("/api/review/photos?" + q);
+  P.items = reset ? data.items : P.items.concat(data.items); P.next = data.next;
+  $("#pKinds").innerHTML = Object.entries(data.kinds).map(([k, t]) =>
+    `<button class="btn ${P.tkind === k ? "active" : ""}" data-k="${k}">${esc(t)} (${data.counts[k] ?? 0})</button>`).join("");
+  $("#pKinds").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { P.tkind = b.dataset.k; loadPhotos(true); }));
+  $("#pCsv").href = "/api/review/photos.csv?" + new URLSearchParams({kind: P.tkind});
+  $("#pGrid").classList.remove("grid", "photos");
+  $("#pGrid").innerHTML = P.items.length ? photoTable(P.items) : '<div class="empty">Здесь пусто.</div>';
+  $("#pGrid").querySelectorAll("tr[data-src]").forEach((tr) => tr.addEventListener("click", (e) => {
+    if (e.target.closest("a")) return;
+    if (tr.dataset.sha) openPhoto(tr.dataset.sha, {pose: $("#pPose").checked}); else window.open(tr.dataset.src, "_blank", "noopener");
+  }));
+  $("#pMore").hidden = !P.next;
+}
 async function loadPhotos(reset) {
+  if (P.view === "table") return loadPhotoTable(reset);
+  $("#pGrid").classList.add("grid", "photos");
+  $("#pCsv").href = "/api/review/photos.csv?" + new URLSearchParams({kind: "all"});
   const q = new URLSearchParams({kind: P.kind, limit: 60});
   if (!reset && P.next) q.set("after", P.next);
   const data = await getJSON("/api/review/images?" + q);
@@ -1378,10 +1438,17 @@ async function loadPhotos(reset) {
       <img loading="lazy" src="/thumb/${it.sha256}.jpg" alt="">${it.manual ? `<span class="tag">вручную: ${it.manual}</span>` : ""}
       <div class="val"><span>${it.faces ? `лиц: ${it.faces}` : "лиц нет"}</span><span>фото №${it.image_id}</span></div></div>`).join("")
     : '<div class="empty">Здесь пусто.</div>';
-  $("#pGrid").querySelectorAll(".tile").forEach((t) => t.addEventListener("click", () => openPhoto(t.dataset.sha)));
+  $("#pGrid").querySelectorAll(".tile").forEach((t) => t.addEventListener("click", () => openPhoto(t.dataset.sha, {pose: $("#pPose").checked})));
   $("#pMore").hidden = !P.next;
 }
 $("#pMore").addEventListener("click", () => loadPhotos(false));
+$("#pView").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+  P.view = b.dataset.v; P.next = null;
+  $("#pView").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+  writeState({pView: P.view === "grid" ? "" : P.view}); loadPhotos(true);
+}));
+$("#pPose").checked = lsGet("poseView") === "1";
+$("#pPose").addEventListener("change", (e) => { POSE.on = e.target.checked; lsSet("poseView", POSE.on ? "1" : "0"); });
 
 const TAG_ATTRS = ["gender", "glasses", "headwear", "face_mask", "facial_hair", "expression", "eyes", "mouth",
   "head_pose", "gaze_at_camera", "tattoo_visible", "piercing_visible", "heavy_makeup_or_filter", "relevance"];
@@ -1438,16 +1505,202 @@ function faceDrawer({wrap, img, sha, hint, tagBox, onSaved, onCancel}) {
 function faceColor(f) { return f.manual ? "#7c3aed" : (f.reject_reason ? "#f59e0b" : "#16a34a"); }
 function faceTitle(f) { return f.reject_reason ? `отбраковано: ${rejectRu(f.reject_reason)}` : (f.manual ? "добавлено вручную" : "годное лицо"); }
 
-async function openPhoto(sha) {
+// ============================ разбор поворота головы (окно фото) ============================
+// Стрелка — куда смотрит нос: направление лица, спроецированное на кадр (0 — прямо в объектив).
+// Пунктирный круг — граница конуса (15°): конец стрелки внутри — анфас; точечный — 8°.
+const POSE_COLORS = {sixdrepnet360_lp: "#e11d48", sixdrepnet: "#2563eb", insight3d68: "#0d9488", mediapipe: "#9333ea",
+  ddfa: "#ea580c", insight68_pnp: "#0891b2", heuristic5: "#a16207", pnp5: "#64748b", sixdrepnet360: "#db2777",
+  whenet: "#4f46e5", hopenet: "#059669", fsanet: "#b45309"};
+const poseColor = (n) => POSE_COLORS[n] || "#334155";
+const POSE = {on: lsGet("poseView") === "1", pair: lsGet("posePair") === "1", extra: false, data: {}, off: {}, token: null};
+const FALSE_FACE = ["low_confidence", "not_face", "manual_removed"];
+const POSE_FINAL = "__final";
+
+function poseEst(face, name) {  // ответ оценщика: живой разбор, иначе из базы
+  const live = face.live && face.live.estimators[name];
+  if (live) return live.merged;
+  const st = face.estimators.find((e) => e.name === name);
+  return st ? st.stored : null;
+}
+function poseNames(face) {
+  const names = face.estimators.map((e) => e.name);
+  if (face.live) Object.keys(face.live.estimators).forEach((n) => { if (!names.includes(n)) names.push(n); });
+  return names;
+}
+function poseRole(face, name) {
+  const live = face.live && face.live.estimators[name];
+  if (live) return live.role;
+  const st = face.estimators.find((e) => e.name === name);
+  return st ? st.role : "extra";
+}
+function poseDir(e) {
+  if (!e || e.yaw == null) return "";
+  const parts = [];
+  if (Math.abs(e.yaw) >= 1) parts.push(`${e.yaw > 0 ? "влево" : "вправо"} ${Math.round(Math.abs(e.yaw))}°`);
+  if (Math.abs(e.pitch) >= 1) parts.push(`${e.pitch > 0 ? "вниз" : "вверх"} ${Math.round(Math.abs(e.pitch))}°`);
+  if (e.roll != null && Math.abs(e.roll) >= 1) parts.push(`наклон ${Math.round(Math.abs(e.roll))}°`);
+  return parts.join(", ");
+}
+function poseCell(e) {
+  if (!e) return '<span class="muted">—</span>';
+  if (e.error || e.cone == null) return `<span class="bad">не ответил${e.error ? `: ${esc(e.error)}` : ""}</span>`;
+  return `<b>${e.cone.toFixed(1)}°</b> <span class="hint">${esc(poseDir(e))}</span>`;
+}
+function poseVisible(faceId, name) {
+  const off = POSE.off[faceId] || {};
+  if (name in off) return !off[name];
+  const face = POSE.data[faceId];
+  return name === POSE_FINAL || ["member", "guard", "fallback"].includes(poseRole(face, name));
+}
+
+function drawPose(img, wrap) {
+  wrap.querySelectorAll(".pose-svg").forEach((n) => n.remove());
+  if (!POSE.on || !img.naturalWidth) return;
+  const W = img.naturalWidth, H = img.naturalHeight, sw = Math.max(1.5, W / 450), fs = Math.max(11, W / 55);
+  let defs = "", body = "";
+  const marker = (c) => {
+    const id = "ar" + c.slice(1);
+    if (!defs.includes(id)) defs += `<marker id="${id}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="${c}"/></marker>`;
+    return id;
+  };
+  const arrow = (x, y, e, L, c, width, dash = "") => {
+    if (!e || e.yaw == null || e.cone == null) return "";
+    const ry = e.yaw * Math.PI / 180, rp = e.pitch * Math.PI / 180;
+    const fx = -Math.sin(ry) * Math.cos(rp), fy = Math.sin(rp);  // yaw > 0 — нос к левому краю, pitch > 0 — вниз
+    return `<line x1="${x}" y1="${y}" x2="${x + fx * L}" y2="${y + fy * L}" stroke="${c}" stroke-width="${width}" ${dash ? `stroke-dasharray="${dash}"` : ""} marker-end="url(#${marker(c)})"/>`;
+  };
+  const label = (x, y, text, size, bold) => `<text x="${x}" y="${y}" fill="#fff" stroke="#000" stroke-width="${size / 10}" paint-order="stroke" font-size="${size}" ${bold ? 'font-weight="700"' : ""}>${esc(text)}</text>`;
+  Object.values(POSE.data).forEach((face) => {
+    const [bx, by, bw, bh] = face.box, lm = face.landmarks5;
+    const nose = lm && lm[2] ? lm[2] : [bx + bw / 2, by + bh * 0.55];
+    const L = bh * 1.15, thr = (face.filter && face.filter.threshold) || 15;
+    const r = (deg) => L * Math.sin(deg * Math.PI / 180);
+    body += `<circle cx="${nose[0]}" cy="${nose[1]}" r="${r(8)}" fill="none" stroke="#fff" stroke-width="${sw * .7}" stroke-dasharray="${sw},${sw * 2}" opacity=".9"/>`;
+    body += `<circle cx="${nose[0]}" cy="${nose[1]}" r="${r(thr)}" fill="rgba(255,255,255,.08)" stroke="#fff" stroke-width="${sw}" stroke-dasharray="${sw * 4},${sw * 3}"/>`;
+    body += label(nose[0] + r(thr) + 4, nose[1], `${thr}°`, fs * .8);
+    // что видели оценщики: кадр и точки
+    poseNames(face).forEach((name) => {
+      if (!poseVisible(face.face_id, name)) return;
+      const c = poseColor(name), live = face.live && face.live.estimators[name];
+      const seen = (live && live.seen) || {};
+      if (seen.crop) {
+        const [x0, y0, x1, y1] = seen.crop;
+        body += `<rect x="${x0}" y="${y0}" width="${x1 - x0}" height="${y1 - y0}" fill="none" stroke="${c}" stroke-width="${sw * .8}" stroke-dasharray="${sw * 3},${sw * 2}"/>`;
+      }
+      if (seen.points) {
+        const pts = seen.points, dot = seen.points_kind === "5" ? sw * 2 : pts.length > 100 ? Math.max(1.2, sw * .7) : sw * .9;
+        if (seen.points_kind === "68") {  // контур лица от уха до уха, брови, нос, глаза, рот — линиями
+          const poly = (a, b, close) => `<polyline points="${pts.slice(a, b).map((p) => p.join(",")).join(" ")}${close ? " " + pts[a].join(",") : ""}" fill="none" stroke="${c}" stroke-width="${sw * .7}" opacity=".9"/>`;
+          body += poly(0, 17) + poly(17, 22) + poly(22, 27) + poly(27, 31) + poly(31, 36) + poly(36, 42, 1) + poly(42, 48, 1) + poly(48, 60, 1);
+        }
+        pts.forEach((p) => { body += `<circle cx="${p[0]}" cy="${p[1]}" r="${dot}" fill="${c}" opacity="${pts.length > 100 ? .75 : .95}"/>`; });
+      }
+      if (POSE.pair && live && live.mirrored) {
+        body += arrow(nose[0], nose[1], live.direct, L, c, sw * .8);
+        body += arrow(nose[0], nose[1], live.mirrored, L, c, sw * .8, `${sw},${sw * 1.5}`);
+      }
+      body += arrow(nose[0], nose[1], poseEst(face, name), L, c, sw * 1.3);
+    });
+    // итог фильтра: жирная стрелка (зелёная — по позе годно, красная — нет) и наклон набок
+    if (poseVisible(face.face_id, POSE_FINAL)) {
+      const fin = face.live ? face.live.final : face.decision;
+      const keep = (face.live ? face.live.decision : face.decision.decision) === "keep";
+      body += arrow(nose[0], nose[1], fin, L, keep ? "#16a34a" : "#dc2626", sw * 2.6);
+      if (fin && fin.cone != null) body += label(nose[0] + 6, nose[1] - r(thr) - 6, `${fin.cone.toFixed(1)}°`, fs, true);
+      if (lm && lm[0] && lm[1]) {  // жёлтая — линия глаз, белая пунктирная — горизонт
+        const [ax, ay] = lm[0], [bx2, by2] = lm[1], mx = (ax + bx2) / 2, my = (ay + by2) / 2;
+        const half = Math.hypot(bx2 - ax, by2 - ay) * 1.1, ang = Math.atan2(by2 - ay, bx2 - ax);
+        body += `<line x1="${mx - half}" y1="${my}" x2="${mx + half}" y2="${my}" stroke="#fff" stroke-width="${sw * .6}" stroke-dasharray="${sw * 2},${sw * 2}" opacity=".8"/>`;
+        body += `<line x1="${mx - half * Math.cos(ang)}" y1="${my - half * Math.sin(ang)}" x2="${mx + half * Math.cos(ang)}" y2="${my + half * Math.sin(ang)}" stroke="#facc15" stroke-width="${sw}"/>`;
+      }
+    }
+  });
+  wrap.insertAdjacentHTML("beforeend", `<svg class="pose-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><defs>${defs}</defs>${body}</svg>`);
+}
+
+function posePanel() {
+  const faces = Object.values(POSE.data);
+  if (!faces.length) return '<div class="hint">На фото нет лиц для разбора поворота.</div>';
+  return faces.map((face) => {
+    const live = face.live, thr = face.filter.threshold, fin = live ? live.final : face.decision;
+    const keep = (live ? live.decision : face.decision.decision) === "keep";
+    const status = face.decision.status === "good" ? '<span class="ok">годно</span>'
+      : `<span class="bad">не в годных: ${esc(face.decision.why || "")}</span>`;
+    const rows = poseNames(face).map((name) => {
+      const st = face.estimators.find((e) => e.name === name), lv = live && live.estimators[name];
+      const seen = (lv && lv.seen) || {}, on = poseVisible(face.face_id, name);
+      const what = [seen.crop_text, seen.points_text].filter(Boolean).join("; ") || (lv ? "только углы" : "—");
+      const wait = '<span class="muted">…</span>';
+      return `<tr class="${on ? "" : "off"}"><td><label><input type="checkbox" data-face="${face.face_id}" data-est="${esc(name)}" ${on ? "checked" : ""}><span class="swatch" style="background:${poseColor(name)}"></span></label></td>
+        <td><b>${esc(name)}</b><br><span class="hint">${esc(st ? st.title : "")}</span></td>
+        <td>${esc((lv || st || {}).role_text || "")}${live && live.chosen === name ? ' <b class="ok">← дал итог</b>' : ""}</td>
+        <td class="hint">${esc(what)}</td>
+        <td class="num">${lv ? poseCell(lv.direct) : wait}</td>
+        <td class="num">${lv ? (lv.mirrored ? poseCell(lv.mirrored) : '<span class="muted">нет</span>') : wait}</td>
+        <td class="num">${poseCell(lv ? lv.merged : st && st.stored)}${lv && lv.merge_rule ? `<br><span class="hint">${esc(lv.merge_rule)}</span>` : ""}</td></tr>`;
+    }).join("");
+    const order = live && live.order.length
+      ? `Участники по конусу: ${live.order.map(([n, c]) => `${esc(n)} ${c.toFixed(1)}°`).join(" · ")}; ${esc(face.filter.mode_text)}${live.chosen ? ` → <b>${esc(live.chosen)}</b>` : ""}.`
+      : esc(face.filter.mode_text) + ".";
+    const verdict = fin && fin.cone != null
+      ? `<b>${fin.cone.toFixed(1)}°</b> ${keep ? "≤" : ">"} ${thr}° → ${keep ? '<span class="ok">анфас</span>' : '<span class="bad">не анфас</span>'}${fin.roll != null ? `; наклон набок ${Math.abs(fin.roll).toFixed(1)}° (допустимо до ${face.filter.max_roll}°)` : ""}`
+      : "поворот не оценить";
+    const lvl = face.level;
+    const votes = lvl && lvl.votes ? Object.entries(lvl.votes).map(([k, v]) => `${esc(k)} ${v > 0 ? "+" : ""}${v.toFixed(1)}°`).join(" · ") : "";
+    const level = lvl
+      ? `Наклон набок (жёлтая линия — глаза, белая — горизонт): ${votes} → ${lvl.measured != null ? `<b>${lvl.measured > 0 ? "+" : ""}${lvl.measured.toFixed(1)}°</b>` : "—"}. Кроп в папке лиц: ${esc(lvl.note || "")}.`
+      : "Выравнивание кропа ещё не считалось (посчитается при следующем анализе или python -m scraper photos).";
+    const waitLive = face.live_error ? `<div class="bad">Живой разбор не удался: ${esc(face.live_error)}</div>`
+      : !live ? '<div class="hint">Что видел каждый оценщик — считаю (модели прогоняются заново; первый раз до ~10 с)…</div>' : "";
+    return `<div class="posecard"><b>Лицо №${face.face_id}</b> — итог фильтра: ${verdict} · ${status}
+      ${face.decision.manual_pose ? ` · <span class="pending">ваша метка: ${esc(vru("head_pose", face.decision.manual_pose))}</span>` : ""}
+      <div class="sum">${order}${face.filter.mirror ? " Каждый оценщик смотрит лицо и его зеркальное отражение (поворот меняет знак): близкие ответы усредняются, далёкие — берётся осторожный." : ""}</div>
+      <div class="sum">${level}</div>${waitLive}
+      <table class="posetab"><tr><th><label title="итог фильтра: жирная стрелка"><input type="checkbox" data-face="${face.face_id}" data-est="${POSE_FINAL}" ${poseVisible(face.face_id, POSE_FINAL) ? "checked" : ""}>итог</label></th>
+        <th>оценщик</th><th>роль</th><th>что видел</th><th>прямо</th><th>по отражению</th><th>ответ оценщика</th></tr>${rows}</table></div>`;
+  }).join("");
+}
+
+async function loadPose(d, img, wrap) {
+  const token = POSE.token = d.sha256 + (POSE.extra ? "+" : "") + Date.now();
+  POSE.data = {};
+  const box = $("#posePanel");
+  if (!POSE.on) { box.innerHTML = ""; drawPose(img, wrap); return; }
+  box.innerHTML = '<div class="hint">Разбор поворота: загружаю…</div>';
+  const real = d.faces.filter((f) => !FALSE_FACE.includes(f.reject_reason));
+  const paint = () => { if (POSE.token !== token) return; drawPose(img, wrap); box.innerHTML = posePanel(); };
+  for (const f of real) {
+    try { POSE.data[f.face_id] = await getJSON(`/api/review/pose/${f.face_id}`); } catch (e) { /* лицо без позы — пропуск */ }
+  }
+  paint();
+  for (const f of real) {  // живой разбор: кадры и точки оценщиков (по одному лицу — модели под замком)
+    if (POSE.token !== token || !POSE.data[f.face_id]) continue;
+    try {
+      const full = await getJSON(`/api/review/pose/${f.face_id}?live=1${POSE.extra ? "&extra=1" : ""}`);
+      if (POSE.token !== token) return;
+      POSE.data[f.face_id] = full;
+    } catch (e) { if (POSE.data[f.face_id]) POSE.data[f.face_id].live_error = e.message; }
+    paint();
+  }
+}
+
+async function openPhoto(sha, opts = {}) {
   const d = await getJSON("/api/review/image/" + sha);
+  if (opts.pose) { POSE.on = true; lsSet("poseView", "1"); }
+  POSE.off = {}; POSE.extra = false;
   $("#modalBox").dataset.face = "";
   $("#modalBox").innerHTML = `
     <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><b>Фото №${d.image_id ?? "—"}</b>
       <span><button class="btn primary" id="startDraw">Добавить лицо вручную</button> <button class="btn" id="closeModal">Закрыть (Esc)</button></span></div>
     <div>${sourceLine(d)}</div>
+    <div class="posebar"><label title="Как фильтр «анфас» посчитал поворот головы: стрелки оценщиков, их кадры и точки, итог"><input type="checkbox" id="poseToggle" ${POSE.on ? "checked" : ""}> <b>Показывать анализ поворота</b></label>
+      <label title="Тонкая сплошная — ответ по исходному лицу, тонкая пунктирная — по зеркальному отражению"><input type="checkbox" id="posePair" ${POSE.pair ? "checked" : ""}> прямой и зеркальный ответы</label>
+      <label title="Остальные оценщики (в решении не участвуют) — для сравнения"><input type="checkbox" id="poseExtra"> все 12 оценщиков</label>
+      <span class="hint">стрелка — куда смотрит нос; конец внутри пунктирного круга — в пределах порога (15°), точечный круг — 8°</span></div>
     <div class="muted" id="drawHint">Лиц на фото: ${d.faces.length}. Клик по рамке — карточка лица.
       <span class="legend"><span><i style="border-color:#16a34a"></i>годное</span><span><i style="border-color:#f59e0b"></i>отбраковано</span><span><i style="border-color:#7c3aed"></i>вручную</span></span></div>
     <div class="imgwrap" id="pwrap" style="margin-top:8px"><img id="porig" src="/orig/${d.sha256}" draggable="false"></div>
+    <div id="posePanel"></div>
     <div id="tagBox"></div>`;
   $("#modal").classList.add("open");
   $("#closeModal").addEventListener("click", closeModal);
@@ -1465,14 +1718,29 @@ async function openPhoto(sha) {
     });
     wrap.querySelectorAll(".box-overlay.clickable").forEach((n) => n.addEventListener("click", () => openFace(+n.dataset.id, d.faces.map((f) => f.face_id))));
     drawer.paint();
+    drawPose(img, wrap);
   };
-  img.addEventListener("load", drawFaces); if (img.complete && img.naturalWidth) drawFaces();
+  let started = false;
+  const start = () => { drawFaces(); if (!started) { started = true; loadPose(d, img, wrap); } };
+  img.addEventListener("load", start); if (img.complete && img.naturalWidth) start();
   $("#startDraw").addEventListener("click", drawer.begin);
+  $("#poseToggle").addEventListener("change", (e) => {
+    POSE.on = e.target.checked; lsSet("poseView", POSE.on ? "1" : "0");
+    if ($("#pPose")) $("#pPose").checked = POSE.on;
+    loadPose(d, img, wrap);
+  });
+  $("#posePair").addEventListener("change", (e) => { POSE.pair = e.target.checked; lsSet("posePair", POSE.pair ? "1" : "0"); drawPose(img, wrap); });
+  $("#poseExtra").addEventListener("change", (e) => { POSE.extra = e.target.checked; if (POSE.on) loadPose(d, img, wrap); });
+  $("#posePanel").addEventListener("change", (e) => {
+    const cb = e.target.closest("input[data-est]"); if (!cb) return;
+    (POSE.off[cb.dataset.face] = POSE.off[cb.dataset.face] || {})[cb.dataset.est] = !cb.checked;
+    drawPose(img, wrap); $("#posePanel").innerHTML = posePanel();
+  });
 }
 // ============================ справка «?» ==========================================================
 const HELP = `<div style="display:flex;justify-content:space-between"><h3>Как размечать</h3><button class="btn" id="helpClose">Закрыть (Esc)</button></div>
-  <p><b>Найдено</b> — результат: годные лица в анфас. Фильтры — пол, возраст, очки, сайт; <b>поворот головы</b>: анализ берёт лица
-  до 15°, здесь можно строже (10°, 12°) или мягче (18°, 20° — ещё и «почти анфас», отклонённые только поворотом). Под отклонёнными —
+  <p><b>Найдено</b> — результат: годные лица в анфас. Фильтры — пол, возраст, очки, сайт; <b>поворот головы</b>: «до 8°», «до 15°»
+  (как в анализе), «все», «больше 8°», «больше 15°» — у годных последние три добавляют отклонённые только поворотом (что отсёк фильтр). Под отклонёнными —
   почему, с числами. «Не анфас» / «Это анфас» поправляет фильтр сразу; <kbd>Z</kbd> — отменить. «Выгрузить найденное» — zip с кропами и таблицами.</p>
   <p><b>Как проверить поворот лица.</b> На плитке в углу — угол от камеры (0° — смотрит прямо в объектив). «Таблица» — по осям:
   влево/вправо, вверх/вниз (по кадру, как видит зритель) и наклон набок; сортировка «сначала самые прямые». Порог можно сдвинуть
@@ -1571,6 +1839,7 @@ document.addEventListener("keydown", (e) => {
     if (st.qRejected === "1") $("#qRejected").checked = true;
     if (st.qCheck) { $("#qCheck").value = st.qCheck; $("#qMore").open = true; }
     restoreFoundState(st);
+    if (st.pView === "table") { P.view = "table"; $("#pView").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.v === "table")); }
     const tab = ["found", "label", "dups", "verify", "photos", "dev"].includes(st.tab) ? st.tab : "found";
     showTab(tab);
     setInterval(() => loadSummary().catch(() => {}), 30000);

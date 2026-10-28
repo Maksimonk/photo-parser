@@ -160,6 +160,21 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, face_groups.list_groups(
                 db, section=_one(query, "section", "manual"), min_size=int(_one(query, "min_size", 2)),
                 after=after, limit=min(50, int(_one(query, "limit", 12))))
+        if route == "photos":
+            from ..analysis import photo_base
+
+            after = _one(query, "after")
+            return 200, photo_base.rows(db, ctx.db_path, kind=_one(query, "kind", "all"),
+                                        after=int(after) if after else None,
+                                        limit=min(500, int(_one(query, "limit", 100))))
+        if route.startswith("pose/"):
+            from ..analysis.pose import explain
+
+            data = explain.explain(
+                db, int(route[len("pose/"):]), _analysis_config(), data_dir=ctx.data_dir,
+                cache_dir=os.path.join(os.path.dirname(ctx.analysis_path), "pose_explain"),
+                live_run=_one(query, "live") == "1", extra=_one(query, "extra") == "1")
+            return (200, data) if data else (404, {"error": "нет лица"})
         if route == "search":
             from ..analysis import search
 
@@ -237,6 +252,24 @@ def search_csv(query: dict[str, list[str]], ctx: Any) -> Optional[Any]:
         try:
             yield from search.table_csv(db, search.Query.from_params(params), _analysis_config(),
                                         sort=params.get("sort", "quality"), collector_path=ctx.db_path)
+        finally:
+            db.close()
+
+    return chunks()
+
+
+def photos_csv(query: dict[str, list[str]], ctx: Any) -> Optional[Any]:
+    """Вся база фото в CSV (поток); база закрывается, когда поток дочитан."""
+    from ..analysis import photo_base
+
+    db = _db(ctx.analysis_path)
+    if db is None:
+        return None
+    kind = _one(query, "kind", "all")
+
+    def chunks() -> Any:
+        try:
+            yield from photo_base.table_csv(db, ctx.db_path, kind=kind)
         finally:
             db.close()
 
@@ -378,40 +411,53 @@ THUMBS_DIR = os.path.join("thumbs", "v2")
 
 
 def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
-    """Кроп лица с полем (JPEG ≤ 256 px), кэш на диске рядом с базой."""
-    cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), THUMBS_DIR)
-    cached = os.path.join(cache_dir, f"{face_id}.jpg")
-    if os.path.isfile(cached):
-        with open(cached, "rb") as fh:
-            return fh.read()
+    """Кроп лица с полем (JPEG ≤ 256 px), выровненный к 0° как в папке лиц; кэш на диске рядом с базой."""
     db = _db(ctx.analysis_path)
     if db is None:
         return None
     try:
-        row = db.query_one("SELECT f.x, f.y, f.w, f.h, a.path FROM faces f JOIN analysis_images a "
-                           "ON a.sha256 = f.sha256 WHERE f.face_id = ?", (face_id,))
+        row = db.query_one("SELECT f.face_id, f.x, f.y, f.w, f.h, f.landmarks_json, a.path FROM faces f "
+                           "JOIN analysis_images a ON a.sha256 = f.sha256 WHERE f.face_id = ?", (face_id,))
+        face = dict(row) if row is not None else None
+        if face is not None:
+            from ..analysis.pose import level as lv
+
+            lv.attach(db.query_all, [face])  # наклон: линия глаз + оценщики позы (медиана)
     finally:
         db.close()
-    if row is None or not row["path"]:
+    if face is None or not face["path"]:
         return None
-    from io import BytesIO
+    angle = face["level"].wanted or 0.0
+    cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), THUMBS_DIR)
+    cached = os.path.join(cache_dir, f"{face_id}-l{angle:+.1f}.jpg")  # угол сменился — новое превью
+    if os.path.isfile(cached):
+        with open(cached, "rb") as fh:
+            return fh.read()
+    import cv2
 
-    from ..analysis.decode import decode_rgb, read_bytes
+    from ..analysis.decode import decode, read_bytes, to_bgr
+    from ..analysis.pose import level as lv
 
     try:
-        image = decode_rgb(read_bytes(os.path.join(ctx.data_dir, row["path"])))
+        bgr = to_bgr(decode(read_bytes(os.path.join(ctx.data_dir, face["path"]))).rgb)
     except Exception:  # noqa: BLE001 — файла нет / битый
         return None
     m = 0.35
-    x0 = max(0, int(row["x"] - row["w"] * m))
-    y0 = max(0, int(row["y"] - row["h"] * m))
-    x1 = min(image.width, int(row["x"] + row["w"] * (1 + m)))
-    y1 = min(image.height, int(row["y"] + row["h"] * (1 + m)))
-    crop = image.crop((x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)))
-    crop.thumbnail((THUMB_SIZE, THUMB_SIZE))
-    out = BytesIO()
-    crop.save(out, format="JPEG", quality=88)
-    data = out.getvalue()
+    h_img, w_img = bgr.shape[:2]
+    x0 = max(0, int(face["x"] - face["w"] * m))
+    y0 = max(0, int(face["y"] - face["h"] * m))
+    x1 = min(w_img, int(face["x"] + face["w"] * (1 + m)))
+    y1 = min(h_img, int(face["y"] + face["h"] * (1 + m)))
+    crop, _, _ = lv.cut(bgr, (x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)),
+                        (float(face["x"]), float(face["y"]), float(face["w"]), float(face["h"])), face["level"])
+    scale = min(1.0, THUMB_SIZE / max(crop.shape[:2]))
+    if scale < 1.0:
+        crop = cv2.resize(crop, (max(1, int(crop.shape[1] * scale)), max(1, int(crop.shape[0] * scale))),
+                          interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    if not ok:
+        return None
+    data = buf.tobytes()
     try:
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{cached}.tmp-{os.getpid()}"

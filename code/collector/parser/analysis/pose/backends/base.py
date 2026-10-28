@@ -78,6 +78,7 @@ class PoseBackend:
         if problem:
             return PoseEstimate.failed(self.name, problem)
         started = time.perf_counter()
+        inp.cache["_who"] = self.name  # для разбора позы: чьи кадр и точки пишет ``inp.note``
         try:
             out = self._predict(inp)
         except PoseFailure as exc:

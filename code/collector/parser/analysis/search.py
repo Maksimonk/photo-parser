@@ -30,7 +30,9 @@ from .taxonomy import UNABLE
 # признаки для фильтров: только наблюдаемые (чувствительные — тон кожи, этничность — нет)
 FILTER_ATTRS = ("gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes")
 STATUSES = ("good", "rejected", "all")
-ANGLES = (8.0, 10.0, 12.0, 15.0, 18.0, 20.0, 25.0)  # варианты в интерфейсе; 15 — по умолчанию из настроек
+# варианты в интерфейсе: (значение, подпись); «» — порог анализа (15°)
+ANGLES = (("8", "до 8°"), ("", "до {max}° (как в анализе)"), ("any", "все (поворот не важен)"),
+          ("gt8", "больше 8°"), ("gt15", "больше 15°"))
 DUP_HIDDEN = "dup_hidden"  # псевдо-причина: скрыто как дубль (решение по дублям), а не отказ фильтра
 USER_DROPPED = "user_dropped"  # псевдо-причина: человек сказал «не выгружать» вне группы дублей
 POSE_UNCERTAIN = "pose_uncertain"  # отказ «не уверен» — в faces.reject_reason это pose_not_frontal
@@ -47,11 +49,17 @@ SORTS = {
 
 @dataclass
 class Query:
-    """Условия поиска. ``max_cone`` None — как в настройках анализа (обычно 15°)."""
+    """Условия поиска. ``max_cone`` None — как в настройках анализа (обычно 15°).
+
+    Поворот (параметр ``angle``): «8» — до 8°; «» — как в анализе (15°); «any» — поворот не важен
+    (у «годных» — ещё и отклонённые только поворотом); «gt8» / «gt15» — строго больше 8° / 15°
+    (для разбора, что отсёк фильтр: у «годных» — годные и отклонённые только поворотом).
+    """
 
     status: str = "good"
     max_cone: Optional[float] = None
-    any_angle: bool = False  # поворот не важен (только для «годных» — без сужения и без «почти анфас»)
+    min_cone: Optional[float] = None  # строго больше (разбор того, что отсечено поворотом)
+    any_angle: bool = False  # поворот не важен
     reason: Optional[str] = None  # причина отказа (для «отклонённых»), DUP_HIDDEN, POSE_UNCERTAIN
     attributes: dict[str, str] = field(default_factory=dict)
     min_eye: Optional[float] = None  # px между глазами
@@ -69,15 +77,17 @@ class Query:
         status = params.get("status") or "good"
         if status not in STATUSES:
             raise ValueError(f"status {status!r}: есть {', '.join(STATUSES)}")
-        angle = params.get("max_cone")
+        angle = params.get("angle", params.get("max_cone"))
+        angle = None if angle in (None, "") else str(angle).replace(">", "gt")
+        min_cone = float(angle[2:]) if angle and angle.startswith("gt") else None
         attrs = {}
         for name in FILTER_ATTRS:
             value = params.get(f"a_{name}")
             if value not in (None, ""):
                 attrs[name] = str(value)
         person = params.get("person")
-        return cls(status=status, max_cone=None if angle in (None, "", "any") else float(angle),
-                   any_angle=angle == "any", reason=params.get("reason") or None, attributes=attrs,
+        return cls(status=status, max_cone=None if angle in (None, "any", "all") or min_cone is not None else float(angle),
+                   min_cone=min_cone, any_angle=angle in ("any", "all"), reason=params.get("reason") or None, attributes=attrs,
                    min_eye=num("min_eye"), min_quality=num("min_quality"), domain=params.get("domain") or None,
                    person=int(person) if person not in (None, "") else None)
 
@@ -158,13 +168,19 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
     where: list[str] = []
     params: list[Any] = []
     false_faces = sorted(NOT_REAL_FACES)
-    if q.status == "good":
-        limit = None if q.any_angle else (q.max_cone if q.max_cone is not None else _default_cone(cfg))
-        if limit is not None and limit < _default_cone(cfg):
+    if q.status == "good" and (q.any_angle or q.min_cone is not None):
+        # поворот не важен / больше порога: годные и отклонённые только поворотом
+        where.append("(st = 'good' OR st = 'near')")
+        if q.min_cone is not None:
+            where.append("cone IS NOT NULL AND cone > ?")
+            params.append(float(q.min_cone))
+    elif q.status == "good":
+        limit = q.max_cone if q.max_cone is not None else _default_cone(cfg)
+        if limit < _default_cone(cfg):
             # строже настроек: конус известен и в пределах (или ручная метка «анфас»)
             where.append("st = 'good' AND (manual_pose = 'frontal' OR (cone IS NOT NULL AND cone <= ?))")
             params.append(float(limit))
-        elif limit is not None and limit > _default_cone(cfg):
+        elif limit > _default_cone(cfg):
             # мягче настроек: годные + отклонённые только поворотом в пределах
             where.append("(st = 'good' OR (st = 'near' AND cone <= ?))")
             params.append(float(limit))
@@ -173,6 +189,13 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
     elif q.status == "rejected":
         where.append("st != 'good'")
     if q.status in ("rejected", "all"):
+        # поворот у отклонённых и у всех — просто условие на конус
+        if q.max_cone is not None:
+            where.append("cone IS NOT NULL AND cone <= ?")
+            params.append(float(q.max_cone))
+        if q.min_cone is not None:
+            where.append("cone IS NOT NULL AND cone > ?")
+            params.append(float(q.min_cone))
         if q.reason:
             where.append(f"{_reason_expr()} = ?")
             params.append(q.reason)
@@ -243,7 +266,8 @@ def search(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality"
             "facets": facets(db, q, cfg, joined), "reasons": reason_counts(db, q, cfg, joined),
             "domains": domain_counts(db, q, cfg, joined) if joined else {},
             "settings": {"max_cone": _default_cone(cfg), "max_roll": cfg.pose_max_roll,
-                         "min_inter_eye_px": cfg.min_inter_eye_px, "angles": list(ANGLES)}}
+                         "min_inter_eye_px": cfg.min_inter_eye_px,
+                         "angles": [[v, t.format(max=f"{_default_cone(cfg):g}")] for v, t in ANGLES]}}
 
 
 def search_ids(db: Database, q: Query, cfg: AnalysisConfig, *, collector_path: Optional[str] = None) -> list[int]:
