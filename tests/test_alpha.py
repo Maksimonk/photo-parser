@@ -199,7 +199,9 @@ def test_folders_read_avif_gif_and_fill_transparency_gray(dataset, tmp_path):
     faces_dir = os.path.join(out, "faces", "accepted", "example.com")
     cut_name = next(n for n in os.listdir(faces_dir) if "cut" in n)
     crop = cv2.imread(os.path.join(faces_dir, cut_name))
-    assert np.abs(crop[3, 3].astype(int) - 128).max() <= 3  # прозрачное — серое (было чёрное)
+    # кадр начинается левее фото (x0 = −8): там чёрное поле, а прозрачное внутри фото — серое
+    assert np.abs(crop[3, 20].astype(int) - 128).max() <= 3  # прозрачное — серое (было чёрное)
+    assert crop[3, 2].max() <= 3  # за краем фото — чёрное
     assert sync()["faces"] == 0  # повтор — ничего нового
     # разобрано до замера прозрачности (decoded = 1, alpha_share пуст): кропы на чёрном → пересобрать
     adb.execute("UPDATE analysis_images SET decoded = 1")

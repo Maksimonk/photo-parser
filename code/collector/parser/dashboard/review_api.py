@@ -56,14 +56,47 @@ def reviewer_of(headers: Any, body: Optional[dict] = None) -> str:
     return (name or "reviewer").strip()[:60]
 
 
-def _head_pad() -> dict[str, float]:
-    """Поля «голова целиком» вокруг рамки детектора — те же, что у data/photos (folders.HEAD_PAD)."""
+def _crop_settings() -> Any:
+    """Параметры кропа лица (как у папки лиц) или None — без OpenCV / битые настройки."""
     try:
-        from ..analysis.folders import HEAD_PAD
+        from ..analysis.folders import CropSettings
 
-        return dict(HEAD_PAD)
-    except Exception:  # noqa: BLE001 — без OpenCV: значения по умолчанию
-        return {"top": 0.5, "side": 0.5, "bottom": 0.5}
+        return CropSettings.from_config(_analysis_config())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _crop_summary() -> dict[str, Any]:
+    """Для рамок без точного кадра (очередь): кадр по одной рамке лица — как в папке лиц."""
+    crop = _crop_settings()
+    if crop is None:
+        return {"mode": "id", "expand": 0.4, "aspect": 0.75, "top_share": 0.7, "margin": 0.15}
+    return {"mode": crop.mode, "expand": crop.expand, "aspect": crop.aspect, "top_share": crop.top_share,
+            "margin": crop.margin}
+
+
+def attach_frames(db: Any, faces: list[dict[str, Any]]) -> None:
+    """Каждому найденному лицу — ``frame``: кадр его кропа (общая рамка детекторов, 3:4, наклон).
+
+    Рамки на фото в разметке — те же кадры, что в папке лиц. Ручные рамки — как нарисованы.
+    """
+    crop = _crop_settings()
+    real = [f for f in faces if f.get("face_id") is not None and not f.get("manual") and f.get("detector") != "manual"]
+    if crop is None or not real:
+        return
+    from ..analysis import frame as fr
+    from ..analysis.folders import crop_frame
+    from ..analysis.pose import level as lv
+
+    ids = [int(f["face_id"]) for f in real]
+    marks = {int(r["face_id"]): r["landmarks_json"] for r in db.query_all(
+        f"SELECT face_id, landmarks_json FROM faces WHERE face_id IN ({', '.join('?' * len(ids))})", ids)}
+    work = [{"face_id": f["face_id"], "x": f["x"], "y": f["y"], "w": f["w"], "h": f["h"],
+             "landmarks_json": marks.get(int(f["face_id"]))} for f in real]
+    lv.attach(db.query_all, work)
+    fr.attach_boxes(db.query_all, work)
+    for f, w in zip(real, work, strict=True):
+        f["frame"] = crop_frame(w, crop)[0].as_dict()
 
 
 def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tuple[int, Any]]:
@@ -99,7 +132,7 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                                     "merge": len(face_groups.merge_candidates(db, limit=1000)["items"])},
                          "attributes": attrs, "calibration": review.calibration_status(db),
                          "found": _found_count(db),
-                         "head_pad": _head_pad()}
+                         "crop": _crop_summary()}
         if route == "faces":
             filters = {k: _one(query, k) for k in (
                 "value", "value_min", "value_max", "source", "verified", "conf_min", "conf_max", "agree_min", "agree_max",
@@ -130,6 +163,8 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return (200, item) if item else (404, {"error": "нет лица"})
         if route.startswith("face/"):
             detail = review.face_detail(db, int(route[5:]), collector_path=ctx.db_path)
+            if detail:
+                attach_frames(db, [detail])
             return (200, detail) if detail else (404, {"error": "нет лица"})
         if route.startswith("person/"):
             return 200, review.person_detail(db, int(route[7:]))
@@ -191,6 +226,8 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                                            limit=min(200, int(_one(query, "limit", 60))))
         if route.startswith("image/"):
             found = review.image_detail(db, route[len("image/"):], collector_path=ctx.db_path)
+            if found:
+                attach_frames(db, found["faces"])
             return (200, found) if found else (404, {"error": "нет такой картинки"})
         return 404, {"error": "нет такого раздела"}
     except (ValueError, KeyError) as exc:
@@ -406,15 +443,21 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
         db.close()
 
 
-# версия миниатюр в пути кэша: прозрачность теперь на сером (было: белый у лиц, чёрный у фото)
-THUMBS_DIR = os.path.join("thumbs", "v2")
+# версия миниатюр в пути кэша: v3 — кадр как в папке лиц (общая рамка детекторов, 3:4, наклон)
+THUMBS_DIR = os.path.join("thumbs", "v3")
 
 
 def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
-    """Кроп лица с полем (JPEG ≤ 256 px), выровненный к 0° как в папке лиц; кэш на диске рядом с базой."""
+    """Кроп лица (JPEG ≤ 256 px) — тот же кадр, что в папке лиц; кэш на диске рядом с базой."""
+    crop = _crop_settings()
     db = _db(ctx.analysis_path)
-    if db is None:
+    if db is None or crop is None:
+        if db is not None:
+            db.close()
         return None
+    from ..analysis import frame as fr
+    from ..analysis.folders import crop_frame
+
     try:
         row = db.query_one("SELECT f.face_id, f.x, f.y, f.w, f.h, f.landmarks_json, a.path FROM faces f "
                            "JOIN analysis_images a ON a.sha256 = f.sha256 WHERE f.face_id = ?", (face_id,))
@@ -423,38 +466,32 @@ def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
             from ..analysis.pose import level as lv
 
             lv.attach(db.query_all, [face])  # наклон: линия глаз + оценщики позы (медиана)
+            fr.attach_boxes(db.query_all, [face])  # общая рамка детекторов
     finally:
         db.close()
     if face is None or not face["path"]:
         return None
-    angle = face["level"].wanted or 0.0
+    frame = crop_frame(face, crop)[0]
     cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), THUMBS_DIR)
-    cached = os.path.join(cache_dir, f"{face_id}-l{angle:+.1f}.jpg")  # угол сменился — новое превью
+    # кадр (рамки, наклон, параметры) в имени: сменился — новое превью
+    cached = os.path.join(cache_dir, f"{face_id}-{frame.x0}_{frame.y0}_{frame.x1}_{frame.y1}_{frame.angle:+.1f}.jpg")
     if os.path.isfile(cached):
         with open(cached, "rb") as fh:
             return fh.read()
     import cv2
 
     from ..analysis.decode import decode, read_bytes, to_bgr
-    from ..analysis.pose import level as lv
 
     try:
         bgr = to_bgr(decode(read_bytes(os.path.join(ctx.data_dir, face["path"]))).rgb)
     except Exception:  # noqa: BLE001 — файла нет / битый
         return None
-    m = 0.35
-    h_img, w_img = bgr.shape[:2]
-    x0 = max(0, int(face["x"] - face["w"] * m))
-    y0 = max(0, int(face["y"] - face["h"] * m))
-    x1 = min(w_img, int(face["x"] + face["w"] * (1 + m)))
-    y1 = min(h_img, int(face["y"] + face["h"] * (1 + m)))
-    crop, _, _ = lv.cut(bgr, (x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)),
-                        (float(face["x"]), float(face["y"]), float(face["w"]), float(face["h"])), face["level"])
-    scale = min(1.0, THUMB_SIZE / max(crop.shape[:2]))
+    image = frame.cut(bgr)
+    scale = min(1.0, THUMB_SIZE / max(image.shape[:2]))
     if scale < 1.0:
-        crop = cv2.resize(crop, (max(1, int(crop.shape[1] * scale)), max(1, int(crop.shape[0] * scale))),
-                          interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        image = cv2.resize(image, (max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale))),
+                           interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 88])
     if not ok:
         return None
     data = buf.tobytes()

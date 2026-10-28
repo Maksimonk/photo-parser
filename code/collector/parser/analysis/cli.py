@@ -137,7 +137,7 @@ def register(subparsers: Any) -> None:
         help="папки для человека: все фото, каждое лицо отдельно, фото с рамками → data/photos",
         description=(
             "raw/ — все скачанные фото с понятными именами; faces/ — каждое лицо отдельным "
-            "снимком (кроп как на документы: лицо не больше --face-height высоты кадра); "
+            "снимком (кроп как на документы: общая рамка детекторов + --expand, 3:4, выпрямлено к 0°); "
             "annotated/ — фото с рамками лиц и уверенностью в процентах. Досчитывается только "
             "новое; при смене параметров кропа лица пересобираются. Исходники не меняются."
         ),
@@ -146,8 +146,10 @@ def register(subparsers: Any) -> None:
     photos.add_argument("--rebuild", action="store_true", help="переписать все свои файлы заново")
     photos.add_argument("--mode", choices=("id", "tight"), default=None,
                         help="id — как фото на документы (по умолчанию), tight — только лицо с полем")
-    photos.add_argument("--face-height", type=float, default=None, metavar="0.6",
-                        help="id: лицо — не больше этой доли высоты кадра (0.6 = 60 %%)")
+    photos.add_argument("--expand", type=float, default=None, metavar="0.4",
+                        help="id: на сколько увеличить общую рамку детекторов (0.4 = +40 %%: голова целиком, "
+                             "как на паспорт; 0.15 — только лицо)")
+    photos.add_argument("--face-height", type=float, default=None, help=argparse.SUPPRESS)  # прежний параметр
     photos.add_argument("--aspect", type=float, default=None, metavar="0.75",
                         help="id: ширина/высота кадра (0.75 = 3:4, 1 = квадрат)")
     photos.add_argument("--margin", type=float, default=None, metavar="0.25", help="tight: поле вокруг головы (доля её размера)")
@@ -440,10 +442,12 @@ def cmd_photos(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
     from .config import load_config, save_settings
 
     overrides = {k: v for k, v in {
-        "face_crop_mode": args.mode, "face_crop_face_height": args.face_height,
+        "face_crop_mode": args.mode, "face_crop_expand": args.expand,
         "face_crop_aspect": args.aspect, "face_crop_tight_margin": args.margin}.items() if v is not None}
-    if args.face_height is not None and not 0.1 <= args.face_height <= 1.0:
-        out("[!] --face-height: доля от 0.1 до 1 (0.6 = 60 %)")
+    if args.face_height is not None:
+        out("[*] --face-height больше не используется: кадр — общая рамка детекторов + --expand (0.4 = +40 %)")
+    if args.expand is not None and not 0.0 <= args.expand <= 3.0:
+        out("[!] --expand: доля от 0 до 3 (0.4 = +40 %)")
         return 2
     cfg = dataclasses.replace(load_config(warn=out), **overrides)
     if args.save and overrides:
@@ -455,8 +459,6 @@ def cmd_photos(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
 
     out(f"[+] {args.out or photos_dir()}: новых исходников {result['raw']}, лиц {result['faces']}, "
         f"фото с рамками {result['annotated']}; убрано устаревших {result['removed']}"
-        + (f"; лиц больше порога — фото целиком, в «Нужна проверка»: {result['whole_photo']}"
-           if result.get("whole_photo") else "")
         + (f"; ошибок {result['errors']}" if result["errors"] else ""))
     return 0
 

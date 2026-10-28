@@ -209,12 +209,12 @@ def test_cli_export_zip(world, monkeypatch):
 
 
 def _make_cutout(world):
-    """Снимок s2 — вырезанный портрет: PNG, левая половина прозрачная (фон удалён)."""
+    """Снимок s2 — вырезанный портрет: PNG, слева (до x = 280, через лицо) прозрачный (фон удалён)."""
     from PIL import Image
 
     rgba = np.zeros((400, 600, 4), np.uint8)
     rgba[:, :, :3] = 200
-    rgba[:, 300:, 3] = 255  # левая половина — альфа 0, под ней чёрное (как у mipt.ru)
+    rgba[:, 280:, 3] = 255  # слева — альфа 0, под ней чёрное (как у mipt.ru); граница — через кадр лица
     rel = "collector/raw_all/s2.png"
     Image.fromarray(rgba, "RGBA").save(os.path.join(world["data"], rel))
     for path in (world["analysis"], world["collector"]):
@@ -230,7 +230,7 @@ def test_cutouts_gray_fill_filter_and_keep_alpha(world):
     _, zf = _run(world)
     rows = {r["face_id"]: r for r in _csv(zf, "faces.csv")}
     assert (rows["3"]["cutout"], rows["1"]["cutout"]) == ("1", "0")
-    assert float(rows["3"]["alpha_share"]) == pytest.approx(0.5) and rows["1"]["alpha_share"] == "0.0"
+    assert float(rows["3"]["alpha_share"]) == pytest.approx(280 / 600, abs=1e-3) and rows["1"]["alpha_share"] == "0.0"
     crop = cv2.imdecode(np.frombuffer(zf.read(rows["3"]["crop_file"]), np.uint8), cv2.IMREAD_COLOR)
     assert np.abs(crop[5, 5].astype(int) - 128).max() <= 3  # прозрачное — серое, не чёрное
     _, zf = _run(world, filters=ez.ExportFilters(cutouts="exclude"))

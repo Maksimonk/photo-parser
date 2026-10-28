@@ -32,11 +32,11 @@ def test_menu_background_analysis_and_photo_folders(monkeypatch, capsys):
 
     seen = []
     monkeypatch.setattr(acli, "cmd_photos", lambda ns, **k: seen.append(ns) or 0)
-    answers = iter(["6", "id", "0,5"])
+    answers = iter(["6", "id", "0,25"])
     monkeypatch.setattr(menu, "_ask", lambda prompt, default="": next(answers))
     menu.run_analysis_menu()
     ns = seen[0]
-    assert ns.mode == "id" and ns.face_height == 0.5 and ns.save
+    assert ns.mode == "id" and ns.expand == 0.25 and ns.save
 
 
 def test_menu_upgrade_runs_separate_process(monkeypatch):

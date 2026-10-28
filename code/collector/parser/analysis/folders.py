@@ -10,15 +10,14 @@
   (на командном фото 10 лиц — 10 файлов), разложено по решению (``layout.py``):
   ``accepted`` — годные, ``uncertain`` — нужен взгляд человека (только при настройке
   ``pose_uncertain = ask``: поза у границы конуса или оценщики спорят; по умолчанию такое
-  лицо — отказ «не анфас»), ``rejected/<причина>`` — отбракованные (мелкое, размыто, не анфас…). Кроп «как на документы» (``face_crop_mode = id``):
-  лицо занимает не больше ``face_crop_face_height`` высоты кадра (по умолчанию 60 %),
-  кадр ``face_crop_aspect`` (3:4), над лицом запас под волосы. Лицо и так больше порога
-  (исходник уже обрезан по лицу) — берётся фото целиком, а лицо уходит в «Нужна
-  проверка» (``face_fills_frame``); не хватает только ширины — кадр по ширине исходника.
-  Наклон головы выпрямляется к 0° (``face_crop_level``, ``pose/level.py``): угол — медиана голосов
-  линии глаз и оценщиков позы; повёрнутый кадр, выходящий за фото, сдвигается и сужается
-  вокруг лица — края не дорисовываются никогда. Измеренный наклон и поворот — ``face_level``.
-  ``tight`` — голова целиком с полем ``face_crop_tight_margin``, без дорисовки (у края фото кадр обрезается);
+  лицо — отказ «не анфас»), ``rejected/<причина>`` — отбракованные (мелкое, размыто, не анфас…). Кроп «как на документы» (``face_crop_mode = id``,
+  ``frame.py``): общая рамка всех детекторов лица, увеличенная на ``face_crop_expand`` (по
+  умолчанию 40 %: голова целиком, как на паспорт), дополненная до ``face_crop_aspect`` (3:4);
+  свободная высота — больше над лицом (волосы). Наклон головы выпрямляется к 0°
+  (``face_crop_level``, ``pose/level.py``): угол — медиана голосов линии глаз и оценщиков позы.
+  Кадр никогда не сдвигается: лицо всегда на своём месте, часть кадра за краем фото — чёрная.
+  Измеренный наклон и поворот — ``face_level``.
+  ``tight`` — квадрат: голова целиком с полем ``face_crop_tight_margin``;
 * ``annotated/<домен>/<номер>_<подпись>.jpg`` — фото с лицами: рамка и номер каждого
   лица, уверенность детектора в процентах; зелёная — годное лицо, жёлтая — под вопросом,
   оранжевая — отбраковано (причина подписана).
@@ -48,13 +47,14 @@ import cv2
 import numpy as np
 
 from ..db.connection import Database
+from . import frame as fr
 from .config import AnalysisConfig
 from .decode import ALPHA_FILL_TAG, DecodeError, MissingFileError, load_bgr
 from .quality import NOT_REAL_FACES
 
 FOLDERS = ("raw", "faces", "annotated")
 FALSE_FACES = NOT_REAL_FACES
-CROP_CODE_VERSION = 6  # 6: выпрямление голосованием (глаза + оценщики позы), кадр сдвигается/сужается у края; 5: выпрямление по линии глаз; 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
+CROP_CODE_VERSION = 7  # 7: общая рамка моделей +expand, 3:4, без сдвига, за краем — чёрное; 6: выпрямление голосованием (глаза + оценщики позы), кадр сдвигается/сужается у края; 5: выпрямление по линии глаз; 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _SPACES = re.compile(r"\s+")
 
@@ -62,16 +62,16 @@ _SPACES = re.compile(r"\s+")
 @dataclasses.dataclass(frozen=True)
 class CropSettings:
     mode: str = "id"  # id | tight
-    face_height: float = 0.6  # доля высоты кадра под лицо (id)
+    expand: float = 0.4  # id: на сколько увеличить общую рамку моделей (доля её размера)
     aspect: float = 0.75  # ширина / высота кадра (id): 3:4, как фото на документы
-    top_share: float = 0.55  # доля свободной высоты над лицом (волосы выше рамки детектора)
+    top_share: float = 0.7  # доля свободной высоты над лицом (волосы выше рамки детектора)
     margin: float = 0.15  # tight: поле вокруг головы (доля её размера) — немного окружения
-    padding: str = "replicate"  # replicate | white
-    level: bool = True  # выпрямить к 0° (pose/level.py; края не дорисовываются)
+    padding: str = "replicate"  # не используется: за краем фото — всегда чёрное
+    level: bool = True  # выпрямить к 0° (pose/level.py)
 
     @classmethod
     def from_config(cls, cfg: AnalysisConfig) -> "CropSettings":
-        return cls(mode=cfg.face_crop_mode, face_height=cfg.face_crop_face_height,
+        return cls(mode=cfg.face_crop_mode, expand=cfg.face_crop_expand,
                    aspect=cfg.face_crop_aspect, margin=cfg.face_crop_tight_margin,
                    padding=cfg.face_crop_padding, level=getattr(cfg, "face_crop_level", True))
 
@@ -97,75 +97,52 @@ def head_box(x: float, y: float, w: float, h: float, img_w: Optional[int] = None
     return int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1))
 
 
-def crop_box(x: float, y: float, w: float, h: float, s: CropSettings) -> tuple[int, int, int, int]:
-    """Рамка кропа (может выходить за кадр): (x0, y0, x1, y1)."""
+ANNOTATE_VERSION = "annotated-v8-frames"
+FACE_CROP_CHECK = "face_crop"  # проверка в review_flags прежних версий: «лицо крупнее кадра — фото целиком»
+
+
+def _frame_for(face: dict[str, Any], s: CropSettings, angle: float) -> fr.Frame:
     if s.mode == "tight":
-        # голова целиком плюс поле ``margin`` (немного окружения), квадрат
-        hx0, hy0, hx1, hy1 = head_box(x, y, w, h)
-        side = int(round(max(hx1 - hx0, hy1 - hy0) * (1 + 2 * s.margin)))
-        x0 = int(round((hx0 + hx1) / 2 - side / 2))
-        y0 = int(round((hy0 + hy1) / 2 - side / 2))
-        return x0, y0, x0 + side, y0 + side
-    height = int(round(h / max(0.05, min(1.0, s.face_height))))
-    # ширина — по пропорции кадра; только очень широкое лицо (профиль, шапка) раздвигает
-    # кадр, чтобы лицо не упиралось в края (не больше 85 % ширины)
-    width = int(round(max(height * s.aspect, w / 0.85)))
-    x0 = int(round(x + w / 2 - width / 2))
-    y0 = int(round(y - s.top_share * (height - h)))
-    return x0, y0, x0 + width, y0 + height
+        head = head_box(float(face["x"]), float(face["y"]), float(face["w"]), float(face["h"]))
+        return fr.square_frame(head, face, margin=s.margin, angle=angle)
+    return fr.id_frame(face, angle=angle, expand=s.expand, aspect=s.aspect, top_share=s.top_share)
 
 
-def fit_box(box: tuple[int, int, int, int], img_w: int, img_h: int) -> tuple[int, int, int, int]:
-    """Сдвинуть рамку внутрь кадра, если помещается (доля лица не меняется)."""
-    x0, y0, x1, y1 = box
-    bw, bh = x1 - x0, y1 - y0
-    if bw <= img_w:
-        x0 = min(max(0, x0), img_w - bw)
-    if bh <= img_h:
-        y0 = min(max(0, y0), img_h - bh)
-    return x0, y0, x0 + bw, y0 + bh
+def crop_box(x: float, y: float, w: float, h: float, s: CropSettings) -> tuple[int, int, int, int]:
+    """Рамка кропа без поворота по одной рамке лица (может выходить за кадр): (x0, y0, x1, y1)."""
+    frame = _frame_for({"x": x, "y": y, "w": w, "h": h}, s, 0.0)
+    return frame.x0, frame.y0, frame.x1, frame.y1
 
 
-def cut(bgr: np.ndarray, box: tuple[int, int, int, int], padding: str = "replicate") -> np.ndarray:
-    """Вырезать рамку; часть за краем кадра — дорисовать (а не сжать лицо)."""
-    h, w = bgr.shape[:2]
-    x0, y0, x1, y1 = box
-    pad = (max(0, -y0), max(0, y1 - h), max(0, -x0), max(0, x1 - w))
-    inner = bgr[max(0, y0):min(h, y1), max(0, x0):min(w, x1)]
-    if not any(pad):
-        return inner.copy()
-    if padding == "white":
-        return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_CONSTANT, value=(255, 255, 255))
-    return cv2.copyMakeBorder(inner, *pad, cv2.BORDER_REPLICATE)
+def crop_frame(face: dict[str, Any], s: CropSettings) -> tuple[fr.Frame, str]:
+    """Кадр кропа лица (с выравниванием к 0°) и пояснение про поворот — для ``face_level``.
 
+    Рамки детекторов — ``face["boxes"]`` (``frame.attach_boxes``), наклон — ``face["level"]``
+    (``pose.level.attach``); нет наклона — по линии глаз.
+    """
+    from .pose import level as lv
 
-ANNOTATE_VERSION = "annotated-v7-pose"
-FACE_CROP_CHECK = "face_crop"  # проверка в review_flags: лицо не уложить в долю кадра
+    if not s.level:
+        return _frame_for(face, s, 0.0), "выравнивание выключено (face_crop_level)"
+    lvl = face.get("level") or lv.measure(face.get("landmarks") if face.get("landmarks") is not None
+                                          else face.get("landmarks_json"), {})
+    angle, note = lv.decide(lvl)
+    return _frame_for(face, s, angle), note
 
 
 def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings) -> tuple[np.ndarray, Optional[float]]:
-    """Кроп лица. Вернуть (снимок, доля высоты лица) — доля не None, если лицо не уложить
-    в ``face_height`` (исходник уже обрезан по лицу): тогда снимок — фото целиком.
+    """Кроп лица по кадру ``crop_frame``: лицо на своём месте, часть кадра за краем фото — чёрная.
 
-    id: рамка выше кадра — порог не выполнить, берётся всё фото (решение владельца: лицо
-    уже вырезано, дорисовывать не нужно) и лицо уходит в «Нужна проверка»; не хватает
-    только ширины — кадр обрезается по ширине исходника (порог соблюдён). tight — поле
-    за краем дорисовывается (``padding``).
+    Второе значение — всегда None (раньше — доля лица, когда бралось фото целиком). Итог
+    выравнивания (на сколько повёрнут, пояснение) — в ``face["level_done"]`` для ``face_level``.
     """
+    frame, note = crop_frame(face, s)
     img_h, img_w = bgr.shape[:2]
-    box = crop_box(face["x"], face["y"], face["w"], face["h"], s)
-    if s.mode == "tight":
-        # без дорисовки: кадр сдвигается внутрь фото, лишнее за краем обрезается —
-        # только настоящее окружение (полосы «продолжения краёв» выглядели плохо)
-        x0, y0, x1, y1 = fit_box(box, img_w, img_h)
-        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(img_w, x1), min(img_h, y1)
-        return _cut_level(bgr, face, (x0, y0, x1, y1), s), None
-    x0, y0, x1, y1 = box
-    if y1 - y0 > img_h:
-        return bgr.copy(), float(face["h"]) / max(1, img_h)
-    if x1 - x0 > img_w:
-        x0, x1 = 0, img_w
-    return _cut_level(bgr, face, fit_box((x0, y0, x1, y1), img_w, img_h), s), None
+    face["black_fill"] = not frame.inside(img_w, img_h)
+    if face["black_fill"]:
+        note += "; часть кадра за краем фото — чёрная"
+    face["level_done"] = (frame.angle, note)
+    return frame.cut(bgr), None
 
 
 def eye_angle(face: dict[str, Any]) -> Optional[float]:
@@ -173,25 +150,6 @@ def eye_angle(face: dict[str, Any]) -> Optional[float]:
     from .pose.level import eye_line
 
     return eye_line(face.get("landmarks") if face.get("landmarks") is not None else face.get("landmarks_json"))
-
-
-def _cut_level(bgr: np.ndarray, face: dict[str, Any], box: tuple[int, int, int, int], s: CropSettings) -> np.ndarray:
-    """Вырезать рамку (внутри кадра) с выравниванием к 0° (``pose/level.py``).
-
-    Угол — ``face["level"]`` (голосование глаз и оценщиков позы); его нет — по линии глаз.
-    Итог (на сколько повёрнут, почему нет) — в ``face["level_done"]`` для ``face_level``.
-    """
-    from .pose import level as lv
-
-    if not s.level:
-        x0, y0, x1, y1 = box
-        face["level_done"] = (0.0, "выравнивание выключено (face_crop_level)")
-        return bgr[y0:y1, x0:x1].copy()
-    lvl = face.get("level") or lv.measure(face.get("landmarks") if face.get("landmarks") is not None
-                                          else face.get("landmarks_json"), {})
-    image, rotated, note = lv.cut(bgr, box, (float(face["x"]), float(face["y"]), float(face["w"]), float(face["h"])), lvl)
-    face["level_done"] = (rotated, note)
-    return image
 
 
 # короткие подписи причин отказа (полные — в базе и в разделе «Разметка»)
@@ -213,8 +171,10 @@ def _overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
     return w * h if w > 0 and h > 0 else 0
 
 
-def annotate(bgr: np.ndarray, faces: list[dict[str, Any]]) -> np.ndarray:
+def annotate(bgr: np.ndarray, faces: list[dict[str, Any]], crop: Optional[CropSettings] = None) -> np.ndarray:
     """Тонкие рамки лиц и короткие подписи «#номер уверенность%» на полупрозрачной подложке.
+
+    Рамка — кадр кропа этого лица (``crop_frame``: как в папке лиц, с наклоном).
 
     Подпись ставится туда, где она не перекрывает другие подписи и чужие рамки: над
     рамкой, под ней, справа, слева или внутри; если свободного места нет — где
@@ -227,9 +187,11 @@ def annotate(bgr: np.ndarray, faces: list[dict[str, Any]]) -> np.ndarray:
     scale = max(0.35, min(0.9, side / 2600))
     text_thick = 1
     pad = max(2, round(scale * 4))
-    boxes = [head_box(f["x"], f["y"], f["w"], f["h"], w, h) for f in faces]
-    for f, box in zip(faces, boxes, strict=True):
-        cv2.rectangle(out, box[:2], box[2:], _face_color(f), thick, cv2.LINE_AA)
+    polys = [np.round(np.array(crop_frame(f, crop or CropSettings())[0].corners())).astype(np.int32) for f in faces]
+    boxes = [(max(0, int(p[:, 0].min())), max(0, int(p[:, 1].min())), min(w, int(p[:, 0].max())), min(h, int(p[:, 1].max())))
+             for p in polys]
+    for f, poly in zip(faces, polys, strict=True):
+        cv2.polylines(out, [poly], True, _face_color(f), thick, cv2.LINE_AA)
     placed: list[tuple[int, int, int, int]] = []
     overlay = out.copy()
     labels = []
@@ -374,7 +336,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
          rebuild: bool = False, log: Callable[[str], None] = print) -> dict[str, int]:
     """Досчитать три папки; ``rebuild`` — переписать всё своё заново."""
     collector = _collector_rows(collector_path)
-    stats = {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "whole_photo": 0, "leveled": 0}
+    stats = {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "leveled": 0}
     os.makedirs(out_dir, exist_ok=True)
 
     # --- raw: все скачанные фото, по одному файлу на содержимое ---------------------
@@ -424,6 +386,8 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
 
     # наклон для выравнивания: линия глаз + наклон по каждому оценщику позы (медиана)
     lv.attach(adb.query_all, [f for faces in faces_by_sha.values() for f in faces])
+    # общая рамка лица — по всем детекторам (кадр кропа и рамки на annotated)
+    fr.attach_boxes(adb.query_all, [f for faces in faces_by_sha.values() for f in faces])
     leveled: list[tuple[int, Any, float, str]] = []
     face_root, ann_root = os.path.join(out_dir, "faces"), os.path.join(out_dir, "annotated")
     face_man, ann_man = _Manifest(face_root), _Manifest(ann_root)
@@ -432,7 +396,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     redo_ann = rebuild or ann_man.params != ANNOTATE_VERSION  # сменился вид рамок — перерисовать
     want_faces: dict[str, str] = {}
     want_ann: dict[str, str] = {}
-    too_big: dict[int, Optional[float]] = {}  # лицо → доля высоты, если в порог не уложить
+    cropped: list[int] = []
     for sha, faces in faces_by_sha.items():
         row = collector.get(sha)
         if row is not None:
@@ -446,15 +410,16 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         real = [f for f in faces if f["reject_reason"] not in FALSE_FACES]
         # прозрачный снимок: заливка — в подписи (сменилась — файлы пересоберутся)
         fill = f":{ALPHA_FILL_TAG}" if faces[0]["alpha_fill"] else ""
-        sig_ann = json.dumps([(f["face_id"], round(f["x"]), round(f["y"]), round(f["w"]), round(f["h"]),
-                               f["reject_reason"], f["decision"]) for f in real]) + fill
+        frames = {f["face_id"]: crop_frame(f, crop)[0] for f in real}
+        # кадр (рамки детекторов, наклон, параметры) — в подписи: сменился — файл пересоберётся
+        sigs = {i: f"{fm.x0},{fm.y0},{fm.x1},{fm.y1},{fm.angle:.1f}" for i, fm in frames.items()}
+        sig_ann = json.dumps([(f["face_id"], sigs[f["face_id"]], f["reject_reason"], f["decision"]) for f in real]) + fill
         good = list(enumerate(real, 1))
         ann_rel = f"{base}.jpg"
         if real:
             want_ann[ann_rel] = sig_ann  # без настоящих лиц фото с рамками не нужно (старое уберётся)
-        # угол выравнивания — в подписи: сменился (новые ответы оценщиков) — кроп пересоберётся
-        face_rels = {os.path.join(f["bucket"], f"{base}_face{n}.jpg"):
-                     f"{f['face_id']}:{crop_key}{fill}:L{f['level'].wanted or 0:.1f}" for n, f in good}
+        face_rels = {os.path.join(f["bucket"], f"{base}_face{n}.jpg"): f"{f['face_id']}:{crop_key}{fill}:{sigs[f['face_id']]}"
+                     for n, f in good}
         want_faces.update(face_rels)
         need_ann = bool(real) and (redo_ann or ann_man.files.get(ann_rel) != sig_ann
                                    or not os.path.isfile(os.path.join(ann_root, ann_rel)))
@@ -471,7 +436,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         if need_ann:
             dst = os.path.join(ann_root, ann_rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            _write_jpeg(dst, annotate(bgr, real))
+            _write_jpeg(dst, annotate(bgr, real, crop))
             ann_man.files[ann_rel] = sig_ann
             stats["annotated"] += 1
         by_rel = {os.path.join(f["bucket"], f"{base}_face{n}.jpg"): f for n, f in good}
@@ -479,15 +444,15 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
             dst = os.path.join(face_root, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             face = by_rel[rel]
-            image, share = face_crop(bgr, face, crop)
+            image, _ = face_crop(bgr, face, crop)
             _write_jpeg(dst, image)
             face_man.files[rel] = face_rels[rel]
             stats["faces"] += 1
-            too_big[int(face["face_id"])] = share
-            rotated, note = face.get("level_done") or (0.0, "кадр — фото целиком (лицо крупнее порога)")
+            cropped.append(int(face["face_id"]))
+            rotated, note = face["level_done"]
             leveled.append((int(face["face_id"]), face["level"], rotated, note))
             stats["leveled"] += int(bool(rotated))
-    stats["whole_photo"] = _sync_crop_flags(adb, too_big, crop)
+    _close_crop_flags(adb, cropped)
     if leveled:
         import time
 
@@ -500,30 +465,24 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     return stats
 
 
-def _sync_crop_flags(adb: Database, shares: dict[int, Optional[float]], crop: CropSettings) -> int:
-    """Лица, которые не уложить в порог (взято фото целиком), — в «Нужна проверка».
-
-    Пересобранные лица, которые теперь укладываются (другой порог), — флаг закрывается.
-    """
+def _close_crop_flags(adb: Database, face_ids: list[int]) -> None:
+    """Флаги прежних версий «лицо крупнее кадра — взято фото целиком» — закрыть: кадр теперь строится всегда."""
+    if not face_ids:
+        return
     import time
 
-    from .ensemble import FlagSpec
     from .multimodel import sync_flags
 
-    flagged = 0
+    open_ids = {int(r["face_id"]) for r in adb.query_all(
+        "SELECT DISTINCT face_id FROM review_flags WHERE attribute_or_check = ? AND status = 'open' "
+        "AND face_id IS NOT NULL", (FACE_CROP_CHECK,))}
+    ids = [i for i in face_ids if i in open_ids]
+    if not ids:
+        return
     now = time.time()
     with adb.transaction():
-        for face_id, share in shares.items():
-            flags = []
-            if share is not None:
-                flagged += 1
-                flags.append(FlagSpec(
-                    "face_fills_frame", 0.5,
-                    f"лицо занимает {round(100 * share)} % высоты исходника — больше порога "
-                    f"{round(100 * crop.face_height)} %: в папку лиц взято фото целиком; проверьте снимок"))
-            sync_flags(adb, face_id=face_id, check=FACE_CROP_CHECK, flags=flags,
-                       details={"face_share": share, "limit": crop.face_height}, now=now)
-    return flagged
+        for face_id in ids:
+            sync_flags(adb, face_id=face_id, check=FACE_CROP_CHECK, flags=[], details={}, now=now)
 
 
 def _drop_stale(root: str, man: _Manifest, wanted: dict[str, Any]) -> int:

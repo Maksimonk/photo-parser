@@ -419,7 +419,10 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
     # 2) кропы (по снимку — одно чтение файла; тот же декодер, что в анализе), выровненные к 0°
     from .pose import level as lv
 
+    from . import frame as fr
+
     lv.attach(lambda sql, p: conn.execute(sql, p).fetchall(), selected)
+    fr.attach_boxes(lambda sql, p: conn.execute(sql, p).fetchall(), selected)  # общая рамка детекторов
     crop = CropSettings.from_config(cfg)
     by_sha: dict[str, list[dict[str, Any]]] = {}
     for f in selected:
@@ -446,12 +449,12 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                 crop_info[int(f["face_id"])] = {"error": "исходник не читается"}
                 errors += 1
                 continue
-            image, share = face_crop(bgr, f, crop)
+            image, _ = face_crop(bgr, f, crop)
             entry = f"faces/{domain}/{_person_part(f['person_id'])}_{f['face_id']}.{'png' if alpha_png else 'jpg'}"
             data = png_bytes(image) if alpha_png else jpeg_bytes(image, cfg.export_jpeg_quality)
             archive.put(entry, data, stored=True)
-            rotated, note = f.get("level_done") or (0.0, "кадр — фото целиком (лицо крупнее порога)")
-            crop_info[int(f["face_id"])] = {"file": entry, "whole_photo": int(share is not None),
+            rotated, note = f["level_done"]
+            crop_info[int(f["face_id"])] = {"file": entry, "black_fill": int(bool(f.get("black_fill"))),
                                             "rotated": round(rotated, 2), "level_note": note}
             crops += 1
         if len(crop_info) % 2000 < len(faces):
@@ -466,7 +469,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                  "x", "y", "w", "h", "image_width", "image_height", "det_score", "detector", "detector_version",
                  "embedder", "reject_reason", *POSE_COLUMNS, *[f"quality_{c}" for c in QUALITY_FIELDS],
                  "person_id", "is_best",
-                 "accepted", "excluded", "open_flags", "crop_file", "crop_whole_photo", "crop_error",
+                 "accepted", "excluded", "open_flags", "crop_file", "crop_black_fill", "crop_error",
                  "head_tilt", "crop_rotated", "crop_rotation_note",
                  "alpha_share", "cutout"]
     for a in attrs:
@@ -496,7 +499,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                        *[_r(f[c]) if isinstance(f[c], float) else f[c] for c in POSE_COLUMNS],
                        *[_r(f[f"q_{c}"]) for c in QUALITY_FIELDS], f["person_id"], int(f["is_best"] or 0),
                        accepted, int(bool(f["excluded"])), int(f["open_flags"] or 0), ci.get("file"),
-                       ci.get("whole_photo"), ci.get("error"),
+                       ci.get("black_fill"), ci.get("error"),
                        f["level"].measured if f.get("level") else None, ci.get("rotated"), ci.get("level_note"), _r(alpha_of.get(f["sha256"])),
                        int(is_cutout.get(f["sha256"], False))]
                 for a in attrs:

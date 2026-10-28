@@ -14,48 +14,57 @@ cv2 = pytest.importorskip("cv2")
 from analysis_fakes import store_image  # noqa: E402
 from parser import config  # noqa: E402
 from parser.analysis import folders  # noqa: E402
-from parser.analysis.folders import CropSettings, crop_box, cut, fit_box  # noqa: E402
+from parser.analysis.folders import CropSettings, crop_box  # noqa: E402
 from parser.analysis_db import initialize_analysis_database  # noqa: E402
 from parser.db import ImageRepository, initialize_database  # noqa: E402
 
 
-def test_id_crop_keeps_face_at_most_60_percent_of_height():
+def test_id_crop_is_the_models_box_grown_to_3x4_like_a_passport():
+    from parser.analysis import frame as fr
+
     s = CropSettings()
     x0, y0, x1, y1 = crop_box(400, 300, 100, 120, s)
-    assert abs((y1 - y0) - 120 / 0.6) <= 1  # лицо — 60 % высоты кадра
     assert abs((x1 - x0) / (y1 - y0) - 0.75) < 0.01  # 3:4
-    assert y0 < 300 and (300 - y0) > (y1 - 420)  # над лицом запаса больше, чем под ним
+    # рамка 100×120 +40 % = 140×168; по ширине 3:4 требует 126 — кадр 140×≈187
+    assert abs((x1 - x0) - 140) <= 1 and abs((y1 - y0) - 140 / 0.75) <= 1
     assert abs((x0 + x1) / 2 - 450) <= 1  # по центру лица
-    # другая доля — другой кадр (параметр настраивается)
-    a = crop_box(400, 300, 100, 120, CropSettings(face_height=0.4))
-    assert abs((a[3] - a[1]) - 300) <= 1
+    assert (300 - y0) > (y1 - 420)  # над лицом запаса больше, чем под подбородком (волосы)
+    # другой запас — другой кадр (параметр настраивается)
+    a = crop_box(400, 300, 100, 120, CropSettings(expand=0.15))
+    assert abs((a[2] - a[0]) - 115) <= 1 and abs((a[3] - a[1]) - 115 / 0.75) <= 1  # +15 %: 115×138 → по ширине
+    # общая рамка: детекторы шире/выше итоговой — кадр по самым крайним; чужая рамка — не в счёт
+    face = {"x": 400, "y": 300, "w": 100, "h": 120,
+            "boxes": [("scrfd", 395, 290, 110, 128), ("mp", 405, 330, 100, 100), ("other", 900, 900, 50, 50)]}
+    assert fr.extent(face) == (395, 290, 505, 430)
+    big = fr.id_frame(face, expand=0.4)
+    assert big.size[0] == round(110 * 1.4) and big.x0 < x0 and big.y0 < y0
 
 
-def test_crop_near_edge_is_shifted_and_big_face_takes_whole_photo():
+def test_frame_is_never_shifted_outside_is_black():
     from parser.analysis.folders import face_crop
 
     img = np.full((300, 300, 3), 128, np.uint8)
     s = CropSettings()
-    box = crop_box(0, 100, 60, 60, s)  # кадр 75×100 выходит за левый край — сдвиг внутрь
+    box = crop_box(0, 100, 60, 60, s)  # кадр выходит за левый край — не сдвигается
     assert box[0] < 0
-    fitted = fit_box(box, 300, 300)
-    assert fitted[0] == 0 and fitted[2] - fitted[0] == box[2] - box[0]
-    # лицо 280 из 300 (исходник уже обрезан по лицу): 60 % не выполнить — фото целиком
+    face = {"x": 0, "y": 100, "w": 60, "h": 60}
+    out, share = face_crop(img, face, s)
+    assert share is None and out.shape[:2] == (box[3] - box[1], box[2] - box[0])
+    assert (out[:, 0] == 0).all() and (out[out.shape[0] // 2, -1] == 128).all()  # слева — чёрное, лицо на месте
+    assert face["black_fill"] and "чёрная" in face["level_done"][1]
+    # лицо во весь исходник (уже кроп): кадр тот же, поля — чёрные (раньше бралось фото целиком)
     out, share = face_crop(img, {"x": 10, "y": 10, "w": 280, "h": 280}, s)
-    assert out.shape == img.shape and abs(share - 280 / 300) < 1e-9
-    # высоты хватает, ширины нет (узкий исходник) — кадр по ширине, порог соблюдён
-    narrow = np.full((400, 100, 3), 128, np.uint8)
-    out, share = face_crop(narrow, {"x": 20, "y": 150, "w": 60, "h": 90}, s)
-    assert share is None and out.shape[1] == 100 and out.shape[0] == 150
-    # tight — поле за краем дорисовывается
-    tight = cut(img, crop_box(0, 0, 280, 280, CropSettings(mode="tight")), "white")
-    assert tight.shape[0] > 300
+    assert share is None and out.shape[0] > 300 and abs(out.shape[1] / out.shape[0] - 0.75) < 0.01
+    # tight — квадрат вокруг головы
+    tight, _ = face_crop(img, {"x": 100, "y": 100, "w": 60, "h": 60}, CropSettings(mode="tight"))
+    assert tight.shape[0] == tight.shape[1]
 
 
-def test_crop_is_levelled_by_the_eye_line_only_when_it_fits():
+def test_crop_is_levelled_by_the_eye_line_even_at_the_edge():
     from parser.analysis.folders import eye_angle, face_crop
 
     img = np.zeros((600, 600, 3), np.uint8)
+    img[:, :, 1] = 90  # фон не чёрный — видно, где залито
     # «глаза» — две точки, линия наклонена на 10° по часовой (правый на снимке ниже)
     ex, ey = 260.0, 280.0
     dx, dy = 80 * np.cos(np.radians(10)), 80 * np.sin(np.radians(10))
@@ -65,8 +74,8 @@ def test_crop_is_levelled_by_the_eye_line_only_when_it_fits():
     face = {"x": 240, "y": 240, "w": 120, "h": 140, "landmarks_json": json.dumps(pts)}
     assert eye_angle(face) == pytest.approx(10, abs=1e-6)
     assert eye_angle({"landmarks": None}) is None and eye_angle({"landmarks_json": "oops"}) is None
-    flat, _ = face_crop(img, face, CropSettings(level=False))
-    level, _ = face_crop(img, face, CropSettings())
+    flat, _ = face_crop(img, dict(face), CropSettings(level=False))
+    level, _ = face_crop(img, dict(face), CropSettings())
     assert level.shape == flat.shape and not np.array_equal(level, flat)
 
     def eye_rows(crop):
@@ -77,15 +86,18 @@ def test_crop_is_levelled_by_the_eye_line_only_when_it_fits():
     lf, rf = eye_rows(flat)
     ll, rl = eye_rows(level)
     assert rf - lf > 10 and abs(rl - ll) < 1.5  # после выпрямления глаза на одной высоте
-    # лицо у края: повёрнутый кадр вышел бы за фото — без выпрямления (края не дорисовываются)
-    edge = {**face, "x": 0, "y": 240}
-    a, _ = face_crop(img, edge, CropSettings(level=False))
+    # лицо у края: поворачивается всё равно, кадр тот же, а за краем фото — чёрное
+    edge = {**face, "x": 0, "y": 240, "landmarks_json": json.dumps([[x - 240, y] for x, y in pts])}
+    a, _ = face_crop(img, dict(edge), CropSettings(level=False))
     b, _ = face_crop(img, edge, CropSettings())
-    assert np.array_equal(a, b)
+    assert a.shape == b.shape and not np.array_equal(a, b)
+    assert edge["level_done"][0] == pytest.approx(10, abs=1e-6) and "чёрная" in edge["level_done"][1]
+    assert (b[:, 0, 1] == 0).any()  # чёрное у левого края
 
 
-def test_level_votes_and_edge_frame_is_shifted_not_painted():
-    """Наклон — медиана голосов (глаза + оценщики позы); у края кадр сдвигается/сужается, края не рисуются."""
+def test_level_votes_and_frame_geometry():
+    """Наклон — медиана голосов (глаза + оценщики позы); кадр — повёрнутый прямоугольник вокруг центра лица."""
+    from parser.analysis import frame as fr
     from parser.analysis.pose import level as lv
 
     pts = [[100, 100], [100 + 80 * np.cos(np.radians(9)), 100 + 80 * np.sin(np.radians(9))], [140, 140],
@@ -98,18 +110,19 @@ def test_level_votes_and_edge_frame_is_shifted_not_painted():
     flat = [[100, 100], [180, 100], [140, 140], [110, 170], [170, 170]]
     turned = lv.measure(flat, {"a": 12.5, "b": 15.0, "c": 2.9})
     assert turned.measured == 0.0 and "по линии глаз" in turned.rule and turned.wanted is None
-    # голова у верхнего края: кадр «как на документы» с поворотом вышел бы за фото
-    img = (np.random.default_rng(0).random((500, 400, 3)) * 255).astype(np.uint8)
-    face = (150.0, 50.0, 100.0, 120.0)
-    box = (110, 0, 290, 240)
-    fitted = lv.fit_rotated(box, face, 9.0, 400, 500)
-    assert fitted not in (None, box)  # сдвинут (или сужен), но лицо целиком, с полем
-    assert fitted[0] <= 150 - 12 and fitted[1] <= 50 - 12 and fitted[2] >= 250 + 12 and fitted[3] >= 170 + 12
-    out, rotated, note = lv.cut(img, box, face, lv.Level(9.0, {"глаза": 9.0}))
-    assert rotated == 9.0 and "выпрямлено" in note and "сдвинут" in note
-    assert out.shape[:2] == (fitted[3] - fitted[1], fitted[2] - fitted[0])
-    _, rotated, note = lv.cut(img, (0, 0, 120, 160), (0.0, 0.0, 100.0, 120.0), lv.Level(9.0, {}))
-    assert rotated == 0.0 and "не помещается" in note  # лицо в самом углу — как есть
+    assert lv.decide(lvl) == (lvl.measured, f"выпрямлено на {lvl.measured:+.1f}° (медиана голосов)")
+    assert lv.decide(turned)[0] == 0.0 and lv.decide(None)[0] == 0.0
+    assert "не поворачиваю" in lv.decide(lv.Level(40.0, {}))[1]
+    # углы кадра в осях фото: прямоугольник, повёрнутый по часовой на угол, вокруг центра лица
+    frame = fr.Frame(0, 0, 100, 200, 90.0, 50.0, 100.0)
+    corners = [tuple(round(v, 6) for v in c) for c in frame.corners()]
+    assert corners == [(150.0, 50.0), (150.0, 150.0), (-50.0, 150.0), (-50.0, 50.0)]
+    assert not frame.inside(100, 200) and fr.Frame(10, 10, 50, 50).inside(100, 100)
+    # чужое лицо в осях кропа (для размытия соседей): без поворота — сдвиг на угол кадра
+    assert fr.frames_overlap(fr.Frame(10, 20, 110, 220), (0, 0, 30, 40)) == (0.0, 0.0, 20.0, 20.0)
+    assert fr.frames_overlap(fr.Frame(10, 20, 110, 220), (500, 500, 530, 540)) is None
+    d = frame.as_dict()
+    assert d["angle"] == 90.0 and len(d["corners"]) == 4
 
 
 def _png(w=320, h=240):
@@ -145,18 +158,22 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     sync = lambda **kw: folders.sync(adb, data_dir=config.data_dir(), collector_path=config.db_path(),  # noqa: E731
                                      out_dir=out, crop=kw.pop("crop", CropSettings()), log=lambda _m: None, **kw)
     stats = sync()
-    assert stats == {"raw": 2, "faces": 4, "annotated": 2, "removed": 0, "errors": 0, "whole_photo": 1, "leveled": 0}
+    assert stats == {"raw": 2, "faces": 4, "annotated": 2, "removed": 0, "errors": 0, "leveled": 0}
     raw = sorted(os.listdir(os.path.join(out, "raw", "example.com")))
     assert raw[0] == f"{team.image_id:06d}_Сборная_2026.png"  # подпись в имени, «/» убран
-    # кроп-исходник: фото целиком и флаг «Нужна проверка»
     # раскладка по решению: годные — faces/accepted/<домен>/
-    whole = cv2.imread(os.path.join(out, "faces", "accepted", "example.com", f"{close.image_id:06d}_closeup_face1.jpg"))
-    assert whole.shape[:2] == (120, 100)
-    flag = adb.query_one("SELECT * FROM review_flags WHERE attribute_or_check = 'face_crop'")
-    assert flag["reason"] == "face_fills_frame" and flag["status"] == "open" and "92 %" in flag["details_json"]
-    # порог ниже доли лица снят (100 %) — лицо пересобрано кропом, флаг закрыт сам
-    stats = sync(crop=CropSettings(face_height=1.0))
-    assert stats["whole_photo"] == 0
+    # кроп-исходник (лицо во весь снимок): тот же кадр «как на документы», поля за краем — чёрные
+    close_crop = cv2.imread(os.path.join(out, "faces", "accepted", "example.com", f"{close.image_id:06d}_closeup_face1.jpg"))
+    assert close_crop.shape[0] > 120 and abs(close_crop.shape[1] / close_crop.shape[0] - 0.75) < 0.02
+    level = adb.query_one("SELECT note FROM face_level WHERE face_id = (SELECT face_id FROM faces WHERE sha256 = ?)",
+                          (close.sha256,))
+    assert "чёрная" in level["note"]
+    # флаг прежних версий «фото целиком» закрывается сам при пересборке лица
+    fid = adb.query_one("SELECT face_id FROM faces WHERE sha256 = ?", (close.sha256,))["face_id"]
+    adb.execute("INSERT INTO review_flags (face_id, attribute_or_check, reason, severity, status, created_at) "
+                "VALUES (?, 'face_crop', 'face_fills_frame', 0.5, 'open', 0)", (fid,))
+    stats = sync(crop=CropSettings(expand=0.5))
+    assert stats["faces"] == 4
     assert adb.query_one("SELECT status FROM review_flags WHERE attribute_or_check = 'face_crop'")["status"] == "resolved"
     sync()
     faces_dir = os.path.join(out, "faces", "accepted", "example.com")
@@ -166,14 +183,14 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     assert names == [f"{team.image_id:06d}_Сборная_2026_face{n}.jpg" for n in (1, 2)]
     assert os.listdir(blurry_dir) == [f"{team.image_id:06d}_Сборная_2026_face3.jpg"]
     face = cv2.imread(os.path.join(faces_dir, names[0]))
-    assert abs(face.shape[0] - 50 / 0.6) <= 2 and abs(face.shape[1] / face.shape[0] - 0.75) < 0.03
+    assert abs(face.shape[1] - 40 * 1.4) <= 2 and abs(face.shape[1] / face.shape[0] - 0.75) < 0.03
     ann = cv2.imread(os.path.join(out, "annotated", "example.com", f"{team.image_id:06d}_Сборная_2026.jpg"))
     assert ann.shape[:2] == (240, 320)
     # повторный запуск — ничего нового
-    assert sync() == {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "whole_photo": 0, "leveled": 0}
+    assert sync() == {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "leveled": 0}
     # другие параметры кропа — лица пересобраны, остальное нет
     stats = sync(crop=CropSettings(mode="tight"))
-    assert stats["faces"] == 4 and stats["raw"] == 0 and stats["annotated"] == 0
+    assert stats["faces"] == 4 and stats["raw"] == 0 and stats["annotated"] == 2  # рамки на фото — кадры кропов
     tight = cv2.imread(os.path.join(faces_dir, names[0]))
     assert tight.shape[0] == tight.shape[1]
     # чужой файл в папке не трогается; своё устаревшее — убирается

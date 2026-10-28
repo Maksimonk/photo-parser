@@ -231,11 +231,12 @@ def run_analysis_menu() -> None:
         from .analysis.config import load_config
 
         cfg = load_config(warn=lambda _m: None)
-        mode = _ask("Кроп лица: id — как на документы (3:4, лицо ≤ 60 % высоты), tight — голова целиком с небольшим полем", cfg.face_crop_mode).lower()
+        mode = _ask("Кроп лица: id — как на документы (3:4, голова целиком), tight — квадрат с небольшим полем", cfg.face_crop_mode).lower()
         argv = ["photos", "--mode", "tight" if mode.startswith("t") else "id"]
         if not mode.startswith("t"):
-            share = _ask("Лицо — не больше доли высоты кадра (0.6 = 60 %)", str(cfg.face_crop_face_height))
-            argv += ["--face-height", share.replace(",", ".")]
+            grow = _ask("На сколько увеличить общую рамку детекторов (0.4 = +40 %: голова целиком, как на паспорт; "
+                        "0.15 — только лицо)", str(cfg.face_crop_expand))
+            argv += ["--expand", grow.replace(",", ".")]
         run(*argv, "--save")
     elif choice == "7":
         run("models", "list")
