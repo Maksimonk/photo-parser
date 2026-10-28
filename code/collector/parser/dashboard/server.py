@@ -1045,6 +1045,21 @@ def _make_handler(ctx: _DashboardContext):
                     return
                 self._send(200, "image/jpeg", body)
                 return
+            if path.startswith("/export/"):
+                from . import review_api
+
+                archive = review_api.export_file(path[len("/export/"):])
+                if archive is None:
+                    self._send_error(404, "not found")
+                    return
+
+                def chunks(target: str = archive) -> Any:
+                    with open(target, "rb") as fh:
+                        yield from iter(lambda: fh.read(1 << 20), b"")
+
+                self._send_stream("application/zip", chunks(), {
+                    "Content-Disposition": f'attachment; filename="{os.path.basename(archive)}"'})
+                return
             if path.startswith("/face/") and path.endswith(".jpg"):
                 from . import review_api
 

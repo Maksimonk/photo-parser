@@ -133,6 +133,17 @@
     .help .box { max-width: 860px; margin-top: 4vh; max-height: 90vh; overflow: auto; }
     .help table { width: 100%; font-family: inherit; margin-bottom: 10px; }
     .hide-dev .devcol { display: none; }
+    /* «Найдено» */
+    .ftile { cursor: default; }
+    .ftile img { cursor: pointer; }
+    .ftile .angle { position: absolute; top: 3px; left: 3px; background: rgba(0,0,0,.72); color: #fff; font-size: 11px; padding: 0 5px; }
+    .ftile .angle.near { background: var(--warn); }
+    .ftile .fwhy { font-size: 11px; color: var(--bad); padding: 3px 5px 0; min-height: 18px; }
+    .ftile .fwhy.near { color: var(--warn); }
+    .ftile .fbtns { display: flex; gap: 4px; padding: 3px 5px 5px; flex-wrap: wrap; }
+    .ftile .fbtns button { font-size: 11px; padding: 1px 6px; }
+    .ftile .val { position: static; background: #333; }
+    .fattrs { display: contents; }
     @media (max-width: 860px) { .detail, .qcard { grid-template-columns: 1fr; } .card { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -148,13 +159,36 @@
   </div>
 </header>
 <nav>
-  <button class="active" data-tab="label">Разметить<span class="badge" id="labelBadge"></span></button>
+  <button class="active" data-tab="found" title="Годные лица в анфас: поиск по признакам, строгость поворота, выгрузка">Найдено</button>
+  <button data-tab="label">Разметить<span class="badge" id="labelBadge"></span></button>
   <button data-tab="dups">Дубли и люди<span class="badge" id="dupsBadge"></span></button>
   <button data-tab="verify">Быстрая проверка по признаку</button>
   <button data-tab="photos">Фото</button>
 </nav>
 <main>
-  <section class="panel active" id="label">
+  <section class="panel active" id="found">
+    <div class="groups" id="fStatus"></div>
+    <div class="bar">
+      <label id="fAngleBox" title="Фильтр анализа берёт лица с поворотом головы до 15°. Строже — только самые прямые; мягче — ещё и «почти анфас»: отклонённые только поворотом (наклон и резкость в норме)">Поворот головы до <select id="fAngle"></select></label>
+      <label id="fReasonBox" hidden>Почему отклонено <select id="fReason"></select></label>
+      <span class="fattrs" id="fAttrs"></span>
+      <label>Сайт <select id="fDomain"><option value="">все</option></select></label>
+      <label>Порядок <select id="fSort"><option value="quality">сначала лучшее качество</option><option value="frontal">сначала самые прямые</option><option value="size">сначала крупные</option><option value="date">сначала новые</option></select></label>
+      <details id="fMoreBox"><summary>Ещё фильтры</summary><div>
+        <label title="расстояние между центрами глаз на исходном фото">Лицо не мельче <select id="fEye"><option value="">любое</option><option value="30">30 px между глазами</option><option value="45">45 px</option><option value="60">60 px</option><option value="90">90 px</option></select></label>
+        <label>Качество <select id="fQuality"><option value="">любое</option><option value="0.4">среднее и выше</option><option value="0.6">высокое</option></select></label>
+      </div></details>
+    </div>
+    <div class="bar">
+      <span class="progress" id="fCount"></span>
+      <span class="hint" id="fHint">Клик по лицу — карточка. «Не анфас» / «Это анфас» — поправить фильтр (сразу, без анализа; <kbd>Z</kbd> — отменить).</span>
+      <button class="btn primary" id="fExport" style="margin-left:auto">Выгрузить найденное (zip)</button>
+    </div>
+    <div class="grid" id="fGrid"></div>
+    <div class="actions"><button class="btn" id="fNext">Ещё →</button></div>
+  </section>
+
+  <section class="panel" id="label">
     <div class="bar">
       <span class="progress" id="qProgress"></span>
       <label title="вопросы с низкой важностью по умолчанию скрыты"><input type="checkbox" id="qMinor"> показать и мелкие вопросы</label>
@@ -329,11 +363,12 @@ function writeState(patch) {
 }
 
 // --- вкладки ---------------------------------------------------------------------------
-let activeTab = "label";
+let activeTab = "found";
 function showTab(name) {
   activeTab = name; writeState({tab: name});
   document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === name));
+  if (name === "found" && !F.loaded) loadFound(true);
   if (name === "label" && !Q.loaded) startQueue();
   if (name === "dups") loadPairs(true);
   if (name === "dev") loadModels();
@@ -342,7 +377,7 @@ function showTab(name) {
 }
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 $("#devLink").addEventListener("click", () => showTab("dev"));
-$("#devBack").addEventListener("click", () => showTab("label"));
+$("#devBack").addEventListener("click", () => showTab("found"));
 
 function todayStart() { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime() / 1000; }
 async function loadSummary() {
@@ -383,6 +418,162 @@ function headBox(f, img) {
 function drawBox(wrap, img, b, color, label, extra = "") {
   const k = img.clientWidth / (img.naturalWidth || 1);
   wrap.insertAdjacentHTML("beforeend", `<div class="box-overlay ${extra}" style="left:${b.x * k}px;top:${b.y * k}px;width:${b.w * k}px;height:${b.h * k}px;border-color:${color}"><span style="background:${color}">${esc(label)}</span></div>`);
+}
+
+// ============================ «Найдено»: годные лица, поиск и выгрузка ===========================================
+const F = {status: "good", items: [], next: null, loaded: false, data: null, seq: 0};
+const F_STATUS = {good: "Годные", rejected: "Отклонённые", all: "Все"};
+const F_ATTRS = ["gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes"];
+const F_REASON_RU = {pose_not_frontal: "поворот головы", pose_uncertain: "поворот: оценщики спорят", pose_tilted: "голова наклонена набок",
+  too_small: "мелкое лицо", blurry: "размыто", extreme_pose: "сильный поворот (по точкам)", duplicate: "повтор картинки",
+  dup_hidden: "скрыто как дубль", user_dropped: "вы убрали (не выгружать)", low_confidence: "детектор не уверен (обычно не лицо)", not_face: "не лицо", not_photo: "не фото",
+  manual_removed: "убрано вручную", source_deleted: "файл удалён"};
+// значение списка; до первого ответа сервера вариантов ещё нет — тогда желаемое из адреса (#…)
+const fval = (sel) => { const el = $(sel); return el ? (el.value || el.dataset.want || "") : ""; };
+function foundParams() {
+  const p = {status: F.status};
+  if (F.status === "good" && fval("#fAngle")) p.max_cone = fval("#fAngle");
+  if (F.status !== "good" && fval("#fReason")) p.reason = fval("#fReason");
+  F_ATTRS.forEach((a) => { const v = $("#fa_" + a) ? fval("#fa_" + a) : (F.wantAttrs || {})[a]; if (v) p["a_" + a] = v; });
+  if (fval("#fDomain")) p.domain = fval("#fDomain");
+  if ($("#fEye").value) p.min_eye = $("#fEye").value;
+  if ($("#fQuality").value) p.min_quality = $("#fQuality").value;
+  return p;
+}
+function saveFoundState() {
+  const p = foundParams();
+  writeState({fStatus: p.status === "good" ? "" : p.status, fAngle: fval("#fAngle"), fReason: p.reason || "",
+              fSort: $("#fSort").value === "quality" ? "" : $("#fSort").value, fDomain: p.domain || "", fEye: p.min_eye || "",
+              fQ: p.min_quality || "", fAttrs: F_ATTRS.filter((a) => p["a_" + a]).map((a) => a + ":" + p["a_" + a]).join(",")});
+}
+function fillFoundControls(data) {
+  const st = data.settings;
+  const angle = $("#fAngle"), cur = angle.value || angle.dataset.want || "";
+  angle.innerHTML = `<option value="">${st.max_cone}° (как в анализе)</option>` + st.angles.filter((a) => a !== st.max_cone).map((a) =>
+    `<option value="${a}">${a}° — ${a < st.max_cone ? "строже" : "мягче: и «почти анфас»"}</option>`).join("") + '<option value="any">не важно</option>';
+  angle.value = cur; delete angle.dataset.want;
+  const box = $("#fAttrs");
+  if (!box.children.length) {
+    box.innerHTML = F_ATTRS.filter((a) => attrSpec(a)).map((a) => `<label>${esc(aru(a))} <select id="fa_${a}" data-attr="${a}"></select></label>`).join("");
+    box.querySelectorAll("select").forEach((el) => {
+      if ((F.wantAttrs || {})[el.dataset.attr]) el.dataset.want = F.wantAttrs[el.dataset.attr];
+      el.addEventListener("change", () => loadFound(true));
+    });
+    F.wantAttrs = {};
+  }
+  F_ATTRS.forEach((a) => {
+    const el = $("#fa_" + a); if (!el) return;
+    const want = el.value || el.dataset.want || "", counts = data.facets[a] || {};
+    const values = [...new Set([...(attrSpec(a).values || []), ...Object.keys(counts)])];
+    el.innerHTML = '<option value="">любой</option>' + values.filter((v) => counts[v] || v === want).map((v) =>
+      `<option value="${esc(v)}">${esc(v === "unable_to_identify" ? "не определить" : vru(a, v))} (${counts[v] || 0})</option>`).join("");
+    el.value = want; delete el.dataset.want;
+  });
+  const dom = $("#fDomain"), dwant = dom.value || dom.dataset.want || "";
+  dom.innerHTML = '<option value="">все</option>' + Object.entries(data.domains).map(([d, n]) => `<option value="${esc(d)}">${esc(d)} (${n})</option>`).join("")
+    + (dwant && !(dwant in data.domains) ? `<option value="${esc(dwant)}">${esc(dwant)} (0)</option>` : "");
+  dom.value = dwant; delete dom.dataset.want;
+  const rs = $("#fReason"), rwant = rs.value || rs.dataset.want || "";
+  rs.innerHTML = '<option value="">любая (кроме «не лицо»)</option>' + Object.entries(data.reasons).sort((a, b) => b[1] - a[1]).map(([r, n]) =>
+    `<option value="${esc(r)}">${esc(F_REASON_RU[r] || r)} (${n})</option>`).join("");
+  rs.value = rwant; delete rs.dataset.want;
+}
+function renderFoundStatus(data) {
+  const rejected = Object.entries(data.reasons).filter(([r]) => !["low_confidence", "not_face", "manual_removed"].includes(r)).reduce((s, [, n]) => s + n, 0);
+  $("#fStatus").innerHTML = Object.entries(F_STATUS).map(([k, t]) =>
+    `<button class="btn ${F.status === k ? "active" : ""}" data-s="${k}">${esc(t)}${k === F.status ? ` (${data.total})` : k === "rejected" ? ` (${rejected})` : ""}</button>`).join("");
+  $("#fStatus").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { F.status = b.dataset.s; loadFound(true); }));
+  $("#fAngleBox").hidden = F.status !== "good";
+  $("#fReasonBox").hidden = F.status === "good";
+}
+function foundTile(it) {
+  const a = it.attributes || {};
+  const who = [a.gender ? vru("gender", a.gender) : null, a.age_group ? vru("age_group", a.age_group) : null].filter(Boolean).join(", ");
+  const extra = ["glasses", "face_mask", "headwear"].filter((k) => a[k] && a[k] !== "none").map((k) => vru(k, a[k])).join(", ");
+  const angle = it.cone != null ? `${Math.round(it.cone)}°` : "";
+  const size = it.inter_eye_px != null ? `${Math.round(it.inter_eye_px)} px` : "";
+  const pose = it.status === "good" ? `<button class="btn" data-pose="slight_turn" title="Фильтр ошибся: голова повёрнута — убрать из годных">не анфас</button>`
+    : (it.status === "near" || it.reject_reason === "pose_not_frontal") && !it.dup_hidden ? `<button class="btn" data-pose="frontal" title="Фильтр ошибся: это анфас — вернуть в годные">это анфас</button>` : "";
+  const manual = it.manual_pose ? `<span class="hint">вы: ${esc(vru("head_pose", it.manual_pose))}</span>` : "";
+  const drop = it.status !== "rejected" ? `<button class="btn" data-drop="1" title="Не выгружать это лицо (файл остаётся): не лицо, рисунок, статуя, экран…">не выгружать</button>` : "";
+  return `<div class="tile ftile" data-id="${it.face_id}">
+    <img loading="lazy" src="/face/${it.face_id}.jpg" alt="" title="Карточка лица №${it.face_id}">
+    ${angle ? `<span class="angle ${it.status === "near" ? "near" : ""}" title="поворот головы (угол от камеры)">${angle}</span>` : ""}
+    ${it.is_best ? '<span class="tag" style="left:auto;right:3px" title="лучший кадр человека">лучший</span>' : ""}
+    <div class="val"><span>${esc(who || "—")}</span><span>${esc(size)}</span></div>
+    ${extra ? `<div class="hint" style="padding:2px 5px 0">${esc(extra)}</div>` : ""}
+    <div class="fwhy ${it.status === "near" ? "near" : ""}">${esc(it.why || "")}</div>
+    <div class="fbtns">${pose}${drop}${manual}</div></div>`;
+}
+async function loadFound(reset) {
+  if (reset) { F.items = []; F.next = null; saveFoundState(); }
+  const q = new URLSearchParams({...foundParams(), sort: $("#fSort").value, limit: 60});
+  if (!reset && F.next) q.set("after", JSON.stringify(F.next));
+  const seq = ++F.seq;  // фильтры меняют быстро: ответ на прежний запрос не должен затереть новый
+  try {
+    const data = await getJSON("/api/review/search?" + q);
+    if (seq !== F.seq) return;
+    F.data = data; F.loaded = true;
+    F.items = reset ? data.items : F.items.concat(data.items); F.next = data.next;
+    fillFoundControls(data); renderFoundStatus(data);
+    const loose = F.status === "good" && +fval("#fAngle") > data.settings.max_cone;
+    const nearN = loose ? F.items.filter((x) => x.status === "near").length : 0;
+    $("#fCount").textContent = `Найдено лиц: ${data.total}, людей: ${data.persons}` + (loose ? ` (из них «почти анфас» на странице: ${nearN})` : "");
+    $("#fGrid").innerHTML = F.items.length ? F.items.map(foundTile).join("")
+      : `<div class="empty">${F.status === "good" ? "Годных лиц с такими условиями нет. Ослабьте фильтры: поворот головы, признаки, сайт." : "Здесь пусто."}</div>`;
+    $("#fNext").hidden = !F.next;
+    $("#fExport").disabled = !data.total;
+  } catch (e) { toast("Поиск: " + e.message, true); }
+}
+$("#fGrid").addEventListener("click", async (e) => {
+  const tile = e.target.closest(".ftile"); if (!tile) return;
+  const id = +tile.dataset.id;
+  const btn = e.target.closest("button[data-pose]");
+  if (btn) {
+    try {
+      await post("label", {face_id: id, attribute: "head_pose", value: btn.dataset.pose});
+      undoStack.push({face_id: id, attribute: "head_pose"});
+      toast(btn.dataset.pose === "frontal" ? "Отмечено: анфас — лицо в годных. Z — отменить" : "Отмечено: не анфас — лицо убрано из годных. Z — отменить");
+      summarySoon(); loadFound(true);
+    } catch (err) { toast(err.message, true); }
+    return;
+  }
+  if (e.target.closest("button[data-drop]")) {
+    try {
+      const r = await post("answer", {face_id: id, answers: [{check: "face_detection", action: "no"}]});
+      undoStack.push({batch: r.undo});
+      toast("Лицо не будет выгружаться (файл остаётся). Z — отменить"); summarySoon(); loadFound(true);
+    } catch (err) { toast(err.message, true); }
+    return;
+  }
+  if (e.target.tagName === "IMG") openFace(id, F.items.map((x) => x.face_id));
+});
+["#fAngle", "#fReason", "#fDomain", "#fSort", "#fEye", "#fQuality"].forEach((sel) => $(sel).addEventListener("change", () => loadFound(true)));
+$("#fNext").addEventListener("click", () => loadFound(false));
+$("#fExport").addEventListener("click", async () => {
+  const total = F.data ? F.data.total : 0;
+  const ok = await dialog({title: `Выгрузить ${total} лиц в zip?`,
+    html: `Кропы «как на документы» и таблицы (откуда снимок, признаки, качество, поворот) — как <code>scraper export --zip</code>.<br>
+      <span class="hint">Архив ляжет в папку export/ проекта; ссылка на скачивание появится здесь. Большая выгрузка — до нескольких минут.</span>`,
+    ok: "Выгрузить"});
+  if (!ok) return;
+  $("#fExport").disabled = true; $("#fExport").textContent = "Собираю архив…";
+  try {
+    const r = await post("search/export", {params: foundParams()});
+    const mb = (r.bytes / 1e6).toFixed(1);
+    await dialog({title: "Архив готов", html: `Лиц: <b>${r.faces}</b>, ${mb} МБ.<br><code>${esc(r.path)}</code>` +
+      (r.download ? `<br><a href="${esc(r.download)}" download>Скачать архив</a>` : ""), ok: "Закрыть", cancel: null});
+  } catch (err) { toast("Выгрузка: " + err.message, true); }
+  finally { $("#fExport").disabled = false; $("#fExport").textContent = "Выгрузить найденное (zip)"; }
+});
+function restoreFoundState(st) {
+  if (st.fStatus && F_STATUS[st.fStatus]) F.status = st.fStatus;
+  const want = (sel, v) => { if (v) { $(sel).dataset.want = v; } };
+  want("#fAngle", st.fAngle); want("#fReason", st.fReason); want("#fDomain", st.fDomain);
+  if (st.fSort) $("#fSort").value = st.fSort;
+  if (st.fEye) { $("#fEye").value = st.fEye; $("#fMoreBox").open = true; }
+  if (st.fQ) { $("#fQuality").value = st.fQ; $("#fMoreBox").open = true; }
+  F.wantAttrs = Object.fromEntries((st.fAttrs || "").split(",").filter((x) => x.includes(":")).map((x) => x.split(":", 2)));
 }
 
 // ============================ «Разметить»: очередь по лицам ===========================================
@@ -794,7 +985,7 @@ async function undoLast() {
   try {
     if (last.batch) { const r = await post("answer/undo", {undo: last.batch}); toast(`Отменена пачка: ${r.labels} меток`); }
     else { await post("undo", last); toast("Отменено"); }
-    summarySoon(); if (activeTab === "verify") loadFaces(true);
+    summarySoon(); if (activeTab === "verify") loadFaces(true); if (activeTab === "found") loadFound(true);
   } catch (e) { undoStack.push(last); toast(e.message, true); }
 }
 $("#vConfirmPage").addEventListener("click", async () => {
@@ -1021,7 +1212,8 @@ async function openFace(faceId, ids) {
     ${d.excluded ? '<div class="bad">Не выгружается (файл остаётся) — решение по дублям или «не лицо»</div>' : ""}
     <div class="detail ${showDev() ? "" : "hide-dev"}" id="faceDetail"><div><div class="imgwrap" id="imgwrap"><img id="orig" src="/orig/${d.sha256}"></div>
       <div class="muted devcol">рамки моделей: ${boxes.map((b) => `<span style="color:${b.color}">${esc(b.model_name)} ${fmt(b.score)}</span>`).join(" · ") || "только общая"}</div>
-      <div>качество: <b>${esc(qualityWord(d.quality) || "ещё не посчитано")}</b> · ${rej ? `<span class="bad">отбраковано: ${esc(rej)}</span>` : "годное лицо"}</div>
+      <div>${d.found && d.found.cone != null ? `поворот головы: <b>${Math.round(d.found.cone)}°</b>${d.found.direction ? ` (${esc(d.found.direction)})` : ""} при пороге ${d.found.max_cone}° · ` : ""}качество: <b>${esc(qualityWord(d.quality) || "ещё не посчитано")}</b> ·
+        ${d.found && d.found.status !== "good" ? `<span class="bad">не в годных: ${esc(d.found.why || rej || "")}</span>` : rej ? `<span class="bad">отбраковано: ${esc(rej)}</span>` : "годное лицо"}</div>
       ${d.flags.length ? `<div><b>Вопросы по лицу</b>${flagsTable(d.flags)}</div>` : ""}
       <div class="actions"><button class="btn" id="openPhoto">Всё фото / добавить лицо</button>
         ${d.detector === "manual" && d.reject_reason !== "manual_removed" ? '<button class="btn" id="removeManual">Убрать это лицо (добавлено вручную)</button>' : ""}</div></div>
@@ -1234,7 +1426,10 @@ async function openPhoto(sha) {
 }
 // ============================ справка «?» ==========================================================
 const HELP = `<div style="display:flex;justify-content:space-between"><h3>Как размечать</h3><button class="btn" id="helpClose">Закрыть (Esc)</button></div>
-  <p><b>Разметить</b> — главная вкладка: одно лицо за раз, все вопросы по нему сразу. Слева — исходное фото с рамкой (это лицо),
+  <p><b>Найдено</b> — результат: годные лица в анфас. Фильтры — пол, возраст, очки, сайт; <b>поворот головы</b>: анализ берёт лица
+  до 15°, здесь можно строже (10°, 12°) или мягче (18°, 20° — ещё и «почти анфас», отклонённые только поворотом). Под отклонёнными —
+  почему, с числами. «Не анфас» / «Это анфас» поправляет фильтр сразу; <kbd>Z</kbd> — отменить. «Выгрузить найденное» — zip с кропами и таблицами.</p>
+  <p><b>Разметить</b> — вопросы моделей: одно лицо за раз, все вопросы по нему сразу. Слева — исходное фото с рамкой (это лицо),
   кроп, сайт и страница, человек. Справа — вопросы: модели предлагают ответ (он подсвечен и уже выбран), вы соглашаетесь или выбираете другой.
   <kbd>Enter</kbd> сохраняет все ответы по лицу и открывает следующее.</p>
   <table><tr><th>где</th><th>клавиши</th></tr>
@@ -1326,7 +1521,8 @@ document.addEventListener("keydown", (e) => {
     if (st.qMinor === "1") $("#qMinor").checked = true;
     if (st.qRejected === "1") $("#qRejected").checked = true;
     if (st.qCheck) { $("#qCheck").value = st.qCheck; $("#qMore").open = true; }
-    const tab = ["label", "dups", "verify", "photos", "dev"].includes(st.tab) ? st.tab : "label";
+    restoreFoundState(st);
+    const tab = ["found", "label", "dups", "verify", "photos", "dev"].includes(st.tab) ? st.tab : "found";
     showTab(tab);
     setInterval(() => loadSummary().catch(() => {}), 30000);
   } catch (e) { toast("Ошибка загрузки: " + e.message, true); }

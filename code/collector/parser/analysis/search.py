@@ -1,0 +1,411 @@
+"""Поиск по найденным лицам — вкладка «Найдено» в «Разметке» и ``export --zip --max-cone``.
+
+Результат сбора — годные лица в анфас; здесь их можно отобрать без ручной разметки:
+
+* **строгость поворота**: порог 15° задаётся в анализе, но он примерный — поиск сужает его
+  (только лица с конусом ≤ 10°, 12°) или расширяет: «почти анфас» — лица, которые фильтр
+  отклонил *только* поворотом (конус до 18°, 20°; наклон и резкость в норме). Анализ заново
+  не запускается — всё по сохранённым оценкам позы;
+* **признаки** (пол, возраст, очки, маска…) — действующее значение: ручное, иначе ансамбль;
+* **сайт, размер лица, качество**; сортировка — лучшие, ближе к анфас, крупнее, новые;
+* **почему отклонено** — человеческой фразой с числами («повёрнута на 22° влево»).
+
+Ложные лица (``low_confidence``, ``not_face``, убранные вручную) показываются, только если
+их попросили причиной отказа: в общем списке это помидоры и логотипы.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from ..db.connection import Database
+from .config import AnalysisConfig
+from .quality import (NOT_REAL_FACES, REASON_BLURRY, REASON_DUPLICATE, REASON_EXTREME_POSE, REASON_LOW_CONFIDENCE,
+                      REASON_MANUAL_REMOVED, REASON_NOT_FACE, REASON_NOT_PHOTO, REASON_POSE_NOT_FRONTAL,
+                      REASON_POSE_TILTED, REASON_SOURCE_DELETED, REASON_TOO_SMALL)
+from .taxonomy import UNABLE
+
+# признаки для фильтров: только наблюдаемые (чувствительные — тон кожи, этничность — нет)
+FILTER_ATTRS = ("gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes")
+STATUSES = ("good", "rejected", "all")
+ANGLES = (8.0, 10.0, 12.0, 15.0, 18.0, 20.0, 25.0)  # варианты в интерфейсе; 15 — по умолчанию из настроек
+DUP_HIDDEN = "dup_hidden"  # псевдо-причина: скрыто как дубль (решение по дублям), а не отказ фильтра
+USER_DROPPED = "user_dropped"  # псевдо-причина: человек сказал «не выгружать» вне группы дублей
+POSE_UNCERTAIN = "pose_uncertain"  # отказ «не уверен» — в faces.reject_reason это pose_not_frontal
+_MANUAL_NOT_FRONTAL = ("slight_turn", "strong_turn", "profile")
+
+# ключ сортировки: (выражение над колонками выборки, направление)
+SORTS = {
+    "quality": ("COALESCE(quality, -1)", "desc"),
+    "frontal": ("COALESCE(cone, 1e9)", "asc"),
+    "size": ("COALESCE(inter_eye_px, 0)", "desc"),
+    "date": ("face_id", "desc"),
+}
+
+
+@dataclass
+class Query:
+    """Условия поиска. ``max_cone`` None — как в настройках анализа (обычно 15°)."""
+
+    status: str = "good"
+    max_cone: Optional[float] = None
+    any_angle: bool = False  # поворот не важен (только для «годных» — без сужения и без «почти анфас»)
+    reason: Optional[str] = None  # причина отказа (для «отклонённых»), DUP_HIDDEN, POSE_UNCERTAIN
+    attributes: dict[str, str] = field(default_factory=dict)
+    min_eye: Optional[float] = None  # px между глазами
+    min_quality: Optional[float] = None  # 0–1
+    domain: Optional[str] = None
+    person: Optional[int] = None
+
+    @classmethod
+    def from_params(cls, params: dict[str, Any]) -> "Query":
+        """Из параметров запроса (строки; пустые — не заданы)."""
+        def num(key: str) -> Optional[float]:
+            raw = params.get(key)
+            return float(raw) if raw not in (None, "") else None
+
+        status = params.get("status") or "good"
+        if status not in STATUSES:
+            raise ValueError(f"status {status!r}: есть {', '.join(STATUSES)}")
+        angle = params.get("max_cone")
+        attrs = {}
+        for name in FILTER_ATTRS:
+            value = params.get(f"a_{name}")
+            if value not in (None, ""):
+                attrs[name] = str(value)
+        person = params.get("person")
+        return cls(status=status, max_cone=None if angle in (None, "", "any") else float(angle),
+                   any_angle=angle == "any", reason=params.get("reason") or None, attributes=attrs,
+                   min_eye=num("min_eye"), min_quality=num("min_quality"), domain=params.get("domain") or None,
+                   person=int(person) if person not in (None, "") else None)
+
+
+def _attach(db: Database, collector_path: Optional[str]) -> bool:
+    if not collector_path or not os.path.isfile(collector_path):
+        return False
+    try:
+        db.execute("ATTACH DATABASE ? AS col", (collector_path,))
+    except Exception:  # noqa: BLE001 — уже подключена
+        pass
+    return True
+
+
+def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
+    """Все лица (кроме лиц на отбракованных картинках) с позой, качеством и статусом поиска.
+
+    ``st``: good — годно и не скрыто дублем; near — отклонено только поворотом (наклон и
+    резкость в норме, ручной метки «не анфас» нет); rejected — остальное.
+    """
+    roll = cfg.pose_max_roll
+    roll_ok = "1" if roll is None else "(d.roll IS NULL OR ABS(d.roll) <= ?)"
+    params: list[Any] = [] if roll is None else [float(roll)]
+    params.append(float(cfg.blur_min_sharpness))
+    manual_not = ", ".join("?" * len(_MANUAL_NOT_FRONTAL))
+    params += list(_MANUAL_NOT_FRONTAL)
+    domain = "ci.domain" if joined else "NULL"
+    collector_join = "LEFT JOIN col.images ci ON ci.image_id = f.image_id" if joined else ""
+    sql = f"""
+        SELECT f.face_id, f.sha256, f.image_id, f.w, f.h, f.det_score, f.reject_reason, f.detector,
+               q.total AS quality, q.sharpness, q.inter_eye_px,
+               d.cone, d.yaw, d.pitch, d.roll, d.spread, d.reason AS pose_reason,
+               ml.value AS manual_pose, (ex.face_id IS NOT NULL) AS dup_hidden,
+               EXISTS (SELECT 1 FROM face_dup_face_decisions fd WHERE fd.face_id = f.face_id
+                        AND fd.superseded_by IS NULL AND fd.decision = 'drop' AND fd.group_key IS NULL
+                        AND fd.source = 'manual') AS user_dropped,
+               fp.person_id, COALESCE(fp.is_best, 0) AS is_best, {domain} AS domain,
+               CASE
+                 WHEN ex.face_id IS NOT NULL THEN 'rejected'
+                 WHEN f.reject_reason IS NULL THEN 'good'
+                 WHEN f.reject_reason = '{REASON_POSE_NOT_FRONTAL}' AND d.cone IS NOT NULL AND {roll_ok}
+                      AND (q.sharpness IS NULL OR q.sharpness >= ?)
+                      AND COALESCE(ml.value, '') NOT IN ({manual_not}) THEN 'near'
+                 ELSE 'rejected'
+               END AS st
+          FROM faces f
+          JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected'
+          LEFT JOIN face_quality q ON q.face_id = f.face_id
+          LEFT JOIN face_pose_decision d ON d.face_id = f.face_id
+          LEFT JOIN (SELECT face_id, value FROM manual_labels
+                      WHERE attribute = 'head_pose' AND superseded_by IS NULL) ml ON ml.face_id = f.face_id
+          LEFT JOIN (SELECT DISTINCT face_id FROM excluded_faces) ex ON ex.face_id = f.face_id
+          LEFT JOIN face_person fp ON fp.face_id = f.face_id
+          {collector_join}
+    """
+    return sql, params
+
+
+def _reason_expr() -> str:
+    """Причина для фильтра «почему отклонено»: скрыто дублем / «не уверен» / reject_reason."""
+    return (f"CASE WHEN user_dropped THEN '{USER_DROPPED}' WHEN dup_hidden THEN '{DUP_HIDDEN}' "
+            f"WHEN reject_reason = '{REASON_POSE_NOT_FRONTAL}' AND pose_reason = '{POSE_UNCERTAIN}' "
+            f"THEN '{POSE_UNCERTAIN}' ELSE reject_reason END")
+
+
+def _default_cone(cfg: AnalysisConfig) -> float:
+    return float(cfg.pose_max_cone)
+
+
+def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[str] = None,
+           with_false: bool = False) -> tuple[list[str], list[Any]]:
+    where: list[str] = []
+    params: list[Any] = []
+    false_faces = sorted(NOT_REAL_FACES)
+    if q.status == "good":
+        limit = None if q.any_angle else (q.max_cone if q.max_cone is not None else _default_cone(cfg))
+        if limit is not None and limit < _default_cone(cfg):
+            # строже настроек: конус известен и в пределах (или ручная метка «анфас»)
+            where.append("st = 'good' AND (manual_pose = 'frontal' OR (cone IS NOT NULL AND cone <= ?))")
+            params.append(float(limit))
+        elif limit is not None and limit > _default_cone(cfg):
+            # мягче настроек: годные + отклонённые только поворотом в пределах
+            where.append("(st = 'good' OR (st = 'near' AND cone <= ?))")
+            params.append(float(limit))
+        else:
+            where.append("st = 'good'")
+    elif q.status == "rejected":
+        where.append("st != 'good'")
+    if q.status in ("rejected", "all"):
+        if q.reason:
+            where.append(f"{_reason_expr()} = ?")
+            params.append(q.reason)
+        elif not with_false:
+            # ложные лица — только по явной просьбе: в общем списке это не лица
+            where.append(f"COALESCE(reject_reason, '') NOT IN ({', '.join('?' * len(false_faces))})")
+            params += false_faces
+    for name, value in q.attributes.items():
+        if name == skip_attr:
+            continue
+        where.append("EXISTS (SELECT 1 FROM effective_attributes ea WHERE ea.face_id = b.face_id "
+                     "AND ea.attribute = ? AND ea.value = ?)")
+        params += [name, value]
+    if q.min_eye is not None:
+        where.append("inter_eye_px >= ?")
+        params.append(float(q.min_eye))
+    if q.min_quality is not None:
+        where.append("quality >= ?")
+        params.append(float(q.min_quality))
+    if q.domain and joined:
+        where.append("domain = ?")
+        params.append(q.domain)
+    if q.person is not None:
+        where.append("person_id = ?")
+        params.append(int(q.person))
+    return where, params
+
+
+def _filtered(q: Query, cfg: AnalysisConfig, joined: bool, **kw: Any) -> tuple[str, list[Any]]:
+    inner, inner_params = _inner_sql(cfg, joined)
+    where, params = _where(q, cfg, joined, **kw)
+    return (f"SELECT * FROM ({inner}) b" + (f" WHERE {' AND '.join(where)}" if where else ""),
+            inner_params + params)
+
+
+def search(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality", after: Optional[list] = None,
+           limit: int = 60, collector_path: Optional[str] = None) -> dict[str, Any]:
+    """Страница результатов + счётчики (всего, людей, по признакам, причинам, сайтам)."""
+    joined = _attach(db, collector_path)
+    base, params = _filtered(q, cfg, joined)
+    key, direction = SORTS.get(sort, SORTS["quality"])
+    page_where, page_params = [], []
+    if after:
+        if key == "face_id":
+            page_where.append("face_id < ?")
+            page_params.append(int(after[-1]))
+        else:
+            op = "<" if direction == "desc" else ">"
+            page_where.append(f"({key} {op} ? OR ({key} = ? AND face_id > ?))")
+            page_params += [after[0], after[0], int(after[1])]
+    order = "face_id DESC" if key == "face_id" else f"{key} {direction.upper()}, face_id ASC"
+    rows = db.query_all(
+        f"SELECT *, {key} AS sort_key FROM ({base}) s" + (f" WHERE {' AND '.join(page_where)}" if page_where else "")
+        + f" ORDER BY {order} LIMIT ?", (*params, *page_params, int(limit)))
+    items = [dict(r) for r in rows]
+    _attach_attributes(db, items)
+    for it in items:
+        st = it.pop("st")
+        # «почти анфас» — только в годных при смягчённом пороге; в отклонённых — обычная причина
+        it["status"] = st if st != "near" or q.status == "good" else "rejected"
+        it["why"] = why(it, cfg)
+    cursor = None
+    if len(items) == limit:
+        last = items[-1]
+        cursor = [last["face_id"]] if key == "face_id" else [last["sort_key"], last["face_id"]]
+    totals = db.query_one(f"SELECT COUNT(*) AS n, COUNT(DISTINCT person_id) AS persons FROM ({base}) s", params)
+    return {"items": items, "next": cursor, "total": int(totals["n"]), "persons": int(totals["persons"]),
+            "facets": facets(db, q, cfg, joined), "reasons": reason_counts(db, q, cfg, joined),
+            "domains": domain_counts(db, q, cfg, joined) if joined else {},
+            "settings": {"max_cone": _default_cone(cfg), "max_roll": cfg.pose_max_roll,
+                         "min_inter_eye_px": cfg.min_inter_eye_px, "angles": list(ANGLES)}}
+
+
+def search_ids(db: Database, q: Query, cfg: AnalysisConfig, *, collector_path: Optional[str] = None) -> list[int]:
+    """Все найденные лица (для выгрузки), без страниц."""
+    joined = _attach(db, collector_path)
+    base, params = _filtered(q, cfg, joined)
+    return [int(r["face_id"]) for r in db.query_all(f"SELECT face_id FROM ({base}) s ORDER BY face_id", params)]
+
+
+def face_status(db: Database, face_id: int, cfg: AnalysisConfig) -> Optional[dict[str, Any]]:
+    """Поза, статус и «почему» одного лица — для карточки (те же правила, что у поиска)."""
+    inner, params = _inner_sql(cfg, joined=False)
+    row = db.query_one(f"SELECT * FROM ({inner}) b WHERE face_id = ?", (*params, int(face_id)))
+    if row is None:
+        return None
+    out = dict(row)
+    st = out.pop("st")
+    out["status"] = "rejected" if st == "near" else st
+    out["why"] = why(out, cfg)
+    out["direction"] = direction(out.get("yaw"), out.get("pitch"))
+    out["max_cone"] = _default_cone(cfg)
+    return {k: out.get(k) for k in ("status", "why", "cone", "yaw", "pitch", "roll", "direction", "max_cone",
+                                    "manual_pose", "pose_reason")}
+
+
+def _attach_attributes(db: Database, items: list[dict[str, Any]]) -> None:
+    for it in items:
+        it["attributes"] = {}
+    if not items:
+        return
+    by_id = {it["face_id"]: it for it in items}
+    ids = list(by_id)
+    rows = db.query_all(
+        f"SELECT face_id, attribute, value, source FROM effective_attributes WHERE face_id IN "
+        f"({', '.join('?' * len(ids))}) AND attribute IN ({', '.join('?' * len(FILTER_ATTRS))})",
+        (*ids, *FILTER_ATTRS))
+    for r in rows:
+        if r["value"] not in (None, UNABLE):
+            by_id[r["face_id"]]["attributes"][r["attribute"]] = r["value"]
+
+
+def facets(db: Database, q: Query, cfg: AnalysisConfig, joined: bool) -> dict[str, dict[str, int]]:
+    """Сколько лиц с каждым значением признака среди найденного (фильтр самого признака не в счёт)."""
+    out: dict[str, dict[str, int]] = {name: {} for name in FILTER_ATTRS}
+    groups = [(None, [n for n in FILTER_ATTRS if n not in q.attributes])]
+    groups += [(name, [name]) for name in q.attributes]
+    for skip, names in groups:
+        if not names:
+            continue
+        base, params = _filtered(q, cfg, joined, skip_attr=skip)
+        rows = db.query_all(
+            f"SELECT ea.attribute, ea.value, COUNT(DISTINCT s.face_id) AS n FROM ({base}) s "
+            f"JOIN effective_attributes ea ON ea.face_id = s.face_id "
+            f"WHERE ea.attribute IN ({', '.join('?' * len(names))}) GROUP BY ea.attribute, ea.value",
+            (*params, *names))
+        for r in rows:
+            out[r["attribute"]][str(r["value"])] = int(r["n"])
+    return out
+
+
+def reason_counts(db: Database, q: Query, cfg: AnalysisConfig, joined: bool) -> dict[str, int]:
+    """Причины отказа среди отклонённых при тех же признаках (для выбора «почему отклонено»)."""
+    probe = Query(**{**q.__dict__, "status": "rejected", "reason": None})
+    inner, inner_params = _inner_sql(cfg, joined)
+    where, params = _where(probe, cfg, joined, with_false=True)  # ложные лица — тоже посчитать
+    rows = db.query_all(
+        f"SELECT {_reason_expr()} AS reason, COUNT(*) AS n FROM ({inner}) b "
+        + (f"WHERE {' AND '.join(where)} " if where else "") + "GROUP BY 1", (*inner_params, *params))
+    return {str(r["reason"]): int(r["n"]) for r in rows if r["reason"]}
+
+
+def domain_counts(db: Database, q: Query, cfg: AnalysisConfig, joined: bool) -> dict[str, int]:
+    probe = Query(**{**q.__dict__, "domain": None})
+    base, params = _filtered(probe, cfg, joined)
+    rows = db.query_all(f"SELECT domain, COUNT(*) AS n FROM ({base}) s WHERE domain IS NOT NULL "
+                        f"GROUP BY domain ORDER BY n DESC LIMIT 200", params)
+    return {str(r["domain"]): int(r["n"]) for r in rows}
+
+
+# --- «почему» человеческой фразой ----------------------------------------------------------
+
+
+def direction(yaw: Optional[float], pitch: Optional[float], *, min_deg: float = 5.0) -> str:
+    """«влево и вверх»: куда повёрнута голова (лево/право — по кадру, как видит зритель)."""
+    parts = []
+    if yaw is not None and abs(yaw) >= min_deg:
+        parts.append("влево" if yaw > 0 else "вправо")  # yaw > 0 — нос к левому краю кадра
+    if pitch is not None and abs(pitch) >= min_deg:
+        parts.append("вниз" if pitch > 0 else "вверх")  # pitch > 0 — голова опущена
+    return " и ".join(parts)
+
+
+def _deg(value: float, limit: Optional[float] = None) -> str:
+    """Градусы целыми; у самой границы — с десятой, чтобы не выходило «15°, допустимо до 15°»."""
+    if limit is not None and round(abs(value)) == round(limit):
+        return f"{abs(value):.1f}°"
+    return f"{abs(value):.0f}°"
+
+
+def _turned(row: dict[str, Any], limit: Optional[float] = None) -> str:
+    where = direction(row.get("yaw"), row.get("pitch"))
+    return f"повёрнута на {_deg(row['cone'], limit)}" + (f" ({where})" if where else "")
+
+
+def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
+    """Почему лицо не в годных (или почему «почти анфас»); None — годно."""
+    status = row.get("status")
+    if status == "good":
+        return None
+    limit = _default_cone(cfg)
+    if status == "near":
+        if row.get("pose_reason") == POSE_UNCERTAIN:
+            return f"оценщики позы спорят: голова {_turned(row, limit)}"
+        return f"за порогом {limit:.0f}°: голова {_turned(row, limit)}"
+    if row.get("user_dropped"):
+        return "вы убрали: не выгружать (файл остаётся)"
+    if row.get("dup_hidden"):
+        return "скрыто как дубль: у человека есть лицо лучше"
+    reason = row.get("reject_reason")
+    cone = row.get("cone")
+    if reason == REASON_POSE_NOT_FRONTAL:
+        if row.get("manual_pose") in _MANUAL_NOT_FRONTAL:
+            return "вы отметили: не анфас"
+        if row.get("pose_reason") == POSE_UNCERTAIN:
+            spread = row.get("spread")
+            return ("оценщики позы расходятся — анфас не подтверждён"
+                    + (f" (на {spread:.0f}°)" if spread is not None else ""))
+        if cone is None:
+            return "поворот головы не удалось оценить"
+        text = f"голова {_turned(row, limit)}, допустимо до {limit:.0f}°"
+        sharp = row.get("sharpness")
+        if sharp is not None and sharp < cfg.blur_min_sharpness:
+            text += "; ещё и размыто"
+        roll = row.get("roll")
+        if cfg.pose_max_roll is not None and roll is not None and abs(roll) > cfg.pose_max_roll:
+            text += f"; наклонена набок на {_deg(roll, cfg.pose_max_roll)}"
+        return text
+    if reason == REASON_POSE_TILTED:
+        roll = row.get("roll")
+        return (f"голова наклонена набок на {_deg(roll, cfg.pose_max_roll)}, допустимо до {cfg.pose_max_roll:.0f}°"
+                if roll is not None and cfg.pose_max_roll is not None else "голова наклонена набок")
+    if reason == REASON_TOO_SMALL:
+        eye = row.get("inter_eye_px")
+        if eye is not None and eye < cfg.min_inter_eye_px:
+            return f"мелкое лицо: {eye:.0f} px между глазами, нужно от {cfg.min_inter_eye_px:.0f}"
+        side = min(row.get("w") or 0, row.get("h") or 0)
+        return f"мелкое лицо: {side:.0f} px — меньше {cfg.min_face_px} px или 5 % кадра"
+    if reason == REASON_BLURRY:
+        sharp = row.get("sharpness")
+        return (f"размыто: резкость {sharp:.0f}, нужно от {cfg.blur_min_sharpness:.0f}"
+                if sharp is not None else "размыто")
+    texts = {
+        REASON_EXTREME_POSE: "сильный поворот головы (по точкам лица больше 45°)",
+        REASON_DUPLICATE: "повтор: та же картинка уже разобрана",
+        REASON_LOW_CONFIDENCE: "детектор не уверен, что это лицо",
+        REASON_NOT_FACE: "не лицо: черт лица почти не видно",
+        REASON_NOT_PHOTO: "рисунок или графика, не фото",
+        REASON_SOURCE_DELETED: "исходный файл удалён",
+        REASON_MANUAL_REMOVED: "убрано вручную",
+    }
+    return texts.get(reason, reason)
+
+
+# --- для выгрузки: лица в пределах поворота -------------------------------------------------
+
+
+def angle_ids_sql(max_cone: float, cfg: AnalysisConfig) -> tuple[str, list[Any]]:
+    """SQL «годные лица с конусом ≤ max_cone» (мягче настроек — и «почти анфас»): ``SELECT face_id``."""
+    q = Query(status="good", max_cone=float(max_cone))
+    base, params = _filtered(q, cfg, joined=False)
+    return f"SELECT face_id FROM ({base}) s", params

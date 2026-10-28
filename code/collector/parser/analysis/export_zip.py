@@ -6,7 +6,8 @@
   параметры — ``CropSettings.from_config``; ключ и версия кода кропа — в манифесте).
   Снимок с удалённым фоном (прозрачный PNG/WebP): фон — нейтральный серый, как в анализе;
   ``--keep-alpha`` — кроп ``.png`` с прозрачностью как есть;
-* ``faces.csv`` — строка на лицо: откуда снимок, рамка, качество, персона, годно ли,
+* ``faces.csv`` — строка на лицо: откуда снимок, рамка, поворот головы по фильтру «анфас»
+  (``pose_cone`` — угол от оси камеры, ``pose_yaw/pitch/roll``, решение), качество, персона, годно ли,
   убрано ли дублем, открытые флаги, доля прозрачного и «фон удалён» (``cutout``: доля ≥
   ``cutout_min_share``; ``--cutouts exclude|only`` — без них / только они) и по каждому
   атрибуту действующее значение + источник (вручную/модели) + уверенность;
@@ -72,6 +73,10 @@ class ExportFilters:
     min_quality: Optional[float] = None
     include_sensitive: bool = False
     cutouts: str = "include"  # снимки с удалённым фоном: include | exclude | only
+    # поворот головы: конус ≤ стольких градусов (строже настроек — меньше лиц; мягче — и
+    # «почти анфас»: отклонённые только поворотом); None — как решил фильтр анализа
+    max_cone: Optional[float] = None
+    face_ids: list[int] = field(default_factory=list)  # ровно эти лица (вкладка «Найдено»)
 
 
 CUTOUT_MODES = ("include", "exclude", "only")
@@ -207,23 +212,39 @@ _FACES_SQL = """
            a.height AS img_h, a.source_kind, a.image_id AS a_image_id, a.alpha_share,
            {quality}, fp.person_id, COALESCE(fp.is_best, 0) AS is_best,
            (ex.face_id IS NOT NULL) AS excluded,
-           (SELECT COUNT(*) FROM review_flags rf WHERE rf.face_id = f.face_id AND rf.status = 'open') AS open_flags
+           (SELECT COUNT(*) FROM review_flags rf WHERE rf.face_id = f.face_id AND rf.status = 'open') AS open_flags,
+           pd.cone AS pose_cone, pd.yaw AS pose_yaw, pd.pitch AS pose_pitch, pd.roll AS pose_roll,
+           pd.decision AS pose_decision, pd.used AS pose_estimator
       FROM faces f
       JOIN analysis_images a ON a.sha256 = f.sha256
       LEFT JOIN face_quality q ON q.face_id = f.face_id
+      LEFT JOIN face_pose_decision pd ON pd.face_id = f.face_id
       LEFT JOIN face_person fp ON fp.face_id = f.face_id
       LEFT JOIN (SELECT DISTINCT face_id FROM excluded_faces) ex ON ex.face_id = f.face_id
      WHERE {where}
      ORDER BY f.face_id
 """
 _QUALITY_COLS = ", ".join(f"q.{c} AS q_{c}" for c in QUALITY_FIELDS)
+# фильтр «анфас»: угол от оси камеры (конус) и повороты по осям — по выбранной оценке позы,
+# а не грубые quality_yaw/pitch по пяти точкам
+POSE_COLUMNS = ("pose_cone", "pose_yaw", "pose_pitch", "pose_roll", "pose_decision", "pose_estimator")
 
 
-def _where(filters: ExportFilters) -> tuple[str, list[Any]]:
+def _where(filters: ExportFilters, cfg: Optional[AnalysisConfig] = None) -> tuple[str, list[Any]]:
     where = [f"COALESCE(f.reject_reason, '') NOT IN ({_marks(len(FALSE_FACES))})"]
     params: list[Any] = list(FALSE_FACES)
-    if filters.accepted_only:
+    if filters.max_cone is not None:
+        from .search import angle_ids_sql
+
+        # годные в пределах поворота (мягче настроек — и «почти анфас»), не скрытые дублем
+        sql, angle_params = angle_ids_sql(filters.max_cone, cfg or AnalysisConfig())
+        where.append(f"f.face_id IN ({sql})")
+        params += angle_params
+    elif filters.accepted_only:
         where += ["f.reject_reason IS NULL", "ex.face_id IS NULL"]
+    if filters.face_ids:
+        where.append("f.face_id IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps([int(i) for i in filters.face_ids]))
     if filters.no_open_flags:
         where.append("NOT EXISTS (SELECT 1 FROM review_flags rf WHERE rf.face_id = f.face_id AND rf.status = 'open')")
     if filters.verified_only:
@@ -361,7 +382,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
 
     sensitive = sensitive_attributes()
     hidden = set() if filters.include_sensitive else set(sensitive)
-    where, params = _where(filters)
+    where, params = _where(filters, cfg)
     sql = _FACES_SQL.format(quality=_QUALITY_COLS, where=where)
     # 1) отбор: id лиц, снимки, сайты (фильтр по сайту — в Python: у снимка их может быть несколько)
     selected: list[dict[str, Any]] = []
@@ -436,7 +457,8 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
         - hidden)
     face_cols = ["face_id", "image_id", "sha256", "domain", "source_url", "page_url", "page_title",
                  "x", "y", "w", "h", "image_width", "image_height", "det_score", "detector", "detector_version",
-                 "embedder", "reject_reason", *[f"quality_{c}" for c in QUALITY_FIELDS], "person_id", "is_best",
+                 "embedder", "reject_reason", *POSE_COLUMNS, *[f"quality_{c}" for c in QUALITY_FIELDS],
+                 "person_id", "is_best",
                  "accepted", "excluded", "open_flags", "crop_file", "crop_whole_photo", "crop_error",
                  "alpha_share", "cutout"]
     for a in attrs:
@@ -463,6 +485,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                        src.get("source_url"), src.get("page_url"), src.get("page_title"),
                        _r(f["x"]), _r(f["y"]), _r(f["w"]), _r(f["h"]), f["img_w"], f["img_h"], _r(f["det_score"]),
                        f["detector"], f["detector_version"], f["embedder"], f["reject_reason"],
+                       *[_r(f[c]) if isinstance(f[c], float) else f[c] for c in POSE_COLUMNS],
                        *[_r(f[f"q_{c}"]) for c in QUALITY_FIELDS], f["person_id"], int(f["is_best"] or 0),
                        accepted, int(bool(f["excluded"])), int(f["open_flags"] or 0), ci.get("file"),
                        ci.get("whole_photo"), ci.get("error"), _r(alpha_of.get(f["sha256"])),

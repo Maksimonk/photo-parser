@@ -233,7 +233,16 @@ def set_label(db: Database, face_id: int, attribute: str, value: Optional[str], 
                 "UPDATE review_flags SET status = 'resolved', resolved_at = ?, resolved_by = ? "
                 "WHERE face_id = ? AND attribute_or_check = ? AND status = 'open'",
                 (now, f"manual:{reviewer}", face_id, attribute))
+        _after_label(db, face_id, attribute)
     return {"face_id": face_id, "attribute": attribute, "value": value, "label_id": new_id}
+
+
+def _after_label(db: Database, face_id: int, attribute: str) -> None:
+    """Метка «поворот головы» решает судьбу лица сразу (годно / отказ), не дожидаясь анализа."""
+    from .pose import store as pose_store
+
+    if attribute == pose_store.POSE_CHECK:
+        pose_store.apply_manual(db, face_id)
 
 
 def _numeric_label(spec, value: Any) -> str:
@@ -750,6 +759,7 @@ def undo_answers(db: Database, token: dict[str, Any], *, reviewer: str, now: flo
                 "VALUES (?, ?, ?, ?, ?, 'undo')",
                 (row["face_id"], row["attribute"], earlier["value"] if earlier else None, reviewer, now))
             db.execute("UPDATE manual_labels SET superseded_by = ? WHERE id = ?", (int(cursor.lastrowid), row["id"]))
+            _after_label(db, int(row["face_id"]), row["attribute"])
             done["labels"] += 1
         for flag_id in token.get("flags") or []:
             flag = db.query_one("SELECT * FROM review_flags WHERE id = ?", (int(flag_id),))
@@ -849,6 +859,10 @@ def face_detail(db: Database, face_id: int, collector_path: Optional[str] = None
     out["excluded"] = db.query_one("SELECT 1 AS x FROM excluded_faces WHERE face_id = ?", (face_id,)) is not None
     out["pending_analysis"] = _pending(db, face_id)
     out.update(source_info(db, out.get("image_id"), collector_path))
+    from .config import load_config
+    from .search import face_status
+
+    out["found"] = face_status(db, face_id, load_config(warn=lambda _m: None))  # поворот и «почему» словами
     return out
 
 

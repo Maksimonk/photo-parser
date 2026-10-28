@@ -75,3 +75,17 @@ def test_original_is_served_by_sha_and_only_inside_dataset(ctx, tmp_path):
     assert review_api.original_image(sha_ok, ctx) == ("image/jpeg", b"jpegbytes")
     assert review_api.original_image(sha_out, ctx) is None  # путь вне датасета
     assert review_api.original_image("../x", ctx) is None
+
+
+def test_search_route_and_export_guards(ctx):
+    status, res = review_api.handle_get("/api/review/search", {}, ctx)
+    assert status == 200 and [i["face_id"] for i in res["items"]] == [1] and res["settings"]["max_cone"] == 15.0
+    # строже 15°: у лица нет оценки позы — не берём
+    assert review_api.handle_get("/api/review/search", {"max_cone": ["12"]}, ctx)[1]["total"] == 0
+    assert review_api.handle_get("/api/review/search", {"status": ["nope"]}, ctx)[0] == 400
+    body = {"params": {"max_cone": "12"}}
+    assert review_api.handle_post("/api/review/search/export", body, {}, ctx)[0] == 403
+    status, out = review_api.handle_post("/api/review/search/export", body, {"X-Photo-Parser": "1"}, ctx)
+    assert status == 400 and "ничего не найдено" in out["error"]
+    assert review_api.export_file("../../etc/passwd") is None
+    assert review_api.export_file("faces-export-20260101-000000.zip") is None  # нет такого файла

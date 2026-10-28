@@ -85,6 +85,43 @@ def effective(db: Database, face_id: int) -> tuple[str, Optional[str]]:
     return d["decision"], d["reason"]
 
 
+def apply_manual(db: Database, face_id: int, cfg=None) -> Optional[str]:
+    """Ручная метка «поворот головы» поставлена или снята — причина отказа лица сразу, без анализа.
+
+    Как этап качества: меняются только отказы фильтра позы и «размыто» (оно ниже позы по
+    тяжести и могло быть скрыто ею); более тяжёлые причины (мелкое, ложное, дубль) — как были.
+    Вернуть новую причину.
+    """
+    from ..quality import REASON_BLURRY, most_severe
+
+    row = db.query_one("SELECT f.reject_reason, q.sharpness FROM faces f LEFT JOIN face_quality q "
+                       "ON q.face_id = f.face_id WHERE f.face_id = ?", (face_id,))
+    if row is None:
+        return None
+    current = row["reject_reason"]
+    if current not in (None, REASON_CONE, REASON_ROLL, REASON_BLURRY) or row["sharpness"] is None:
+        return current  # тяжелее позы — метка позы ничего не меняет; качество не считали — ждём анализ
+    if cfg is None:
+        from ..config import load_config
+
+        cfg = load_config(warn=lambda _m: None)
+    blurry = REASON_BLURRY if row["sharpness"] < cfg.blur_min_sharpness else None
+    pose_reason = None
+    if cfg.pose_filter:
+        decision, why = effective(db, face_id)
+        pose_reason = why if decision == REJECT else None
+    new = most_severe(pose_reason, blurry)
+    if new != current:
+        db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (new, face_id))
+        if new is not None:
+            import time
+
+            from ..multimodel import close_face_flags
+
+            close_face_flags(db, face_id, time.time())
+    return new
+
+
 def flag_text(d: dict) -> str:
     parts = [f"поворот головы у границы: конус {d['cone']:.0f}°" if d.get("cone") is not None
              else "позу не удалось оценить"]

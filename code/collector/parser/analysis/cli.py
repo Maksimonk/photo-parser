@@ -686,6 +686,9 @@ def _register_dups_and_zip(subparsers: Any, export: argparse.ArgumentParser) -> 
     export.add_argument("--attribute", action="append", default=[], metavar="k=v",
                         help="zip: действующее значение атрибута, например gender=female")
     export.add_argument("--min-quality", type=float, default=None, metavar="Q", help="zip: качество лица ≥ Q (0–1)")
+    export.add_argument("--max-cone", type=float, default=None, metavar="ГРАД",
+                        help="zip: годные с поворотом головы не больше стольких градусов (12 — строже 15°; "
+                             "18 — ещё и «почти анфас», отклонённые только поворотом)")
     export.add_argument("--include-originals", action="store_true", help="zip: положить и исходные фото")
     export.add_argument("--include-sensitive", action="store_true",
                         help="zip: выгрузить и чувствительные признаки (тон кожи, цвет глаз, этничность)")
@@ -754,7 +757,8 @@ def cmd_export_zip(args: argparse.Namespace, *, out: Callable[[str], None] = pri
     filters = ExportFilters(verified_only=args.verified_only, accepted_only=args.accepted_only,
                             no_open_flags=args.no_open_flags, domains=list(args.domain),
                             persons=list(args.person), attributes=attrs, min_quality=args.min_quality,
-                            include_sensitive=args.include_sensitive, cutouts=args.cutouts)
+                            include_sensitive=args.include_sensitive, cutouts=args.cutouts,
+                            max_cone=getattr(args, "max_cone", None))
     collector_db, analysis_db = db_paths(args)
     try:
         result = export_zip(filters=filters, out_dir=args.out, analysis_db=analysis_db,

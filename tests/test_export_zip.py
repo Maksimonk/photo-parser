@@ -246,3 +246,21 @@ def test_cutouts_gray_fill_filter_and_keep_alpha(world):
     assert result["manifest"]["crop"]["keep_alpha"] is True
     assert ez.export_zip(AnalysisConfig(), filters=ez.ExportFilters(cutouts="maybe"), out_dir=world["out"],
                          analysis_db=world["analysis"], **QUIET)["error"].startswith("--cutouts")
+
+
+def test_pose_columns_and_angle_filters(world):
+    db = initialize_analysis_database(world["analysis"])
+    with db.transaction():
+        for fid, cone in ((1, 5.0), (3, 13.0)):
+            db.execute("INSERT INTO face_pose_decision (face_id, filter_version, used, fallback, yaw, pitch, roll, cone, "
+                       "decision, computed_at) VALUES (?, 'v', 'ens', 0, ?, 0, 1, ?, 'keep', 0)", (fid, cone, cone))
+    db.close()
+    _, zf = _run(world)
+    rows = {r["face_id"]: r for r in _csv(zf, "faces.csv")}
+    assert rows["1"]["pose_cone"] == "5.0" and rows["1"]["pose_decision"] == "keep" and rows["4"]["pose_cone"] == ""
+    _, zf = _run(world, filters=ez.ExportFilters(max_cone=12.0))  # строже 15°: только самые прямые
+    assert {r["face_id"] for r in _csv(zf, "faces.csv")} == {"1"}
+    _, zf = _run(world, filters=ez.ExportFilters(max_cone=12.0, accepted_only=True))
+    assert {r["face_id"] for r in _csv(zf, "faces.csv")} == {"1"}
+    _, zf = _run(world, filters=ez.ExportFilters(face_ids=[3, 4]))  # вкладка «Найдено»: ровно эти лица
+    assert {r["face_id"] for r in _csv(zf, "faces.csv")} == {"3", "4"}

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import Any, Optional
 from urllib.parse import unquote
@@ -158,6 +159,13 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, face_groups.list_groups(
                 db, section=_one(query, "section", "manual"), min_size=int(_one(query, "min_size", 2)),
                 after=after, limit=min(50, int(_one(query, "limit", 12))))
+        if route == "search":
+            from ..analysis import search
+
+            params = {k: v[0] for k, v in query.items() if v}
+            return 200, search.search(
+                db, search.Query.from_params(params), _analysis_config(), sort=_one(query, "sort", "quality"),
+                after=_after(query), limit=min(200, int(_one(query, "limit", 60))), collector_path=ctx.db_path)
         if route == "models":
             return 200, review.model_stats(db)
         if route == "images":
@@ -175,6 +183,48 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
         db.close()
 
 
+def _analysis_config() -> Any:
+    from ..analysis.config import load_config
+
+    return load_config(warn=lambda _m: None)
+
+
+EXPORT_NAME = re.compile(r"^faces-export-[0-9]{8}-[0-9]{6}\.zip$")
+
+
+def export_search(db: Database, params: dict[str, Any], ctx: Any) -> tuple[int, Any]:
+    """«Выгрузить найденное»: zip ровно с найденными лицами (как ``export --zip``)."""
+    from ..analysis import search
+    from ..analysis.export_zip import ExportFilters, export_zip
+    from ..analysis.lock import AnalysisLockedError
+
+    cfg = _analysis_config()
+    ids = search.search_ids(db, search.Query.from_params({k: v for k, v in params.items() if v not in (None, "")}),
+                            cfg, collector_path=ctx.db_path)
+    if not ids:
+        return 400, {"error": "ничего не найдено — выгружать нечего"}
+    try:
+        result = export_zip(cfg, filters=ExportFilters(face_ids=ids), analysis_db=ctx.analysis_path,
+                            collector_db=ctx.db_path, data_dir=ctx.data_dir, log=lambda _m: None)
+    except AnalysisLockedError:
+        return 409, {"error": "другая выгрузка ещё идёт — повторите позже"}
+    if result.get("error"):
+        return 500, {"error": result["error"]}
+    name = os.path.basename(result["path"])
+    return 200, {"faces": result["faces"], "crops": result.get("crops"), "path": result["path"],
+                 "bytes": result["bytes"], "download": f"/export/{name}" if EXPORT_NAME.match(name) else None}
+
+
+def export_file(name: str) -> Optional[str]:
+    """Путь архива выгрузки для скачивания (только наши имена, только из каталога выгрузок)."""
+    from ..analysis.config import export_dir
+
+    if not EXPORT_NAME.match(name):
+        return None
+    path = os.path.join(export_dir(), name)
+    return path if os.path.isfile(path) else None
+
+
 def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple[int, Any]]:
     if not path.startswith("/api/review/"):
         return None
@@ -189,6 +239,8 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
     now = time.time()
     try:
         route = path[len("/api/review/"):]
+        if route == "search/export":
+            return export_search(db, body.get("params") or {}, ctx)
         if route == "label":
             return 200, review.set_label(db, int(body["face_id"]), body["attribute"], body.get("value"),
                                          reviewer=who, now=now, note=body.get("note"))
