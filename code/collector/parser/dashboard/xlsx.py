@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import io
 import zipfile
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Optional, Sequence
 from xml.sax.saxutils import escape
 
 _CONTENT_TYPES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -66,8 +66,8 @@ def _row(values: Sequence[Any]) -> str:
     return "<row>" + "".join(_cell(item) for item in values) + "</row>"
 
 
-def _sheet_xml(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
-    body = [_row(headers)]
+def _sheet_xml(headers: Optional[Sequence[str]], rows: Iterable[Sequence[Any]]) -> str:
+    body = [_row(headers)] if headers is not None else []
     for row in rows:
         body.append(_row(row))
     return (
@@ -79,12 +79,12 @@ def _sheet_xml(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
 
 
 def build_xlsx(
-    headers: Sequence[str],
+    headers: Optional[Sequence[str]],
     rows: Iterable[Sequence[Any]],
     *,
     sheet_name: str = "Данные",
 ) -> bytes:
-    """Один лист: первая строка — заголовки."""
+    """Один лист: первая строка — заголовки (``None`` — без заголовка, сразу данные)."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", _CONTENT_TYPES)

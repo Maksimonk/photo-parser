@@ -418,8 +418,12 @@ def cmd_watch(ns: argparse.Namespace) -> int:
 
 
 def _daily_backups() -> None:
-    """Раз в сутки (UTC) — копия обеих баз в backups/ (дешёво, если за сегодня уже есть)."""
+    """Каждый круг автосбора: копия обеих баз раз в сутки (UTC; дёшево, если за сегодня уже есть)
+    и сверка Excel/domains.xlsx с базой."""
+    from . import domains_file
     from .db_maintenance import backup_daily
+
+    domains_file.sync_collector(config.db_path(), log=print)
 
     for path in (config.db_path(), config.analysis_db_path()):
         if os.path.isfile(path):
@@ -660,6 +664,36 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     return doctor_main(argv)
 
 
+def cmd_domains(ns: argparse.Namespace) -> int:
+    """Excel/domains.xlsx: сверить с базой и привести к ней (``--check`` — только показать)."""
+    from . import domains_file
+    from .db.connection import Database
+
+    path = config.db_path()
+    if not os.path.isfile(path):
+        print(f"[!] нет базы сбора: {path}")
+        return EXIT_PROBLEMS
+    db = Database(path, read_only=True)
+    try:
+        domains = domains_file.parsed_domains(db)
+        target = domains_file.domains_path()
+        if ns.check:
+            ok = os.path.isfile(target) and domains_file.matches_file(target, domains)
+            print(f"[{'+' if ok else '!'}] {target}: доменов в базе {len(domains)}; файл "
+                  + ("совпадает с базой" if ok else "отличается от базы (python -m scraper domains — привести)"))
+            return EXIT_OK if ok else EXIT_PROBLEMS
+        res = domains_file.sync(db, force=True, log=print)
+    finally:
+        db.close()
+    if res.get("error"):
+        print(f"[!] {res['path']}: не записать ({res['error']})")
+        return EXIT_PROBLEMS
+    print(f"[+] {res['path']}: доменов {res['domains']}" + ("" if res["changed"] else " — совпадает с базой"))
+    for d in domains:
+        print(f"    {d}")
+    return EXIT_OK
+
+
 def cmd_db(ns: argparse.Namespace) -> int:
     """Обслуживание баз: ежедневная копия, архив старых ответов моделей, дубли флагов."""
     from . import db_maintenance as dm
@@ -858,6 +892,14 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--deep", action="store_true", help="пересчитать sha256 всех весов (без кэша)")
     dr.add_argument("--quick", action="store_true", help="без запуска Chromium и моделей")
     dr.set_defaults(func=cmd_doctor)
+
+    dom = sub.add_parser("domains", help="Excel/domains.xlsx — спарсенные домены для учёта: сверить с базой",
+                         description="Один столбец без заголовка: домены, которые спарсены или парсятся сейчас. "
+                                     "Источник правды — база; лишнее в файле убирается, из файла в базу ничего не идёт. "
+                                     "Сверка идёт и сама: на каждой странице сбора, каждый круг автосбора, "
+                                     "раз в 5 минут, пока работает дашборд.")
+    dom.add_argument("--check", action="store_true", help="только проверить (код 1 — файл отличается)")
+    dom.set_defaults(func=cmd_domains)
 
     dbp = sub.add_parser("db", help="обслуживание баз: копия за день, архив старых ответов, повторы флагов")
     dbp.add_argument("db_action", choices=("backup", "archive-predictions", "dedupe-flags"),

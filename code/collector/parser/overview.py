@@ -149,7 +149,8 @@ def overview(db: Any) -> dict[str, Any]:
     collector["stop_requested"] = bool(collector["running"] and os.path.isfile(stop_file_path())
                                        and stop_requested(0))
     data: dict[str, Any] = {"collector": collector}
-    for key, fn in (("queue", lambda: _queue(db)), ("analysis", _analysis), ("models", _models)):
+    for key, fn in (("queue", lambda: _queue(db)), ("analysis", _analysis), ("models", _models),
+                    ("domains_file", lambda: _domains_file(db))):
         try:
             data[key] = fn()
         except Exception as exc:  # noqa: BLE001 — одна часть не мешает остальным
@@ -161,6 +162,17 @@ def overview(db: Any) -> dict[str, Any]:
         pass
     data["install"] = load_install_state() or {}
     return data
+
+
+def _domains_file(db: Any) -> dict[str, Any]:
+    """Excel/domains.xlsx: сколько доменов в базе и совпадает ли файл (только чтение)."""
+    from . import domains_file
+
+    path = domains_file.domains_path()
+    domains = domains_file.parsed_domains(db)
+    exists = os.path.isfile(path)
+    return {"path": path, "domains": len(domains), "exists": exists,
+            "matches": exists and domains_file.matches_file(path, domains)}
 
 
 def _jobs_line(jobs: dict[str, dict[str, int]]) -> str:
@@ -194,6 +206,14 @@ def render(data: dict[str, Any]) -> str:
                      + (f"; за её пределом {q['beyond_depth']}" if q.get("beyond_depth") else "") + ")")
         lines.append(f"queue.txt: активных строк {q['queue_file_lines']}, ещё не в очереди "
                      f"{q['queue_file_not_imported']} ({q['queue_file']})")
+    dfile = data.get("domains_file", {})
+    if "error" in dfile:
+        lines.append(f"domains.xlsx: не прочитать ({dfile['error']})")
+    elif dfile:
+        state = ("совпадает с базой" if dfile["matches"] else "отличается от базы — приведу при сверке"
+                 if dfile["exists"] else "ещё нет — создам при сверке")
+        lines.append(f"domains.xlsx: спарсенных доменов {dfile['domains']}, файл {state} ({dfile['path']}; "
+                     "python -m scraper domains — сверить сейчас)")
     a = data.get("analysis", {})
     if "error" in a:
         lines.append(f"Анализ: не прочитать ({a['error']})")

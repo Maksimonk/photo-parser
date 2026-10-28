@@ -963,6 +963,14 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 holder.page = next_page
 
             domain = throttle.acquire(url)
+            if links is not None:
+                # учёт доменов для коллег (Excel/domains.xlsx): домен страницы в работе — в файл сразу
+                from parser import domains_file
+
+                try:
+                    domains_file.sync(links.db, log=print)
+                except Exception as exc:  # noqa: BLE001 — учёт не останавливает сбор
+                    print(f"[!] domains.xlsx: сверка не удалась: {type(exc).__name__}: {exc}")
             page_started = time.monotonic()
             succeeded = False
             throttled = False
