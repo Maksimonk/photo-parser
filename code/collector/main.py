@@ -752,6 +752,21 @@ def _run_capture_with_lock(args, images, runs, links) -> int:
             return _run_capture_locked(args, images, runs, links)
     finally:
         lock.release()
+        _say_background_analysis()
+
+
+def _say_background_analysis() -> None:
+    """Конец сбора: анализ новых фото идёт сам (отдельный процесс) — сказать, где смотреть."""
+    try:
+        from parser.analysis_background import analysis_log_path, follow_lock_path
+        from parser.locks import locked_holder_pid
+
+        pid = locked_holder_pid(follow_lock_path())
+    except Exception:  # noqa: BLE001 — подсказка не роняет сбор
+        return
+    if pid:
+        print(f"[*] Анализ новых фото идёт сам, параллельно (pid {pid}): последний проход — и он закончит; "
+              f"лица — в «Разметке» (Найдено, База фото), журнал: {analysis_log_path()}")
 
 
 def _run_capture_locked(args, images, runs, links) -> int:
