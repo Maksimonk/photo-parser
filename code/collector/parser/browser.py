@@ -2727,29 +2727,71 @@ def collect_site_links(page) -> list[str]:
         return []
 
 
+# Прерванные сессии Playwright этого процесса. Держим ссылки до выхода: иначе сборщик
+# мусора в случайный момент «доделает» их greenlet (GreenletExit), и тот снимет
+# пометку цикла уже у новой сессии — «loop … is not the running loop».
+_ABANDONED_SESSIONS: list = []
+
+
+def _clear_asyncio_marks():
+    """Снять с потока пометки «цикл работает» и «задача выполняется». → (цикл, задача) или (None, None).
+
+    С Python 3.14 обе пометки живут в состоянии потока, а не у цикла: задача
+    прерванного запуска (``Connection.run_as_sync``) остаётся «текущей», и новый
+    цикл падает «Cannot enter into task … while another task … is being executed».
+    """
+    from asyncio import events, tasks
+
+    stale = events._get_running_loop()  # noqa: SLF001
+    probe = stale if stale is not None else object()
+    swap = getattr(tasks, "_swap_current_task", None)  # 3.12+
+    stale_task = None
+    try:
+        if swap is not None:
+            if stale is None:
+                events._set_running_loop(probe)  # noqa: SLF001 — снять задачу можно только «изнутри» цикла
+            try:
+                stale_task = swap(probe, None)
+            except (KeyError, RuntimeError):  # до 3.14 задачи хранятся по циклу — пустой цикл без задачи
+                stale_task = None
+    finally:
+        events._set_running_loop(None)  # noqa: SLF001 — единственный способ снять пометку
+    return stale, stale_task
+
+
+def _stop_abandoned_drivers() -> None:
+    """Драйвер Playwright (node) прерванной сессии без цикла сам не закроется — гасим."""
+    for manager in _ABANDONED_SESSIONS:
+        proc = getattr(getattr(getattr(manager, "_connection", None), "_transport", None), "_proc", None)
+        try:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def recover_after_interrupted_playwright() -> bool:
     """Убрать следы прерванного Playwright в этом процессе. True — было что убирать.
 
     Sync API Playwright крутит свой asyncio-цикл в отдельном greenlet. Ctrl+C,
     пришедший внутрь этого цикла (запуск/закрытие браузера), оставляет поток
-    помеченным «цикл работает». Следующий ``sync_playwright()`` либо цепляется к
-    мёртвому циклу (``'PlaywrightContextManager' … '_playwright'``), либо
-    отказывается: «Sync API inside the asyncio loop». В синхронном коде своего
-    цикла у нас нет — значит, пометка чужая: снимаем её и добиваем осиротевший
-    Chromium этого процесса. Так меню и перезапуск браузера живут дальше.
+    помеченным «цикл работает» (а с Python 3.14 — ещё и «задача выполняется»).
+    Следующий ``sync_playwright()`` либо цепляется к мёртвому циклу
+    (``'PlaywrightContextManager' … '_playwright'``), либо отказывается: «Sync API
+    inside the asyncio loop», либо его задачи не стартуют: «Cannot enter into
+    task …». В синхронном коде своего цикла у нас нет — значит, пометки чужие:
+    снимаем их и добиваем осиротевшие Chromium и драйвер этого процесса. Так меню
+    и перезапуск браузера живут дальше.
     """
-    import asyncio
-
-    try:
-        stale = asyncio.get_running_loop()
-    except RuntimeError:
+    stale, stale_task = _clear_asyncio_marks()
+    if stale is None and stale_task is None:
         return False
-    asyncio.events._set_running_loop(None)  # noqa: SLF001 — единственный способ снять пометку
     try:
-        if not stale.is_running():
+        if stale is not None and not stale.is_running():
             stale.close()
     except Exception:  # noqa: BLE001
         pass
+    _stop_abandoned_drivers()
     try:
         from .watchdog import kill_browser_processes
 
@@ -2796,15 +2838,21 @@ def _playwright_session(factory):
     try:
         playwright = manager.__enter__()
     except BaseException:
+        _ABANDONED_SESSIONS.append(manager)
         recover_after_interrupted_playwright()
         raise
+    closed = False
     try:
         yield playwright
     finally:
         try:
             manager.__exit__(None, None, None)
+            closed = True
         except Exception as exc:  # noqa: BLE001 — закрытие не должно маскировать причину
             report("playwright_stop", "browser", f"{type(exc).__name__}: {exc}")
+        finally:
+            if not closed:  # второй Ctrl+C посреди закрытия — сессия брошена
+                _ABANDONED_SESSIONS.append(manager)
 
 
 def _browser_session_body(
