@@ -31,7 +31,7 @@ from .taxonomy import UNABLE
 FILTER_ATTRS = ("gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes")
 STATUSES = ("good", "rejected", "all")
 # варианты в интерфейсе: (значение, подпись); «» — порог анализа (15°)
-ANGLES = (("8", "до 8°"), ("", "до {max}° (как в анализе)"), ("any", "все (поворот не важен)"),
+ANGLES = (("8", "до 8°"), ("", "до {max}°"), ("any", "все"),
           ("gt8", "больше 8°"), ("gt15", "больше 15°"))
 DUP_HIDDEN = "dup_hidden"  # псевдо-причина: скрыто как дубль (решение по дублям), а не отказ фильтра
 USER_DROPPED = "user_dropped"  # псевдо-причина: человек сказал «не выгружать» вне группы дублей
