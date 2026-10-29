@@ -1,0 +1,1499 @@
+# Возраст и пол: правило, выбранное на открытых наборах (UTKFace — выбор; UTKFace-тест,
+# FairFace, CACD, CelebA — проверка). Пишет `python -m scraper agegender select`.
+version: 1
+created: '2026-10-29T14:57:06Z'
+detector: yunet-2023mar/opencv-5.0.0+scrfd-det_10g/insightface-buffalo_l/in640+mp_detector_full-blaze_face_full_range/float16/1
+datasets:
+  utk-select:
+    faces: 2400
+    dataset: utkface
+    part: select
+  utk-test:
+    faces: 2500
+    dataset: utkface
+    part: test
+  fairface:
+    faces: 2500
+    dataset: fairface
+    part: all
+  cacd:
+    faces: 1200
+    dataset: cacd
+    part: all
+  celeba:
+    faces: 1200
+    dataset: celeba
+    part: all
+mivolo:
+  margin: 0.2
+flip: []
+age:
+  members:
+  - mivolo
+  variants:
+    mivolo: p
+  mode: mean
+  calibration:
+    mivolo:
+    - 1.0
+    - 0.0
+  weights:
+    mivolo: 1.0
+  intercept: 0.0
+gender:
+  members:
+  - mivolo
+  variants:
+    mivolo: p
+  weights:
+    mivolo: 1.0
+  bias: 0.0
+select:
+  faces: 2400
+  single:
+    genderage/p:
+      age_mae: 10.398
+      gender_balanced_accuracy: 0.8611
+    genderage/pf:
+      age_mae: 10.208
+      gender_balanced_accuracy: 0.8634
+    fairface/p:
+      age_mae: 5.49
+      gender_balanced_accuracy: 0.9322
+    fairface/pf:
+      age_mae: 5.411
+      gender_balanced_accuracy: 0.9355
+    clip_b16/p:
+      age_mae: 7.742
+      gender_balanced_accuracy: 0.9458
+    clip_b16/pf:
+      age_mae: 7.683
+      gender_balanced_accuracy: 0.9478
+    clip_b32/p:
+      age_mae: 7.279
+      gender_balanced_accuracy: 0.9456
+    clip_b32/pf:
+      age_mae: 7.218
+      gender_balanced_accuracy: 0.9469
+    mivolo/p:
+      age_mae: 3.604
+      gender_balanced_accuracy: 0.9848
+    mivolo/pf:
+      age_mae: 3.617
+      gender_balanced_accuracy: 0.986
+  age_candidates:
+  - members:
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: stack
+    calibrate: false
+    cv_mae: 3.6285
+    guard_mae_to_bin: 1.632
+    score: 2.092
+  - members:
+    - mivolo
+    mode: mean
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - genderage
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - fairface
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - clip_b16
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - clip_b32
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - genderage
+    - fairface
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - genderage
+    - clip_b16
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - genderage
+    - clip_b32
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - fairface
+    - clip_b16
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - fairface
+    - clip_b32
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - genderage
+    - fairface
+    - clip_b16
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - genderage
+    - fairface
+    - clip_b32
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - genderage
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: median
+    calibrate: false
+    cv_mae: 3.6039
+    guard_mae_to_bin: 1.643
+    score: 2.0925
+  - members:
+    - genderage
+    - fairface
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: stack
+    calibrate: false
+    cv_mae: 3.6328
+    guard_mae_to_bin: 1.631
+    score: 2.0925
+  - members:
+    - genderage
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: stack
+    calibrate: false
+    cv_mae: 3.6305
+    guard_mae_to_bin: 1.633
+    score: 2.0932
+  - members:
+    - fairface
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: stack
+    calibrate: false
+    cv_mae: 3.6262
+    guard_mae_to_bin: 1.635
+    score: 2.0934
+  - members:
+    - genderage
+    - fairface
+    - clip_b16
+    - mivolo
+    mode: stack
+    calibrate: false
+    cv_mae: 3.6252
+    guard_mae_to_bin: 1.636
+    score: 2.0938
+  - members:
+    - genderage
+    - mivolo
+    mode: stack
+    calibrate: false
+    cv_mae: 3.6195
+    guard_mae_to_bin: 1.639
+    score: 2.0942
+  gender_candidates:
+  - members:
+    - fairface
+    - mivolo
+    mode: vote
+    cv_balanced_accuracy: 0.9856
+    guard_balanced_accuracy: 0.9726
+    score: 2.0
+  - members:
+    - genderage
+    - fairface
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9852
+    guard_balanced_accuracy: 0.9702
+    score: 2.1154
+  - members:
+    - genderage
+    - fairface
+    - clip_b16
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9852
+    guard_balanced_accuracy: 0.9702
+    score: 2.1154
+  - members:
+    - mivolo
+    mode: vote
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - genderage
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - fairface
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - clip_b16
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - clip_b32
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - genderage
+    - clip_b32
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - fairface
+    - clip_b16
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - fairface
+    - clip_b32
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - genderage
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9702
+    score: 2.1431
+  - members:
+    - genderage
+    - clip_b16
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9844
+    guard_balanced_accuracy: 0.9702
+    score: 2.1709
+  - members:
+    - genderage
+    - fairface
+    - clip_b32
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9694
+    score: 2.1723
+  - members:
+    - fairface
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9848
+    guard_balanced_accuracy: 0.9694
+    score: 2.1723
+  - members:
+    - genderage
+    - fairface
+    - clip_b16
+    - clip_b32
+    - mivolo
+    mode: logistic
+    cv_balanced_accuracy: 0.9844
+    guard_balanced_accuracy: 0.9694
+    score: 2.2001
+  - members:
+    - clip_b32
+    - mivolo
+    mode: vote
+    cv_balanced_accuracy: 0.9849
+    guard_balanced_accuracy: 0.9679
+    score: 2.2201
+  - members:
+    - fairface
+    - clip_b32
+    - mivolo
+    mode: vote
+    cv_balanced_accuracy: 0.9831
+    guard_balanced_accuracy: 0.971
+    score: 2.232
+  - members:
+    - clip_b16
+    - mivolo
+    mode: vote
+    cv_balanced_accuracy: 0.9807
+    guard_balanced_accuracy: 0.9685
+    score: 2.4899
+test:
+  cacd:
+    faces: 1200
+    genderage/p:
+      age:
+        n: 1200
+        mae: 15.009
+        median_ae: 13.085
+        cs5: 0.0692
+        bias: 15.009
+        bands:
+          13-17:
+            n: 475
+            mae: 16.58
+            bias: 16.58
+          18-25:
+            n: 725
+            mae: 13.98
+            bias: 13.98
+        minor_adult_balanced: 0.5
+    genderage/pf:
+      age:
+        n: 1200
+        mae: 15.034
+        median_ae: 13.291
+        cs5: 0.0608
+        bias: 15.026
+        bands:
+          13-17:
+            n: 475
+            mae: 16.56
+            bias: 16.56
+          18-25:
+            n: 725
+            mae: 14.03
+            bias: 14.02
+        minor_adult_balanced: 0.4993
+    fairface/p:
+      age:
+        n: 1200
+        mae: 7.095
+        median_ae: 6.514
+        cs5: 0.33
+        bias: 6.419
+        bands:
+          13-17:
+            n: 475
+            mae: 8.25
+            bias: 7.89
+          18-25:
+            n: 725
+            mae: 6.34
+            bias: 5.45
+        minor_adult_balanced: 0.5062
+    fairface/pf:
+      age:
+        n: 1200
+        mae: 7.115
+        median_ae: 6.439
+        cs5: 0.3275
+        bias: 6.463
+        bands:
+          13-17:
+            n: 475
+            mae: 8.27
+            bias: 7.95
+          18-25:
+            n: 725
+            mae: 6.36
+            bias: 5.49
+        minor_adult_balanced: 0.5058
+    clip_b16/p:
+      age:
+        n: 1200
+        mae: 5.118
+        median_ae: 3.202
+        cs5: 0.695
+        bias: 3.105
+        bands:
+          13-17:
+            n: 475
+            mae: 5.39
+            bias: 4.55
+          18-25:
+            n: 725
+            mae: 4.94
+            bias: 2.16
+        minor_adult_balanced: 0.5248
+    clip_b16/pf:
+      age:
+        n: 1200
+        mae: 5.122
+        median_ae: 3.175
+        cs5: 0.6883
+        bias: 3.131
+        bands:
+          13-17:
+            n: 475
+            mae: 5.37
+            bias: 4.56
+          18-25:
+            n: 725
+            mae: 4.96
+            bias: 2.2
+        minor_adult_balanced: 0.5248
+    clip_b32/p:
+      age:
+        n: 1200
+        mae: 10.46
+        median_ae: 9.166
+        cs5: 0.305
+        bias: 9.919
+        bands:
+          13-17:
+            n: 475
+            mae: 11.24
+            bias: 10.94
+          18-25:
+            n: 725
+            mae: 9.95
+            bias: 9.25
+        minor_adult_balanced: 0.5274
+    clip_b32/pf:
+      age:
+        n: 1200
+        mae: 10.431
+        median_ae: 9.049
+        cs5: 0.3083
+        bias: 9.899
+        bands:
+          13-17:
+            n: 475
+            mae: 11.26
+            bias: 10.96
+          18-25:
+            n: 725
+            mae: 9.89
+            bias: 9.2
+        minor_adult_balanced: 0.5291
+    mivolo/p:
+      age:
+        n: 1200
+        mae: 6.267
+        median_ae: 5.07
+        cs5: 0.4917
+        bias: 5.738
+        bands:
+          13-17:
+            n: 475
+            mae: 7.63
+            bias: 7.34
+          18-25:
+            n: 725
+            mae: 5.37
+            bias: 4.69
+        minor_adult_balanced: 0.5213
+    сейчас:
+      age:
+        n: 1200
+        mae: 7.229
+        median_ae: 6.54
+        cs5: 0.3275
+        bias: 6.555
+        bands:
+          13-17:
+            n: 475
+            mae: 8.35
+            bias: 8.0
+          18-25:
+            n: 725
+            mae: 6.49
+            bias: 5.61
+        minor_adult_balanced: 0.5123
+    выбрано:
+      age:
+        n: 1200
+        mae: 6.267
+        median_ae: 5.07
+        cs5: 0.4917
+        bias: 5.738
+        bands:
+          13-17:
+            n: 475
+            mae: 7.63
+            bias: 7.34
+          18-25:
+            n: 725
+            mae: 5.37
+            bias: 4.69
+        minor_adult_balanced: 0.5213
+  celeba:
+    faces: 1200
+    genderage/p:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.9808
+        balanced_accuracy: 0.9813
+    genderage/pf:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.9875
+        balanced_accuracy: 0.9869
+    fairface/p:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.9825
+        balanced_accuracy: 0.9765
+    fairface/pf:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.985
+        balanced_accuracy: 0.9796
+    clip_b16/p:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.9917
+        balanced_accuracy: 0.9877
+    clip_b16/pf:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.9917
+        balanced_accuracy: 0.9877
+    clip_b32/p:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.9933
+        balanced_accuracy: 0.9901
+    clip_b32/pf:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.9933
+        balanced_accuracy: 0.9901
+    mivolo/p:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.9967
+        balanced_accuracy: 0.9951
+    сейчас:
+      gender:
+        n: 1200
+        answered: 0.9783
+        accuracy: 0.9767
+        balanced_accuracy: 0.9703
+    выбрано:
+      gender:
+        n: 1200
+        answered: 1.0
+        accuracy: 0.9967
+        balanced_accuracy: 0.9951
+  fairface:
+    faces: 1229
+    genderage/p:
+      age:
+        n: 1229
+        inside: 0.2848
+        mae_to_bin: 7.886
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.7535
+        balanced_accuracy: 0.7513
+    genderage/pf:
+      age:
+        n: 1229
+        inside: 0.2889
+        mae_to_bin: 7.689
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.7502
+        balanced_accuracy: 0.7478
+    fairface/p:
+      age:
+        n: 1229
+        inside: 0.5606
+        mae_to_bin: 2.192
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.9113
+        balanced_accuracy: 0.9109
+    fairface/pf:
+      age:
+        n: 1229
+        inside: 0.559
+        mae_to_bin: 2.145
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.9072
+        balanced_accuracy: 0.9067
+    clip_b16/p:
+      age:
+        n: 1229
+        inside: 0.4386
+        mae_to_bin: 3.327
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.917
+        balanced_accuracy: 0.9175
+    clip_b16/pf:
+      age:
+        n: 1229
+        inside: 0.441
+        mae_to_bin: 3.222
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.9186
+        balanced_accuracy: 0.9192
+    clip_b32/p:
+      age:
+        n: 1229
+        inside: 0.4426
+        mae_to_bin: 3.271
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.9227
+        balanced_accuracy: 0.9229
+    clip_b32/pf:
+      age:
+        n: 1229
+        inside: 0.4581
+        mae_to_bin: 3.178
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.9268
+        balanced_accuracy: 0.9269
+    mivolo/p:
+      age:
+        n: 1229
+        inside: 0.598
+        mae_to_bin: 1.614
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.9691
+        balanced_accuracy: 0.9692
+    сейчас:
+      age:
+        n: 1229
+        inside: 0.5639
+        mae_to_bin: 2.273
+      gender:
+        n: 1229
+        answered: 0.7372
+        accuracy: 0.7217
+        balanced_accuracy: 0.7204
+    выбрано:
+      age:
+        n: 1229
+        inside: 0.598
+        mae_to_bin: 1.614
+      gender:
+        n: 1229
+        answered: 1.0
+        accuracy: 0.9691
+        balanced_accuracy: 0.9692
+  utkface:
+    faces: 2499
+    genderage/p:
+      age:
+        n: 2499
+        mae: 9.89
+        median_ae: 7.536
+        cs5: 0.3525
+        bias: 5.919
+        bands:
+          0-12:
+            n: 345
+            mae: 15.96
+            bias: 15.92
+          13-17:
+            n: 86
+            mae: 15.3
+            bias: 15.3
+          18-25:
+            n: 350
+            mae: 7.53
+            bias: 7.31
+          26-35:
+            n: 810
+            mae: 7.08
+            bias: 5.22
+          36-50:
+            n: 449
+            mae: 9.58
+            bias: 4.49
+          51-65:
+            n: 299
+            mae: 11.27
+            bias: 1.83
+          66-120:
+            n: 160
+            mae: 11.57
+            bias: -8.54
+        minor_adult_balanced: 0.6613
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.8772
+        balanced_accuracy: 0.8767
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.6058
+          13-17:
+            n: 86
+            accuracy: 0.7674
+          18-25:
+            n: 350
+            accuracy: 0.9371
+          26-35:
+            n: 810
+            accuracy: 0.9383
+          36-50:
+            n: 449
+            accuracy: 0.9421
+          51-65:
+            n: 299
+            accuracy: 0.9365
+          66-120:
+            n: 160
+            accuracy: 0.7875
+    genderage/pf:
+      age:
+        n: 2499
+        mae: 9.753
+        median_ae: 7.59
+        cs5: 0.3649
+        bias: 5.932
+        bands:
+          0-12:
+            n: 345
+            mae: 16.21
+            bias: 16.19
+          13-17:
+            n: 86
+            mae: 15.24
+            bias: 15.24
+          18-25:
+            n: 350
+            mae: 7.5
+            bias: 7.3
+          26-35:
+            n: 810
+            mae: 7.01
+            bias: 5.22
+          36-50:
+            n: 449
+            mae: 9.13
+            bias: 4.46
+          51-65:
+            n: 299
+            mae: 10.93
+            bias: 1.7
+          66-120:
+            n: 160
+            mae: 11.27
+            bias: -8.55
+        minor_adult_balanced: 0.6599
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.884
+        balanced_accuracy: 0.8835
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.6116
+          13-17:
+            n: 86
+            accuracy: 0.814
+          18-25:
+            n: 350
+            accuracy: 0.9371
+          26-35:
+            n: 810
+            accuracy: 0.9469
+          36-50:
+            n: 449
+            accuracy: 0.9443
+          51-65:
+            n: 299
+            accuracy: 0.9398
+          66-120:
+            n: 160
+            accuracy: 0.8
+    fairface/p:
+      age:
+        n: 2499
+        mae: 5.24
+        median_ae: 3.399
+        cs5: 0.6242
+        bias: -2.003
+        bands:
+          0-12:
+            n: 345
+            mae: 1.72
+            bias: 1.2
+          13-17:
+            n: 86
+            mae: 3.95
+            bias: 2.52
+          18-25:
+            n: 350
+            mae: 3.32
+            bias: 2.36
+          26-35:
+            n: 810
+            mae: 3.85
+            bias: -0.34
+          36-50:
+            n: 449
+            mae: 6.79
+            bias: -4.19
+          51-65:
+            n: 299
+            mae: 9.11
+            bias: -7.46
+          66-120:
+            n: 160
+            mae: 13.16
+            bias: -12.99
+        minor_adult_balanced: 0.9495
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.9328
+        balanced_accuracy: 0.9319
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.7217
+          13-17:
+            n: 86
+            accuracy: 0.9535
+          18-25:
+            n: 350
+            accuracy: 0.9629
+          26-35:
+            n: 810
+            accuracy: 0.9753
+          36-50:
+            n: 449
+            accuracy: 0.9733
+          51-65:
+            n: 299
+            accuracy: 0.9766
+          66-120:
+            n: 160
+            accuracy: 0.9
+    fairface/pf:
+      age:
+        n: 2499
+        mae: 5.196
+        median_ae: 3.355
+        cs5: 0.6367
+        bias: -2.034
+        bands:
+          0-12:
+            n: 345
+            mae: 1.71
+            bias: 1.18
+          13-17:
+            n: 86
+            mae: 3.96
+            bias: 2.52
+          18-25:
+            n: 350
+            mae: 3.22
+            bias: 2.26
+          26-35:
+            n: 810
+            mae: 3.78
+            bias: -0.4
+          36-50:
+            n: 449
+            mae: 6.77
+            bias: -4.22
+          51-65:
+            n: 299
+            mae: 9.08
+            bias: -7.34
+          66-120:
+            n: 160
+            mae: 13.18
+            bias: -13.04
+        minor_adult_balanced: 0.9488
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.9308
+        balanced_accuracy: 0.9299
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.7159
+          13-17:
+            n: 86
+            accuracy: 0.9302
+          18-25:
+            n: 350
+            accuracy: 0.9629
+          26-35:
+            n: 810
+            accuracy: 0.9778
+          36-50:
+            n: 449
+            accuracy: 0.9621
+          51-65:
+            n: 299
+            accuracy: 0.9732
+          66-120:
+            n: 160
+            accuracy: 0.9187
+    clip_b16/p:
+      age:
+        n: 2499
+        mae: 7.584
+        median_ae: 6.684
+        cs5: 0.3733
+        bias: -0.515
+        bands:
+          0-12:
+            n: 345
+            mae: 4.58
+            bias: 4.18
+          13-17:
+            n: 86
+            mae: 3.07
+            bias: 0.07
+          18-25:
+            n: 350
+            mae: 6.24
+            bias: 0.38
+          26-35:
+            n: 810
+            mae: 9.11
+            bias: 2.37
+          36-50:
+            n: 449
+            mae: 5.06
+            bias: 0.63
+          51-65:
+            n: 299
+            mae: 7.91
+            bias: -7.25
+          66-120:
+            n: 160
+            mae: 18.19
+            bias: -18.15
+        minor_adult_balanced: 0.9239
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.9564
+        balanced_accuracy: 0.9567
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.7913
+          13-17:
+            n: 86
+            accuracy: 0.9302
+          18-25:
+            n: 350
+            accuracy: 0.9771
+          26-35:
+            n: 810
+            accuracy: 0.9889
+          36-50:
+            n: 449
+            accuracy: 0.9866
+          51-65:
+            n: 299
+            accuracy: 0.9933
+          66-120:
+            n: 160
+            accuracy: 0.9625
+    clip_b16/pf:
+      age:
+        n: 2499
+        mae: 7.555
+        median_ae: 6.668
+        cs5: 0.3709
+        bias: -0.528
+        bands:
+          0-12:
+            n: 345
+            mae: 4.57
+            bias: 4.17
+          13-17:
+            n: 86
+            mae: 3.03
+            bias: -0.0
+          18-25:
+            n: 350
+            mae: 6.21
+            bias: 0.43
+          26-35:
+            n: 810
+            mae: 9.06
+            bias: 2.32
+          36-50:
+            n: 449
+            mae: 5.0
+            bias: 0.63
+          51-65:
+            n: 299
+            mae: 7.95
+            bias: -7.26
+          66-120:
+            n: 160
+            mae: 18.18
+            bias: -18.13
+        minor_adult_balanced: 0.9246
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.9544
+        balanced_accuracy: 0.9547
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.7855
+          13-17:
+            n: 86
+            accuracy: 0.9302
+          18-25:
+            n: 350
+            accuracy: 0.9771
+          26-35:
+            n: 810
+            accuracy: 0.9864
+          36-50:
+            n: 449
+            accuracy: 0.9866
+          51-65:
+            n: 299
+            accuracy: 0.9933
+          66-120:
+            n: 160
+            accuracy: 0.9563
+    clip_b32/p:
+      age:
+        n: 2499
+        mae: 6.994
+        median_ae: 5.886
+        cs5: 0.4322
+        bias: 1.173
+        bands:
+          0-12:
+            n: 345
+            mae: 5.28
+            bias: 5.19
+          13-17:
+            n: 86
+            mae: 4.55
+            bias: 2.27
+          18-25:
+            n: 350
+            mae: 7.13
+            bias: 6.1
+          26-35:
+            n: 810
+            mae: 6.75
+            bias: 4.71
+          36-50:
+            n: 449
+            mae: 4.93
+            bias: -0.25
+          51-65:
+            n: 299
+            mae: 7.67
+            bias: -7.01
+          66-120:
+            n: 160
+            mae: 17.47
+            bias: -17.47
+        minor_adult_balanced: 0.9478
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.954
+        balanced_accuracy: 0.9541
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.7942
+          13-17:
+            n: 86
+            accuracy: 0.9535
+          18-25:
+            n: 350
+            accuracy: 0.9771
+          26-35:
+            n: 810
+            accuracy: 0.9852
+          36-50:
+            n: 449
+            accuracy: 0.9777
+          51-65:
+            n: 299
+            accuracy: 0.99
+          66-120:
+            n: 160
+            accuracy: 0.9563
+    clip_b32/pf:
+      age:
+        n: 2499
+        mae: 6.959
+        median_ae: 5.842
+        cs5: 0.4334
+        bias: 1.122
+        bands:
+          0-12:
+            n: 345
+            mae: 5.27
+            bias: 5.18
+          13-17:
+            n: 86
+            mae: 4.53
+            bias: 2.28
+          18-25:
+            n: 350
+            mae: 7.08
+            bias: 6.03
+          26-35:
+            n: 810
+            mae: 6.68
+            bias: 4.62
+          36-50:
+            n: 449
+            mae: 4.92
+            bias: -0.31
+          51-65:
+            n: 299
+            mae: 7.63
+            bias: -6.99
+          66-120:
+            n: 160
+            mae: 17.52
+            bias: -17.52
+        minor_adult_balanced: 0.9492
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.954
+        balanced_accuracy: 0.9542
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.8
+          13-17:
+            n: 86
+            accuracy: 0.9419
+          18-25:
+            n: 350
+            accuracy: 0.9771
+          26-35:
+            n: 810
+            accuracy: 0.9852
+          36-50:
+            n: 449
+            accuracy: 0.9755
+          51-65:
+            n: 299
+            accuracy: 0.99
+          66-120:
+            n: 160
+            accuracy: 0.9563
+    mivolo/p:
+      age:
+        n: 2499
+        mae: 3.586
+        median_ae: 2.659
+        cs5: 0.7563
+        bias: -0.132
+        bands:
+          0-12:
+            n: 345
+            mae: 1.04
+            bias: 0.32
+          13-17:
+            n: 86
+            mae: 3.57
+            bias: 1.49
+          18-25:
+            n: 350
+            mae: 3.15
+            bias: 2.54
+          26-35:
+            n: 810
+            mae: 3.08
+            bias: 0.57
+          36-50:
+            n: 449
+            mae: 4.51
+            bias: -0.9
+          51-65:
+            n: 299
+            mae: 5.23
+            bias: -2.35
+          66-120:
+            n: 160
+            mae: 6.9
+            bias: -5.05
+        minor_adult_balanced: 0.9563
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.99
+        balanced_accuracy: 0.9901
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.971
+          13-17:
+            n: 86
+            accuracy: 1.0
+          18-25:
+            n: 350
+            accuracy: 0.9886
+          26-35:
+            n: 810
+            accuracy: 0.9951
+          36-50:
+            n: 449
+            accuracy: 0.9955
+          51-65:
+            n: 299
+            accuracy: 0.9933
+          66-120:
+            n: 160
+            accuracy: 0.9812
+    сейчас:
+      age:
+        n: 2499
+        mae: 5.414
+        median_ae: 3.978
+        cs5: 0.581
+        bias: -1.176
+        bands:
+          0-12:
+            n: 345
+            mae: 4.12
+            bias: 3.93
+          13-17:
+            n: 86
+            mae: 3.93
+            bias: 2.56
+          18-25:
+            n: 350
+            mae: 3.35
+            bias: 2.43
+          26-35:
+            n: 810
+            mae: 3.91
+            bias: -0.16
+          36-50:
+            n: 449
+            mae: 6.64
+            bias: -2.95
+          51-65:
+            n: 299
+            mae: 7.9
+            bias: -6.18
+          66-120:
+            n: 160
+            mae: 13.03
+            bias: -12.92
+        minor_adult_balanced: 0.9523
+      gender:
+        n: 2499
+        answered: 0.8715
+        accuracy: 0.8551
+        balanced_accuracy: 0.8545
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.4145
+          13-17:
+            n: 86
+            accuracy: 0.8256
+          18-25:
+            n: 350
+            accuracy: 0.94
+          26-35:
+            n: 810
+            accuracy: 0.942
+          36-50:
+            n: 449
+            accuracy: 0.9488
+          51-65:
+            n: 299
+            accuracy: 0.9431
+          66-120:
+            n: 160
+            accuracy: 0.7688
+    выбрано:
+      age:
+        n: 2499
+        mae: 3.586
+        median_ae: 2.659
+        cs5: 0.7563
+        bias: -0.132
+        bands:
+          0-12:
+            n: 345
+            mae: 1.04
+            bias: 0.32
+          13-17:
+            n: 86
+            mae: 3.57
+            bias: 1.49
+          18-25:
+            n: 350
+            mae: 3.15
+            bias: 2.54
+          26-35:
+            n: 810
+            mae: 3.08
+            bias: 0.57
+          36-50:
+            n: 449
+            mae: 4.51
+            bias: -0.9
+          51-65:
+            n: 299
+            mae: 5.23
+            bias: -2.35
+          66-120:
+            n: 160
+            mae: 6.9
+            bias: -5.05
+        minor_adult_balanced: 0.9563
+      gender:
+        n: 2499
+        answered: 1.0
+        accuracy: 0.99
+        balanced_accuracy: 0.9901
+        bands:
+          0-12:
+            n: 345
+            accuracy: 0.971
+          13-17:
+            n: 86
+            accuracy: 1.0
+          18-25:
+            n: 350
+            accuracy: 0.9886
+          26-35:
+            n: 810
+            accuracy: 0.9951
+          36-50:
+            n: 449
+            accuracy: 0.9955
+          51-65:
+            n: 299
+            accuracy: 0.9933
+          66-120:
+            n: 160
+            accuracy: 0.9812

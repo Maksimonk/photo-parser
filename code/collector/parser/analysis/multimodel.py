@@ -468,6 +468,8 @@ def recompute_ensemble(db: Database, face_id: int, rules: EnsembleRules, now: fl
     На отбракованном лице ансамбль считается (дёшево, нужен выгрузке), а флаги — нет:
     ``sync_flags`` закрывает их как ``pipeline:rejected``.
     """
+    from . import agegender
+
     results: dict[str, EnsembleResult] = {}
     all_votes = load_votes(db, face_id)
     geometry = face_geometry(db, face_id, all_votes)
@@ -475,9 +477,11 @@ def recompute_ensemble(db: Database, face_id: int, rules: EnsembleRules, now: fl
         if attribute not in ATTRIBUTES:
             continue
         result = combine(attribute, votes, rules, geometry)
-        if result is None:
-            continue
-        results[attribute] = result
+        if result is not None:
+            results[attribute] = result
+    # возраст и пол — по правилу, выбранному на открытых наборах (agegender select), если оно есть
+    agegender.apply(results, all_votes)
+    for attribute, result in results.items():
         db.execute(
             """
             INSERT INTO face_attribute_ensemble (face_id, attribute, value, value_num, confidence,
@@ -568,13 +572,14 @@ def load_rules(db: Database) -> EnsembleRules:
     Метка весов по открытым наборам (``configs/attribute_weights.yaml``) — в версии правил:
     сменился файл — строки ансамбля, посчитанные по прежним весам, пересчитаются сами.
     """
+    from . import agegender
     from .taxonomy import public_weights
 
     row = db.query_one("SELECT rules_json FROM ensemble_rules ORDER BY created_at DESC LIMIT 1")
     rules = EnsembleRules() if row is None else EnsembleRules.from_dict(json.loads(row["rules_json"]))
-    base = "+".join(part for part in rules.version.split("+") if not part.startswith("pw"))
-    tag = public_weights()[0]
-    rules.version = f"{base}+{tag}" if tag else base
+    base = "+".join(part for part in rules.version.split("+") if not part.startswith(("pw", "ag")))
+    # метки весов по открытым наборам и правила возраста/пола: сменились — ансамбль пересчитается
+    rules.version = "+".join(part for part in (base, public_weights()[0], agegender.tag()) if part)
     return rules
 
 

@@ -175,7 +175,7 @@ def test_models_step_replaces_broken_weights(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_ANALYSIS_SETTINGS", str(tmp_path / "s.json"))
     with open(tmp_path / "s.json", "w") as fh:
         # фильтр позы выключен: его веса (configs/pose_selected.yaml) здесь не проверяются
-        json.dump({"profile": "fast", "disable_models": ["arcface", "genderage", "mp_landmarker",
+        json.dump({"profile": "fast", "disable_models": ["arcface", "genderage", "mivolo", "mp_landmarker",
                                                           "parsing_r18"], "pose_filter": False}, fh)
     os.makedirs(tmp_path / "m", exist_ok=True)
     (tmp_path / "m" / models.get_spec("yunet").filename).write_bytes(b"broken")

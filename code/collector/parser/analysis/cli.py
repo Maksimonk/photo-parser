@@ -214,7 +214,7 @@ def register(subparsers: Any) -> None:
                     "вместо ручной разметки. Кладутся в .cache (в git не попадают); sha256 сверяется.",
     )
     datasets.add_argument("action", choices=("list", "download"))
-    datasets.add_argument("names", nargs="*", help="aflw2000 | biwi | lfw | fairface | celeba (по умолчанию все)")
+    datasets.add_argument("names", nargs="*", help="aflw2000 | biwi | lfw | fairface | celeba | utkface | cacd (по умолчанию все)")
     datasets.add_argument("--force", action="store_true", help="скачать заново, даже если набор на месте")
     datasets.set_defaults(func=cmd_datasets)
 
@@ -238,6 +238,16 @@ def register(subparsers: Any) -> None:
     attrs.add_argument("action", choices=("select", "show"))
     attrs.add_argument("--limit", type=int, default=1500, metavar="N", help="лиц на часть набора (по умолчанию 1500)")
     attrs.set_defaults(func=cmd_attributes)
+
+    agegen = subparsers.add_parser(
+        "agegender",
+        help="возраст и пол: модели и их сведение по UTKFace, FairFace, CACD, CelebA: select | show",
+        description="Кандидаты (genderage, FairFace, CLIP, MiVOLO; каждый — прямо и в отражении) на размеченных "
+                    "лицах: выбор моделей, поправок и правила сведения — на части UTKFace, проверка — на отложенной "
+                    "части и других наборах (configs/age_gender_selected.yaml). Лица не отбраковываются.",
+    )
+    agegen.add_argument("action", choices=("select", "show"))
+    agegen.set_defaults(func=cmd_agegender)
 
     qual = subparsers.add_parser(
         "quality",
@@ -673,6 +683,33 @@ def cmd_attributes(args: argparse.Namespace, *, out: Callable[[str], None] = pri
         out(f"[!] {exc}")
         return 1
     out(f"[+] записано: {attr_bench.write_selection(doc)}")
+    return 0
+
+
+def cmd_agegender(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    from . import agegender, agegender_bench
+
+    if args.action == "show":
+        doc = agegender.selection()
+        if not doc:
+            out(f"[*] правила возраста и пола нет ({agegender.selection_path()}): python -m scraper agegender select")
+            return 0
+        a, g = doc["age"], doc["gender"]
+        out(f"[*] возраст: {' + '.join(a['members'])} ({a['mode']}); пол: {' + '.join(g['members'])}; "
+            f"в отражении: {', '.join(doc.get('flip') or []) or 'нет'}")
+        for source, res in (doc.get("test") or {}).items():
+            for name in ("сейчас", "выбрано"):
+                age, gen = (res.get(name) or {}).get("age") or {}, (res.get(name) or {}).get("gender") or {}
+                out(f"  {source}, {name}: " + "; ".join(x for x in (
+                    f"возраст MAE {age['mae']}" if "mae" in age else f"в интервале {age['inside']}" if "inside" in age else "",
+                    f"пол {gen['balanced_accuracy']}" if gen.get("balanced_accuracy") else "") if x))
+        return 0
+    try:
+        doc = agegender_bench.run(log=out)
+    except RuntimeError as exc:
+        out(f"[!] {exc}")
+        return 1
+    out(f"[+] записано: {agegender_bench.write_selection(doc)}")
     return 0
 
 

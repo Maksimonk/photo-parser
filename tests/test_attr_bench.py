@@ -91,8 +91,16 @@ def test_public_weights_layer_and_rule_version(tmp_path, monkeypatch):
         def query_one(self, *_a):
             return {"rules_json": json.dumps({**EnsembleRules().to_dict(), "version": "auto-1+v3+pwdeadbeef"})}
 
+    monkeypatch.setenv("PHOTO_PARSER_AGE_GENDER", str(tmp_path / "нет.yaml"))  # без правила возраста и пола
     version = multimodel.load_rules(_DB()).version
     assert version.endswith(f"+{tag}") and "pwdeadbeef" not in version  # прежняя метка весов заменена
+    # правило возраста и пола (agegender select) — своя метка в версии: сменилось — ансамбль пересчитается
+    rule = tmp_path / "ag.yaml"
+    rule.write_text("age: {members: [mivolo], variants: {mivolo: p}, mode: mean, weights: {mivolo: 1}}\n"
+                    "gender: {members: [mivolo], variants: {mivolo: p}, weights: {mivolo: 1}}\n", encoding="utf-8")
+    monkeypatch.setenv("PHOTO_PARSER_AGE_GENDER", str(rule))
+    version = multimodel.load_rules(_DB()).version
+    assert version.split("+")[-2] == tag and version.split("+")[-1].startswith("ag")
 
 
 def test_blur_threshold_is_chosen_on_calibration_and_checked_on_test():

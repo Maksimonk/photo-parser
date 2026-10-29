@@ -104,6 +104,23 @@ REGISTRY: dict[str, DatasetSpec] = {
                    391_177_633))),
         license="только некоммерческие исследования (CUHK MMLab)",
         purpose="очки, головной убор, рот, улыбка, борода, макияж, размытость: точность моделей вместо ручных меток"),
+    "utkface": DatasetSpec(
+        "utkface", "UTKFace (выровненные лица 200×200, точный возраст 0–116 и пол)",
+        # официальная ссылка авторов (susanqq.github.io/UTKFace) больше не работает — копия архива
+        # «Aligned & Cropped Faces» на Hugging Face (23 708 лиц; возраст и пол — в имени файла)
+        (DataFile(f"{_HF}/py97/UTKFace-Cropped/resolve/e80f21fb21fa3631380c3cb634b79be3ac2f4cba/UTKFace.tar.gz",
+                  "2c0655397b498e81b82d685ee74bee8c2e4364a5897caf3afec6ea48929024a7", 106_634_631,
+                  "UTKFace.tar.gz", extract="tgz", keep=r"\.jpg$"),),
+        license="только некоммерческие исследования (Zhang, Song, Qi, CVPR 2017)",
+        purpose="возраст и пол: выбор ансамбля, обучение голов по эмбеддингам, отложенный тест"),
+    "cacd": DatasetSpec(
+        "cacd", "CACD (8000 фото знаменитостей, точный возраст)",
+        # выборка из Cross-Age Celebrity Dataset (bcsiriuschen.github.io/CARC): возраст — в имени файла
+        (DataFile(f"{_HF}/34data/CACD/resolve/14e436ef7156b33b1003b7c6668f7dbb43a272b9/data.parquet",
+                  "459cd7b6c167d330f2ac8b0933d860b3229e0239c6b378f5034b0e02b0fb4545", 189_161_435,
+                  "data.parquet"),),
+        license="только некоммерческие исследования (Chen, Chen, Hsu, ECCV 2014)",
+        purpose="возраст: независимый тест на взрослых публичных людях (ближе всего к собираемой базе)"),
 }
 
 

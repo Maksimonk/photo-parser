@@ -39,6 +39,7 @@ python -m scraper models list          # что скачано
 | `parsing_r18` | разбор лица (19 классов) | yakhyo/face-parsing v0.0.1, BiSeNet ResNet18 | `0d9bd318` | 53 МБ | MIT код, CelebAMask-HQ **некоммерч.** | 74 |
 | `parsing_r34` | разбор лица | то же, ResNet34 | `5b805bba` | 94 МБ | то же | 103 |
 | `fairface` | пол, возраст | FairFace ResNet34 `res34_fair_align_multi_7_20190809.pt` | `37f2e74c` | 85 МБ | CC BY 4.0 (датасет), веса — исследоват. | 28 |
+| `mivolo` | пол, возраст | MiVOLO v2 (VOLO-D1, 384×384), Hugging Face `iitolstykh/mivolo_v2`, `model.safetensors` | `96efb470` | 115 МБ | Apache-2.0 | 110 |
 | `magface` | качество лица 0–100 | OFIQ 1.0 (ISO/IEC 29794-5), `magface_iresnet50_norm.onnx` | `bc03f082` | 174 МБ | MIT + Apache-2.0 | 27 |
 | `ofiq_pose` | поворот головы | OFIQ, 3DDFA_V2 `mb1_120x120.onnx` | `efeb7751` | 13 МБ | MIT | 1 |
 | `ofiq_occlusion` | перекрытие лица, видимая доля | OFIQ, FaceExtraction `face_occlusion_segmentation_ort.onnx` | `e847464b` | 57 МБ | MIT | 18 |
@@ -67,7 +68,7 @@ python -m scraper models list          # что скачано
 | эмбеддинг | ArcFace | SFace (кластеры) + ArcFace | + FaceNet |
 | поза | геометрия + MediaPipe | + 3D-68 | + 3DDFA (OFIQ) |
 | глаза/рот/выражение/взгляд | MediaPipe | + 2D-106 + 2×CLIP | + нейтральность OFIQ |
-| пол/возраст | genderage | + FairFace + 2×CLIP | то же |
+| пол/возраст | genderage + MiVOLO | + FairFace + 2×CLIP | то же |
 | качество лица (обученное) | — | MagFace (OFIQ) | + CR-FIQA S и L |
 | цвет снимка (цвет/ч/б/сепия) | эвристика cv | + 2×CLIP | то же |
 | очки/головной убор/маска/видимость/перекрытие | разбор R18 | + 2×CLIP | + разбор R34 + перекрытие OFIQ |
@@ -81,6 +82,11 @@ python -m scraper models list          # что скачано
   файл взят по ссылке из README авторов датасета (`joojs/fairface`, Google Drive).
   Авторы sha256 не публикуют: хэш закреплён по первой загрузке и **побайтно совпал** с
   независимой копией на Hugging Face (`anning01/fairface`) — она же записана зеркалом.
+* **MiVOLO v2** — Hugging Face `iitolstykh/mivolo_v2` (ревизия `53393526`), `safetensors` — без
+  исполнения кода. Код сети свой (`zoo/mivolo.py`) по исходникам авторов (GitHub
+  `WildChlamydia/MiVOLO`, коммит `37475e3`, Apache-2.0): их пакет требует timm 0.8 и torch 2.5.
+  Загрузка проверена `strict=True`. Сеть умеет смотреть ещё и фигуру; в анализе — только лицо
+  (вход фигуры нулевой, как у авторов для лиц без тела): так она проверена на открытых наборах.
 * **CR-FIQA S и L** — Google Drive авторов (`fdbtrs/CR-FIQA`); sha256 закреплён по
   первой загрузке (публичного хэша нет). Архитектура iResNet — своя копия кода авторов;
   загрузка проверена `strict=True` (все 477/927 тензоров совпали по именам и формам).
@@ -160,6 +166,8 @@ TokenHPE (Google Drive), DirectMHP (GPL-3.0, детектор целого ка�
 | LFW (+ pairs.txt, View 2) | figshare (те же файлы, что берёт scikit-learn) | 181 МБ | `055f7d9c…36c0`, `ea42330c…1592` | исследования |
 | FairFace, валидация, поле 0.25 | Hugging Face `HuggingFaceM4/FairFace` | 63 МБ | `d0cfac28…a137` | CC BY 4.0 |
 | CelebA, valid и test (по одному файлу из трёх) | Hugging Face `flwrlabs/celeba` | 2 × 390 МБ | `d4bbce4b…05db`, `c22a47cd…d44a` | некоммерческие исследования (CUHK) |
+| UTKFace, выровненные лица 200×200 | Hugging Face `py97/UTKFace-Cropped` — копия архива авторов (ссылка susanqq.github.io/UTKFace больше не работает); 23 708 лиц, возраст и пол в имени файла | 107 МБ | `2c065539…024a7` | некоммерческие исследования |
+| CACD, выборка | Hugging Face `34data/CACD` — 8000 фото знаменитостей, возраст в имени файла (в выборке только 14–20 лет) | 189 МБ | `459cd7b6…4545` | некоммерческие исследования |
 
 Из BIWI берётся каждый 5-й кадр (RGB, поза, калибровка), глубина не распаковывается. Метки
 этничности FairFace не читаются.

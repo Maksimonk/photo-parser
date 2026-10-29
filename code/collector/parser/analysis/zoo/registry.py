@@ -60,6 +60,14 @@ def _mp_detector_full():
                              version="blaze_face_full_range/float16/1")
 
 
+def _mivolo():
+    from .. import agegender
+    from .mivolo import MiVolo
+
+    # поле вокруг рамки лица — как выбрано на открытых наборах (agegender select)
+    return MiVolo(_path("mivolo"), margin=agegender.mivolo_margin(MiVolo.MARGIN))
+
+
 def _ofiq(cls_name: str, *weights: str):
     def build():
         from . import ofiq
@@ -144,6 +152,8 @@ ZOO: dict[str, ZooEntry] = {e.name: e for e in (
              _attr_path("FaceParsing", "parsing_r34", named=True)),
     ZooEntry("fairface", "attributes", BAL, ("fairface",), _attr_path("FairFace", "fairface"),
              "нужен requirements-analysis-full; веса исследовательские"),
+    ZooEntry("mivolo", "attributes", ALL, ("mivolo",), _mivolo,
+             "нужен requirements-analysis-full; MiVOLO v2: возраст и пол (выбор — agegender select)"),
     ZooEntry("magface", "attributes", BAL, ("magface",), _attr_path("MagFaceQuality", "magface"),
              "оценка качества OFIQ (ISO/IEC 29794-5)"),
     ZooEntry("crfiqa_s", "attributes", MAX, ("crfiqa_s",), _fiqa("crfiqa_s"),
@@ -196,10 +206,13 @@ class Loaded:
 _LOADED: dict[tuple[str, str, str], Any] = {}
 
 
-def load(names: Iterable[str], *, log: Callable[[str], None] = print, reuse: bool = False) -> Loaded:
+def load(names: Iterable[str], *, log: Callable[[str], None] = print, reuse: bool = False,
+         flip: bool = True) -> Loaded:
     """Создать модели; без весов/библиотеки — пропустить с причиной.
 
-    ``reuse`` — вернуть уже загруженные в этом процессе (те же папки весов и кэша).
+    ``reuse`` — вернуть уже загруженные в этом процессе (те же папки весов и кэша). ``flip`` —
+    модели, которым выбранное правило возраста и пола велит смотреть и зеркальное отражение
+    лица, обернуть (``agegender.Mirrored``); замер на открытых наборах берёт их как есть.
     """
     from ..config import apply_cache_env, cache_dir
 
@@ -225,4 +238,10 @@ def load(names: Iterable[str], *, log: Callable[[str], None] = print, reuse: boo
             skipped[name] = f"{type(exc).__name__}: {exc}"
     for name, why in skipped.items():
         log(f"[!] модель {name} пропущена: {why}")
+    if flip:
+        from .. import agegender
+
+        mirror = agegender.flip_models()
+        instances = {n: agegender.Mirrored(m) if n in mirror and ZOO[n].task == "attributes" else m
+                     for n, m in instances.items()}
     return Loaded(instances, skipped)

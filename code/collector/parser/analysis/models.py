@@ -228,6 +228,19 @@ REGISTRY: dict[str, ModelSpec] = {
         non_commercial=True,
         torch_pickle=True,
     ),
+    # MiVOLO v2 (Kuprashevich, Tolstykh 2023–2024): возраст и пол по лицу и фигуре, вход 384×384;
+    # обучена авторами на LAGENDA и открытых данных (LAION-5B). Код модели — свой (mivolo.py по
+    # исходникам WildChlamydia/MiVOLO, Apache-2.0): пакет авторов тянет старые timm и torch
+    "mivolo": ModelSpec(
+        name="mivolo",
+        url="https://huggingface.co/iitolstykh/mivolo_v2/resolve/53393526c220e34cdd7b722b36d22b6f9e5f4241/model.safetensors",
+        sha256="96efb47051c038ebeec74b73b4253c5fd000433e5afcab7deee0bd8f3fa7bf18",
+        filename="mivolo/mivolo_v2_384.safetensors",
+        size=115_078_528,
+        description="MiVOLO v2 (VOLO-D1, 384): возраст и пол",
+        task="attributes",
+        license="Apache-2.0",
+    ),
     # CR-FIQA (fdbtrs/CR-FIQA): Google Drive авторов, sha256 закреплён по первой загрузке
     "crfiqa_s": ModelSpec(
         name="crfiqa_s",

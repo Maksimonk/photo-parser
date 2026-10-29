@@ -298,9 +298,11 @@ def calibrate(db: Database, *, min_labels: int = MIN_LABELS, now: Optional[float
     prefix = "auto" if source == "auto" else "calibrated"
     rules.version = f"{prefix}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}"
     rules.version += f"+{LOGIC_VERSION}"  # версия логики кода — в имени правил
-    public_tag = public_weights()[0]
-    if public_tag:
-        rules.version += f"+{public_tag}"  # веса по открытым наборам — как в load_rules
+    from . import agegender
+
+    for tag in (public_weights()[0], agegender.tag()):
+        if tag:
+            rules.version += f"+{tag}"  # веса по открытым наборам и правило возраста/пола — как в load_rules
     labels_now = db.query_one("SELECT COUNT(*) AS n FROM manual_labels WHERE superseded_by IS NULL "
                               "AND value IS NOT NULL")
     with db.transaction():
