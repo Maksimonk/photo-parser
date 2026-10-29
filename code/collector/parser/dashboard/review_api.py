@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -70,9 +71,9 @@ def _crop_summary() -> dict[str, Any]:
     """Для рамок без точного кадра (очередь): кадр по одной рамке лица — как в папке лиц."""
     crop = _crop_settings()
     if crop is None:
-        return {"mode": "id", "expand": 0.4, "aspect": 0.75, "top_share": 0.7, "margin": 0.15}
-    return {"mode": crop.mode, "expand": crop.expand, "aspect": crop.aspect, "top_share": crop.top_share,
-            "margin": crop.margin}
+        return {"mode": "id", "expand": 0.4, "max_margin": 0.3, "aspect": 0.75, "top_share": 0.7, "margin": 0.15}
+    return {"mode": crop.mode, "expand": crop.expand, "max_margin": crop.max_margin, "aspect": crop.aspect,
+            "top_share": crop.top_share, "margin": crop.margin}
 
 
 def attach_frames(db: Any, faces: list[dict[str, Any]]) -> None:
@@ -199,12 +200,11 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             from ..analysis import photo_base
 
             after = _one(query, "after")
-            res = photo_base.rows(db, ctx.db_path, kind=_one(query, "kind", "all"),
-                                  after=int(after) if after else None,
-                                  limit=min(500, int(_one(query, "limit", 100))))
-            path = photo_base.file_path()  # копия «на всякий случай» — Excel/photos.xlsx
-            res["file"] = {"path": path, "updated_at": os.path.getmtime(path) if os.path.isfile(path) else None}
-            return 200, res
+            image = _one(query, "image")  # одна строка — окно фото по номеру (ссылка с главной)
+            return 200, photo_base.rows(db, ctx.db_path, kind=_one(query, "kind", "all"),
+                                        after=int(after) if after else None,
+                                        limit=min(500, int(_one(query, "limit", 100))),
+                                        image_id=int(image) if image else None)
         if route.startswith("pose/"):
             from ..analysis.pose import explain
 
@@ -314,19 +314,6 @@ def photos_csv(query: dict[str, list[str]], ctx: Any) -> Optional[Any]:
             db.close()
 
     return chunks()
-
-
-def photos_xlsx(query: dict[str, list[str]], ctx: Any) -> Optional[bytes]:
-    """Вся база фото (выбранный вид) — файл Excel."""
-    from ..analysis import photo_base
-
-    db = _db(ctx.analysis_path)
-    if db is None:
-        return None
-    try:
-        return photo_base.table_xlsx(db, ctx.db_path, kind=_one(query, "kind", "all"))
-    finally:
-        db.close()
 
 
 def export_file(name: str) -> Optional[str]:
@@ -459,8 +446,9 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
         db.close()
 
 
-# версия миниатюр в пути кэша: v3 — кадр как в папке лиц (общая рамка детекторов, 3:4, наклон)
-THUMBS_DIR = os.path.join("thumbs", "v3")
+# версия миниатюр в пути кэша: v4 — кадр как в папке лиц (общая рамка детекторов с пределом запаса,
+# 3:4, наклон), соседние лица размыты
+THUMBS_DIR = os.path.join("thumbs", "v4")
 
 
 def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
@@ -475,22 +463,27 @@ def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
     from ..analysis.folders import crop_frame
 
     try:
-        row = db.query_one("SELECT f.face_id, f.x, f.y, f.w, f.h, f.landmarks_json, a.path FROM faces f "
+        row = db.query_one("SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.landmarks_json, a.path FROM faces f "
                            "JOIN analysis_images a ON a.sha256 = f.sha256 WHERE f.face_id = ?", (face_id,))
         face = dict(row) if row is not None else None
         if face is not None:
             from ..analysis.pose import level as lv
+            from ..analysis.quality import NOT_REAL_FACES
 
             lv.attach(db.query_all, [face])  # наклон: линия глаз + оценщики позы (медиана)
             fr.attach_boxes(db.query_all, [face])  # общая рамка детекторов
+            if crop.blur_others:  # соседние лица в кадре размываются
+                fr.attach_others(db.query_all, [face], skip=NOT_REAL_FACES)
     finally:
         db.close()
     if face is None or not face["path"]:
         return None
     frame = crop_frame(face, crop)[0]
     cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), THUMBS_DIR)
-    # кадр (рамки, наклон, параметры) в имени: сменился — новое превью
-    cached = os.path.join(cache_dir, f"{face_id}-{frame.x0}_{frame.y0}_{frame.x1}_{frame.y1}_{frame.angle:+.1f}.jpg")
+    # кадр (рамки, наклон, параметры) и размытые соседи в имени: сменились — новое превью
+    hidden = fr.others_key(frame, face.get("others") or [])
+    tag = "-h" + hashlib.sha1(hidden.encode()).hexdigest()[:8] if hidden else ""
+    cached = os.path.join(cache_dir, f"{face_id}-{frame.x0}_{frame.y0}_{frame.x1}_{frame.y1}_{frame.angle:+.1f}{tag}.jpg")
     if os.path.isfile(cached):
         with open(cached, "rb") as fh:
             return fh.read()
@@ -502,7 +495,9 @@ def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
         bgr = to_bgr(decode(read_bytes(os.path.join(ctx.data_dir, face["path"]))).rgb)
     except Exception:  # noqa: BLE001 — файла нет / битый
         return None
-    image = frame.cut(bgr)
+    from ..analysis.folders import face_crop
+
+    image = face_crop(bgr, face, crop)[0]
     scale = min(1.0, THUMB_SIZE / max(image.shape[:2]))
     if scale < 1.0:
         image = cv2.resize(image, (max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale))),

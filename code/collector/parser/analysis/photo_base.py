@@ -1,21 +1,17 @@
-"""Общая база фото — вкладка «База фото» в «Разметке», её выгрузка и файл ``Excel/photos.xlsx``.
+"""Общая база фото — вкладка «База фото» в «Разметке» и её выгрузка в CSV.
 
 Строка — каждая собранная картинка (база сбора, в том числе не скачанные и ещё не разобранные),
 к ней — что о ней знает анализ: статус, сколько лиц найдено, сколько годных, лучший поворот
-головы среди годных. Только чтение обеих баз.
-
-``Excel/photos.xlsx`` (рядом с ``domains.xlsx``) — копия «на всякий случай»: переписывается после
-каждого прохода анализа и командой ``python -m scraper photos``, если в базе что-то поменялось или
-файл тронули руками. Из файла в базы ничего не идёт.
+головы среди годных. Только чтение обеих баз. В папке ``Excel/`` — только список доменов
+(``domains.xlsx``), базы фото там нет (решение владельца).
 """
 
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
 import os
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from ..db.connection import Database
 from .quality import NOT_REAL_FACES
@@ -82,8 +78,8 @@ def analysis_text(row: dict[str, Any]) -> str:
 
 
 def rows(db: Database, collector_path: str, *, kind: str = "all", after: Optional[int] = None,
-         limit: Optional[int] = 60) -> dict[str, Any]:
-    """Страница таблицы (новые сверху, keyset по номеру фото) и счётчики по видам."""
+         limit: Optional[int] = 60, image_id: Optional[int] = None) -> dict[str, Any]:
+    """Страница таблицы (новые сверху, keyset по номеру фото) и счётчики по видам; ``image_id`` — одна строка."""
     if kind not in KINDS:
         raise ValueError(f"вид {kind!r}: есть {', '.join(KINDS)}")
     if not _attach(db, collector_path):
@@ -93,6 +89,9 @@ def rows(db: Database, collector_path: str, *, kind: str = "all", after: Optiona
     if after is not None:
         where.append("p.image_id < ?")
         params.append(int(after))
+    if image_id is not None:
+        where.append("p.image_id = ?")
+        params.append(int(image_id))
     sql = f"SELECT * FROM ({_BASE}) p WHERE {' AND '.join(where)} ORDER BY p.image_id DESC"
     if limit is not None:
         sql += " LIMIT ?"
@@ -132,48 +131,3 @@ def table_csv(db: Database, collector_path: str, *, kind: str = "all") -> Iterat
         out.writerow(_line(it))
         yield buf.getvalue().encode("utf-8")
 
-
-def table_xlsx(db: Database, collector_path: str, *, kind: str = "all") -> bytes:
-    """Вся выборка — файл Excel (.xlsx), первая строка — заголовки."""
-    from ..dashboard.xlsx import build_xlsx
-
-    return build_xlsx(HEAD, [_line(it) for it in rows(db, collector_path, kind=kind, limit=None)["items"]],
-                      sheet_name="База фото")
-
-
-FILE_NAME = "photos.xlsx"
-_written: dict[str, tuple[str, float]] = {}  # путь → (отпечаток строк, mtime после записи)
-
-
-def file_path() -> str:
-    from ..domains_file import excel_dir
-
-    return os.path.join(excel_dir(), FILE_NAME)
-
-
-def write_file(db: Database, collector_path: str, *, path: Optional[str] = None,
-               log: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
-    """Переписать ``Excel/photos.xlsx``, если база поменялась или файл тронули. → {path, changed, rows}."""
-    path = path or file_path()
-    items = rows(db, collector_path, limit=None)["items"]
-    if not items and not os.path.isfile(path):
-        return {"path": path, "changed": False, "rows": 0}
-    lines = [_line(it) for it in items]
-    sig = hashlib.sha256(repr(lines).encode("utf-8")).hexdigest()
-    try:
-        mtime = os.path.getmtime(path)
-    except OSError:
-        mtime = None
-    if _written.get(path) == (sig, mtime):
-        return {"path": path, "changed": False, "rows": len(lines)}
-    from ..dashboard.xlsx import build_xlsx
-
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp{os.getpid()}"
-    with open(tmp, "wb") as fh:
-        fh.write(build_xlsx(HEAD, lines, sheet_name="База фото"))
-    os.replace(tmp, path)
-    _written[path] = (sig, os.path.getmtime(path))
-    if log:
-        log(f"[+] база фото: {path} ({len(lines)} строк)")
-    return {"path": path, "changed": True, "rows": len(lines)}

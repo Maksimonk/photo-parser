@@ -79,6 +79,9 @@
     .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; color: var(--muted); font-size: 12px; }
     .legend b { color: var(--ink); font-weight: 600; }
     .dot { display: inline-block; width: 7px; height: 7px; margin-right: 4px; }
+    .more-link { color: inherit; text-decoration: none; }
+    .more-link span { font-weight: 400; font-size: 12px; color: var(--muted); }
+    .more-link:hover span { text-decoration: underline; }
     .thumbs {
       display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px;
     }
@@ -236,7 +239,7 @@
         </div>
       </div>
       <div class="card" style="margin-top:8px">
-        <h2>Последние фото</h2>
+        <h2><a class="more-link" href="/review#tab=base" title="Вся база фото: каждая собранная картинка — сайт, страница, размер, что нашёл анализ">Последние фото <span>→ вся база фото</span></a></h2>
         <div class="thumbs" id="overview-thumbs"></div>
       </div>
       <div class="grid3">
@@ -563,15 +566,17 @@
       }
       el.dataset.ready = "1";
     }
+    // окно фото в «Разметке» (рамки лиц, разбор, откуда снимок) — по номеру фото
+    function photoWindow(id) { return `/review#tab=base&photo=${encodeURIComponent(id)}`; }
     function thumbs(el, items) {
       if (!items.length) { el.innerHTML = `<div class="empty">нет фото</div>`; return; }
       el.innerHTML = items.map((item) => {
         const title = esc(item.page_title || item.source_url || item.image_id);
         if (item.thumb) {
-          return `<a href="${esc(item.thumb)}" target="_blank" title="${title}">
+          return `<a href="${photoWindow(item.image_id)}" title="${title}">
             <img src="${esc(item.thumb)}" alt=""></a>`;
         }
-        return `<a href="#" title="${title}"><div class="miss">${esc(item.download_status || "нет файла")}</div></a>`;
+        return `<a href="${photoWindow(item.image_id)}" title="${title}"><div class="miss">${esc(item.download_status || "нет файла")}</div></a>`;
       }).join("");
     }
     function filterActive(kind, key) {
@@ -994,7 +999,7 @@
         table(document.getElementById("image-table"), "images", COLS.images,
           images.map((it) => `<tr>
             <td class="thumb-cell">${it.thumb
-              ? `<a href="${esc(it.thumb)}" target="_blank"><img src="${esc(it.thumb)}" alt=""></a>`
+              ? `<a href="${photoWindow(it.image_id)}" title="окно фото"><img src="${esc(it.thumb)}" alt=""></a>`
               : `<div class="miss">нет</div>`}</td>
             <td class="mono">${esc(it.image_id)}</td>
             <td>${statusChip(it.download_status)}</td>

@@ -1,4 +1,4 @@
-"""Общая база фото (вкладка «Фото» → «Таблица»): каждая собранная картинка и что о ней знает анализ."""
+"""Общая база фото (вкладка «База фото»): каждая собранная картинка и что о ней знает анализ."""
 
 from __future__ import annotations
 
@@ -51,32 +51,18 @@ def test_every_collected_image_with_what_analysis_knows(tmp_path):
     adb.close()
 
 
-def test_excel_copy_is_rewritten_only_when_needed(tmp_path, monkeypatch):
-    import os
+def test_one_photo_by_number_and_no_excel_copy(tmp_path, monkeypatch):
+    """Окно фото по ссылке с главной: одна строка по номеру; в Excel/ — только домены, базы фото там нет."""
     from types import SimpleNamespace
 
-    from parser import domains_file
     from parser.dashboard import review_api
 
     monkeypatch.setenv("PHOTO_PARSER_EXCEL_DIR", str(tmp_path / "Excel"))
     adb, cdb_path = _world(tmp_path)
-    path = photo_base.file_path()
-    assert path == str(tmp_path / "Excel" / "photos.xlsx")
-    res = photo_base.write_file(adb, cdb_path)
-    assert res["changed"] and res["rows"] == 5
-    sheet = domains_file.read(path)[0]
-    texts = [t for _, t in sheet]
-    assert texts[:len(photo_base.HEAD)] == photo_base.HEAD  # заголовок, затем строки
-    assert {f"https://a.ru/{i}.jpg" for i in range(1, 6)} <= set(texts)
-    assert not photo_base.write_file(adb, cdb_path)["changed"]  # ничего не поменялось — не трогаем
-    os.utime(path, (1, 1))  # файл тронули руками — переписать как в базе
-    assert photo_base.write_file(adb, cdb_path)["changed"]
-    adb.execute("UPDATE analysis_images SET status = 'pending' WHERE sha256 = 'empty'")
-    assert photo_base.write_file(adb, cdb_path)["changed"]  # база поменялась
-    # дашборд: та же таблица файлом и путь к копии
+    assert [r["image_id"] for r in photo_base.rows(adb, cdb_path, image_id=2)["items"]] == [2]
     ctx = SimpleNamespace(analysis_path=adb.path, db_path=cdb_path, data_dir=str(tmp_path))
-    body = review_api.photos_xlsx({"kind": ["good"]}, ctx)
-    assert body[:2] == b"PK"
-    status, out = review_api.handle_get("/api/review/photos", {}, ctx)
-    assert status == 200 and out["file"]["path"] == path and out["file"]["updated_at"]
+    status, out = review_api.handle_get("/api/review/photos", {"image": ["1"], "limit": ["1"]}, ctx)
+    assert status == 200 and [r["image_id"] for r in out["items"]] == [1] and out["items"][0]["a_status"] == "done"
+    assert "file" not in out and not hasattr(photo_base, "write_file") and not hasattr(review_api, "photos_xlsx")
+    assert not (tmp_path / "Excel").exists()
     adb.close()

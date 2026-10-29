@@ -192,12 +192,16 @@ def write_outputs(items: list[ImageItem], out: str, cfg, requested: set[str], or
             continue
         face_cards = []
         real: list[dict] = []
+        judged = []
         for face in item.faces:
             verdict, reason = face_verdict(face, requested)
             det = face.results.get("detect")
-            is_false = det is not None and det.reason in NOT_REAL_FACES
-            if not is_false and reason in NOT_REAL_FACES:
-                is_false = True
+            is_false = (det is not None and det.reason in NOT_REAL_FACES) or reason in NOT_REAL_FACES
+            judged.append((face, verdict, reason, is_false))
+        # настоящие лица снимка: чужие, попавшие в кадр кропа, размываются
+        dicts = {face.index: _face_dict(face, verdict, reason) for face, verdict, reason, is_false in judged
+                 if not is_false}
+        for face, verdict, reason, is_false in judged:
             fname = f"{stem}_face{face.index}.jpg"
             crop_rel = debug_rel = None
             if is_false:
@@ -206,9 +210,10 @@ def write_outputs(items: list[ImageItem], out: str, cfg, requested: set[str], or
                 summary[{KEEP: "accepted", UNCERTAIN: "uncertain", REJECT: "rejected"}[verdict]] += 1
                 bucket = face_bucket(verdict, reason)
                 crop_rel = os.path.join("faces", bucket, sub, fname)
-                image, _ = face_crop(item.bgr, _face_dict(face, verdict, reason), crop)
+                mine = dicts[face.index]
+                image, _ = face_crop(item.bgr, mine, crop, others=[d for i, d in dicts.items() if i != face.index])
                 _write_jpeg(os.path.join(out, crop_rel), image)
-                real.append(_face_dict(face, verdict, reason))
+                real.append(mine)
             debug_rel = os.path.join("debug", sub, fname)
             _write_jpeg(os.path.join(out, debug_rel), debug_image(item, face))
             for name, res in face.results.items():

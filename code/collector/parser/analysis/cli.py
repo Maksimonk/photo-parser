@@ -137,7 +137,8 @@ def register(subparsers: Any) -> None:
         help="папки для человека: все фото, каждое лицо отдельно, фото с рамками → data/photos",
         description=(
             "raw/ — все скачанные фото с понятными именами; faces/ — каждое лицо отдельным "
-            "снимком (кроп как на документы: общая рамка детекторов + --expand, 3:4, выпрямлено к 0°); "
+            "снимком (кроп как на документы: общая рамка детекторов + --expand, не дальше --max-margin "
+            "от лица, 3:4, выпрямлено к 0°, другие лица в кадре размыты); "
             "annotated/ — фото с рамками лиц и уверенностью в процентах. Досчитывается только "
             "новое; при смене параметров кропа лица пересобираются. Исходники не меняются."
         ),
@@ -149,6 +150,11 @@ def register(subparsers: Any) -> None:
     photos.add_argument("--expand", type=float, default=None, metavar="0.4",
                         help="id: на сколько увеличить общую рамку детекторов (0.4 = +40 %%: голова целиком, "
                              "как на паспорт; 0.15 — только лицо)")
+    photos.add_argument("--max-margin", type=float, default=None, metavar="0.3",
+                        help="id: край кадра (до 3:4) — не дальше этой доли размера лица от самого лица, "
+                             "даже если один детектор обвёл его намного шире (0.3 = 30 %%; 0 — без предела)")
+    photos.add_argument("--blur-others", action=argparse.BooleanOptionalAction, default=None,
+                        help="размывать другие лица, попавшие в кадр (по умолчанию — да)")
     photos.add_argument("--face-height", type=float, default=None, help=argparse.SUPPRESS)  # прежний параметр
     photos.add_argument("--aspect", type=float, default=None, metavar="0.75",
                         help="id: ширина/высота кадра (0.75 = 3:4, 1 = квадрат)")
@@ -442,12 +448,16 @@ def cmd_photos(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
     from .config import load_config, save_settings
 
     overrides = {k: v for k, v in {
-        "face_crop_mode": args.mode, "face_crop_expand": args.expand,
-        "face_crop_aspect": args.aspect, "face_crop_tight_margin": args.margin}.items() if v is not None}
+        "face_crop_mode": args.mode, "face_crop_expand": args.expand, "face_crop_max_margin": args.max_margin,
+        "face_crop_aspect": args.aspect, "face_crop_tight_margin": args.margin,
+        "face_crop_blur_others": args.blur_others}.items() if v is not None}
     if args.face_height is not None:
         out("[*] --face-height больше не используется: кадр — общая рамка детекторов + --expand (0.4 = +40 %)")
     if args.expand is not None and not 0.0 <= args.expand <= 3.0:
         out("[!] --expand: доля от 0 до 3 (0.4 = +40 %)")
+        return 2
+    if args.max_margin is not None and not 0.0 <= args.max_margin <= 3.0:
+        out("[!] --max-margin: доля от 0 до 3 (0.3 = 30 % размера лица; 0 — без предела)")
         return 2
     cfg = dataclasses.replace(load_config(warn=out), **overrides)
     if args.save and overrides:
@@ -457,20 +467,6 @@ def cmd_photos(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
                          out_dir=args.out, log=out)
     from .config import photos_dir
 
-    from ..analysis_db import initialize_analysis_database
-    from . import photo_base
-
-    from .. import config as base_config
-
-    adb = initialize_analysis_database(analysis_db or base_config.analysis_db_path())
-    try:
-        base = photo_base.write_file(adb, collector_db or base_config.db_path())
-    except Exception as exc:  # noqa: BLE001
-        base = {"error": f"{type(exc).__name__}: {exc}"}
-    finally:
-        adb.close()
-    out(f"[+] база фото: {base['path']} ({base['rows']} строк)" if "path" in base
-        else f"[!] база фото (Excel/photos.xlsx) не записана: {base['error']}")
     out(f"[+] {args.out or photos_dir()}: новых исходников {result['raw']}, лиц {result['faces']}, "
         f"фото с рамками {result['annotated']}; убрано устаревших {result['removed']}"
         + (f"; ошибок {result['errors']}" if result["errors"] else ""))

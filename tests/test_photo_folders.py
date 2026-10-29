@@ -40,6 +40,53 @@ def test_id_crop_is_the_models_box_grown_to_3x4_like_a_passport():
     assert big.size[0] == round(110 * 1.4) and big.x0 < x0 and big.y0 < y0
 
 
+def test_margin_does_not_follow_one_much_wider_detector():
+    """+40 % от общей рамки, но край кадра — не дальше 30 % размера лица от самого лица."""
+    from parser.analysis import frame as fr
+
+    face = {"x": 200, "y": 200, "w": 100, "h": 120, "boxes": [("mp", 170, 170, 160, 180)]}  # один обвёл шире
+    assert fr.extent(face) == (170, 170, 330, 350)
+    free = fr.id_frame(face, expand=0.4, max_margin=0)  # без предела: 160 × 1.4 = 224 по ширине
+    assert free.size[0] == 224
+    capped = fr.id_frame(face, expand=0.4, max_margin=0.3)
+    # по ширине край — не дальше 30 % лица: 200 − 30 … 300 + 30 → 160, по высоте 3:4
+    assert capped.size == (160, 213) and capped.x0 == 170
+    # обычное лицо (детекторы согласны) — предел не мешает: тот же кадр, что без него
+    calm = {"x": 200, "y": 200, "w": 100, "h": 120, "boxes": [("scrfd", 195, 195, 108, 126)]}
+    assert fr.id_frame(calm, expand=0.4) == fr.id_frame(calm, expand=0.4, max_margin=0)
+    # настройка — в ключе кропа: сменили предел — лица пересоберутся
+    assert CropSettings().key() != CropSettings(max_margin=0.5).key()
+
+
+def test_other_faces_in_the_frame_are_blurred_own_face_untouched():
+    from parser.analysis import frame as fr
+    from parser.analysis.folders import face_crop
+
+    rng = np.random.default_rng(7)
+    img = rng.integers(0, 256, (400, 400, 3), dtype=np.uint8)  # шум: размытие видно по разбросу
+    me = {"face_id": 1, "x": 150, "y": 150, "w": 100, "h": 120}
+    child = {"face_id": 2, "x": 230, "y": 250, "w": 40, "h": 48}  # маленькое лицо у плеча — в кадре
+    far = {"face_id": 3, "x": 20, "y": 20, "w": 40, "h": 48}  # далеко — не в кадре
+    s = CropSettings()
+    plain, _ = face_crop(img, dict(me), CropSettings(blur_others=False), others=[child, far])
+    face = dict(me)
+    hidden, _ = face_crop(img, face, s, others=[child, far])
+    assert face["blurred_others"] == 1 and hidden.shape == plain.shape
+    frame = folders.crop_frame(me, s)[0]
+    cx0, cy0, cx1, cy1 = (int(v) for v in fr.frames_overlap(frame, (250 - 4, 274 - 4, 250 + 4, 274 + 4)))
+    assert hidden[cy0:cy1, cx0:cx1].std() < plain[cy0:cy1, cx0:cx1].std() / 3  # черты соседа не различить
+    mx, my = 200 - frame.x0, 210 - frame.y0
+    assert (hidden[my - 30:my + 30, mx - 30:mx + 30] == plain[my - 30:my + 30, mx - 30:mx + 30]).all()  # своё — как было
+    # соседей нет или размытие выключено — кроп как раньше
+    alone, _ = face_crop(img, dict(me), s, others=[far])
+    assert (alone == plain).all()
+    # прозрачный снимок (BGRA): размывается цвет, прозрачность — нет
+    rgba = np.dstack([img, np.where(rng.random((400, 400)) > 0.5, 255, 0).astype(np.uint8)])
+    a, _ = face_crop(rgba, dict(me), CropSettings(blur_others=False), others=[child])
+    b, _ = face_crop(rgba, dict(me), s, others=[child])
+    assert (a[:, :, 3] == b[:, :, 3]).all() and not (a[:, :, :3] == b[:, :, :3]).all()
+
+
 def test_frame_is_never_shifted_outside_is_black():
     from parser.analysis.folders import face_crop
 
@@ -220,4 +267,30 @@ def test_false_faces_are_not_drawn(dataset, tmp_path):
                          crop=CropSettings(), log=lambda _m: None)
     assert stats["annotated"] == 0 and stats["faces"] == 0
     assert not os.path.isdir(os.path.join(out, "annotated", "example.com"))
+    adb.close()
+
+
+def test_crop_is_rebuilt_when_a_neighbour_face_goes_away(dataset, tmp_path):
+    db = initialize_database()
+    pair = store_image(ImageRepository(db), "pair", _png())
+    db.close()
+    adb = initialize_analysis_database(config.analysis_db_path())
+    adb.execute("INSERT INTO analysis_images (sha256, image_id, path, status) VALUES (?, ?, ?, 'done')",
+                (pair.sha256, pair.image_id, pair.path))
+    for x, y, w, h in ((100, 60, 80, 100), (180, 140, 40, 48)):  # два лица рядом: каждое в кадре соседа
+        adb.execute("INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 0.95, 0)", (pair.sha256, pair.image_id, x, y, w, h))
+    out = str(tmp_path / "photos")
+    sync = lambda: folders.sync(adb, data_dir=config.data_dir(), collector_path=config.db_path(),  # noqa: E731
+                                out_dir=out, crop=CropSettings(), log=lambda _m: None)
+    assert sync()["faces"] == 2
+    manifest = json.load(open(os.path.join(out, "faces", ".manifest.json"), encoding="utf-8"))
+    assert all(";hide=" in sig for sig in manifest["files"].values())  # кого размыли — в подписи файла
+    assert sync()["faces"] == 0
+    # соседа отметили «не лицо» — кроп первого лица пересобран без размытия, файл соседа убран
+    adb.execute("UPDATE faces SET reject_reason = 'not_face' WHERE x = 180")
+    stats = sync()
+    assert stats["faces"] == 1 and stats["removed"] == 1
+    manifest = json.load(open(os.path.join(out, "faces", ".manifest.json"), encoding="utf-8"))
+    assert len(manifest["files"]) == 1 and ";hide=" not in next(iter(manifest["files"].values()))
     adb.close()

@@ -17,6 +17,9 @@
   (``face_crop_level``, ``pose/level.py``): угол — медиана голосов линии глаз и оценщиков позы.
   Кадр никогда не сдвигается: лицо всегда на своём месте, часть кадра за краем фото — чёрная.
   Измеренный наклон и поворот — ``face_level``.
+  Запас ограничен: край кадра — не дальше ``face_crop_max_margin`` (30 % размера лица) от самого
+  лица, даже если один детектор обвёл его намного шире. Другие лица, попавшие в кадр, размыты
+  (``face_crop_blur_others``): модель, обучаемая на кропах, смотрит только на это лицо.
   ``tight`` — квадрат: голова целиком с полем ``face_crop_tight_margin``;
 * ``annotated/<домен>/<номер>_<подпись>.jpg`` — фото с лицами: рамка и номер каждого
   лица, уверенность детектора в процентах; зелёная — годное лицо, жёлтая — под вопросом,
@@ -54,7 +57,7 @@ from .quality import NOT_REAL_FACES
 
 FOLDERS = ("raw", "faces", "annotated")
 FALSE_FACES = NOT_REAL_FACES
-CROP_CODE_VERSION = 7  # 7: общая рамка моделей +expand, 3:4, без сдвига, за краем — чёрное; 6: выпрямление голосованием (глаза + оценщики позы), кадр сдвигается/сужается у края; 5: выпрямление по линии глаз; 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
+CROP_CODE_VERSION = 8  # 8: запас не дальше max_margin лица, соседние лица размыты; 7: общая рамка моделей +expand, 3:4, без сдвига, за краем — чёрное; 6: выпрямление голосованием (глаза + оценщики позы), кадр сдвигается/сужается у края; 5: выпрямление по линии глаз; 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _SPACES = re.compile(r"\s+")
 
@@ -63,17 +66,21 @@ _SPACES = re.compile(r"\s+")
 class CropSettings:
     mode: str = "id"  # id | tight
     expand: float = 0.4  # id: на сколько увеличить общую рамку моделей (доля её размера)
+    max_margin: float = 0.3  # id: край кадра до 3:4 — не дальше этой доли размера лица от него (0 — без предела)
     aspect: float = 0.75  # ширина / высота кадра (id): 3:4, как фото на документы
     top_share: float = 0.7  # доля свободной высоты над лицом (волосы выше рамки детектора)
     margin: float = 0.15  # tight: поле вокруг головы (доля её размера) — немного окружения
     padding: str = "replicate"  # не используется: за краем фото — всегда чёрное
     level: bool = True  # выпрямить к 0° (pose/level.py)
+    blur_others: bool = True  # размыть другие лица, попавшие в кадр
 
     @classmethod
     def from_config(cls, cfg: AnalysisConfig) -> "CropSettings":
         return cls(mode=cfg.face_crop_mode, expand=cfg.face_crop_expand,
+                   max_margin=getattr(cfg, "face_crop_max_margin", 0.3),
                    aspect=cfg.face_crop_aspect, margin=cfg.face_crop_tight_margin,
-                   padding=cfg.face_crop_padding, level=getattr(cfg, "face_crop_level", True))
+                   padding=cfg.face_crop_padding, level=getattr(cfg, "face_crop_level", True),
+                   blur_others=getattr(cfg, "face_crop_blur_others", True))
 
     def key(self) -> str:
         # версия кода кропа в ключе: поменялась геометрия — лица пересобираются сами
@@ -105,7 +112,8 @@ def _frame_for(face: dict[str, Any], s: CropSettings, angle: float) -> fr.Frame:
     if s.mode == "tight":
         head = head_box(float(face["x"]), float(face["y"]), float(face["w"]), float(face["h"]))
         return fr.square_frame(head, face, margin=s.margin, angle=angle)
-    return fr.id_frame(face, angle=angle, expand=s.expand, aspect=s.aspect, top_share=s.top_share)
+    return fr.id_frame(face, angle=angle, expand=s.expand, aspect=s.aspect, top_share=s.top_share,
+                       max_margin=s.max_margin)
 
 
 def crop_box(x: float, y: float, w: float, h: float, s: CropSettings) -> tuple[int, int, int, int]:
@@ -130,9 +138,12 @@ def crop_frame(face: dict[str, Any], s: CropSettings) -> tuple[fr.Frame, str]:
     return _frame_for(face, s, angle), note
 
 
-def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings) -> tuple[np.ndarray, Optional[float]]:
+def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings,
+              others: Optional[list[dict[str, Any]]] = None) -> tuple[np.ndarray, Optional[float]]:
     """Кроп лица по кадру ``crop_frame``: лицо на своём месте, часть кадра за краем фото — чёрная.
 
+    ``others`` — остальные лица снимка (по умолчанию ``face["others"]``, ``frame.attach_others``):
+    попавшие в кадр размываются (``s.blur_others``), сколько — ``face["blurred_others"]``.
     Второе значение — всегда None (раньше — доля лица, когда бралось фото целиком). Итог
     выравнивания (на сколько повёрнут, пояснение) — в ``face["level_done"]`` для ``face_level``.
     """
@@ -142,7 +153,10 @@ def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings) -> tuple[n
     if face["black_fill"]:
         note += "; часть кадра за краем фото — чёрная"
     face["level_done"] = (frame.angle, note)
-    return frame.cut(bgr), None
+    others = face.get("others") if others is None else others
+    src, cut, face["blurred_others"] = (fr.hide_others(bgr, frame, face, others) if s.blur_others and others
+                                        else (bgr, frame, 0))
+    return cut.cut(src), None
 
 
 def eye_angle(face: dict[str, Any]) -> Optional[float]:
@@ -411,8 +425,14 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         # прозрачный снимок: заливка — в подписи (сменилась — файлы пересоберутся)
         fill = f":{ALPHA_FILL_TAG}" if faces[0]["alpha_fill"] else ""
         frames = {f["face_id"]: crop_frame(f, crop)[0] for f in real}
+        for f in real:  # соседние лица в кадре размываются
+            f["others"] = [o for o in real if o is not f]
         # кадр (рамки детекторов, наклон, параметры) — в подписи: сменился — файл пересоберётся
         sigs = {i: f"{fm.x0},{fm.y0},{fm.x1},{fm.y1},{fm.angle:.1f}" for i, fm in frames.items()}
+        if crop.blur_others:  # и кого размыли: сосед появился или ушёл — кроп пересоберётся
+            for f in real:
+                hidden = fr.others_key(frames[f["face_id"]], f["others"])
+                sigs[f["face_id"]] += f";hide={hidden}" if hidden else ""
         sig_ann = json.dumps([(f["face_id"], sigs[f["face_id"]], f["reject_reason"], f["decision"]) for f in real]) + fill
         good = list(enumerate(real, 1))
         ann_rel = f"{base}.jpg"

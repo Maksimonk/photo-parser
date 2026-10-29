@@ -5,12 +5,16 @@
 * Лицо — общая рамка всех детекторов (``face_detections``: YuNet, SCRFD, MediaPipe…) и
   итоговой рамки лица: самые левая, верхняя, правая и нижняя границы. Рамка детектора, которая
   с итоговой почти не пересекается (IoU < ``AGREE_IOU``), — чужое лицо или сбой, не в счёт.
-* Рамка увеличивается на ``expand`` (0.15 — на 15 % по ширине и высоте) и дополняется до 3:4
-  (ширина : высота) — как фото на паспорт. Свободная высота делится: ``top_share`` — над
+* Рамка увеличивается на ``expand`` (0.4 — на 40 % по ширине и высоте), но каждый её край — не
+  дальше ``max_margin`` (0.3 — 30 % размера лица) от итоговой рамки лица: когда один детектор
+  обвёл лицо намного шире остальных, запас не раздувается вслед за ним. Затем кадр дополняется
+  до 3:4 (ширина : высота) — как фото на паспорт. Свободная высота делится: ``top_share`` — над
   лицом (лоб, волосы), остальное — под подбородком.
 * Наклон набок выпрямляется поворотом вокруг центра лица (угол — ``pose/level.py``). Кадр
   никогда не сдвигается и не сужается: лицо всегда на своём месте в кадре, а часть кадра за
   краем фото (лицо у края, поворот) заливается чёрным (прозрачным — у снимков с альфой).
+* Другие лица того же снимка, попавшие в кадр, размываются (``hide_others``): черты соседа
+  неразличимы, своё лицо не трогается — модель, обучаемая на кропах, смотрит только на него.
 
 Модуль без OpenCV на уровне импорта: кадр считается и для разметки (рамки на фото в дашборде).
 """
@@ -23,6 +27,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 
 AGREE_IOU = 0.3  # рамка детектора пересекается с итоговой слабее — не это лицо
 EXPAND = 0.15  # на сколько увеличить общую рамку моделей (доля её размера)
+MAX_MARGIN = 0.3  # край кадра до 3:4 — не дальше этой доли размера лица от итоговой рамки лица
 ASPECT = 0.75  # ширина / высота кадра: 3:4
 TOP_SHARE = 0.55  # доля свободной высоты кадра над лицом
 
@@ -118,18 +123,28 @@ def extent(face: dict[str, Any]) -> tuple[float, float, float, float]:
     return x0, y0, x1, y1
 
 
+def _grow(e0: float, e1: float, c0: float, c: float, expand: float, max_margin: float) -> tuple[float, float]:
+    """Отрезок общей рамки [e0, e1], увеличенный на ``expand``; край — не дальше ``max_margin`` лица [c0, c0 + c]."""
+    pad = max(1.0, e1 - e0) * max(0.0, expand) / 2.0
+    lo, hi = e0 - pad, e1 + pad
+    if max_margin > 0:
+        lo, hi = max(lo, c0 - max_margin * c), min(hi, c0 + c + max_margin * c)
+    return lo, max(hi, lo + 1.0)
+
+
 def id_frame(face: dict[str, Any], *, angle: float = 0.0, expand: float = EXPAND, aspect: float = ASPECT,
-             top_share: float = TOP_SHARE) -> Frame:
-    """Кадр «как на документы» для лица (см. описание модуля)."""
+             top_share: float = TOP_SHARE, max_margin: float = MAX_MARGIN) -> Frame:
+    """Кадр «как на документы» для лица (см. описание модуля); ``max_margin`` ≤ 0 — без ограничения запаса."""
     ex0, ey0, ex1, ey1 = extent(face)
-    ew, eh = max(1.0, ex1 - ex0), max(1.0, ey1 - ey0)
-    grow = 1.0 + max(0.0, expand)
-    gw, gh = ew * grow, eh * grow
+    fx, fy, fw, fh = (float(face[k]) for k in ("x", "y", "w", "h"))
+    gx0, gx1 = _grow(ex0, ex1, fx, fw, expand, max_margin)
+    gy0, gy1 = _grow(ey0, ey1, fy, fh, expand, max_margin)
+    gw, gh = gx1 - gx0, gy1 - gy0
     aspect = min(max(aspect, 0.2), 5.0)
     width = max(gw, gh * aspect)
     height = width / aspect
-    left = (ex0 + ex1) / 2.0 - width / 2.0
-    top = ey0 - (gh - eh) / 2.0 - min(max(top_share, 0.0), 1.0) * (height - gh)
+    left = (gx0 + gx1) / 2.0 - width / 2.0
+    top = gy0 - min(max(top_share, 0.0), 1.0) * (height - gh)
     x0, y0 = int(round(left)), int(round(top))
     return Frame(x0, y0, x0 + max(2, int(round(width))), y0 + max(2, int(round(height))), float(angle),
                  *face_center(face))
@@ -161,3 +176,97 @@ def frames_overlap(frame: Frame, box: tuple[float, float, float, float]) -> Opti
     w, h = frame.size
     x0, y0, x1, y1 = max(0.0, min(xs)), max(0.0, min(ys)), min(float(w), max(xs)), min(float(h), max(ys))
     return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
+
+# --- размытие соседних лиц в кропе -------------------------------------------------------------
+HIDE_GROW = 1.1  # эллипс соседа — общая рамка его детекторов с запасом
+KEEP_GROW = 1.3  # эллипс своего лица (с запасом) — не размывается никогда
+
+
+def attach_others(query_all: Callable[..., Sequence[Any]], faces: Iterable[dict[str, Any]],
+                  skip: Iterable[str] = ()) -> None:
+    """Каждому лицу — ``others``: остальные лица того же снимка (с рамками детекторов) для ``hide_others``.
+
+    Нужны ``face_id`` и ``sha256``; ``skip`` — причины отказа, при которых это не лицо (ложные срабатывания).
+    """
+    faces = [f for f in faces if f.get("sha256")]
+    shas = sorted({str(f["sha256"]) for f in faces})
+    skip = sorted(set(skip))
+    by_sha: dict[str, list[dict[str, Any]]] = {}
+    for i in range(0, len(shas), 900):
+        part = shas[i:i + 900]
+        cond = f" AND COALESCE(reject_reason, '') NOT IN ({', '.join('?' * len(skip))})" if skip else ""
+        for r in query_all(f"SELECT face_id, sha256, x, y, w, h FROM faces WHERE sha256 IN ({', '.join('?' * len(part))})"
+                           f"{cond}", [*part, *skip]):
+            by_sha.setdefault(str(r["sha256"]), []).append(
+                {"face_id": int(r["face_id"]), "x": r["x"], "y": r["y"], "w": r["w"], "h": r["h"]})
+    attach_boxes(query_all, [o for group in by_sha.values() for o in group])
+    for f in faces:
+        f["others"] = [o for o in by_sha.get(str(f["sha256"]), []) if o["face_id"] != f.get("face_id")]
+
+
+def neighbours(frame: Frame, others: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Чужие лица, хоть краем попавшие в кадр."""
+    return [o for o in others if frames_overlap(frame, extent(o)) is not None]
+
+
+def others_key(frame: Frame, others: Iterable[dict[str, Any]]) -> str:
+    """Подпись размытых соседей (номера лиц): сменились — кроп пересобирается."""
+    return ",".join(str(o["face_id"]) for o in sorted(neighbours(frame, others), key=lambda o: o["face_id"]))
+
+
+def hide_others(image: Any, frame: Frame, face: dict[str, Any], others: Iterable[dict[str, Any]]) -> tuple[Any, Frame, int]:
+    """Размыть в кадре чужие лица; своё лицо (эллипс с запасом ``KEEP_GROW``) не трогается.
+
+    Работает в осях фото и только на куске вокруг кадра: → (кусок фото, кадр в его осях, сколько лиц
+    размыто). Соседей нет — исходное фото и тот же кадр. Прозрачность (BGRA) не размывается.
+    """
+    hits = neighbours(frame, others)
+    if not hits:
+        return image, frame, 0
+    import cv2
+    import numpy as np
+
+    img_h, img_w = image.shape[:2]
+    axes = [((x1 - x0) / 2 * HIDE_GROW, (y1 - y0) / 2 * HIDE_GROW) for x0, y0, x1, y1 in map(extent, hits)]
+    size = max(2 * ax for ax, _ in axes)
+    fw, fh = frame.size
+    sigma = float(np.clip(size / 8, 3.0, max(3.0, min(fw, fh) / 14)))  # черты соседа неразличимы, фон не в кашу
+    feather = max(3, int(size / 10)) | 1
+    soft = max(3, int(size / 8)) | 1
+    pad = int(3 * sigma + 2 * max(feather, soft)) + 2
+    xs, ys = [p[0] for p in frame.corners()], [p[1] for p in frame.corners()]
+    rx0, ry0 = max(0, int(min(xs)) - pad), max(0, int(min(ys)) - pad)
+    rx1, ry1 = min(img_w, int(math.ceil(max(xs))) + pad), min(img_h, int(math.ceil(max(ys))) + pad)
+    if rx1 <= rx0 or ry1 <= ry0:
+        return image, frame, 0
+    part = image[ry0:ry1, rx0:rx1].copy()
+    ph, pw = part.shape[:2]
+
+    def ellipse(box: tuple[float, float, float, float], ax: float, ay: float) -> Any:
+        m = np.zeros((ph, pw), np.float32)
+        cx, cy = (box[0] + box[2]) / 2 - rx0, (box[1] + box[3]) / 2 - ry0
+        cv2.ellipse(m, (int(round(cx)), int(round(cy))), (max(1, int(ax)), max(1, int(ay))), 0, 0, 360, 1.0, -1)
+        return m
+
+    mask = np.zeros((ph, pw), np.float32)
+    for o, (ax, ay) in zip(hits, axes, strict=True):
+        mask = np.maximum(mask, ellipse(extent(o), ax, ay))
+    own = extent(face)
+    keep = ellipse(own, (own[2] - own[0]) / 2 * KEEP_GROW, (own[3] - own[1]) / 2 * KEEP_GROW)
+    keep = cv2.GaussianBlur(keep, (soft * 2 + 1, soft * 2 + 1), 0)
+    mask = np.clip(mask - keep, 0.0, 1.0)
+    mask = cv2.GaussianBlur(mask, (feather * 2 + 1, feather * 2 + 1), 0)[:, :, None]
+    color = part[:, :, :3] if part.ndim == 3 else part[:, :, None]
+    blurred = cv2.GaussianBlur(color, (0, 0), sigma)
+    if blurred.ndim == 2:
+        blurred = blurred[:, :, None]
+    mixed = color.astype(np.float32) * (1.0 - mask) + blurred.astype(np.float32) * mask
+    mixed = np.clip(np.rint(mixed), 0, 255).astype(part.dtype)
+    if part.ndim == 3:
+        part[:, :, :3] = mixed
+    else:
+        part = mixed[:, :, 0]
+    shifted = Frame(frame.x0 - rx0, frame.y0 - ry0, frame.x1 - rx0, frame.y1 - ry0, frame.angle,
+                    frame.cx - rx0, frame.cy - ry0)
+    return part, shifted, len(hits)

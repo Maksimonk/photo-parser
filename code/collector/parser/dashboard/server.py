@@ -1057,15 +1057,6 @@ def _make_handler(ctx: _DashboardContext):
                     return
                 self._send(200, "image/jpeg", body)
                 return
-            if path == "/api/review/photos.xlsx":
-                from . import review_api
-
-                body = review_api.photos_xlsx(query, ctx)
-                if body is None:
-                    self._send_error(404, "анализ ещё не запускался")
-                    return
-                self._send(200, _XLSX_TYPE, body, extra={"Content-Disposition": 'attachment; filename="photos.xlsx"'})
-                return
             if path == "/api/review/photos.csv":
                 from . import review_api
 

@@ -184,7 +184,7 @@
   <button data-tab="dups">Дубли и люди<span class="badge" id="dupsBadge"></span></button>
   <button data-tab="verify">Быстрая проверка по признаку</button>
   <button data-tab="photos">Фото</button>
-  <button data-tab="base" title="Каждая собранная картинка: сайт и страница, размер, что показал анализ; выгрузка в Excel">База фото</button>
+  <button data-tab="base" title="Каждая собранная картинка: сайт и страница, размер, что показал анализ">База фото</button>
 </nav>
 <main>
   <section class="panel active" id="found">
@@ -268,7 +268,7 @@
   </section>
 
   <section class="panel" id="photos">
-    <div class="bar"><button class="btn" id="pToBase" title="Каждая собранная картинка таблицей: откуда, размер, что показал анализ; выгрузка в Excel">Вся база фото — таблица →</button>
+    <div class="bar"><button class="btn" id="pToBase" title="Каждая собранная картинка таблицей: откуда, размер, что показал анализ">Вся база фото — таблица →</button>
       <label title="Разбор поворота головы поверх фото (стрелки оценщиков, их кадры и точки)"><input type="checkbox" id="pPose"> показывать анализ поворота</label></div>
     <div class="groups" id="pKinds"></div>
     <div class="bar hint">Клик по фото — открыть: рамки найденных лиц и кнопка «Добавить лицо вручную», если модели кого-то не нашли.
@@ -279,10 +279,8 @@
 
   <section class="panel" id="base">
     <div class="bar"><b>База фото</b> — каждая собранная картинка, в том числе не скачанные и ещё не разобранные: сайт и страница,
-      размер, что показал анализ (лиц, годных, лучший поворот головы). Клик по строке — фото с рамками лиц.</div>
-    <div class="bar"><a class="btn primary" id="bXlsx" href="/api/review/photos.xlsx" style="text-decoration:none" title="Выбранный вид — файл Excel (.xlsx)">Скачать Excel</a>
-      <a class="btn" id="bCsv" href="/api/review/photos.csv" style="text-decoration:none;color:inherit" title="Выбранный вид — CSV (UTF-8, «;»)">CSV</a>
-      <span class="hint" id="bFile"></span></div>
+      размер, что показал анализ (лиц, годных, лучший поворот головы). Клик по строке — окно фото: рамки лиц и всё, что о снимке известно.</div>
+    <div class="bar"><a class="btn" id="bCsv" href="/api/review/photos.csv" style="text-decoration:none;color:inherit" title="Выбранный вид — таблица CSV (UTF-8, «;»)">Таблица CSV</a></div>
     <div class="groups" id="bKinds"></div>
     <div id="bTable"></div>
     <div class="actions"><button class="btn" id="bMore">Ещё →</button></div>
@@ -455,12 +453,13 @@ function headBox(f, img) {
     const r = f.frame;
     return {x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0, angle: r.angle, ox: r.cx - r.x0, oy: r.cy - r.y0};
   }
-  const c = (SUMMARY && SUMMARY.crop) || {mode: "id", expand: 0.4, aspect: 0.75, top_share: 0.7, margin: 0.15};
+  const c = (SUMMARY && SUMMARY.crop) || {mode: "id", expand: 0.4, max_margin: 0.3, aspect: 0.75, top_share: 0.7, margin: 0.15};
   if (c.mode === "tight") {
     const side = Math.max(f.w, f.h) * 2 * (1 + 2 * c.margin);
     return {x: f.x + f.w / 2 - side / 2, y: f.y + f.h / 2 - side / 2, w: side, h: side};
   }
-  const gw = f.w * (1 + c.expand), gh = f.h * (1 + c.expand), W = Math.max(gw, gh * c.aspect), H = W / c.aspect;
+  const side = c.max_margin > 0 ? Math.min(c.expand / 2, c.max_margin) : c.expand / 2;  // запас с каждой стороны
+  const gw = f.w * (1 + 2 * side), gh = f.h * (1 + 2 * side), W = Math.max(gw, gh * c.aspect), H = W / c.aspect;
   return {x: f.x + f.w / 2 - W / 2, y: f.y - (gh - f.h) / 2 - c.top_share * (H - gh), w: W, h: H};
 }
 function boxStyle(b, k) {  // наклонённый кадр — поворот вокруг центра лица
@@ -1386,6 +1385,7 @@ async function openPerson(personId) {
 }
 function closeModal() {
   const wasFace = $("#modalBox").dataset.face;
+  if (readState().photo) writeState({photo: ""});  // открыто по ссылке с главной — при обновлении страницы не открывать снова
   if (PHOTO_DRAWER) { PHOTO_DRAWER.cancel(); PHOTO_DRAWER = null; }
   $("#modal").classList.remove("open"); $("#modalBox").dataset.face = "";
   // в карточке могли поставить метку — вопросы текущего лица очереди обновить
@@ -1442,18 +1442,43 @@ async function loadBase(reset) {
   $("#bKinds").innerHTML = Object.entries(data.kinds).map(([k, t]) =>
     `<button class="btn ${B.kind === k ? "active" : ""}" data-k="${k}">${esc(t)} (${data.counts[k] ?? 0})</button>`).join("");
   $("#bKinds").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { B.kind = b.dataset.k; writeState({bKind: B.kind === "all" ? "" : B.kind}); loadBase(true); }));
-  const kind = new URLSearchParams({kind: B.kind});
-  $("#bXlsx").href = "/api/review/photos.xlsx?" + kind; $("#bCsv").href = "/api/review/photos.csv?" + kind;
-  const f = data.file || {};
-  $("#bFile").textContent = f.path ? `Вся база лежит и файлом: ${f.path} — ${f.updated_at ? "обновлён " + new Date(f.updated_at * 1000).toLocaleString("ru-RU") + ", " : "появится после анализа, "}переписывается сам после каждого анализа.` : "";
+  $("#bCsv").href = "/api/review/photos.csv?" + new URLSearchParams({kind: B.kind});
   $("#bTable").innerHTML = B.items.length ? photoTable(B.items) : '<div class="empty">Здесь пусто.</div>';
-  $("#bTable").querySelectorAll("tr[data-src]").forEach((tr) => tr.addEventListener("click", (e) => {
+  $("#bTable").querySelectorAll("tr[data-src]").forEach((tr, i) => tr.addEventListener("click", (e) => {
     if (e.target.closest("a")) return;
-    if (tr.dataset.sha) openPhoto(tr.dataset.sha, {pose: $("#pPose").checked}); else window.open(tr.dataset.src, "_blank", "noopener");
+    openBaseItem(B.items[i]);
   }));
   $("#bMore").hidden = !B.next;
 }
 $("#bMore").addEventListener("click", () => loadBase(false));
+// окно фото: разобранное анализом — с рамками лиц и разбором поворота; ещё нет — снимок и всё, что о нём известно
+function openBaseItem(it) {
+  if (it.a_status != null && it.sha256) return openPhoto(it.sha256, {pose: $("#pPose").checked});
+  const link = (u, t) => u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(t || u)}</a>` : "—";
+  const rows = [["сайт", esc(it.page_domain || "—")], ["страница", link(it.page_url, it.page_title || it.page_url)],
+    ["адрес картинки", link(it.source_url)], ["alt", esc(it.alt_text || "—")], ["формат", esc(it.format || "—")],
+    ["размер", it.width && it.height ? `${it.width}×${it.height}` : "—"],
+    ["файл", it.file_size ? `${Math.round(it.file_size / 1024)} КБ` : "—"], ["скачивание", esc(it.download || "—")],
+    ["скачано", esc(it.downloaded_at || "—")], ["найдено", esc(it.created_at || "—")], ["анализ", esc(it.analysis || "—")]];
+  const file = ["downloaded", "duplicate"].includes(it.download_status);
+  $("#modalBox").dataset.face = "";
+  $("#modalBox").innerHTML = `
+    <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><b>Фото №${it.image_id}</b>
+      <button class="btn" id="closeModal">Закрыть (Esc)</button></div>
+    <div class="hint">Анализ ещё не разобрал этот снимок — рамки лиц появятся после него.</div>
+    <table class="flags" style="margin-top:6px">${rows.map(([k, v]) => `<tr><th style="text-align:left">${k}</th><td>${v}</td></tr>`).join("")}</table>
+    ${file ? `<div class="imgwrap" style="margin-top:8px"><img src="/photo/${it.image_id}" alt=""></div>` : ""}`;
+  $("#modal").classList.add("open");
+  $("#closeModal").addEventListener("click", closeModal);
+}
+// ссылка с главной («Последние фото»): #photo=<номер фото> — открыть окно этого фото
+async function openImageById(id) {
+  try {
+    const data = await getJSON("/api/review/photos?" + new URLSearchParams({image: id, limit: 1}));
+    if (data.items && data.items.length) return openBaseItem(data.items[0]);
+    toast(`Фото №${id} в базе нет`, true);
+  } catch (e) { toast("Фото не открыть: " + e.message, true); }
+}
 async function loadPhotos(reset) {
   const q = new URLSearchParams({kind: P.kind, limit: 60});
   if (!reset && P.next) q.set("after", P.next);
@@ -1912,6 +1937,7 @@ document.addEventListener("keydown", (e) => {
     if (st.pView === "table" && st.tab === "photos") st.tab = "base";  // прежняя ссылка на таблицу во «Фото»
     const tab = ["found", "label", "dups", "verify", "photos", "base", "dev"].includes(st.tab) ? st.tab : "found";
     showTab(tab);
+    if (/^\d+$/.test(st.photo || "")) openImageById(+st.photo);
     setInterval(() => loadSummary().catch(() => {}), 30000);
   } catch (e) { toast("Ошибка загрузки: " + e.message, true); }
 })();
