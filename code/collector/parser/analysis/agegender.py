@@ -194,3 +194,33 @@ def group_of(age: float) -> str:
         if age < hi:
             return label
     return "65+"
+
+
+LEVEL_PAD = 0.6  # кусок вокруг лица при выпрямлении: поле MiVOLO (0.2) и запас на углы
+
+
+def level_context(ctx: Any, angle: float, pad: float = LEVEL_PAD) -> tuple[Any, Any]:
+    """Лицо, выпрямленное на ``angle`` градусов (как ``cv2.getRotationMatrix2D``: > 0 — против часовой).
+
+    Поворачивается только кусок вокруг лица (не весь снимок); за краем фото — чёрное, как поля
+    MiVOLO. Вернуть (новый ``FaceContext`` — кусок и рамка в нём, матрицу 2×3 «снимок → кусок»).
+    """
+    import cv2
+
+    from .detectors import Detection
+    from .zoo.base import FaceContext
+
+    d = ctx.detection
+    cx, cy = d.x + d.w / 2.0, d.y + d.h / 2.0
+    side = int(math.ceil(max(d.w, d.h) * (1 + 2 * pad)))
+    m = cv2.getRotationMatrix2D((cx, cy), float(angle), 1.0)
+    m[0, 2] += side / 2.0 - cx
+    m[1, 2] += side / 2.0 - cy
+    patch = cv2.warpAffine(ctx.bgr, m, (side, side), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                           borderValue=(0, 0, 0))
+    lm = None
+    if d.landmarks is not None:
+        pts = np.asarray(d.landmarks, dtype=np.float64).reshape(-1, 2)
+        lm = (pts @ m[:, :2].T + m[:, 2]).astype(np.float32)
+    det = Detection(side / 2.0 - d.w / 2.0, side / 2.0 - d.h / 2.0, d.w, d.h, d.score, lm)
+    return FaceContext(patch, det, face_count=ctx.face_count), m

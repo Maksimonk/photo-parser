@@ -501,3 +501,13 @@ def test_running_collector_is_never_killed_by_new_dashboard(dataset):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=3)
+
+
+def test_feature_scripts_are_served_from_static_only(dashboard):
+    status, headers, body = _get(dashboard.url.rstrip("/") + "/static/agegender.js")
+    assert status == 200 and b"FACE_AG" in body and "javascript" in (headers.get("Content-Type") or "")
+    for bad in ("/static/..%2Fserver.py", "/static/review.html", "/static/nope.js"):
+        with pytest.raises(urllib.error.HTTPError):
+            _get(dashboard.url.rstrip("/") + bad)
+    status, _, body = _get(dashboard.url.rstrip("/") + "/review")
+    assert b'<script src="/static/agegender.js">' in body

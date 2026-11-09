@@ -10,6 +10,7 @@ import atexit
 import json
 import mimetypes
 import os
+import re
 import signal
 import threading
 import time
@@ -40,6 +41,7 @@ APP_NAME = "photo-parser-dashboard"
 HOST = "127.0.0.1"
 PORT_SPAN = 20
 _STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+_STATIC_FILE = re.compile(r"^[a-z0-9_-]+\.(js|css)$")
 
 _start_lock = threading.Lock()
 _handle: Optional["DashboardHandle"] = None
@@ -1022,6 +1024,18 @@ def _make_handler(ctx: _DashboardContext):
                 return
             if path in ("/db", "/db.html"):
                 self._send_static("db.html", "text/html; charset=utf-8")
+                return
+            # скрипты и стили отдельных функций страниц: static/<имя>.js|.css (только плоские имена)
+            if path.startswith("/static/") and _STATIC_FILE.match(path[len("/static/"):]):
+                name = path[len("/static/"):]
+                kind = "text/css" if name.endswith(".css") else "text/javascript"
+                self._send_static(name, f"{kind}; charset=utf-8")
+                return
+            if path.startswith("/api/agegender/"):
+                from . import agegender_api
+
+                status, payload = agegender_api.handle_get(path, query, ctx) or (404, {"error": "not found"})
+                self._send_json(payload, status=status)
                 return
             if path == "/api/db" or path.startswith("/api/db/"):
                 self._send_db_api(path, query)

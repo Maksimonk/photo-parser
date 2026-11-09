@@ -7,7 +7,9 @@
   отклонил *только* поворотом (конус до 18°, 20°; наклон и резкость в норме). Анализ заново
   не запускается — всё по сохранённым оценкам позы;
 * **признаки** (пол, возраст, очки, маска…) — действующее значение: ручное, иначе ансамбль;
-* **сайт, размер лица, качество**; сортировка — лучшие, ближе к анфас, крупнее, новые;
+* **возраст** — диапазон лет (от / до) по итоговому возрасту: ручная метка, иначе модели (правило
+  ``agegender``); ручной возраст задаёт и возрастную группу, если группу вручную не ставили;
+* **сайт, размер лица, качество**; сортировка — лучшие, ближе к анфас, крупнее, новые, по возрасту;
 * **почему отклонено** — человеческой фразой с числами («повёрнута на 22° влево»).
 
 Ложные лица (``low_confidence``, ``not_face``, убранные вручную) показываются, только если
@@ -44,7 +46,13 @@ SORTS = {
     "frontal": ("COALESCE(cone, 1e9)", "asc"),
     "size": ("COALESCE(inter_eye_px, 0)", "desc"),
     "date": ("face_id", "desc"),
+    "age": ("COALESCE(age, 1e9)", "asc"),  # сначала младшие; без возраста — в конце
+    "age_desc": ("COALESCE(age, -1)", "desc"),  # сначала старшие
 }
+# возраст → группа таксономии (как agegender.group_of): ручной возраст задаёт группу
+_AGE_GROUP_SQL = ("CASE WHEN {a} IS NULL THEN NULL WHEN {a} < 13 THEN '0-12' WHEN {a} < 18 THEN '13-17' "
+                  "WHEN {a} < 26 THEN '18-25' WHEN {a} < 36 THEN '26-35' WHEN {a} < 51 THEN '36-50' "
+                  "WHEN {a} < 66 THEN '51-65' ELSE '65+' END")
 
 
 @dataclass
@@ -66,6 +74,8 @@ class Query:
     min_quality: Optional[float] = None  # 0–1
     domain: Optional[str] = None
     person: Optional[int] = None
+    age_min: Optional[float] = None  # итоговый возраст, лет (включительно)
+    age_max: Optional[float] = None
 
     @classmethod
     def from_params(cls, params: dict[str, Any]) -> "Query":
@@ -89,7 +99,8 @@ class Query:
         return cls(status=status, max_cone=None if angle in (None, "any", "all") or min_cone is not None else float(angle),
                    min_cone=min_cone, any_angle=angle in ("any", "all"), reason=params.get("reason") or None, attributes=attrs,
                    min_eye=num("min_eye"), min_quality=num("min_quality"), domain=params.get("domain") or None,
-                   person=int(person) if person not in (None, "") else None)
+                   person=int(person) if person not in (None, "") else None,
+                   age_min=num("age_min"), age_max=num("age_max"))
 
 
 def _attach(db: Database, collector_path: Optional[str]) -> bool:
@@ -121,6 +132,10 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
     params += list(_MANUAL_NOT_FRONTAL)
     domain = "ci.domain" if joined else "NULL"
     collector_join = "LEFT JOIN col.images ci ON ci.image_id = f.image_id" if joined else ""
+    # итоговый возраст: ручная метка (число; «не определить» — пусто), иначе ансамбль (правило agegender)
+    age = (f"(CASE WHEN mage.value IS NOT NULL THEN (CASE WHEN mage.value = '{UNABLE}' THEN NULL "
+           f"ELSE CAST(mage.value AS REAL) END) ELSE eage.value_num END)")
+    age_group = _AGE_GROUP_SQL.format(a=age)
     sql = f"""
         SELECT f.face_id, f.sha256, f.image_id, f.w, f.h, f.det_score, f.reject_reason, f.detector,
                q.total AS quality, q.sharpness, q.inter_eye_px, fq.value_num AS face_quality,
@@ -130,6 +145,11 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
                         AND fd.superseded_by IS NULL AND fd.decision = 'drop' AND fd.group_key IS NULL
                         AND fd.source = 'manual') AS user_dropped,
                fp.person_id, COALESCE(fp.is_best, 0) AS is_best, {domain} AS domain,
+               {age} AS age, CASE WHEN mage.value IS NOT NULL THEN 'manual'
+                                  WHEN eage.value_num IS NOT NULL THEN 'model' END AS age_source,
+               CASE WHEN mgrp.value IS NOT NULL THEN mgrp.value
+                    WHEN mage.value IS NOT NULL THEN COALESCE({age_group}, '{UNABLE}')
+                    ELSE egrp.value END AS age_grp,
                CASE
                  WHEN ex.face_id IS NOT NULL THEN 'rejected'
                  WHEN f.reject_reason IS NULL THEN 'good'
@@ -147,6 +167,12 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
                       WHERE attribute = 'head_pose' AND superseded_by IS NULL) ml ON ml.face_id = f.face_id
           LEFT JOIN (SELECT DISTINCT face_id FROM excluded_faces) ex ON ex.face_id = f.face_id
           LEFT JOIN face_person fp ON fp.face_id = f.face_id
+          LEFT JOIN face_attribute_ensemble eage ON eage.face_id = f.face_id AND eage.attribute = 'age_estimate'
+          LEFT JOIN face_attribute_ensemble egrp ON egrp.face_id = f.face_id AND egrp.attribute = 'age_group'
+          LEFT JOIN manual_labels mage ON mage.face_id = f.face_id AND mage.attribute = 'age_estimate'
+                                      AND mage.superseded_by IS NULL
+          LEFT JOIN manual_labels mgrp ON mgrp.face_id = f.face_id AND mgrp.attribute = 'age_group'
+                                      AND mgrp.superseded_by IS NULL
           {collector_join}
     """
     return sql, params
@@ -206,9 +232,19 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
     for name, value in q.attributes.items():
         if name == skip_attr:
             continue
+        if name == "age_group":  # группа — по итоговому возрасту, если возраст отмечен вручную
+            where.append("age_grp = ?")
+            params.append(value)
+            continue
         where.append("EXISTS (SELECT 1 FROM effective_attributes ea WHERE ea.face_id = b.face_id "
                      "AND ea.attribute = ? AND ea.value = ?)")
         params += [name, value]
+    if q.age_min is not None:
+        where.append("age IS NOT NULL AND age >= ?")
+        params.append(float(q.age_min))
+    if q.age_max is not None:
+        where.append("age IS NOT NULL AND age < ?")  # «до 30» — включая 30 лет и 11 месяцев
+        params.append(float(q.age_max) + 1.0)
     if q.min_eye is not None:
         where.append("inter_eye_px >= ?")
         params.append(float(q.min_eye))
@@ -307,6 +343,12 @@ def _attach_attributes(db: Database, items: list[dict[str, Any]]) -> None:
     for r in rows:
         if r["value"] not in (None, UNABLE):
             by_id[r["face_id"]]["attributes"][r["attribute"]] = r["value"]
+    for it in items:  # группа — по итоговому возрасту (ручной возраст сильнее группы моделей)
+        if "age_grp" in it:
+            if it["age_grp"] not in (None, UNABLE):
+                it["attributes"]["age_group"] = it["age_grp"]
+            else:
+                it["attributes"].pop("age_group", None)
 
 
 def facets(db: Database, q: Query, cfg: AnalysisConfig, joined: bool) -> dict[str, dict[str, int]]:
@@ -318,6 +360,13 @@ def facets(db: Database, q: Query, cfg: AnalysisConfig, joined: bool) -> dict[st
         if not names:
             continue
         base, params = _filtered(q, cfg, joined, skip_attr=skip)
+        if "age_group" in names:
+            names = [n for n in names if n != "age_group"]
+            for r in db.query_all(f"SELECT age_grp, COUNT(*) AS n FROM ({base}) s WHERE age_grp IS NOT NULL "
+                                  f"GROUP BY age_grp", params):
+                out["age_group"][str(r["age_grp"])] = int(r["n"])
+            if not names:
+                continue
         rows = db.query_all(
             f"SELECT ea.attribute, ea.value, COUNT(DISTINCT s.face_id) AS n FROM ({base}) s "
             f"JOIN effective_attributes ea ON ea.face_id = s.face_id "
@@ -463,7 +512,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
     res = search(db, q, cfg, sort=sort, limit=CSV_LIMIT, collector_path=collector_path)
     head = ["лицо №", "статус", "почему не в годных", "поворот от камеры, °",
             "влево (+) / вправо (−), °", "вниз (+) / вверх (−), °", "наклон набок, °",
-            "px между глазами", "качество 0–1", "качество лица 0–100",
+            "px между глазами", "качество 0–1", "качество лица 0–100", "возраст, лет",
             *[ATTRIBUTE_LABELS.get(a, a) for a in FILTER_ATTRS], "сайт", "человек", "фото №"]
     status_ru = {"good": "годно", "near": "почти анфас", "rejected": "не годно"}
     labels = {a: value_labels(a) for a in FILTER_ATTRS}
@@ -482,6 +531,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
         out.writerow([it["face_id"], status_ru.get(it["status"], it["status"]), it.get("why") or "",
                       num(it.get("cone")), num(it.get("yaw")), num(it.get("pitch")), num(it.get("roll")),
                       num(it.get("inter_eye_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
+                      num(it.get("age"), 0),
                       *[labels[a].get(attrs[a], attrs[a]) if a in attrs else "" for a in FILTER_ATTRS],
                       it.get("domain") or "", it.get("person_id") or "", it.get("image_id") or ""])
         yield buf.getvalue().encode("utf-8")

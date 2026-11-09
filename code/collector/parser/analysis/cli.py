@@ -241,12 +241,13 @@ def register(subparsers: Any) -> None:
 
     agegen = subparsers.add_parser(
         "agegender",
-        help="возраст и пол: модели и их сведение по UTKFace, FairFace, CACD, CelebA: select | show",
+        help="возраст и пол: модели и их сведение по UTKFace, FairFace, CACD, CelebA: select | show | report",
         description="Кандидаты (genderage, FairFace, CLIP, MiVOLO; каждый — прямо и в отражении) на размеченных "
                     "лицах: выбор моделей, поправок и правила сведения — на части UTKFace, проверка — на отложенной "
                     "части и других наборах (configs/age_gender_selected.yaml). Лица не отбраковываются.",
     )
-    agegen.add_argument("action", choices=("select", "show"))
+    agegen.add_argument("action", choices=("select", "show", "report"),
+                        help="select — замер и выбор; show — коротко; report — таблицы было/стало по наборам и полосам")
     agegen.set_defaults(func=cmd_agegender)
 
     qual = subparsers.add_parser(
@@ -689,6 +690,11 @@ def cmd_attributes(args: argparse.Namespace, *, out: Callable[[str], None] = pri
 def cmd_agegender(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
     from . import agegender, agegender_bench
 
+    if args.action == "report":
+        from . import agegender_report
+
+        out(agegender_report.text(agegender.selection()))
+        return 0
     if args.action == "show":
         doc = agegender.selection()
         if not doc:
