@@ -1,0 +1,1492 @@
+"""Раздел «Управление» дашборда (``/control``): задачи кнопками, настройки формой, сводка «что идёт».
+
+Задача — отдельный процесс ``python -m scraper …`` из **белого списка** ``KINDS``: у каждой
+задачи — свои поля (числа с пределами, выбор из списка, флажки, ссылки), сервер проверяет
+каждое поле и сам собирает список аргументов. Никакой строки из браузера не попадает в shell:
+``subprocess`` без ``shell=True``, первый аргумент — ``sys.executable``, рабочий каталог —
+корень проекта, пути — только наши (папка задач, каталог выгрузок).
+
+Задачу запускает посредник ``task_runner.py`` (своя сессия процессов): закрыли дашборд —
+задача доработает; перезапустили — статус, журнал и код выхода читаются из файлов
+``<data>/database/tasks/<id>.{json,log,lock}``. Живость — по ``flock`` посредника.
+
+Конфликты: сбор — один (``collector.lock`` и наши задачи сбора), анализ — один (наши задачи
+анализа; разовый ``analyze`` не запускается, пока идёт фоновый или ручной анализ —
+``analysis.follow.lock`` / ``analysis.lock``), выборы моделей и загрузки — по одной, обновление —
+только когда не идёт ничего и во время него не запускается ничего.
+
+Запись (POST) — как у «Разметки»: JSON + заголовок ``X-Photo-Parser: 1``; сервер слушает
+только 127.0.0.1 и сверяет заголовок Host (DNS rebinding) — см. DECISIONS D-060.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+from urllib.parse import unquote
+
+from .. import config
+
+WRITE_HEADER = "X-Photo-Parser"
+TASK_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))))
+RUNNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "task_runner.py")
+KEEP_TASKS = 100  # сколько последних задач хранить (журналы старых удаляются)
+KEEP_SETTING_BACKUPS = 20
+MAX_URLS_IN_ARGV = 300  # больше — через файл и ``scraper import``
+MAX_URLS = 100_000
+LOG_CHUNK = 256 * 1024
+UPLOAD_LIMIT = 8 * 1024 * 1024
+STARTING_GRACE = 15.0  # секунд: посредник ещё не взял замок — задача «запускается»
+
+_start_lock = threading.Lock()
+_settings_lock = threading.Lock()
+_status_cache: dict[str, Any] = {}
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+# --- белый список задач --------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Param:
+    """Поле задачи. ``kind``: flag | int | float | choice | multi | urls | text."""
+
+    name: str
+    kind: str
+    label: str
+    help: str = ""
+    flag: str = ""  # флаг CLI; у multi без флага — позиционные аргументы
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    choices: tuple[tuple[str, str], ...] = ()
+    choices_from: str = ""  # models | datasets — список из реестра
+    default: Any = None
+    pattern: str = ""  # text: полное совпадение
+    join: str = ""  # multi: склеить через этот разделитель в одно значение флага
+    as_flags: bool = False  # choice: значение само — флаг (--headed / --headless)
+    placeholder: str = ""
+    required: bool = False
+    env: str = ""  # flag: не аргумент, а переменная окружения задачи (=1)
+
+
+@dataclass(frozen=True)
+class Kind:
+    id: str
+    group: str
+    title: str
+    help: str
+    command: tuple[str, ...]  # аргументы после ``python -m scraper``
+    params: tuple[Param, ...] = ()
+    conflict: str = "free"  # collector | analysis | bench | download | upgrade | free
+    stoppable: bool = True
+    soft_stop: str = ""  # collector — мягкая остановка просьбой (как scraper stop)
+    confirm: str = ""  # слово, которое надо ввести, чтобы запустить
+    warn_codes: tuple[int, ...] = ()
+    ok_codes: tuple[int, ...] = (0,)
+    build: Optional[Callable[[dict[str, Any]], list[list[str]]]] = field(default=None, compare=False)
+    long: bool = False  # идёт долго / до остановки
+
+
+def _crawl_params(*, workers: bool, force: bool) -> tuple[Param, ...]:
+    out = [
+        Param("depth", "int", "Глубина обхода", "0 — только ваши страницы; 1 — и ссылки с них; пусто — как в "
+              "настройках сбора (или прерванного прогона)", flag="--depth", minimum=0, maximum=1000),
+        Param("max_pages", "int", "Страниц за прогон", "пусто — как в настройках", flag="--max-pages",
+              minimum=1, maximum=1_000_000),
+        Param("whole_site", "flag", "Весь сайт", "без предела глубины, не уходить на чужие домены",
+              flag="--whole-site"),
+        Param("time_limit", "int", "Лимит времени, с", "секунд на прогон; пусто — без лимита",
+              flag="--time-limit", minimum=10, maximum=7 * 24 * 3600),
+        Param("window", "choice", "Окно браузера", "с окном можно пройти капчу и войти на сайт; окно "
+              "откроется на компьютере, где запущена программа",
+              choices=(("", "как в настройках (с окном)"), ("headed", "с окном"), ("headless", "без окна")),
+              as_flags=True),
+        Param("wait_captcha", "flag", "Я у этого компьютера — ждать, пока пройду капчу",
+              "капча ждёт вас в окне браузера (до «Ждать капчу»); без галочки страница с капчей "
+              "откладывается, домен ставится на паузу", default=True, env="PHOTO_PARSER_ATTENDED"),
+        Param("captcha_timeout", "int", "Ждать капчу, с", "пусто — 300; 0 — без предела",
+              flag="--captcha-timeout", minimum=0, maximum=24 * 3600),
+        Param("fast", "flag", "Быстро", "без фиксированных пауз — ждать только по факту сети", flag="--fast"),
+        Param("analysis", "choice", "Анализ лиц", "background — сам, параллельно со сбором",
+              flag="--analysis", choices=(("", "как в настройках"), ("background", "в фоне, параллельно"),
+                                          ("manual", "только вручную"))),
+        Param("video", "choice", "Видео", "frames — кадры с лицами из прямых видеофайлов",
+              flag="--video", choices=(("", "как в настройках"), ("ignore", "пропускать"),
+                                       ("frames", "кадры с лицами"))),
+        Param("no_profile", "flag", "Одноразовый браузер", "без профиля ~/.photo-parser/chrome-profile "
+              "(входы на сайты не сохранятся)", flag="--no-profile"),
+    ]
+    if workers:
+        out.append(Param("workers", "int", "Браузеров параллельно", "на одном домене всё равно одна страница "
+                         "за раз", flag="--workers", minimum=1, maximum=8))
+    if force:
+        out.append(Param("force", "flag", "Разобрать заново", "ваши ссылки, уже разобранные раньше, — ещё раз",
+                         flag="--force"))
+    return tuple(out)
+
+
+def _collect_steps(values: dict[str, Any]) -> list[list[str]]:
+    """«Собрать по ссылкам»: до 300 ссылок — ``run … -- URL…``; больше — файл, ``import`` и ``run``."""
+    links = values.pop("urls")
+    flags = _flag_args(KINDS["collect"], values)
+    if len(links) <= MAX_URLS_IN_ARGV:
+        return [["run", *flags, "--", *links]]
+    path = values["_urls_file"]
+    return [["import", path], ["run", *flags]]
+
+
+_FEATURES = tuple((name, name) for name in ("dedup", "detect", "pose", "attributes", "quality", "embed",
+                                             "cluster", "best"))
+_FEATURE_LABELS = (("dedup", "почти-дубли"), ("detect", "поиск лиц"), ("pose", "поворот головы"),
+                   ("attributes", "признаки"), ("quality", "качество"), ("embed", "эмбеддинги"),
+                   ("cluster", "люди"), ("best", "лучшие кадры"))
+_PROFILE = Param("profile", "choice", "Профиль моделей", "пусто — как в настройках анализа", flag="--profile",
+                 choices=(("", "как в настройках"), ("fast", "fast — быстро"), ("balanced", "balanced"),
+                          ("max", "max — все модели")))
+_DOMAIN_RE = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+"
+
+KIND_LIST: tuple[Kind, ...] = (
+    # --- сбор ---
+    Kind("collect", "collect", "Собрать по ссылкам",
+         "Ваши ссылки или домены — в очередь и сразу разобрать (как python -m scraper run URL…). "
+         "Очередь, оставшаяся с прошлых раз, разбирается тоже.",
+         ("run",), params=(Param("urls", "urls", "Ссылки или домены", "по одной на строку; можно загрузить "
+                                 ".txt / .csv / .xlsx", required=True),
+                           *_crawl_params(workers=True, force=True)),
+         conflict="collector", soft_stop="collector", build=_collect_steps, long=True),
+    Kind("queue", "collect", "Разобрать очередь",
+         "Всё, что ждёт в очереди и в queue.txt (как python -m scraper run без ссылок): ваши ссылки — всегда, "
+         "найденные обходом — в пределах глубины. Повторный запуск продолжает с места обрыва.",
+         ("run",), params=_crawl_params(workers=True, force=False), conflict="collector",
+         soft_stop="collector", long=True),
+    Kind("watch", "collect", "Автосбор",
+         "Держит сбор, пока не остановите: новые строки queue.txt — в очередь, есть работа — прогон, нет — сон "
+         "(python -m scraper watch). Раз в сутки — копия баз.",
+         ("watch",), params=(
+             Param("interval", "float", "Проверять очередь раз в, с", "без дела; queue.txt будит сразу",
+                   flag="--interval", minimum=5, maximum=3600),
+             Param("until", "text", "Закончить к (ЧЧ:ММ)", "пусто — пока не остановите", flag="--until",
+                   pattern=r"([01]?[0-9]|2[0-3]):[0-5][0-9]", placeholder="07:30"),
+             Param("recrawl_days", "float", "Повторять стартовые через, дней",
+                   "стартовые страницы старше — разобрать снова", flag="--recrawl-days", minimum=0.1, maximum=365),
+             *[p for p in _crawl_params(workers=False, force=False)]),
+         conflict="collector", soft_stop="collector", long=True),
+    Kind("stop_collector", "collect", "Остановить сбор",
+         "Мягко — после текущей страницы (как python -m scraper stop), кто бы его ни запустил: эта страница, "
+         "меню или терминал. «Сразу» — текущая страница вернётся в очередь.",
+         ("stop",), params=(Param("now", "flag", "Сразу", "не ждать конца страницы", flag="--now"),),
+         stoppable=True, ok_codes=(0, 1)),
+    Kind("retry_failed", "collect", "Вернуть упавшие страницы",
+         "failed / dead — снова в очередь (python -m scraper retry-failed)",
+         ("retry-failed",), params=(
+             Param("captcha", "flag", "И с капчей", flag="--captcha"),
+             Param("gone", "flag", "И 404 / 410", flag="--gone"),
+             Param("domain", "text", "Только домен", flag="--domain", pattern=_DOMAIN_RE,
+                   placeholder="example.com"))),
+    Kind("domains_sync", "collect", "Сверить Excel/domains.xlsx",
+         "Привести учёт доменов к базе (python -m scraper domains); дашборд и так сверяет раз в 5 минут",
+         ("domains",)),
+    # --- анализ ---
+    Kind("analyze", "analysis", "Анализ лиц — разово",
+         "Пройти по всем ещё не разобранным фото (python -m scraper analyze). Можно остановить и "
+         "продолжить: сделанное не теряется.",
+         ("analyze",), params=(
+             _PROFILE,
+             Param("only", "multi", "Только эти функции", "пусто — весь анализ", flag="--only", join=",",
+                   choices=_FEATURE_LABELS),
+             Param("limit", "int", "Не больше заданий на этап", flag="--limit", minimum=1, maximum=10_000_000),
+             Param("recluster", "flag", "Пересобрать людей с нуля", "и пересчитать лучшие кадры",
+                   flag="--recluster"),
+             Param("download_models", "flag", "Докачать недостающие веса", flag="--download-models")),
+         conflict="analysis", long=True),
+    Kind("follow", "analysis", "Анализ лиц — следить за новыми",
+         "Проходит по новым фото, пока идёт сбор, затем последний проход и выход (python -m scraper analyze "
+         "--follow) — так сбор и запускает анализ сам.",
+         ("analyze", "--follow"), params=(_PROFILE,), conflict="analysis", long=True),
+    Kind("photos", "analysis", "Пересобрать папки фото",
+         "data/photos: raw — все фото, faces — каждое лицо (кроп по настройкам анализа), annotated — с рамками. "
+         "Досчитывается только новое; кроп поменяли — лица пересоберутся.",
+         ("photos",), params=(Param("rebuild", "flag", "Переписать всё заново", flag="--rebuild"),),
+         conflict="analysis"),
+    Kind("dups", "analysis", "Найти дубли по всей базе",
+         "Одинаковые снимки и лица (python -m scraper dups); возобновляемо, файлы не удаляются",
+         ("dups",), params=(
+             Param("scope", "choice", "Что проверять", flag="--scope",
+                   choices=(("new", "только новое"), ("all", "всю базу заново")), default="new"),
+             Param("rebuild", "flag", "Забыть сохранённый ход", flag="--rebuild")),
+         conflict="analysis"),
+    Kind("calibrate", "analysis", "Откалибровать ансамбль",
+         "Веса моделей и пороги по вашим ручным меткам (нужно ≥ 50 на признак); метки не меняются",
+         ("calibrate",), params=(Param("min_labels", "int", "Меток на признак, не меньше", flag="--min-labels",
+                                       minimum=10, maximum=100_000),), conflict="analysis"),
+    Kind("train", "analysis", "Дообучить зонды",
+         "Линейные модели поверх CLIP лица по ручной разметке; внедряются, только если лучше ансамбля",
+         ("train",), params=(
+             Param("force", "flag", "Переобучить, даже если меток не прибавилось", flag="--force"),
+             Param("dry_run", "flag", "Только показать, что будет обучено", flag="--dry-run"),
+             Param("min_new", "int", "Обучать, если прибавилось меток ≥", flag="--min-new", minimum=0,
+                   maximum=1_000_000)),
+         conflict="analysis"),
+    Kind("compare_models", "analysis", "Сравнить модели",
+         "Согласие моделей и точность против ваших меток → MODEL_COMPARISON.md", ("compare-models",),
+         conflict="analysis"),
+    # --- выгрузка ---
+    Kind("export_zip", "export", "Выгрузить zip по условиям",
+         "Кропы лиц + таблицы (лица, признаки, история меток, источники, дубли) → export/faces-export-….zip. "
+         "Ровно найденное поиском — кнопкой «Выгрузить найденное» в «Найдено».",
+         ("export", "--zip"), params=(
+             Param("accepted_only", "flag", "Только годные", "не отбракованные и не убранные дублем",
+                   flag="--accepted-only", default=True),
+             Param("verified_only", "flag", "Только проверенные вручную", flag="--verified-only"),
+             Param("no_open_flags", "flag", "Без открытых вопросов разметки", flag="--no-open-flags"),
+             Param("max_cone", "float", "Поворот головы не больше, °", "12 — строже 15°; 18 — и «почти анфас»",
+                   flag="--max-cone", minimum=1, maximum=90),
+             Param("min_quality", "float", "Качество лица не ниже (0–1)", flag="--min-quality", minimum=0,
+                   maximum=1),
+             Param("domain", "text", "Только с сайта", flag="--domain", pattern=_DOMAIN_RE,
+                   placeholder="example.com"),
+             Param("cutouts", "choice", "Снимки без фона", flag="--cutouts",
+                   choices=(("include", "со всеми"), ("exclude", "без них"), ("only", "только они")),
+                   default="include"),
+             Param("include_originals", "flag", "Положить исходные фото", flag="--include-originals"),
+             Param("xlsx", "flag", "Ещё faces.xlsx", flag="--xlsx"),
+             Param("keep_alpha", "flag", "Прозрачные — PNG с прозрачностью", flag="--keep-alpha"),
+             Param("include_sensitive", "flag", "С чувствительными признаками",
+                   "тон кожи, цвет глаз, этничность — оценка моделей", flag="--include-sensitive")),
+         conflict="analysis"),
+    Kind("export_best", "export", "Выгрузить лучшие кадры людей",
+         "export/best/ + manifest.csv / json (python -m scraper export)", ("export",), conflict="analysis"),
+    # --- выбор моделей на открытых наборах ---
+    Kind("pose_select", "bench", "Выбрать оценщик поворота головы",
+         "Замер на AFLW2000-3D и выбор → configs/pose_selected.yaml (python -m scraper pose select)",
+         ("pose", "select"), params=(
+             Param("limit", "int", "Не больше лиц", "для быстрой проверки", flag="--limit", minimum=10,
+                   maximum=100_000),
+             Param("no_real", "flag", "Не смотреть на ваши фото", flag="--no-real"),
+             Param("real_limit", "int", "Ваших лиц для проверки устойчивости", flag="--real-limit", minimum=10,
+                   maximum=100_000)),
+         conflict="bench", long=True),
+    Kind("agegender_select", "bench", "Выбрать модели возраста и пола",
+         "UTKFace, FairFace, CACD, CelebA → configs/age_gender_selected.yaml", ("agegender", "select"),
+         conflict="bench", long=True),
+    Kind("attributes_select", "bench", "Веса моделей признаков",
+         "CelebA и FairFace → configs/attribute_weights.yaml", ("attributes", "select"),
+         params=(Param("limit", "int", "Лиц на часть набора", flag="--limit", minimum=50, maximum=100_000),),
+         conflict="bench", long=True),
+    Kind("quality_select", "bench", "Порог качества лица",
+         "Синтетические порчи LFW и FairFace → configs/quality_thresholds.yaml", ("quality", "select"),
+         params=(Param("limit", "int", "Лиц на часть набора", flag="--limit", minimum=50, maximum=100_000),),
+         conflict="bench", long=True),
+    Kind("identity_select", "bench", "Порог «тот же человек»",
+         "Пары LFW → configs/identity_thresholds.yaml", ("identity", "select"), conflict="bench", long=True),
+    Kind("pose_show", "bench", "Показать текущие выборы",
+         "Поворот, возраст и пол, признаки, качество, «тот же человек» — что выбрано сейчас",
+         ("pose", "show"), build=lambda _v: [["pose", "show"], ["agegender", "show"], ["attributes", "show"],
+                                              ["quality", "show"], ["identity", "show"]]),
+    # --- модели и наборы ---
+    Kind("models_list", "download", "Какие веса скачаны", "python -m scraper models list", ("models", "list")),
+    Kind("models_download", "download", "Скачать веса моделей",
+         "С проверкой sha256; пусто — все недостающие", ("models", "download"),
+         params=(Param("name", "choice", "Модель", choices_from="models"),), conflict="download", long=True,
+         build=lambda v: [["models", "download", *([v["name"]] if v.get("name") else [])]]),
+    Kind("datasets_list", "download", "Какие наборы скачаны", "python -m scraper datasets list",
+         ("datasets", "list")),
+    Kind("datasets_download", "download", "Скачать открытые наборы",
+         "Для выбора моделей (BIWI, CelebA, LFW…, всего ≈7 ГБ) в .cache; sha256 сверяется",
+         ("datasets", "download"), params=(
+             Param("names", "multi", "Наборы", "пусто — все", choices_from="datasets"),
+             Param("force", "flag", "Скачать заново", flag="--force")),
+         conflict="download", long=True),
+    # --- обслуживание ---
+    Kind("status_all", "service", "Состояние всего",
+         "Сбор, очередь, анализ, разметка, модели, диск (python -m scraper status --all)", ("status", "--all")),
+    Kind("doctor", "service", "Самопроверка (doctor)",
+         "Версии, Chromium, базы, модели, пробное фото", ("doctor",), params=(
+             Param("quick", "flag", "Быстро", "без запуска Chromium и моделей", flag="--quick"),
+             Param("deep", "flag", "Пересчитать sha256 всех весов", flag="--deep"))),
+    Kind("verify", "service", "Проверить базу и файлы", "Только чтение (python -m scraper verify)",
+         ("verify",), params=(Param("hash", "flag", "Пересчитать sha256 всех файлов", flag="--hash"),),
+         ok_codes=(0, 1)),
+    Kind("db_backup", "service", "Копия баз за сегодня",
+         "database/backups/ (7 дневных + 4 недельных); автосбор делает её сам", ("db", "backup"),
+         params=(Param("force", "flag", "Даже если за сегодня есть", flag="--force"),)),
+    Kind("upgrade", "service", "Обновить программу",
+         "Копия баз → git pull (только fast-forward) → библиотеки → миграции → модели → самопроверка "
+         "(python main.py --upgrade). Только когда ничего не идёт; после — перезапустите программу.",
+         ("upgrade",), params=(
+             Param("skip_datasets", "flag", "Не качать открытые наборы (≈7 ГБ)", flag="--skip-datasets"),
+             Param("latest", "flag", "Обновить библиотеки до последних версий", flag="--latest")),
+         conflict="upgrade", stoppable=False, confirm="обновить", warn_codes=(3,), long=True),
+)
+KINDS: dict[str, Kind] = {k.id: k for k in KIND_LIST}
+GROUPS = (("collect", "Сбор"), ("analysis", "Анализ лиц"), ("export", "Выгрузка"),
+          ("bench", "Выбор моделей на открытых наборах"), ("download", "Модели и наборы"),
+          ("service", "Обслуживание"))
+
+
+def _registry_choices(source: str) -> tuple[tuple[str, str], ...]:
+    try:
+        if source == "models":
+            from ..analysis import models
+
+            return (("", "все недостающие"),) + tuple((n, n) for n in sorted(models.REGISTRY))
+        if source == "datasets":
+            from ..analysis import datasets
+
+            return tuple((n, f"{n} — {spec.title}" if getattr(spec, "title", "") else n)
+                         for n, spec in datasets.REGISTRY.items())
+    except Exception:  # noqa: BLE001 — анализ не установлен: выбор пуст, задача сама объяснит
+        return ()
+    return ()
+
+
+def _choices(param: Param) -> tuple[tuple[str, str], ...]:
+    return _registry_choices(param.choices_from) if param.choices_from else param.choices
+
+
+def catalog() -> dict[str, Any]:
+    """Описание задач для формы на странице (поля, подсказки, пределы)."""
+    kinds = []
+    for kind in KIND_LIST:
+        kinds.append({
+            "id": kind.id, "group": kind.group, "title": kind.title, "help": kind.help,
+            "command": "python -m scraper " + " ".join(kind.command), "conflict": kind.conflict,
+            "stoppable": kind.stoppable, "confirm": kind.confirm, "long": kind.long,
+            "soft_stop": bool(kind.soft_stop),
+            "params": [{"name": p.name, "kind": p.kind, "label": p.label, "help": p.help,
+                        "min": p.minimum, "max": p.maximum, "default": p.default, "placeholder": p.placeholder,
+                        "required": p.required, "pattern": p.pattern,
+                        "choices": [list(c) for c in _choices(p)]} for p in kind.params],
+        })
+    return {"groups": [list(g) for g in GROUPS], "kinds": kinds}
+
+
+# --- проверка полей ------------------------------------------------------------------------
+
+
+def normalize_links(lines: list[str]) -> tuple[list[str], list[str]]:
+    """Строки → (ссылки для сбора, пропущенные). Правила — как у ``scraper add``."""
+    from ..crawl import _SKIP_SCHEMES, is_followable
+    from ..urls import page_url_key, stored_http_url
+
+    good: list[str] = []
+    skipped: list[str] = []
+    seen: set[str] = set()
+    for raw in lines:
+        text = str(raw or "").strip().strip("﻿")
+        if not text or text.startswith("#"):
+            continue
+        if len(text) > 2048 or any(ch.isspace() for ch in text) or text.startswith("-"):
+            skipped.append(text[:200])
+            continue
+        scheme = text.split(":", 1)[0].lower() if "://" in text or text.startswith(("javascript:", "mailto:",
+                                                                                      "data:", "tel:")) else ""
+        if scheme and scheme not in ("http", "https"):
+            skipped.append(text[:200])
+            continue
+        if not scheme and "." not in text.split("/")[0]:
+            skipped.append(text[:200])
+            continue
+        try:
+            url = stored_http_url(text if "://" in text else f"https://{text}")
+        except Exception:  # noqa: BLE001 — кривая ссылка
+            skipped.append(text[:200])
+            continue
+        if (not url or not url.lower().startswith(("http://", "https://")) or not is_followable(url)
+                or url.split(":", 1)[0].lower() in _SKIP_SCHEMES):
+            skipped.append(text[:200])
+            continue
+        key = page_url_key(url) or url
+        if key in seen:
+            continue
+        seen.add(key)
+        good.append(url)
+    return good, skipped
+
+
+def _number(param: Param, value: Any, *, integer: bool) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{param.label}: нужно число")
+    if isinstance(value, str):
+        value = value.strip().replace(",", ".")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{param.label}: нужно число") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{param.label}: нужно число")
+    if integer:
+        if number != int(number):
+            raise ValueError(f"{param.label}: нужно целое число")
+        number = int(number)
+    if param.minimum is not None and number < param.minimum:
+        raise ValueError(f"{param.label}: не меньше {param.minimum:g}")
+    if param.maximum is not None and number > param.maximum:
+        raise ValueError(f"{param.label}: не больше {param.maximum:g}")
+    return number
+
+
+def validate(kind: Kind, raw: Any) -> dict[str, Any]:
+    """Поля из браузера → проверенные значения. Неизвестное поле, не тот тип, вне пределов — отказ."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("поля задачи — объект")
+    known = {p.name: p for p in kind.params}
+    unknown = sorted(set(raw) - set(known))
+    if unknown:
+        raise ValueError(f"неизвестные поля: {', '.join(unknown)}")
+    values: dict[str, Any] = {}
+    for p in kind.params:
+        value = raw.get(p.name, p.default)
+        if p.kind == "flag":
+            if value in (None, ""):
+                value = bool(p.default)
+            if not isinstance(value, bool):
+                raise ValueError(f"{p.label}: да или нет")
+            values[p.name] = value
+        elif p.kind in ("int", "float"):
+            values[p.name] = _number(p, value, integer=p.kind == "int")
+        elif p.kind == "choice":
+            allowed = {c[0] for c in _choices(p)}
+            value = "" if value is None else value
+            if not isinstance(value, str) or value not in allowed | {""}:
+                raise ValueError(f"{p.label}: выберите из списка")
+            values[p.name] = value or None
+        elif p.kind == "multi":
+            allowed = {c[0] for c in _choices(p)}
+            value = value or []
+            if not isinstance(value, list) or not all(isinstance(v, str) and v in allowed for v in value):
+                raise ValueError(f"{p.label}: выберите из списка")
+            values[p.name] = list(dict.fromkeys(value))
+        elif p.kind == "text":
+            value = "" if value is None else value
+            if not isinstance(value, str):
+                raise ValueError(f"{p.label}: текст")
+            value = value.strip().lower() if p.pattern == _DOMAIN_RE else value.strip()
+            if value and (len(value) > 200 or not re.fullmatch(p.pattern, value)):
+                raise ValueError(f"{p.label}: не подходит ({p.placeholder or 'формат'})")
+            values[p.name] = value or None
+        elif p.kind == "urls":
+            lines = value.splitlines() if isinstance(value, str) else value
+            if not isinstance(lines, list) or not all(isinstance(x, str) for x in lines):
+                raise ValueError(f"{p.label}: список строк")
+            if len(lines) > MAX_URLS:
+                raise ValueError(f"{p.label}: не больше {MAX_URLS} строк за раз")
+            good, skipped = normalize_links(lines)
+            if not good:
+                raise ValueError(f"{p.label}: ни одной ссылки" + (f" (пропущено: {skipped[0]})" if skipped else ""))
+            values[p.name] = good
+            values["_skipped"] = skipped
+        if p.required and values.get(p.name) in (None, "", []):
+            raise ValueError(f"{p.label}: обязательно")
+    return values
+
+
+def _flag_args(kind: Kind, values: dict[str, Any]) -> list[str]:
+    """Проверенные значения → аргументы CLI в порядке полей (без ``env``-полей и ссылок)."""
+    out: list[str] = []
+    positional: list[str] = []
+    for p in kind.params:
+        value = values.get(p.name)
+        if p.env or p.kind == "urls" or value in (None, False, "", []):
+            continue
+        if p.kind == "flag":
+            out.append(p.flag)
+        elif p.kind in ("int", "float"):
+            out += [p.flag, f"{value:g}" if isinstance(value, float) else str(value)]
+        elif p.kind == "choice":
+            out += [f"--{value}"] if p.as_flags else [p.flag, value]
+        elif p.kind == "multi":
+            if p.flag:
+                out += [p.flag, p.join.join(value)] if p.join else [x for v in value for x in (p.flag, v)]
+            else:
+                positional += value
+        elif p.kind == "text":
+            out += [p.flag, value]
+    return out + positional
+
+
+def build_steps(kind: Kind, values: dict[str, Any]) -> list[list[str]]:
+    """Аргументы после ``python -m scraper`` для каждого шага."""
+    if kind.build is not None:
+        return kind.build(dict(values))
+    return [[*kind.command, *_flag_args(kind, values)]]
+
+
+# --- хранилище задач -----------------------------------------------------------------------
+
+
+def tasks_dir() -> str:
+    return os.path.join(config.database_dir(), "tasks")
+
+
+def _base(task_id: str) -> str:
+    if not TASK_ID.match(task_id or ""):
+        raise ApiError(404, "нет такой задачи")
+    return os.path.join(tasks_dir(), task_id)
+
+
+def _read_json(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json(path: str, data: dict[str, Any]) -> None:
+    tmp = f"{path}.tmp{os.getpid()}-{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _runner_alive(task_id: str) -> bool:
+    from ..locks import is_locked
+
+    return is_locked(_base(task_id) + ".lock")
+
+
+_PUBLIC = ("id", "kind", "title", "group", "conflict", "display", "status", "started_at", "running_at",
+           "finished_at", "exit_code", "seconds", "stoppable", "soft_stop", "stop", "skipped_urls", "urls_count",
+           "params", "long", "error")
+
+
+def task_state(task_id: str) -> Optional[dict[str, Any]]:
+    """Состояние задачи из файлов; статус живой задачи — по замку посредника."""
+    base = _base(task_id)
+    state = _read_json(base + ".json")
+    if not state:
+        return None
+    stop = _read_json(base + ".stop") or None
+    status = state.get("status") or "starting"
+    if not state.get("finished_at"):
+        if _runner_alive(task_id):
+            status = "stopping" if stop else "running"
+        elif time.time() - float(state.get("started_at") or 0) < STARTING_GRACE and status == "starting":
+            status = "starting"
+        else:
+            # посредник умер без итога (kill -9, перезагрузка, «Прервать»)
+            status = "killed" if stop and stop.get("mode") == "kill" else "interrupted"
+    out = {k: state.get(k) for k in _PUBLIC}
+    out["status"] = status
+    out["stop"] = stop
+    out["running"] = status in ("starting", "running", "stopping")
+    try:
+        out["log_size"] = os.path.getsize(base + ".log")
+    except OSError:
+        out["log_size"] = 0
+    return out
+
+
+def list_tasks(limit: int = 50) -> list[dict[str, Any]]:
+    folder = tasks_dir()
+    try:
+        names = sorted((n[:-5] for n in os.listdir(folder) if n.endswith(".json") and TASK_ID.match(n[:-5])),
+                       reverse=True)
+    except OSError:
+        return []
+    out = []
+    for task_id in names[:limit]:
+        state = task_state(task_id)
+        if state:
+            out.append(state)
+    return out
+
+
+def running_tasks() -> list[dict[str, Any]]:
+    return [t for t in list_tasks(KEEP_TASKS) if t["running"]]
+
+
+def _prune() -> None:
+    folder = tasks_dir()
+    try:
+        ids = sorted({n.split(".", 1)[0] for n in os.listdir(folder) if TASK_ID.match(n.split(".", 1)[0])},
+                     reverse=True)
+    except OSError:
+        return
+    for task_id in ids[KEEP_TASKS:]:
+        if _runner_alive(task_id):
+            continue
+        for suffix in (".json", ".log", ".lock", ".stop", ".urls.txt"):
+            try:
+                os.remove(os.path.join(folder, task_id + suffix))
+            except OSError:
+                pass
+
+
+# --- конфликты -----------------------------------------------------------------------------
+
+
+def _lock_holder(path: str) -> Optional[dict[str, Any]]:
+    """Кто держит flock-замок (None — свободен)."""
+    from ..locks import is_locked, read_holder
+
+    if not is_locked(path):
+        return None
+    holder = read_holder(path)
+    if holder is None:  # analysis.lock: в файле только pid
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read().strip()
+            holder = {"pid": int(text)} if text.isdigit() else {}
+        except OSError:
+            holder = {}
+    return holder
+
+
+def _analysis_lock_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(config.analysis_db_path())), "analysis.lock")
+
+
+def _follow_lock_path() -> str:
+    from ..analysis_background import follow_lock_path
+
+    return follow_lock_path()
+
+
+def conflict_reason(kind: Kind, running: list[dict[str, Any]]) -> Optional[str]:
+    """Почему эту задачу нельзя запустить сейчас (None — можно)."""
+    for task in running:
+        if task.get("conflict") == "upgrade":
+            return "идёт обновление программы — дождитесь конца"
+        if task.get("kind") == kind.id:
+            return f"«{kind.title}» уже идёт — журнал справа"
+    collector = _lock_holder(config.collector_lock_path())
+    follow = _lock_holder(_follow_lock_path())
+    manual = _lock_holder(_analysis_lock_path())
+    if kind.conflict == "upgrade":
+        busy = [t["title"] for t in running]
+        if busy:
+            return "обновлять можно, только когда ничего не идёт; сейчас: " + ", ".join(busy)
+        if collector:
+            return f"идёт сбор (pid {collector.get('pid', '?')}) — сначала остановите его"
+        if follow or manual:
+            return "идёт анализ лиц — дождитесь конца или остановите его"
+        return None
+    same = [t for t in running if t.get("conflict") == kind.conflict and kind.conflict != "free"]
+    if same:
+        return f"сначала дождитесь «{same[0]['title']}» — вместе нельзя"
+    if kind.conflict == "collector" and collector:
+        return (f"сбор уже идёт (pid {collector.get('pid', '?')}, {collector.get('purpose') or 'сбор'}) — "
+                "второй не запускаю; остановить — «Остановить сбор»")
+    if kind.id == "stop_collector" and not collector:
+        return "сбор сейчас не идёт — останавливать нечего"
+    if kind.id in ("analyze", "follow"):
+        if follow:
+            return (f"фоновый анализ уже идёт (pid {follow.get('pid', '?')}) и сам досчитает новые фото; "
+                    "остановить его — в блоке «Сейчас»")
+        if manual:
+            return f"анализ уже идёт (pid {manual.get('pid', '?')}) — дождитесь конца"
+    return None
+
+
+# --- запуск и остановка --------------------------------------------------------------------
+
+
+def _new_id() -> str:
+    return time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+
+
+def _child_env(ctx: Any, values: dict[str, Any], kind: Kind) -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(PYTHONUNBUFFERED="1", PHOTO_PARSER_DASHBOARD="0", NO_COLOR="1",
+               PHOTO_PARSER_DATA_DIR=os.path.abspath(config.data_root()))
+    if getattr(ctx, "db_path", None):
+        env["PHOTO_PARSER_DB"] = os.path.abspath(ctx.db_path)
+    if getattr(ctx, "analysis_path", None):
+        env["PHOTO_PARSER_ANALYSIS_DB"] = os.path.abspath(ctx.analysis_path)
+    env.pop("PHOTO_PARSER_ATTENDED", None)
+    for p in kind.params:
+        if p.env and values.get(p.name):
+            env[p.env] = "1"
+    return env
+
+
+def start_task(kind_id: str, raw_params: Any, ctx: Any) -> dict[str, Any]:
+    kind = KINDS.get(str(kind_id or ""))
+    if kind is None:
+        raise ApiError(400, "такой задачи нет в списке")
+    if kind.confirm and (not isinstance(raw_params, dict) or raw_params.get("_confirm") != kind.confirm):
+        raise ApiError(400, f"подтвердите: введите «{kind.confirm}»")
+    params = {k: v for k, v in raw_params.items() if k != "_confirm"} if isinstance(raw_params, dict) else raw_params
+    try:
+        values = validate(kind, params)
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from None
+    with _start_lock:
+        reason = conflict_reason(kind, running_tasks())
+        if reason:
+            raise ApiError(409, reason)
+        os.makedirs(tasks_dir(), exist_ok=True)
+        task_id = _new_id()
+        base = os.path.join(tasks_dir(), task_id)
+        links = values.get("urls")
+        if links and len(links) > MAX_URLS_IN_ARGV:
+            with open(base + ".urls.txt", "w", encoding="utf-8") as fh:
+                fh.write("# ссылки задачи из «Управления»\n" + "\n".join(links) + "\n")
+            values["_urls_file"] = base + ".urls.txt"
+        skipped = values.pop("_skipped", [])
+        shown = {k: v for k, v in values.items() if not k.startswith("_") and k != "urls" and v not in (None, False, [])}
+        steps = [[sys.executable, "-m", "scraper", *args] for args in build_steps(kind, values)]
+        state = {
+            "id": task_id, "kind": kind.id, "title": kind.title, "group": kind.group, "conflict": kind.conflict,
+            "steps": steps, "cwd": PROJECT_ROOT, "status": "starting", "started_at": time.time(),
+            "display": [" ".join(["python", *s[1:]])[:400] for s in steps],
+            "stoppable": kind.stoppable, "soft_stop": kind.soft_stop, "long": kind.long,
+            "ok_codes": list(kind.ok_codes), "warn_codes": list(kind.warn_codes),
+            "params": shown, "urls_count": len(links or []), "skipped_urls": skipped[:50],
+        }
+        _write_json(base + ".json", state)
+        try:
+            log = open(base + ".log", "ab")
+        except OSError as exc:
+            raise ApiError(500, f"журнал задачи: {exc}") from None
+        try:
+            subprocess.Popen([sys.executable, RUNNER, tasks_dir(), task_id], cwd=PROJECT_ROOT,
+                             env=_child_env(ctx, values, kind), stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+        except OSError as exc:
+            state.update(status="failed", finished_at=time.time(), exit_code=127, error=str(exc))
+            _write_json(base + ".json", state)
+            raise ApiError(500, f"не запустилось: {exc}") from None
+        finally:
+            log.close()
+    from ..activity import log as activity_log
+
+    activity_log("control_task", kind.id, " | ".join(state["display"])[:500], level="ok")
+    _prune()
+    _status_cache.clear()
+    return task_state(task_id) or state
+
+
+def stop_task(task_id: str, mode: str) -> dict[str, Any]:
+    """soft — мягко (сбор: просьба остановиться после страницы, остальное — SIGTERM);
+    now — SIGTERM текущему шагу; kill — SIGKILL всей группе процессов задачи."""
+    if mode not in ("soft", "now", "kill"):
+        raise ApiError(400, "mode: soft | now | kill")
+    state = task_state(task_id)
+    if state is None:
+        raise ApiError(404, "нет такой задачи")
+    if not state["running"]:
+        raise ApiError(409, "задача уже закончилась")
+    if not state.get("stoppable") and mode != "kill":
+        raise ApiError(409, "эту задачу безопасно только дождаться (прервать — «Прервать», на свой риск)")
+    base = _base(task_id)
+    raw = _read_json(base + ".json")
+    runner = int(raw.get("runner_pid") or 0)
+    lock = _read_json(base + ".lock")
+    if not runner or int(lock.get("pid") or 0) != runner or not _runner_alive(task_id):
+        raise ApiError(409, "задача ещё запускается — повторите через секунду")
+    _write_json(base + ".stop", {"mode": mode, "at": time.time()})
+    if mode == "soft" and state.get("soft_stop") == "collector":
+        from ..watch import request_stop
+
+        request_stop(now=False)
+    elif mode == "kill":
+        try:
+            os.killpg(runner, signal.SIGKILL)  # своя сессия посредника: сам, шаг и его браузеры
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    else:
+        try:
+            os.kill(runner, signal.SIGTERM)  # посредник перешлёт текущему шагу
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    from ..activity import log as activity_log
+
+    activity_log("control_stop", state.get("kind") or task_id, mode, level="warn")
+    _status_cache.clear()
+    return task_state(task_id) or state
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+
+
+def _decode_chunk(data: bytes, at_end: bool) -> tuple[str, int]:
+    """Байты журнала → текст; неполный UTF-8 в конце куска отдаётся в следующий раз."""
+    for cut in range(0, 4):
+        part = data[:len(data) - cut] if cut else data
+        try:
+            return _ANSI.sub("", part.decode("utf-8")), len(part)
+        except UnicodeDecodeError:
+            continue
+    return _ANSI.sub("", data.decode("utf-8", "replace")), len(data)
+
+
+def read_log_file(path: str, offset: Optional[int], *, tail: int = 64 * 1024) -> dict[str, Any]:
+    """Кусок журнала с ``offset``; без offset — последние ``tail`` байт."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return {"text": "", "offset": 0, "size": 0, "exists": False}
+    if offset is None or offset < 0 or offset > size:
+        offset = max(0, size - tail)
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        data = fh.read(LOG_CHUNK)
+    text, used = _decode_chunk(data, offset + len(data) >= size)
+    return {"text": text, "offset": offset + used, "size": size, "exists": True,
+            "more": offset + used < size}
+
+
+def read_task_log(task_id: str, offset: Optional[int]) -> dict[str, Any]:
+    state = task_state(task_id)
+    if state is None:
+        raise ApiError(404, "нет такой задачи")
+    out = read_log_file(_base(task_id) + ".log", offset if offset is not None else 0, tail=LOG_CHUNK)
+    out["task"] = state
+    return out
+
+
+def stop_background_analysis() -> dict[str, Any]:
+    """Фоновый анализ (его запустил сбор): SIGTERM — сделанное сохранено, продолжится следующим запуском."""
+    from ..locks import locked_holder_pid
+
+    pid = locked_holder_pid(_follow_lock_path())
+    if not pid:
+        raise ApiError(409, "фоновый анализ сейчас не идёт")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError) as exc:
+        raise ApiError(409, f"не остановить pid {pid}: {exc}") from None
+    from ..activity import log as activity_log
+
+    activity_log("control_stop", "analysis --follow", f"pid={pid}", level="warn")
+    _status_cache.clear()
+    return {"ok": True, "pid": pid}
+
+
+# --- сводка «что идёт» ---------------------------------------------------------------------
+
+
+def _lock_view(path: str) -> dict[str, Any]:
+    holder = _lock_holder(path)
+    if holder is None:
+        return {"running": False}
+    started = holder.get("started_at")
+    return {"running": True, "pid": holder.get("pid"), "purpose": holder.get("purpose"),
+            "since": time.strftime("%d.%m %H:%M", time.localtime(float(started))) if started else None,
+            "argv": holder.get("argv")}
+
+
+def status(ctx: Any, *, fresh: bool = False) -> dict[str, Any]:
+    """Сбор, анализ, очередь, годные лица, наши задачи — для шапки всех страниц и «Сейчас»."""
+    now = time.monotonic()
+    cached = _status_cache.get("data")
+    if cached is not None and not fresh and now - _status_cache.get("at", 0) < 3.0:
+        data = dict(cached)
+    else:
+        data = _status_uncached(ctx)
+        _status_cache.update(data=data, at=now)
+        data = dict(data)
+    data["tasks"] = running_tasks()
+    return data
+
+
+def _status_uncached(ctx: Any) -> dict[str, Any]:
+    from .. import overview as ov
+    from ..watch import stop_file_path, stop_requested
+
+    db_path = getattr(ctx, "db_path", None) or config.db_path()
+    data: dict[str, Any] = {"db_exists": os.path.isfile(db_path)}
+    collector = _lock_view(config.collector_lock_path())
+    collector["stop_requested"] = bool(collector["running"] and os.path.isfile(stop_file_path())
+                                       and stop_requested(0))
+    data["collector"] = collector
+    for key, fn in (("analysis", ov._analysis), ("models", ov._models)):
+        try:
+            data[key] = fn()
+        except Exception as exc:  # noqa: BLE001 — часть сводки не мешает остальным
+            data[key] = {"error": f"{type(exc).__name__}: {exc}"}
+    if isinstance(data.get("analysis"), dict):
+        for key in ("background", "foreground"):
+            if isinstance(data["analysis"].get(key), dict) and data["analysis"][key].get("running"):
+                data["analysis"][key] = {**data["analysis"][key], **_lock_view(
+                    _follow_lock_path() if key == "background" else _analysis_lock_path())}
+    if data["db_exists"]:
+        db = None
+        try:
+            from ..db.connection import Database
+
+            db = Database(db_path, read_only=True)
+            data["queue"] = ov._queue(db)
+            from ..db import ImageRepository, LinkRepository
+
+            data["links"] = LinkRepository(db).stats()
+            data["images"] = {"total": ImageRepository(db).stats().get("total", 0)}
+        except Exception as exc:  # noqa: BLE001 — база занята / старой схемы
+            data["queue"] = {"error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            if db is not None:
+                db.close()
+    try:
+        data["disk_free_mb"] = shutil.disk_usage(config.data_root() if os.path.isdir(config.data_root())
+                                                 else ".").free // (1024 * 1024)
+    except OSError:
+        pass
+    data["paths"] = _paths()
+    return data
+
+
+def _paths() -> dict[str, str]:
+    out = {"data": os.path.abspath(config.data_root()), "database": os.path.abspath(config.database_dir()),
+           "queue_file": os.path.abspath(config.queue_file_path()), "tasks": tasks_dir()}
+    try:
+        from ..analysis.config import export_dir, photos_dir, settings_path
+
+        out.update(photos=os.path.abspath(photos_dir()), export=os.path.abspath(export_dir()),
+                   analysis_settings=os.path.abspath(settings_path()))
+    except Exception:  # noqa: BLE001
+        pass
+    from ..analysis_background import analysis_log_path
+    from ..settings import settings_path as collector_settings
+
+    out.update(analysis_log=analysis_log_path(), console_log=config.console_log_path(),
+               settings=os.path.abspath(collector_settings()))
+    return out
+
+
+def external_log(which: str, offset: Optional[int]) -> dict[str, Any]:
+    """Журналы процессов, которые запустили не мы: фоновый анализ и терминал сбора."""
+    from ..analysis_background import analysis_log_path
+
+    paths = {"analysis": analysis_log_path(), "console": config.console_log_path()}
+    if which not in paths:
+        raise ApiError(404, "журнал: analysis | console")
+    return read_log_file(paths[which], offset)
+
+
+# --- выгрузки и учёт доменов ---------------------------------------------------------------
+
+
+def exports() -> dict[str, Any]:
+    from .review_api import EXPORT_NAME
+
+    try:
+        from ..analysis.config import export_dir
+
+        folder = export_dir()
+    except Exception:  # noqa: BLE001
+        return {"items": [], "dir": None}
+    items = []
+    try:
+        for name in os.listdir(folder):
+            if EXPORT_NAME.match(name):
+                path = os.path.join(folder, name)
+                stat = os.stat(path)
+                items.append({"name": name, "bytes": stat.st_size, "mtime": stat.st_mtime,
+                              "at": time.strftime("%d.%m.%Y %H:%M", time.localtime(stat.st_mtime)),
+                              "download": f"/export/{name}"})
+    except OSError:
+        pass
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    from .. import domains_file
+
+    dpath = domains_file.domains_path()
+    domains = None
+    if os.path.isfile(dpath):
+        got = domains_file.read(dpath)
+        domains = [text for sheet in (got or []) for _, text in sheet]
+    best = os.path.join(folder, "best")
+    return {"items": items[:50], "dir": os.path.abspath(folder),
+            "best_dir": os.path.abspath(best) if os.path.isdir(best) else None,
+            "domains": {"path": dpath, "exists": domains is not None, "count": len(domains or []),
+                        "list": domains or []}}
+
+
+def domains_xlsx() -> Optional[tuple[str, bytes, str]]:
+    from .. import domains_file
+
+    path = domains_file.domains_path()
+    try:
+        with open(path, "rb") as fh:
+            return ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", fh.read(), "domains.xlsx")
+    except OSError:
+        return None
+
+
+def parse_list(body: dict[str, Any]) -> dict[str, Any]:
+    """Загруженный файл со ссылками (.txt / .csv / .xlsx) → ссылки. Файл никуда не пишется."""
+    name = str(body.get("name") or "")
+    if "text" in body:
+        text = body.get("text")
+        if not isinstance(text, str):
+            raise ApiError(400, "text — строка")
+        lines = text.splitlines()
+    else:
+        try:
+            data = base64.b64decode(str(body.get("data") or ""), validate=True)
+        except ValueError:
+            raise ApiError(400, "файл: не base64") from None
+        if len(data) > UPLOAD_LIMIT:
+            raise ApiError(413, "файл больше 8 МБ")
+        if name.lower().endswith((".xlsx", ".xlsm")) or data[:2] == b"PK":
+            lines = _xlsx_lines(data)
+        else:
+            for encoding in ("utf-8-sig", "cp1251"):
+                try:
+                    text = data.decode(encoding)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                raise ApiError(400, "файл не читается как текст (UTF-8 / Windows-1251)")
+            lines = [cell for line in text.splitlines() for cell in re.split(r"[;,\t]", line)]
+    if len(lines) > MAX_URLS * 5:
+        raise ApiError(413, "слишком много строк")
+    good, skipped = normalize_links(lines)
+    return {"urls": good[:MAX_URLS], "skipped": skipped[:50], "skipped_count": len(skipped),
+            "count": min(len(good), MAX_URLS)}
+
+
+def _xlsx_lines(data: bytes) -> list[str]:
+    import zipfile
+
+    from .. import domains_file
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            if sum(info.file_size for info in zf.infolist()) > 200 * 1024 * 1024:
+                raise ApiError(413, "xlsx: распакованный больше 200 МБ")
+    except zipfile.BadZipFile:
+        raise ApiError(400, "xlsx не читается") from None
+    sheets = domains_file.read(io.BytesIO(data))  # type: ignore[arg-type] — ZipFile понимает и поток
+    if sheets is None:
+        raise ApiError(400, "xlsx не читается")
+    return [text for sheet in sheets for _, text in sheet]
+
+
+# --- настройки -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SettingField:
+    key: str
+    group: str
+    kind: str  # bool | int | float | optfloat | choice | text
+    label: str
+    help: str = ""
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    choices: tuple[tuple[str, str], ...] = ()
+    step: Optional[float] = None
+
+
+_A = SettingField
+ANALYSIS_FIELDS: tuple[SettingField, ...] = (
+    _A("profile", "Модели", "choice", "Профиль моделей",
+       "fast — по одной лёгкой модели на задачу (быстро, без torch); balanced — по две-три на ключевые; "
+       "max — все модели (точнее, дольше). Новый профиль — для новых фото; пересчитать старые — анализ заново.",
+       choices=(("fast", "fast"), ("balanced", "balanced"), ("max", "max"))),
+    _A("face_crop_mode", "Кроп лица", "choice", "Вид кропа",
+       "id — как фото на документы: голова целиком, 3:4; tight — только лицо с небольшим полем.",
+       choices=(("id", "id — как на документы"), ("tight", "tight — только лицо"))),
+    _A("face_crop_expand", "Кроп лица", "float", "Запас вокруг лица (id)",
+       "Общая рамка всех детекторов увеличивается на эту долю: 0.4 = +40 % — голова целиком, как на "
+       "паспорт; 0.15 — только лицо, лоб и волосы срезаются.", 0, 3, step=0.05),
+    _A("face_crop_max_margin", "Кроп лица", "float", "Предел запаса (id)",
+       "Край кадра — не дальше этой доли размера лица от самого лица, даже если один детектор обвёл лицо "
+       "намного шире: 0.3 = 30 %; 0 — без предела.", 0, 3, step=0.05),
+    _A("face_crop_aspect", "Кроп лица", "float", "Пропорции кадра (id)", "Ширина / высота: 0.75 = 3:4, 1 = квадрат.",
+       0.3, 2, step=0.05),
+    _A("face_crop_tight_margin", "Кроп лица", "float", "Поле вокруг головы (tight)", "Доля размера головы.",
+       0, 2, step=0.05),
+    _A("face_crop_level", "Кроп лица", "bool", "Выравнивать наклон к 0°",
+       "Кроп поворачивается так, чтобы голова стояла прямо; часть кадра за краем фото — чёрная."),
+    _A("face_crop_blur_others", "Кроп лица", "bool", "Размывать соседние лица",
+       "Другие лица, попавшие в кадр, размываются; своё не трогается никогда."),
+    _A("photos_folders", "Кроп лица", "bool", "Досчитывать папки фото после анализа",
+       "data/photos: raw — все фото, faces — каждое лицо, annotated — с рамками. Пересобрать сразу — "
+       "задача «Пересобрать папки фото»."),
+    _A("pose_filter", "Поворот головы", "bool", "Фильтр «анфас»",
+       "Лица с заметно повёрнутой головой не годятся (причина «голова повёрнута»)."),
+    _A("pose_max_cone", "Поворот головы", "float", "Допустимый поворот, °",
+       "Угол между направлением лица и камерой (влево-вправо и вверх-вниз вместе). 15° — по умолчанию; "
+       "меньше — строже. Для уже разобранных фото строгость можно менять в «Найдено» без анализа.", 1, 90, step=1),
+    _A("pose_max_roll", "Поворот головы", "optfloat", "Допустимый наклон набок, °",
+       "Наклон головы в плоскости кадра; пусто — не проверять.", 0, 90, step=1),
+    _A("pose_uncertain", "Поворот головы", "choice", "Если модели не уверены",
+       "reject — отклонить без вопроса (проходит только подтверждённый анфас); ask — спросить в «Разметке».",
+       choices=(("reject", "отклонить"), ("ask", "спросить в «Разметке»"))),
+    _A("min_face_quality", "Качество", "optfloat", "Порог качества лица (0–100)",
+       "Обученная оценка качества ниже порога — «низкое качество». Пусто — порог, выбранный на открытых "
+       "наборах (задача «Порог качества лица»); 0 — не проверять.", 0, 100, step=1),
+    _A("min_det_score", "Качество", "float", "Уверенность детектора",
+       "Ниже — «неуверенное лицо». 0.7 по умолчанию.", 0, 1, step=0.05),
+    _A("min_inter_eye_px", "Качество", "float", "Минимум между глазами, px", "Меньше — «мелкое лицо».",
+       1, 500, step=1),
+    _A("blur_min_sharpness", "Качество", "float", "Минимальная резкость",
+       "Ниже — «размыто» (12 отсекает размытие примерно от σ = 2).", 0, 500, step=1),
+    _A("min_face_fraction", "Качество", "float", "Доля лица в кадре, не меньше",
+       "Лицо меньше этой доли меньшей стороны кадра — фон или толпа.", 0, 1, step=0.01),
+    _A("min_side", "Качество", "int", "Меньшая сторона картинки, px, не меньше", "Меньше — картинка не разбирается.",
+       1, 20000),
+    _A("cartoon_filter", "Качество", "bool", "Отсекать рисунки и мультфильмы", "Эвристика «плоских» цветов."),
+    _A("face_dup_auto_remove", "Дубли", "bool", "Скрывать уверенные дубли сами",
+       "Тот же снимок и все модели «тот же человек» — худший скрывается (откат одной кнопкой, файлы не "
+       "удаляются). Нет — каждый дубль решаете вы на странице «Дубли и люди»."),
+    _A("phash_threshold", "Дубли", "int", "Почти-дубли картинок (dHash)",
+       "Расстояние Хэмминга 64-битного хэша; больше — больше склеек; −1 — не искать.", -1, 64),
+    _A("auto_calibrate", "Дообучение", "bool", "Калибровать ансамбль по вашим меткам сам"),
+    _A("auto_calibrate_every", "Дообучение", "int", "Калибровать каждые N новых меток", minimum=1, maximum=100000),
+    _A("probe_auto", "Дообучение", "bool", "Дообучать зонды сами", "Когда накопятся новые ручные метки."),
+    _A("probe_auto_min_new_labels", "Дообучение", "int", "Зонды: новых меток, не меньше", minimum=1,
+       maximum=100000),
+    _A("probe_auto_min_interval_minutes", "Дообучение", "float", "Зонды: не чаще, чем раз в, мин", minimum=1,
+       maximum=10080),
+    _A("video_frame_interval", "Видео", "float", "Кадр из видео каждые, с", minimum=0.1, maximum=60, step=0.1),
+    _A("video_max_frames", "Видео", "int", "Кадров с лицами на видео, не больше", minimum=1, maximum=100000),
+    _A("export_jpeg_quality", "Выгрузка", "int", "Качество JPEG в выгрузке", minimum=50, maximum=100),
+    _A("cutout_min_share", "Выгрузка", "float", "«Фон удалён»: доля прозрачного от", minimum=0, maximum=1,
+       step=0.01),
+    _A("batch_size", "Очередь анализа", "int", "Заданий за раз", minimum=1, maximum=1024),
+    _A("max_attempts", "Очередь анализа", "int", "Попыток на задание", minimum=1, maximum=100),
+)
+ANALYSIS_BY_KEY = {f.key: f for f in ANALYSIS_FIELDS}
+
+_COLLECTOR_GROUPS = {"volume": "Объём", "time": "Время", "browser": "Браузер", "captcha": "Капча",
+                     "page": "Страница", "robust": "Надёжность", "blocklist": "Запреты"}
+_COLLECTOR_CHOICES = {"video_mode": ("ignore", "frames"), "analysis_mode": ("background", "manual")}
+_COLLECTOR_TEXT = {"profile_directory": r"[\w .()-]{1,64}",
+                   "cdp": r"https?://(127\.0\.0\.1|localhost|\[::1\]):[0-9]{2,5}/?",
+                   "user_data_dir": r"[^\x00-\x1f]{1,500}"}
+
+
+def _backup(path: str, label: str) -> Optional[str]:
+    """Копия файла настроек перед записью: ``<database>/settings_backups/<имя>-<время>``; 20 последних."""
+    if not os.path.isfile(path):
+        return None
+    folder = os.path.join(config.database_dir(), "settings_backups")
+    os.makedirs(folder, exist_ok=True)
+    stem, ext = os.path.splitext(os.path.basename(path))
+    target = os.path.join(folder, f"{stem}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}{ext or '.bak'}")
+    shutil.copy2(path, target)
+    old = sorted(n for n in os.listdir(folder) if n.startswith(stem + "-"))
+    for name in old[:-KEEP_SETTING_BACKUPS]:
+        try:
+            os.remove(os.path.join(folder, name))
+        except OSError:
+            pass
+    return target
+
+
+def _atomic_json(path: str, data: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}-{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def settings_view() -> dict[str, Any]:
+    from ..analysis.config import AnalysisConfig, load_config, settings_path
+    from ..block import blocklist_path, load_blocklist
+    from ..settings import SETTING_SPECS, load_settings, settings_path as collector_path
+
+    apath = settings_path()
+    raw = _read_json(apath)
+    warnings: list[str] = []
+    effective = load_config(warn=warnings.append)
+    defaults = AnalysisConfig()
+    analysis = [{"key": f.key, "group": f.group, "kind": f.kind, "label": f.label, "help": f.help, "min": f.minimum,
+                 "max": f.maximum, "step": f.step, "choices": [list(c) for c in f.choices],
+                 "in_file": f.key in raw, "value": _jsonable(getattr(effective, f.key)),
+                 "default": _jsonable(getattr(defaults, f.key))} for f in ANALYSIS_FIELDS]
+    other = sorted(k for k in raw if k not in ANALYSIS_BY_KEY)
+    try:
+        current = load_settings()
+        collector_error = None
+    except (OSError, ValueError) as exc:
+        from ..settings import RunSettings
+
+        current, collector_error = RunSettings(), f"{type(exc).__name__}: {exc}"
+    collector = []
+    for spec in SETTING_SPECS:
+        if spec.kind in ("domain_list", "url_list", "pattern_list"):
+            continue
+        choices = _COLLECTOR_CHOICES.get(spec.key)
+        if spec.kind == "channel":
+            from ..settings import CHANNELS
+
+            choices = CHANNELS
+        collector.append({"key": spec.key, "group": _COLLECTOR_GROUPS.get(spec.group, spec.group),
+                          "kind": spec.kind if not choices else "choice", "label": spec.key, "help": spec.help,
+                          "min": spec.minimum, "default": spec.default,
+                          "choices": [[c, c] for c in choices] if choices else [],
+                          "value": getattr(current, spec.field)})
+    blocklist = load_blocklist()
+    return {
+        "analysis": {"path": apath, "fields": analysis, "other_keys": other, "warnings": warnings},
+        "collector": {"path": collector_path(), "fields": collector, "error": collector_error,
+                      "blocklist": {"path": blocklist_path(), "domains": list(blocklist.domains),
+                                    "urls": list(blocklist.urls), "patterns": list(blocklist.patterns)}},
+        "backups": os.path.join(config.database_dir(), "settings_backups"),
+    }
+
+
+def _analysis_value(f: SettingField, value: Any) -> Any:
+    from ..analysis.config import AnalysisConfig, _coerce
+
+    if f.kind == "bool":
+        if not isinstance(value, bool):
+            raise ValueError(f"{f.label}: да или нет")
+    elif f.kind in ("int", "float", "optfloat"):
+        if f.kind == "optfloat" and value in (None, ""):
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ValueError(f"{f.label}: нужно число")
+        try:
+            number = float(str(value).replace(",", "."))
+        except ValueError:
+            raise ValueError(f"{f.label}: нужно число") from None
+        if not math.isfinite(number):
+            raise ValueError(f"{f.label}: нужно число")
+        if f.kind == "int" and number != int(number):
+            raise ValueError(f"{f.label}: нужно целое число")
+        if f.minimum is not None and number < f.minimum:
+            raise ValueError(f"{f.label}: не меньше {f.minimum:g}")
+        if f.maximum is not None and number > f.maximum:
+            raise ValueError(f"{f.label}: не больше {f.maximum:g}")
+        value = int(number) if f.kind == "int" else number
+    elif f.kind == "choice":
+        if value not in {c[0] for c in f.choices}:
+            raise ValueError(f"{f.label}: выберите из списка")
+    try:  # те же правила, что при чтении файла анализом (config.py)
+        return _coerce(f.key, getattr(AnalysisConfig(), f.key), value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{f.label}: {exc}") from None
+
+
+def save_analysis_settings(body: dict[str, Any]) -> dict[str, Any]:
+    from ..analysis.config import settings_path
+
+    changes, reset = body.get("set") or {}, body.get("reset") or []
+    if not isinstance(changes, dict) or not isinstance(reset, list):
+        raise ApiError(400, "ожидалось {set: {…}, reset: […]}")
+    unknown = sorted((set(changes) | set(reset)) - set(ANALYSIS_BY_KEY))
+    if unknown:
+        raise ApiError(400, f"нельзя менять отсюда: {', '.join(map(str, unknown))}")
+    try:
+        clean = {k: _analysis_value(ANALYSIS_BY_KEY[k], v) for k, v in changes.items()}
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from None
+    path = settings_path()
+    with _settings_lock:
+        if os.path.isfile(path):
+            data = _read_json(path)
+            if not data:
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        broken = fh.read().strip()
+                except OSError:
+                    broken = ""
+                if broken and broken != "{}":
+                    raise ApiError(409, f"{path} не читается как JSON — поправьте или удалите его руками")
+        else:
+            data = {}
+        before = dict(data)
+        data.update(clean)
+        for key in reset:
+            data.pop(key, None)
+        if data == before:
+            return {"saved": False, "path": path, "settings": settings_view()}
+        backup = _backup(path, "analysis")
+        _atomic_json(path, data)
+    from ..activity import log as activity_log
+
+    activity_log("settings_change", path, json.dumps({"set": clean, "reset": reset}, ensure_ascii=False)[:500],
+                 level="ok")
+    return {"saved": True, "path": path, "backup": backup, "settings": settings_view()}
+
+
+def _collector_value(spec: Any, value: Any) -> Any:
+    from ..settings import parse_setting_value
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        value = "true" if value else "false"
+    if not isinstance(value, (str, int, float)):
+        raise ValueError(f"{spec.key}: значение")
+    text = str(value).strip()
+    if text.lower() in ("none", "null", "-", ""):
+        return None
+    if spec.key in _COLLECTOR_CHOICES and text not in _COLLECTOR_CHOICES[spec.key]:
+        raise ValueError(f"{spec.key}: {', '.join(_COLLECTOR_CHOICES[spec.key])}")
+    pattern = _COLLECTOR_TEXT.get(spec.key)
+    special = spec.key == "user_data_dir" and (text.upper() == "AUTO" or text.lower() in ("off", "ephemeral"))
+    if pattern and not special and not re.fullmatch(pattern, text):
+        raise ValueError(f"{spec.key}: не подходит")
+    return parse_setting_value(spec, text)
+
+
+def save_collector_settings(body: dict[str, Any]) -> dict[str, Any]:
+    from ..block import Blocklist, load_blocklist, save_blocklist
+    from ..block.lists import apply_blocklist_assignment
+    from ..settings import SPECS_BY_KEY, load_settings, settings_path
+
+    changes, reset, lists = body.get("set") or {}, body.get("reset") or [], body.get("blocklist")
+    if not isinstance(changes, dict) or not isinstance(reset, list) or (lists is not None and not isinstance(lists, dict)):
+        raise ApiError(400, "ожидалось {set: {…}, reset: […], blocklist: {…}}")
+    allowed = {k for k, s in SPECS_BY_KEY.items() if s.kind not in ("domain_list", "url_list", "pattern_list")}
+    unknown = sorted((set(changes) | set(reset)) - allowed)
+    if unknown:
+        raise ApiError(400, f"нет такой настройки: {', '.join(map(str, unknown))}")
+    try:
+        clean = {k: _collector_value(SPECS_BY_KEY[k], v) for k, v in changes.items()}
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from None
+    new_lists = None
+    if lists:
+        new_lists = Blocklist()
+        kinds = {"domains": "domain_list", "urls": "url_list", "patterns": "pattern_list"}
+        for name, text in lists.items():
+            if name not in kinds or not isinstance(text, str):
+                raise ApiError(400, "blocklist: domains | urls | patterns — текст по строке")
+            for number, line in enumerate(text.splitlines(), 1):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                try:
+                    apply_blocklist_assignment(new_lists, kinds[name], "+=", line)
+                except ValueError as exc:
+                    raise ApiError(400, f"запреты, {name}, строка {number}: {exc}") from None
+        current = load_blocklist()
+        for name in ("domains", "urls", "patterns"):
+            if name not in lists:
+                setattr(new_lists, name, list(getattr(current, name)))
+    path = settings_path()
+    backup = None
+    with _settings_lock:
+        try:
+            settings = load_settings()
+        except (OSError, ValueError):
+            raise ApiError(409, f"{path} не читается как JSON — поправьте или удалите его руками") from None
+        for key, value in clean.items():
+            setattr(settings, SPECS_BY_KEY[key].field, value)
+        for key in reset:
+            setattr(settings, SPECS_BY_KEY[key].field, None)
+        if clean or reset:
+            backup = _backup(path, "collector")
+            _atomic_json(path, settings.to_json())
+        if new_lists is not None:
+            from ..block import blocklist_path
+
+            folder = blocklist_path()
+            if os.path.isdir(folder):
+                snap = os.path.join(config.database_dir(), "settings_backups",
+                                    f"block-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}")
+                shutil.copytree(folder, snap)
+            save_blocklist(new_lists)
+    from ..activity import log as activity_log
+
+    activity_log("settings_change", path, json.dumps({"set": {k: v for k, v in clean.items()}, "reset": reset,
+                                                      "blocklist": bool(new_lists)}, ensure_ascii=False,
+                                                     default=str)[:500], level="ok")
+    return {"saved": bool(clean or reset or new_lists is not None), "path": path, "backup": backup,
+            "settings": settings_view()}
+
+
+# --- маршруты ------------------------------------------------------------------------------
+
+
+def _one(query: dict[str, list[str]], key: str) -> Optional[str]:
+    values = query.get(key)
+    return values[0] if values and values[0] != "" else None
+
+
+def _offset(query: dict[str, list[str]]) -> Optional[int]:
+    raw = _one(query, "offset")
+    try:
+        return int(raw) if raw is not None else None
+    except ValueError:
+        return None
+
+
+def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tuple[int, Any]]:
+    if not path.startswith("/api/control/"):
+        return None
+    route = path[len("/api/control/"):]
+    try:
+        if route == "status":
+            return 200, status(ctx, fresh=_one(query, "fresh") == "1")
+        if route == "catalog":
+            return 200, catalog()
+        if route == "tasks":
+            return 200, {"items": list_tasks(50), "dir": tasks_dir()}
+        match = re.fullmatch(r"tasks/([0-9a-f-]+)(/log)?", route)
+        if match:
+            if match.group(2):
+                return 200, read_task_log(match.group(1), _offset(query))
+            state = task_state(match.group(1)) if TASK_ID.match(match.group(1)) else None
+            return (200, state) if state else (404, {"error": "нет такой задачи"})
+        if route == "external-log":
+            return 200, external_log(_one(query, "which") or "", _offset(query))
+        if route == "settings":
+            return 200, settings_view()
+        if route == "exports":
+            return 200, exports()
+    except ApiError as exc:
+        return exc.status, {"error": exc.message}
+    return 404, {"error": "not found"}
+
+
+def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Optional[tuple[int, Any]]:
+    if not path.startswith("/api/control/"):
+        return None
+    if headers.get(WRITE_HEADER) != "1":
+        return 403, {"error": f"нужен заголовок {WRITE_HEADER}: 1"}
+    route = unquote(path[len("/api/control/"):])
+    try:
+        if route == "tasks":
+            return 200, start_task(body.get("kind"), body.get("params") or {}, ctx)
+        match = re.fullmatch(r"tasks/([0-9a-f-]+)/stop", route)
+        if match:
+            return 200, stop_task(match.group(1), str(body.get("mode") or "soft"))
+        if route == "background/stop":
+            return 200, stop_background_analysis()
+        if route == "parse-list":
+            return 200, parse_list(body)
+        if route == "settings/analysis":
+            return 200, save_analysis_settings(body)
+        if route == "settings/collector":
+            return 200, save_collector_settings(body)
+    except ApiError as exc:
+        return exc.status, {"error": exc.message}
+    return 404, {"error": "not found"}
