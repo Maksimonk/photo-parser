@@ -46,8 +46,14 @@ MOUTH_WIDE_OPEN = 0.30  # MediaPipe jawOpen: крик, смех во весь р
 MOUTH_OPEN_CONF = 0.6  # ансамбль «рот открыт» — предупреждение
 MASK_CONF = 0.6
 HAND_CONF = 0.6
-VISIBLE_HARD = 80.0  # видно лица меньше, % — лицо закрыто
-DARK_HARD, DARK_WARN = 25.0, 8.0  # % тёмных пикселей лица (OFIQ: недодержка)
+# видно лица меньше, % — лицо закрыто (отказ) / частично закрыто (замечание). 80 отсеивал 8 % FairFace
+# (мелкие кропы, волосы, руки) и 2 % CelebA; 70 — 5 % и 0.3 %; у годных лиц копии базы — от 91 %
+VISIBLE_HARD, VISIBLE_WARN = 70.0, 85.0
+# % тёмных пикселей лица (OFIQ: недодержка) и средняя яркость лица, %: отказ — только явная темнота.
+# 25 % ловил 4.3 % обычных снимков FairFace (тёмная кожа в полутени) — порог 40 % и яркость < 10 %
+# дают 1.4 %, у CelebA — 0 (passport_bench, D-057)
+DARK_HARD, DARK_WARN = 40.0, 10.0
+LUMINANCE_DARK_HARD = 10.0
 BRIGHT_HARD, BRIGHT_WARN = 20.0, 5.0  # % пересвеченных пикселей лица
 LUMINANCE_WARN = (20.0, 80.0)  # средняя яркость лица, % — вне — предупреждение
 ILLUMINATION_HARD, ILLUMINATION_WARN = 25.0, 50.0  # равномерность лево/право, 0–100
@@ -155,17 +161,19 @@ def assess(inp: FaceInputs) -> Verdict:
     visible = n.get("visible_pct")
     if visible is not None and visible < VISIBLE_HARD:
         add("occluded", True, f"видно {visible:.0f} % лица, нужно от {VISIBLE_HARD:.0f} %")
+    elif visible is not None and visible < VISIBLE_WARN:
+        add("partly_occluded", False, f"лицо частично закрыто: видно {visible:.0f} %")
     # --- свет ---
     dark, bright = n.get("icao_dark"), n.get("icao_bright")
-    if dark is not None and dark >= DARK_HARD:
-        add("too_dark", True, f"лицо в тени или темноте: тёмных пикселей {dark:.0f} %")
+    lum = n.get("icao_luminance")
+    if (dark is not None and dark >= DARK_HARD) or (lum is not None and lum < LUMINANCE_DARK_HARD):
+        add("too_dark", True, f"лицо в тени или темноте: тёмных пикселей {dark or 0:.0f} %, яркость {lum or 0:.0f} %")
     elif dark is not None and dark >= DARK_WARN:
         add("dark", False, f"лицо темновато: тёмных пикселей {dark:.0f} %")
     if bright is not None and bright >= BRIGHT_HARD:
         add("overexposed", True, f"лицо пересвечено: {bright:.0f} % пикселей белые")
     elif bright is not None and bright >= BRIGHT_WARN:
         add("bright", False, f"пересвет на лице: {bright:.0f} % пикселей")
-    lum = n.get("icao_luminance")
     if lum is not None and not LUMINANCE_WARN[0] <= lum <= LUMINANCE_WARN[1] \
             and not any(v.code in ("too_dark", "overexposed", "dark", "bright") for v in out):
         add("luminance", False, f"яркость лица {lum:.0f} % (норма {LUMINANCE_WARN[0]:.0f}–{LUMINANCE_WARN[1]:.0f})")

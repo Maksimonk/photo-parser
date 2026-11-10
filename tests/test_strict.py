@@ -76,7 +76,7 @@ def test_passport_hard_and_soft_violations():
     assert verdict.compliant and {v.code for v in verdict.warnings} == {"smile", "eyeglasses"}
     scream = passport.FaceInputs(numbers={"mouth_openness": 0.7})
     assert [v.code for v in passport.assess(scream).hard] == ["mouth_wide_open"]
-    dark = passport.FaceInputs(numbers={"icao_dark": 40.0, "icao_illumination": 10.0})
+    dark = passport.FaceInputs(numbers={"icao_dark": 45.0, "icao_illumination": 10.0})
     assert {v.code for v in passport.assess(dark).hard} == {"too_dark", "side_light"}
     shades = passport.FaceInputs(attributes={"glasses": ("sunglasses", 0.8), "face_mask": ("medical_mask", 0.9)})
     assert {v.code for v in passport.assess(shades).hard} == {"sunglasses", "face_mask"}

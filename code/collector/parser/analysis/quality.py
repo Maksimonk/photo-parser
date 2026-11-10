@@ -77,9 +77,10 @@ REJECT_SEVERITY = (
     REASON_POSE_NOT_FRONTAL,
     REASON_POSE_TILTED,
     REASON_PASSPORT,
+    # ставится только без другой причины (strict.final_reason): место в ряду ничего не решает
+    REASON_MANUAL_REJECTED,
     REASON_BLURRY,
     REASON_LOW_QUALITY,
-    REASON_MANUAL_REJECTED,
 )
 
 # эти лица не участвуют в кластеризации: по ним личность не определить надёжно
