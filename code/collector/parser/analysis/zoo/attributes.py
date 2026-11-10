@@ -468,6 +468,14 @@ class FaceParsing:
         self.name = name
         # v2: + перекрытие лица (тип и доля) и тон кожи — старые ответы досчитываются по версии
         self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1/v2-occl-skin"
+        # тон кожи — способом, выбранным замером (demographics select, D-058); нет правила — как было
+        from .. import demographics
+
+        tag = demographics.skin_method_tag()
+        self._skin = appearance.SkinMethod.parse(tag) if tag else None
+        self._monk_shift = demographics.monk_shift()
+        if self._skin is not None:
+            self.version += f"/skin-{self._skin.tag}-s{self._monk_shift:g}"
         options = ort.SessionOptions()
         options.log_severity_level = 3
         self._session = ort.InferenceSession(model_path, options, providers=["CPUExecutionProvider"])
@@ -522,8 +530,11 @@ class FaceParsing:
         out.append(Prediction.binary("piercing_visible", sigmoid((earring - 0.0008) / 0.0003)))
         out += occlusion_predictions(seg, inside, center[1], visible)
         crop, _ = ctx.crop(margin=0.4, square=True)
-        out += appearance.skin_tone(crop, appearance.skin_mask_for_crop(seg, _C["skin"], crop.shape[:2]),
-                                    ctx.bgr)
+        if self._skin is not None:
+            out += appearance.skin_tone_by_method(crop, seg, _C, ctx.bgr, self._skin, self._monk_shift)
+        else:
+            out += appearance.skin_tone(crop, appearance.skin_mask_for_crop(seg, _C["skin"], crop.shape[:2]),
+                                        ctx.bgr)
         return out
 
     def _eyes(self, ctx: FaceContext, seg: np.ndarray, ox: int, oy: int, k: float) -> list[Prediction]:

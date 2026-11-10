@@ -29,7 +29,7 @@ def hex_bgr(h):
 
 
 def test_sensitive_attributes_are_marked_labelled_and_never_critical():
-    assert SENSITIVE_ATTRIBUTES == {"skin_tone", "skin_ita", "eye_color", "ethnicity"}
+    assert SENSITIVE_ATTRIBUTES == {"skin_tone", "skin_ita", "eye_color", "ethnicity", "ethnic_group", "skin_group"}
     for name in SENSITIVE_ATTRIBUTES:
         assert not ATTRIBUTES[name].critical and name in ATTRIBUTE_LABELS
     assert ATTRIBUTE_LABELS["skin_tone"] == "Тон кожи (шкала Монка)"

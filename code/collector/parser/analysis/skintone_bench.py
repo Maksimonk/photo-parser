@@ -30,8 +30,8 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 
 from .agegender_bench import PAD, _bucket, _prepare, sample
-from .zoo.appearance import (MASK_MODES, TRIMS, WB_MODES, SkinMethod, ita_degrees, skin_lab, skin_regions,
-                             wb_gains)
+from .zoo.appearance import (MASK_MODES, MIN_SKIN_PX, TRIMS, WB_MODES, SkinMethod, _lab, ita_degrees,
+                             skin_regions, wb_gains)
 
 LFW_MIN_IMAGES = 6
 LFW_PER_PERSON = 6
@@ -115,11 +115,23 @@ class Measurer:
             return {m.tag: None for m in self.methods}
         seg, _, _ = self.parsing.segment(ctx)
         regions = skin_regions(crop, seg, self.classes)
-        gains = {wb: wb_gains(wb, crop, regions, bgr if frame is None else frame) for wb in WB_MODES}
         out: dict[str, Optional[list[float]]] = {}
-        for m in self.methods:
-            lab, _why = skin_lab(crop, regions[m.mask], gains[m.wb], m.trim)
-            out[m.tag] = [round(v, 3) for v in lab] if lab else None
+        for wb in WB_MODES:
+            gains = wb_gains(wb, crop, regions, bgr if frame is None else frame)
+            for mask in MASK_MODES:
+                # то же, что skin_lab для каждого отсева, но Lab считается один раз на маску
+                pixels = crop[regions[mask]].astype(np.float64)
+                ok = len(pixels) >= MIN_SKIN_PX and (pixels > 250).any(axis=1).mean() <= 0.25
+                lab = _lab(np.clip(pixels * gains, 0, 255)[:, ::-1]) if ok else None
+                for trim in TRIMS:
+                    tag = SkinMethod(wb, mask, trim).tag
+                    out[tag] = None
+                    if lab is None:
+                        continue
+                    lo, hi = np.percentile(lab[:, 0], list(trim))
+                    core = lab[(lab[:, 0] >= lo) & (lab[:, 0] <= hi)]
+                    if len(core) >= MIN_SKIN_PX // 3:
+                        out[tag] = [round(float(v), 3) for v in np.median(core, axis=0)]
         return out
 
     def face(self, bgr: np.ndarray) -> Optional[Any]:

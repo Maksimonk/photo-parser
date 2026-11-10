@@ -141,6 +141,21 @@ def test_skin_measure_variants():
     assert max(s, key=s.get) == "3"
 
 
+def test_skin_tone_by_selected_method():
+    crop, seg = _face(tone=(140, 170, 215))
+    frame = np.full((200, 200, 3), 150, np.uint8)
+    frame[:30, :] = 230  # светлые места кадра (окно, небо) — уровень экспозиции
+    method = appearance.SkinMethod.parse("frame_exp/eroded/25-75")
+    preds = {p.attribute: p for p in appearance.skin_tone_by_method(crop, seg, _C, frame, method, 14.0)}
+    assert preds["skin_ita"].value_num is not None and preds["skin_tone"].scores
+    # та же кожа на кадре вдвое темнее — экспозиция выравнивается, ITA почти тот же
+    dark = {p.attribute: p for p in appearance.skin_tone_by_method((crop * 0.6).astype(np.uint8), seg, _C,
+                                                                   (frame * 0.6).astype(np.uint8), method, 14.0)}
+    assert abs(dark["skin_ita"].value_num - preds["skin_ita"].value_num) < 5
+    gray = np.repeat(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)[..., None], 3, axis=2)
+    assert appearance.skin_tone_by_method(gray, seg, _C, frame, method)[0].null_reason == "no_color"
+
+
 def test_icc_and_bounds():
     rng = np.random.default_rng(0)
     people = {f"p{i}": list(10.0 * i + rng.normal(0, 1.0, 5)) for i in range(8)}
@@ -297,3 +312,46 @@ def test_balance_api_routes(adb, tmp_path):
     assert b"".join(balance_api.csv_chunks({}, ctx)).startswith("﻿".encode())
     empty = SimpleNamespace(analysis_path=str(tmp_path / "nope.sqlite"), db_path="")
     assert balance_api.handle_get("/api/balance", {}, empty)[1]["empty"]
+
+
+def test_http_static_files_and_balance_routes(dataset):
+    import socket
+    import urllib.error
+    import urllib.request
+
+    from parser.dashboard import start_dashboard, stop_dashboard
+
+    initialize_analysis_database().close()
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+    except OSError:
+        pytest.skip("нельзя открыть локальный порт (песочница)")
+    port = sock.getsockname()[1]
+    sock.close()
+    handle = start_dashboard(port=port)
+    try:
+        deadline = time.time() + 3
+        while True:
+            try:
+                urllib.request.urlopen(f"{handle.url}api/health", timeout=1).read()
+                break
+            except (urllib.error.URLError, OSError):
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.05)
+        page = urllib.request.urlopen(f"{handle.url}review", timeout=2).read().decode("utf-8")
+        assert 'data-tab="balance"' in page and "/static/balance.js" in page and 'id="balance"' in page
+        with urllib.request.urlopen(f"{handle.url}static/balance.js", timeout=2) as resp:
+            assert "javascript" in resp.headers["Content-Type"] and b"/api/balance" in resp.read()
+        assert b"#balance" in urllib.request.urlopen(f"{handle.url}static/balance.css", timeout=2).read()
+        for bad in ("static/..%2Freview.html", "static/review.html", "static/.hidden.js"):
+            with pytest.raises(urllib.error.HTTPError):
+                urllib.request.urlopen(f"{handle.url}{bad}", timeout=2)
+        doc = json.loads(urllib.request.urlopen(f"{handle.url}api/balance?unit=persons", timeout=5).read())
+        assert doc["total"] == 0 and [d["name"] for d in doc["dims"]] == list(balance.DIMS)
+        with urllib.request.urlopen(f"{handle.url}api/balance.csv", timeout=5) as resp:
+            assert "attachment" in resp.headers["Content-Disposition"]
+            assert resp.read().decode("utf-8-sig").startswith("Баланс датасета")
+    finally:
+        stop_dashboard(handle)

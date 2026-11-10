@@ -215,6 +215,24 @@ def monk_from_ita(ita: float, shift: float = 0.0, sigma: float = 6.0) -> dict[st
     return {str(i + 1): float(v) for i, v in enumerate(w)}
 
 
+def skin_tone_by_method(crop_bgr: np.ndarray, seg: np.ndarray, classes: dict[str, int], frame_bgr: np.ndarray,
+                        method: SkinMethod, monk_shift: float = 0.0) -> list[Prediction]:
+    """Тон кожи выбранным замером способом (D-058): ITA° и шкала Монка по ITA (со сдвигом снимка к эталонам)."""
+    attrs = ("skin_tone", "skin_ita")
+    regions = skin_regions(crop_bgr, seg, classes)
+    lab, why = skin_lab(crop_bgr, regions[method.mask], wb_gains(method.wb, crop_bgr, regions, frame_bgr), method.trim)
+    if lab is None:
+        return [Prediction(a, null_reason=why) for a in attrs]
+    lightness, a, b = lab
+    if lightness < 8.0 or lightness > 97.0 or float(frame_bgr.mean()) < 35.0:
+        return [Prediction(a_, null_reason="poor_lighting") for a_ in attrs]
+    if math.hypot(a, b) < 3.0:
+        return [Prediction(a_, null_reason="no_color") for a_ in attrs]  # ч/б или тонированный кадр
+    ita = ita_degrees(lightness, b)
+    return [Prediction.categorical("skin_tone", monk_from_ita(ita, monk_shift)),
+            Prediction.numeric("skin_ita", ita, 0.6)]
+
+
 def skin_group(ita: float, light_above: float, dark_below: float) -> str:
     return "light" if ita > light_above else "dark" if ita < dark_below else "medium"
 

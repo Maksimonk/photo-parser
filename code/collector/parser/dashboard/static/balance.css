@@ -1,7 +1,7 @@
 /* «Баланс датасета» (вкладка «Разметки»): распределения, перекрёстные таблицы, сайты */
 #balance .bal-note { background: #fff7e0; border: 1px solid #e8d49a; padding: 8px 10px; margin-bottom: 10px; font-size: 12px; }
-#balance .bal-dims { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 10px; margin-bottom: 12px; }
-#balance .bal-card { background: var(--paper); border: 1px solid var(--line); padding: 10px; }
+#balance .bal-dims { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr)); gap: 10px; margin-bottom: 12px; }
+#balance .bal-card { background: var(--paper); border: 1px solid var(--line); padding: 10px; overflow-x: auto; }
 #balance .bal-card h3 { margin: 0 0 6px; font-size: 14px; }
 #balance .bal-card .sub { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
 #balance table.bal { width: 100%; border-collapse: collapse; font-family: inherit; }
@@ -9,7 +9,7 @@
 #balance table.bal th { color: var(--muted); font-weight: 500; font-size: 12px; }
 #balance table.bal td.num, #balance table.bal th.num { text-align: right; font-variant-numeric: tabular-nums; }
 #balance table.bal tr.off td { opacity: .45; }
-#balance .barcell { width: 45%; min-width: 120px; }
+#balance .barcell { width: 40%; min-width: 70px; }
 #balance .bar-track { position: relative; height: 12px; background: #f1f1f1; border-radius: 0 4px 4px 0; }
 #balance .bar-fill { position: absolute; left: 0; top: 0; bottom: 0; background: #4a6fa5; border-radius: 0 4px 4px 0; }
 #balance .bar-target { position: absolute; top: -3px; bottom: -3px; width: 0; border-left: 2px dashed var(--ink); }
@@ -18,7 +18,7 @@
 #balance .lvl.warn { background: #fff1c2; color: var(--warn); }
 #balance td.c-low { background: #fde2e1; }
 #balance td.c-warn { background: #fff1c2; }
-#balance .bal-cross { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 10px; margin-bottom: 12px; }
+#balance .bal-cross { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(520px, 100%), 1fr)); gap: 10px; margin-bottom: 12px; }
 #balance .bal-cross .bal-card { overflow-x: auto; }
 #balance .bal-sites { overflow-x: auto; }
 #balance .mini { display: flex; height: 10px; min-width: 140px; gap: 2px; }
@@ -27,3 +27,4 @@
 #balance .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
 #balance .bal-tip { position: fixed; pointer-events: none; background: var(--ink); color: #fff; font-size: 12px;
   padding: 4px 7px; border-radius: 3px; z-index: 50; max-width: 320px; display: none; }
+#balance .bal-dims table.bal td:nth-child(2) { white-space: normal; min-width: 110px; }
