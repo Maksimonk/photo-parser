@@ -78,6 +78,9 @@
     .modal .box { background: var(--paper); margin: 30px auto; max-width: 1150px; padding: 14px; }
     .detail { display: grid; grid-template-columns: minmax(280px, 460px) 1fr; gap: 14px; }
     .imgwrap { position: relative; } .imgwrap img { width: 100%; display: block; }
+    /* окно фото: снимок целиком в окне — не шире окна и не выше 75 % экрана; рамка обёртки по снимку (рамки лиц на месте) */
+    .imgwrap.fit { width: fit-content; max-width: 100%; margin-left: auto; margin-right: auto; }
+    .imgwrap.fit img { width: auto; max-width: 100%; max-height: 75vh; }
     .box-overlay { position: absolute; border: 2px solid; pointer-events: none; }
     .box-overlay span { position: absolute; top: -16px; left: -2px; font-size: 10px; color: #fff; padding: 0 3px; white-space: nowrap; }
     .muted { color: var(--muted); } .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
@@ -1548,7 +1551,7 @@ function openBaseItem(it) {
       <button class="btn" id="closeModal">Закрыть (Esc)</button></div>
     <div class="hint">${file ? "Анализ ещё не разобрал этот снимок — рамки лиц появятся после него." : "Снимок не скачан — есть только то, что известно из сбора."}</div>
     <table class="flags" style="margin-top:6px">${rows.map(([k, v]) => `<tr><th style="text-align:left">${k}</th><td>${v}</td></tr>`).join("")}</table>
-    ${file ? `<div class="imgwrap" style="margin-top:8px"><img src="/photo/${it.image_id}" alt=""></div>` : ""}`;
+    ${file ? `<div class="imgwrap fit" style="margin-top:8px"><img src="/photo/${it.image_id}" alt=""></div>` : ""}`;
   $("#modal").classList.add("open");
   $("#closeModal").addEventListener("click", closeModal);
 }
@@ -1878,7 +1881,7 @@ async function openPhoto(sha, opts = {}) {
       <span class="hint">стрелка — куда смотрит нос; конец внутри пунктирного круга — в пределах порога (15°), точечный круг — 8°</span></div>
     <div class="muted" id="drawHint">Лиц на фото: ${d.faces.length}. Клик по рамке — карточка лица (при включённом разборе поворота — выбор лица для разбора).
       <span class="legend"><span><i style="border-color:#16a34a"></i>годное</span><span><i style="border-color:#f59e0b"></i>отбраковано</span><span><i style="border-color:#7c3aed"></i>вручную</span></span></div>
-    <div class="imgwrap" id="pwrap" style="margin-top:8px"><img id="porig" src="/orig/${d.sha256}" draggable="false"></div>
+    <div class="imgwrap fit" id="pwrap" style="margin-top:8px"><img id="porig" src="/orig/${d.sha256}" draggable="false"></div>
     <div id="posePanel"></div>
     <div id="tagBox"></div>`;
   $("#modal").classList.add("open");
