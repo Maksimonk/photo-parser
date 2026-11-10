@@ -7,6 +7,11 @@ let FACE_AG = false;  // карточка лица: разбор возраст�
 const AG = {data: null, token: null, off: {}, mirror: false, hot: null};
 const AG_COLORS = {mivolo: "#e11d48", fairface: "#2563eb", genderage: "#16a34a", clip_b16: "#9333ea", clip_b32: "#d97706"};
 const AG_NAMES = {mivolo: "MiVOLO", fairface: "FairFace", genderage: "genderage", clip_b16: "CLIP B16", clip_b32: "CLIP B32"};
+// «21 год», «23 года», «26 лет» — возраст словами для плиток и карточки
+function yearsRu(age) {
+  const n = Math.round(age), d = n % 10, h = n % 100;
+  return `${n} ${d === 1 && h !== 11 ? "год" : d >= 2 && d <= 4 && (h < 12 || h > 14) ? "года" : "лет"}`;
+}
 const agColor = (n) => AG_COLORS[n] || "#334155";
 const agName = (n) => AG_NAMES[n] || n;
 const agGroup = (g) => g ? (g === "65+" ? "65+ лет" : g.replace("-", "–") + " лет") : "—";
@@ -129,7 +134,7 @@ function agPanel() {
   const waitLive = f.live_error ? `<div class="bad">Живой разбор не удался: ${esc(f.live_error)}</div>`
     : !live ? '<div class="hint">Ответы моделей прямо и в отражении — считаю (модели прогоняются заново; первый раз до ~20 с)…</div>' : "";
   return `<div class="posecard"><b>Лицо №${f.face_id}</b> — итог: пол <b>${esc(eff.gender ? vru("gender", eff.gender) : "—")}</b> ${agSrc(eff.gender_source)}${f.ensemble.gender_conf != null && eff.gender_source === "model" ? ` <span class="hint">уверенность ${Math.round(f.ensemble.gender_conf * 100)} %</span>` : ""}
-      · возраст <b>${eff.age != null ? Math.round(eff.age) + " лет" : "—"}</b> ${agSrc(eff.age_source)} · группа <b>${esc(agGroup(eff.age_group))}</b> ${agSrc(eff.age_group_source)}
+      · возраст <b>${eff.age != null ? yearsRu(eff.age) : "—"}</b> ${agSrc(eff.age_source)} · группа <b>${esc(agGroup(eff.age_group))}</b> ${agSrc(eff.age_group_source)}
     <div class="sum">Правило: ${esc(rule.text)}. <b>${esc(rule.source_text)}</b>.</div>
     ${liveLine ? `<div class="sum">${liveLine}${spread ? " · " + spread : ""}</div>` : ""}
     ${accText}

@@ -578,7 +578,7 @@ function foundTable(items) {
 function foundTile(it) {
   const a = it.attributes || {};
   // возраст числом (итоговый: ваша метка, иначе модель), без него — группа
-  const age = it.age != null ? `${Math.round(it.age)} лет${it.age_source === "manual" ? " (вы)" : ""}` : a.age_group ? vru("age_group", a.age_group) : null;
+  const age = it.age != null ? `${yearsRu(it.age)}${it.age_source === "manual" ? " (вы)" : ""}` : a.age_group ? vru("age_group", a.age_group) : null;
   const who = [a.gender ? vru("gender", a.gender) : null, age].filter(Boolean).join(", ");
   const extra = ["glasses", "face_mask", "headwear"].filter((k) => a[k] && a[k] !== "none").map((k) => vru(k, a[k])).join(", ");
   const angle = it.cone != null ? `${Math.round(it.cone)}°` : "";
