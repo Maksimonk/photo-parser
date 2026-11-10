@@ -83,6 +83,12 @@
     .imgwrap.fit img { width: auto; max-width: 100%; max-height: 75vh; }
     /* окно фото: снимок слева, разбор поворота (консенсус оценщиков) — справа; разбора нет — снимок во всю ширину */
     .modal .box:has(.photogrid) { max-width: min(1900px, 97vw); }  /* окно фото с разбором — почти во весь экран */
+    .btiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
+    .btiles a { position: relative; display: block; aspect-ratio: 1; background: #f3f3f3; border: 1px solid var(--line); overflow: hidden; }
+    .btiles img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .btiles .bt-miss { display: grid; place-items: center; height: 100%; color: var(--muted); font-size: 11px; padding: 6px; text-align: center; }
+    .btiles .bt-badge { position: absolute; left: 4px; bottom: 4px; background: rgba(0,0,0,.65); color: #fff; font-size: 11px; padding: 1px 5px; }
+    .btiles .bt-badge.ok { background: rgba(22,128,60,.85); }
     .photogrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(760px, 1.25fr); gap: 14px; align-items: start; }
     .photogrid:has(> #posePanel:empty) { grid-template-columns: minmax(0, 1fr); }
     .photogrid > #posePanel .posecard { margin-top: 8px; overflow-x: auto; }
@@ -299,8 +305,9 @@
 
   <section class="panel" id="base">
     <div class="bar"><b>База фото</b> — каждая собранная картинка, в том числе не скачанные и ещё не разобранные: сайт и страница,
-      размер, что показал анализ (лиц, годных, лучший поворот головы). Клик по строке — окно фото: рамки лиц и всё, что о снимке известно.</div>
-    <div class="bar"><a class="btn" id="bCsv" href="/api/review/photos.csv" style="text-decoration:none;color:inherit" title="Выбранный вид — таблица CSV (UTF-8, «;»)">Таблица CSV</a></div>
+      размер, что показал анализ (лиц, годных, лучший поворот головы). Клик по снимку или строке — окно фото: рамки лиц и всё, что о снимке известно.</div>
+    <div class="bar"><span class="groups" id="bView" style="margin:0"><button class="btn" data-v="tiles" title="Крупные снимки, как «Последние фото» на главной">Плитки</button><button class="btn" data-v="table" title="Таблица: сайт, страница, размер, что показал анализ">Таблица</button></span>
+      <a class="btn" id="bCsv" href="/api/review/photos.csv" style="text-decoration:none;color:inherit" title="Выбранный вид — таблица CSV (UTF-8, «;»)">Таблица CSV</a></div>
     <div class="groups" id="bKinds"></div>
     <div id="bTable"></div>
     <div class="actions"><button class="btn" id="bMore">Ещё →</button></div>
@@ -1534,14 +1541,36 @@ async function loadBase(reset) {
     `<button class="btn ${B.kind === k ? "active" : ""}" data-k="${k}">${esc(t)} (${data.counts[k] ?? 0})</button>`).join("");
   $("#bKinds").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { B.kind = b.dataset.k; writeState({bKind: B.kind === "all" ? "" : B.kind}); loadBase(true); }));
   $("#bCsv").href = "/api/review/photos.csv?" + new URLSearchParams({kind: B.kind});
-  $("#bTable").innerHTML = B.items.length ? photoTable(B.items) : '<div class="empty">Здесь пусто.</div>';
-  $("#bTable").querySelectorAll("tr[data-src]").forEach((tr, i) => tr.addEventListener("click", (e) => {
-    if (e.target.closest("a")) return;
-    openBaseItem(B.items[i]);
-  }));
+  renderBase();
   $("#bMore").hidden = !B.next;
 }
 $("#bMore").addEventListener("click", () => loadBase(false));
+// вид «Базы фото»: плитки (крупные снимки, как «Последние фото» на главной) или таблица; выбор запоминается
+B.view = lsGet("baseView") === "table" ? "table" : "tiles";
+function baseTiles(items) {
+  return `<div class="btiles">${items.map((it, i) => {
+    const file = ["downloaded", "duplicate"].includes(it.download_status);
+    const tip = esc(`№${it.image_id} · ${it.page_domain || ""} · ${it.analysis || ""}`);
+    const badge = it.good ? `<span class="bt-badge ok">годных ${it.good}</span>` : it.faces ? `<span class="bt-badge">лиц ${it.faces}</span>` : "";
+    return `<a href="#" data-i="${i}" title="${tip}">${file ? `<img loading="lazy" src="/photo/${it.image_id}" alt="">` : `<div class="bt-miss">${esc(it.download || "нет файла")}</div>`}${badge}</a>`;
+  }).join("")}</div>`;
+}
+function renderBase() {
+  $("#bView").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.v === B.view));
+  const box = $("#bTable");
+  if (!B.items.length) { box.innerHTML = '<div class="empty">Здесь пусто.</div>'; return; }
+  if (B.view === "tiles") {
+    box.innerHTML = baseTiles(B.items);
+    box.querySelectorAll(".btiles a").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); openBaseItem(B.items[+a.dataset.i]); }));
+    return;
+  }
+  box.innerHTML = photoTable(B.items);
+  box.querySelectorAll("tr[data-src]").forEach((tr, i) => tr.addEventListener("click", (e) => {
+    if (e.target.closest("a")) return;
+    openBaseItem(B.items[i]);
+  }));
+}
+$("#bView").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { B.view = b.dataset.v; lsSet("baseView", B.view); renderBase(); }));
 // окно фото: разобранное анализом — с рамками лиц и разбором поворота; ещё нет — снимок и всё, что о нём известно
 function openBaseItem(it) {
   if (it.a_status != null && it.sha256) return openPhoto(it.sha256, {pose: $("#pPose").checked});
