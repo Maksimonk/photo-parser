@@ -77,6 +77,12 @@ def _ofiq(cls_name: str, *weights: str):
     return build
 
 
+def _icao():
+    from .icao import IcaoMeasures
+
+    return IcaoMeasures()
+
+
 def _sface():
     from ..embedders import SFaceEmbedder
 
@@ -167,6 +173,8 @@ ZOO: dict[str, ZooEntry] = {e.name: e for e in (
     ZooEntry("ofiq_expression", "attributes", MAX, ("ofiq_hse_b0", "ofiq_hse_b2", "ofiq_expr_adaboost"),
              _ofiq("OfiqExpression", "ofiq_hse_b0", "ofiq_hse_b2", "ofiq_expr_adaboost"),
              "HSEmotion + AdaBoost из OFIQ: нейтральность выражения"),
+    ZooEntry("icao", "attributes", ALL, (), _icao,
+             "меры «как на паспорт» по OFIQ (яркость, свет, цвет, фон) — без весов"),
     ZooEntry("clip_b32", "attributes", BAL, ("clip_b32",),
              # веса OpenAI обучены с QuickGELU: обычный ViT-B-32 давал чуть искажённые ответы
              _attr("ClipZeroShot", "clip_b32", "ViT-B-32-quickgelu", "openai"), "нужен requirements-analysis-full"),

@@ -63,8 +63,10 @@ from .quality import (
     REASON_DUPLICATE,
     REASON_LOW_CONFIDENCE,
     REASON_LOW_QUALITY,
+    REASON_MANUAL_REJECTED,
+    REASON_NOT_LIVE,
     REASON_NOT_PHOTO,
-    REASON_TOO_SMALL,
+    REASON_PASSPORT,
     REASON_NOT_FACE,
     NOT_REAL_FACES,
     assess_face,
@@ -72,12 +74,15 @@ from .quality import (
     looks_not_photo,
     most_severe,
     quality_reject_reason,
+    size_reason,
     weighted_total,
     weights_json,
 )
 from .source import CollectorUnavailableError, iter_videos, iter_work_units, open_collector_readonly
 
 STAGE_BEST = "best"
+# причины, которые этап качества пересчитывает каждый раз (пороги и выбор моделей могли смениться)
+RECOMPUTED_REASONS = frozenset({REASON_LOW_QUALITY, REASON_PASSPORT, REASON_NOT_LIVE, REASON_MANUAL_REJECTED})
 ALL_STAGES = (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_POSE, STAGE_ATTRIBUTES, STAGE_QUALITY,
               STAGE_EMBED, STAGE_CLUSTER, STAGE_BEST)
 FRAMES_DIRNAME = os.path.join("analysis", "video_frames")  # от корня датасета
@@ -166,12 +171,10 @@ def relevance_reason(cfg: AnalysisConfig, det: Detection, bgr: np.ndarray,
     Отдельная функция — её же зовёт запуск по одной функции (``features.detect``).
     """
     height, width = bgr.shape[:2]
-    min_face = max(float(cfg.min_face_px), cfg.min_face_fraction * min(width, height))
     reasons = []
     if det.score < cfg.min_det_score:
         reasons.append(REASON_LOW_CONFIDENCE)
-    if min(det.w, det.h) < min_face:
-        reasons.append(REASON_TOO_SMALL)
+    reasons.append(size_reason(cfg, det, width, height))
     if looks_not_photo(bgr, det, cfg):
         reasons.append(REASON_NOT_PHOTO)
     reasons.append(false_face_reason(
@@ -908,6 +911,10 @@ class Pipeline:
         """
         if face["reject_reason"] is not None:
             return True
+        from . import strict
+
+        if strict.manual_selection(self.db, int(face["face_id"])) == strict.ACCEPT:
+            return False  # человек вернул лицо в годные — модели должны его посмотреть
         quality = assess_face(bgr, ctx.detection, self.cfg, gray=gray)
         return quality_reject_reason(quality, ctx.detection, self.cfg) is not None
 
@@ -1159,6 +1166,9 @@ class Pipeline:
         from .pose import store as pose_store
 
         fq_min = quality_bench.threshold(self.cfg)  # порог «непригодно» (0–100) или None
+        from . import strict
+
+        manual = strict.manual_selections(self.db, [int(f["face_id"]) for f in faces])
 
         pose_flags: list[tuple[int, Optional[dict]]] = []  # лицо → итог позы «под вопросом» (или None)
         for face in faces:
@@ -1169,7 +1179,7 @@ class Pipeline:
                 quality.total = weighted_total(components, self.cfg.normalized_weights())
             # причины фильтра позы и порога качества пересчитываются каждый раз (выбор/пороги могли смениться)
             previous = (None if face["reject_reason"] in pose_store.POSE_REASONS
-                        or face["reject_reason"] == REASON_LOW_QUALITY else face["reject_reason"])
+                        or face["reject_reason"] in RECOMPUTED_REASONS else face["reject_reason"])
             pose_reason, pose_uncertain = None, None
             if self.cfg.pose_filter and face["reject_reason"] not in NOT_REAL_FACES:
                 decision, why = pose_store.effective(self.db, int(face["face_id"]))
@@ -1179,7 +1189,13 @@ class Pipeline:
                     pose_uncertain = pose_store.decision_of(self.db, int(face["face_id"]))
             fq = fiqa.get(int(face["face_id"]))
             low = REASON_LOW_QUALITY if fq_min is not None and fq is not None and fq * 100.0 < fq_min else None
-            reason = most_severe(previous, quality_reject_reason(quality, det, self.cfg), pose_reason, low)
+            # строгий отбор (D-057): «не живое лицо», грубые нарушения «как на паспорт»
+            strict_reason = (strict.strict_reasons(self.db, int(face["face_id"]), self.cfg)
+                             if face["reject_reason"] not in NOT_REAL_FACES else None)
+            reason = most_severe(previous, quality_reject_reason(quality, det, self.cfg), pose_reason, low,
+                                 strict_reason)
+            # ручное решение «всё же годное» / «подтвердить отказ» — последним: анализ его не перетирает
+            reason = strict.final_reason(reason, manual.get(int(face["face_id"])))
             pose_flags.append((int(face["face_id"]), pose_uncertain if reason is None else None))
             results.append((face, quality, reason))
         now = self.now()
@@ -1606,6 +1622,13 @@ def run_analysis(
                                     log=log).refilter_low_quality()
                 if requeued:
                     note(f"порог качества лица: пересчитать годность на {requeued} картинках")
+                from . import strict
+
+                strict_changes = strict.refilter(db, cfg, queue, now())
+                if any(strict_changes.values()):
+                    note(f"строгий отбор (размер от {cfg.min_face_height_px} px, паспорт, живое лицо): "
+                         f"в отказ мелких {strict_changes['too_small']}, возвращено {strict_changes['returned']}, "
+                         f"пересчитать годность на {strict_changes['requeued']} картинках")
                 rechecked = multimodel.recheck_detection_flags(db, now=now())
                 if rechecked:
                     note(f"флаги детекции по прежним правилам закрыты: {rechecked}")
