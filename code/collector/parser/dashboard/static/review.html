@@ -322,7 +322,8 @@ const importanceWord = (s) => word(s, 0.75, 0.5, ["высокая", "средн�
 const certaintyDots = (c) => word(c, 0.8, 0.6, ["●●●", "●●○", "●○○"]);
 const REJECT_RU = {too_small: "слишком мелкое", blurry: "размыто", low_quality: "низкое качество лица (маска, перекрытие, размытие)", duplicate: "дубль снимка", extreme_pose: "сильный поворот головы",
   low_confidence: "неуверенное срабатывание (возможно, не лицо)", not_photo: "не фото", not_face: "не лицо",
-  manual_removed: "убрано вручную", no_face: "лиц не найдено", rejected: "отбраковано"};
+  manual_removed: "убрано вручную", no_face: "лиц не найдено", rejected: "отбраковано",
+  not_live: "не живое лицо (рисунок, статуя, маска…)", passport: "не как на документ (глаза, рот, свет…)", manual_rejected: "вы подтвердили отказ"};
 const rejectRu = (r) => r ? (REJECT_RU[r] || r) : null;
 const REASON_RU = {models_disagree: "модели ответили по-разному", low_agreement: "модели не сошлись",
   numeric_spread: "модели называют разные числа", single_model_low_conf: "ответила одна модель, и та не уверена",
@@ -485,7 +486,8 @@ const F_MAIN = new Set(["gender", "age_group", "glasses"]);  // на виду; �
 const F_REASON_RU = {pose_not_frontal: "поворот головы", pose_uncertain: "поворот: оценщики спорят", pose_tilted: "голова наклонена набок",
   too_small: "мелкое лицо", blurry: "размыто", low_quality: "низкое качество (маска, перекрытие…)", extreme_pose: "сильный поворот (по точкам)", duplicate: "повтор картинки",
   dup_hidden: "скрыто как дубль", user_dropped: "вы убрали (не выгружать)", low_confidence: "детектор не уверен (обычно не лицо)", not_face: "не лицо", not_photo: "не фото",
-  manual_removed: "убрано вручную", source_deleted: "файл удалён"};
+  manual_removed: "убрано вручную", source_deleted: "файл удалён",
+  not_live: "не живое лицо (рисунок, статуя…)", passport: "не как на документ", manual_rejected: "вы подтвердили отказ"};
 // значение списка; до первого ответа сервера вариантов ещё нет — тогда желаемое из адреса (#…)
 const fval = (sel) => { const el = $(sel); return el ? (el.value || el.dataset.want || "") : ""; };
 function foundParams() {
@@ -496,6 +498,7 @@ function foundParams() {
   if (fval("#fDomain")) p.domain = fval("#fDomain");
   if ($("#fEye").value) p.min_eye = $("#fEye").value;
   if ($("#fQuality").value) p.min_quality = $("#fQuality").value;
+  if (window.strictParams) Object.assign(p, strictParams());  // строгий отбор: размер, проверено вами (strict.js)
   return p;
 }
 function saveFoundState() {
@@ -576,7 +579,7 @@ function foundTile(it) {
   const who = [a.gender ? vru("gender", a.gender) : null, a.age_group ? vru("age_group", a.age_group) : null].filter(Boolean).join(", ");
   const extra = ["glasses", "face_mask", "headwear"].filter((k) => a[k] && a[k] !== "none").map((k) => vru(k, a[k])).join(", ");
   const angle = it.cone != null ? `${Math.round(it.cone)}°` : "";
-  const size = it.inter_eye_px != null ? `${Math.round(it.inter_eye_px)} px` : "";
+  const size = window.strictSize ? strictSize(it) : it.inter_eye_px != null ? `${Math.round(it.inter_eye_px)} px` : "";
   const pose = it.status === "good" ? `<button class="btn" data-pose="slight_turn" title="Фильтр ошибся: голова повёрнута — убрать из годных">не анфас</button>`
     : (it.status === "near" || it.reject_reason === "pose_not_frontal") && !it.dup_hidden ? `<button class="btn" data-pose="frontal" title="Фильтр ошибся: это анфас — вернуть в годные">это анфас</button>` : "";
   const manual = it.manual_pose ? `<span class="hint">вы: ${esc(vru("head_pose", it.manual_pose))}</span>` : "";
@@ -588,7 +591,7 @@ function foundTile(it) {
     <div class="val"><span>${esc(who || "—")}</span><span>${esc(size)}</span></div>
     ${extra ? `<div class="hint" style="padding:2px 5px 0">${esc(extra)}</div>` : ""}
     <div class="fwhy ${it.status === "near" ? "near" : ""}">${esc(it.why || "")}</div>
-    <div class="fbtns">${pose}${drop}${manual}</div></div>`;
+    <div class="fbtns">${pose}${drop}${manual}${window.strictButtons ? strictButtons(it) : ""}</div></div>`;
 }
 async function loadFound(reset) {
   if (reset) { F.items = []; F.next = null; saveFoundState(); }
@@ -621,6 +624,7 @@ $("#fGrid").addEventListener("click", async (e) => {
   if (row) { openFace(+row.dataset.id, F.items.map((x) => x.face_id)); return; }
   const tile = e.target.closest(".ftile"); if (!tile) return;
   const id = +tile.dataset.id;
+  if (window.strictClick && await strictClick(e, id)) return;  // «всё же годное» / «подтвердить отказ»
   const btn = e.target.closest("button[data-pose]");
   if (btn) {
     try {
@@ -1340,6 +1344,7 @@ async function openFace(faceId, ids) {
       <div class="muted devcol">рамки моделей: ${boxes.map((b) => `<span style="color:${b.color}">${esc(b.model_name)} ${fmt(b.score)}</span>`).join(" · ") || "только общая"}</div>
       <div>${d.found && d.found.cone != null ? `поворот головы: <b>${Math.round(d.found.cone)}°</b>${d.found.direction ? ` (${esc(d.found.direction)})` : ""} при пороге ${d.found.max_cone}° · ` : ""}${d.level && d.level.measured != null ? `наклон набок ${d.level.measured > 0 ? "+" : ""}${d.level.measured.toFixed(1)}°${d.level.rotated ? " — кроп выпрямлен" : ""} · ` : ""}качество: <b>${esc(qualityWord(d.quality) || "ещё не посчитано")}</b> ·
         ${d.found && d.found.status !== "good" ? `<span class="bad">не в годных: ${esc(d.found.why || rej || "")}</span>` : rej ? `<span class="bad">отбраковано: ${esc(rej)}</span>` : "годное лицо"}</div>
+      ${window.strictCard ? strictCard(d) : ""}
       ${d.flags.length ? `<div><b>Вопросы по лицу</b>${flagsTable(d.flags)}</div>` : ""}
       ${d.detector === "manual" && d.reject_reason !== "manual_removed" ? '<div class="actions"><button class="btn" id="removeManual">Убрать это лицо (добавлено вручную)</button></div>' : ""}</div>
     ${FACE_POSE ? '<div id="posePanel"></div>' : `<div><table><tr><th>признак</th><th class="devcol">модели</th><th>предложение моделей</th><th>ваша метка</th></tr>${rows}</table>
@@ -1367,6 +1372,7 @@ async function openFace(faceId, ids) {
   if ($("#fPrev")) $("#fPrev").addEventListener("click", () => faceStep(-1));
   if ($("#fNext")) $("#fNext").addEventListener("click", () => faceStep(1));
   $("#openPhoto").addEventListener("click", () => openPhoto(d.sha256, {face: d.face_id}));
+  if (window.strictCardWire) strictCardWire(d, () => openFace(faceId));
   if ($("#removeManual")) $("#removeManual").addEventListener("click", async () => {
     try { await post("face/remove", {face_id: d.face_id}); toast("Лицо убрано"); openPhoto(d.sha256); }
     catch (e) { toast(e.message, true); }
@@ -2020,5 +2026,6 @@ document.addEventListener("keydown", (e) => {
   } catch (e) { toast("Ошибка загрузки: " + e.message, true); }
 })();
 </script>
+<script src="/static/strict.js"></script>
 </body>
 </html>

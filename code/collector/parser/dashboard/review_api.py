@@ -345,6 +345,10 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
         if route == "label":
             return 200, review.set_label(db, int(body["face_id"]), body["attribute"], body.get("value"),
                                          reviewer=who, now=now, note=body.get("note"))
+        if route == "selection":  # строгий отбор: «всё же годное» / «подтвердить отказ» (strict_api)
+            from . import strict_api
+
+            return strict_api.post_selection(db, body, reviewer=who, now=now)
         if route == "confirm":
             # пачкой: ключ отмены — вся пачка одним Z
             return 200, review.confirm_batch(db, [int(x) for x in body["face_ids"]], body["attribute"],

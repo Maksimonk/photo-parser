@@ -1023,6 +1023,12 @@ def _make_handler(ctx: _DashboardContext):
             if path in ("/db", "/db.html"):
                 self._send_static("db.html", "text/html; charset=utf-8")
                 return
+            if path.startswith("/static/") and path.endswith((".js", ".css")) and "/" not in path[len("/static/"):]:
+                # свои файлы функций рядом со страницами (static/<имя>.js|css); вне папки — 404
+                name = path[len("/static/"):]
+                self._send_static(name, "text/javascript; charset=utf-8" if name.endswith(".js")
+                                  else "text/css; charset=utf-8")
+                return
             if path == "/api/db" or path.startswith("/api/db/"):
                 self._send_db_api(path, query)
                 return

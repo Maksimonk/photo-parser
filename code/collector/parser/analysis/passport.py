@@ -119,7 +119,7 @@ class Verdict:
 
 def assess(inp: FaceInputs) -> Verdict:
     """Проверки ICAO / OFIQ по значениям лица → нарушения (отказ и предупреждения)."""
-    if not inp.has_measures() and not inp.attributes:
+    if not inp.numbers and not inp.attributes:
         return Verdict([], assessed=False)
     out: list[Violation] = []
     n = inp.numbers
