@@ -33,18 +33,13 @@ def det(h: float, w: float | None = None, score: float = 0.95) -> Detection:
 # --- размер ------------------------------------------------------------------------------------
 
 
-def test_default_is_400_px_by_box_height():
+def test_size_rule_is_off_by_default_and_400_when_set():
     import parser.analysis.config as config_module
 
     assert config_module.MIN_FACE_HEIGHT_PX == 0  # в тестах выключено conftest-ом
     assert dataclasses.replace(STRICT).min_face_height_px == 400
-    # без conftest значение по умолчанию — 400 (правило владельца)
-    old = config_module.MIN_FACE_HEIGHT_PX
-    config_module.MIN_FACE_HEIGHT_PX = 400
-    try:
-        assert AnalysisConfig().min_face_height_px == 400
-    finally:
-        config_module.MIN_FACE_HEIGHT_PX = old
+    # по умолчанию правило выключено (владелец решит позже): высота только показывается
+    assert "MIN_FACE_HEIGHT_PX = 0" in open(config_module.__file__, encoding="utf-8").read()
 
 
 def test_size_reason_uses_height_of_the_model_box():
