@@ -54,6 +54,14 @@ REASON_BLURRY = "blurry"
 # обученная оценка качества (face_quality, 0–100) ниже порога: маска, перекрытие, сильное
 # размытие, не живое лицо — для фото «как на документы» не годится (порог — quality_bench)
 REASON_LOW_QUALITY = "low_quality"
+# строгий отбор (D-057, analysis/strict.py): не живое лицо на фото — рисунок, статуя, экран,
+# плакат, маска, кукла (CLIP: face_realness)
+REASON_NOT_LIVE = "not_live"
+# не «как на паспорт»: грубое нарушение ICAO / ISO/IEC 29794-5 — глаза закрыты или не видны,
+# рот широко открыт, лицо закрыто, лицо в темноте или пересвечено (analysis/passport.py)
+REASON_PASSPORT = "passport"
+# человек подтвердил отказ («не годно»), хотя фильтры сейчас лицо пропустили бы
+REASON_MANUAL_REJECTED = "manual_rejected"
 # файл исчез из коллектора (строки стали deleted): лицо выходит из персон
 REASON_SOURCE_DELETED = "source_deleted"
 
@@ -63,10 +71,14 @@ REJECT_SEVERITY = (
     REASON_NOT_PHOTO,
     REASON_NOT_FACE,
     REASON_LOW_CONFIDENCE,
+    REASON_NOT_LIVE,
     REASON_TOO_SMALL,
     REASON_EXTREME_POSE,
     REASON_POSE_NOT_FRONTAL,
     REASON_POSE_TILTED,
+    REASON_PASSPORT,
+    # ставится только без другой причины (strict.final_reason): место в ряду ничего не решает
+    REASON_MANUAL_REJECTED,
     REASON_BLURRY,
     REASON_LOW_QUALITY,
 )
@@ -79,7 +91,7 @@ REASON_MANUAL_REMOVED = "manual_removed"
 
 CLUSTER_EXCLUDED = frozenset(
     {REASON_DUPLICATE, REASON_NOT_PHOTO, REASON_NOT_FACE, REASON_LOW_CONFIDENCE, REASON_TOO_SMALL,
-     REASON_SOURCE_DELETED, REASON_MANUAL_REMOVED}
+     REASON_SOURCE_DELETED, REASON_MANUAL_REMOVED, REASON_NOT_LIVE}
 )
 # «это не лицо» — как low_confidence везде (папки, счётчики людей): ложные срабатывания
 FALSE_FACE_REASONS = frozenset({REASON_NOT_FACE, REASON_LOW_CONFIDENCE})
@@ -704,12 +716,36 @@ def false_face_reason(
     return None
 
 
+def face_size_px(det: Detection) -> float:
+    """Линейный размер лица (D-057): высота итоговой рамки лица — рамки детекторов, сведённой
+    консенсусом, как лицо видят модели (без запаса кропа). Рамки SCRFD/YuNet идут от
+    подбородка до лба и выше, чем шире (≈1.3), поэтому высота — больший размер лица; у
+    квадратной BlazeFace консенсус чуть ниже — это и есть «как видят модели»."""
+    return float(det.h)
+
+
+def size_reason(cfg: AnalysisConfig, det: Detection, image_w: Optional[float] = None,
+                image_h: Optional[float] = None) -> Optional[str]:
+    """``too_small``: лицо ниже ``min_face_height_px`` по высоте рамки, или меньшая сторона рамки
+    меньше ``min_face_px`` / доли ``min_face_fraction`` кадра (размер кадра неизвестен — без доли)."""
+    min_side = float(cfg.min_face_px)
+    if image_w and image_h:
+        min_side = max(min_side, cfg.min_face_fraction * min(float(image_w), float(image_h)))
+    if min(det.w, det.h) < min_side:
+        return REASON_TOO_SMALL
+    if cfg.min_face_height_px > 0 and face_size_px(det) < cfg.min_face_height_px:
+        return REASON_TOO_SMALL
+    return None
+
+
 def quality_reject_reason(quality: FaceQuality, det: Detection, cfg: AnalysisConfig) -> Optional[str]:
     """Самая тяжёлая причина по порогам качества (или None)."""
     reasons: list[str] = []
     if det.score < cfg.min_det_score:
         reasons.append(REASON_LOW_CONFIDENCE)
     if quality.inter_eye_px < cfg.min_inter_eye_px:
+        reasons.append(REASON_TOO_SMALL)
+    if cfg.min_face_height_px > 0 and face_size_px(det) < cfg.min_face_height_px:
         reasons.append(REASON_TOO_SMALL)
     if (quality.yaw is not None and abs(quality.yaw) > cfg.max_yaw) or (
         quality.pitch is not None and abs(quality.pitch) > cfg.max_pitch

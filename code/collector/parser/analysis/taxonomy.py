@@ -127,6 +127,10 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     _cat("multiple_faces", ("yes", "no"), threshold=0.5, has_unable=False),
     _cat("relevance", ("relevant", "irrelevant"), threshold=0.6, critical=True,
          description="пригодность снимка для датасета"),
+    # живое лицо на фото или изображение лица (CLIP по кропу лица, D-057): отказ not_live решает
+    # analysis/strict.py по вероятности «не живое» у моделей; флагов в очередь не даёт
+    _cat("face_realness", ("real", "drawing", "sculpture", "mask", "render", "logo"), threshold=0.5,
+         description="живое лицо или рисунок, статуя, маска, рендер, логотип"),
     # --- чувствительные: оценки по внешности для обучения своих моделей (решение владельца,
     # 2026-10-20); не истина, а мнение модели/эвристики ---
     _cat("skin_tone", tuple(str(i) for i in range(1, 11)), threshold=0.3, sensitive=True,
@@ -146,6 +150,15 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
                   description="сырой выход модели качества (норма MagFace, qs CR-FIQA)"),
     AttributeSpec("expression_neutrality", "per_model",
                   description="нейтральность выражения по OFIQ, 0–100 (больше — нейтральнее)"),
+    # меры «фото как на паспорт» по OFIQ (zoo/icao.py); решает analysis/passport.py
+    AttributeSpec("icao_luminance", "per_model", description="средняя яркость лица, % (OFIQ)"),
+    AttributeSpec("icao_dark", "per_model", description="доля тёмных пикселей лица, % (OFIQ: недодержка)"),
+    AttributeSpec("icao_bright", "per_model", description="доля пересвеченных пикселей лица, % (OFIQ)"),
+    AttributeSpec("icao_dynamic_range", "per_model", description="динамический диапазон лица, бит (OFIQ)"),
+    AttributeSpec("icao_illumination", "per_model",
+                  description="равномерность освещения левой и правой половин лица, 0–100 (OFIQ)"),
+    AttributeSpec("icao_colour", "per_model", description="естественность цвета кожи, 0–100 (OFIQ)"),
+    AttributeSpec("icao_background", "per_model", description="однородность фона, 0–100 (OFIQ)"),
 )}
 
 # чувствительные атрибуты: выгрузка исключает их без явного --include-sensitive
@@ -161,10 +174,15 @@ ATTRIBUTE_LABELS: dict[str, str] = {
     "hair_over_eyes": "волосы на глазах", "face_visibility": "видимость лица", "visible_pct": "видно лица, %",
     "lighting": "свет", "background": "фон", "image_type": "тип кадра", "color_mode": "цвет снимка",
     "face_quality": "качество лица", "multiple_faces": "несколько лиц", "relevance": "пригодность",
+    "face_realness": "живое лицо",
     "occlusion": "перекрытие лица", "occlusion_pct": "закрыто лица, %",
     "expression_neutrality": "нейтральность выражения (OFIQ)",
     "eye_openness": "открытость глаз (шкала модели)", "mouth_openness": "открытость рта (шкала модели)",
     "face_quality_native": "качество лица (шкала модели)",
+    "icao_luminance": "яркость лица, %", "icao_dark": "тёмных пикселей лица, %",
+    "icao_bright": "пересвеченных пикселей лица, %", "icao_dynamic_range": "динамический диапазон, бит",
+    "icao_illumination": "равномерность света лево/право", "icao_colour": "естественность цвета кожи",
+    "icao_background": "однородность фона",
     "skin_tone": "Тон кожи (шкала Монка)", "skin_ita": "Тон кожи, ITA°",
     "eye_color": "Цвет глаз",
     "ethnicity": "Этническая принадлежность (по внешности, оценка модели)",
@@ -191,6 +209,8 @@ VALUE_LABELS: dict[str, dict[str, str]] = {
     "image_type": {"photo": "фото", "drawing": "рисунок", "screenshot": "скриншот", "render": "3D/рендер"},
     "color_mode": {"color": "цветное", "black_and_white": "чёрно-белое", "toned": "тонированное (сепия)"},
     "relevance": {"relevant": "годится", "irrelevant": "не годится"},
+    "face_realness": {"real": "живое лицо", "drawing": "рисунок", "sculpture": "статуя", "mask": "маска/кукла",
+                      "render": "рендер/персонаж", "logo": "логотип/значок"},
     "occlusion": {"none": "ничем", "hand": "рукой", "mask": "маской/тканью", "hair": "волосами",
                   "glasses_sunglasses": "очками", "other": "другим"},
     "skin_tone": {str(i): f"{i} по Монку" for i in range(1, 11)},

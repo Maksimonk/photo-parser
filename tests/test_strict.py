@@ -1,0 +1,242 @@
+"""Строгий отбор (D-057): размер лица, «как на паспорт», «живое лицо», ручное решение по отсеянному."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+
+import pytest
+
+np = pytest.importorskip("numpy")
+cv2 = pytest.importorskip("cv2")
+
+from analysis_fakes import FakeFace  # noqa: E402
+from parser.analysis import passport, strict  # noqa: E402
+from parser.analysis.config import AnalysisConfig  # noqa: E402
+from parser.analysis.detectors import Detection  # noqa: E402
+from parser.analysis.pipeline import relevance_reason  # noqa: E402
+from parser.analysis.quality import (REASON_MANUAL_REJECTED, REASON_NOT_LIVE, REASON_PASSPORT,  # noqa: E402
+                                     REASON_TOO_SMALL, size_reason)
+from parser.analysis.zoo import icao  # noqa: E402
+from parser.analysis_db import initialize_analysis_database  # noqa: E402
+from test_analysis_pipeline import add_photo, faces_of, run  # noqa: E402
+from test_analysis_pipeline import env as env  # noqa: E402,F401  (фикстура конвейера)
+
+STRICT = AnalysisConfig(min_face_height_px=400)
+
+
+def det(h: float, w: float | None = None, score: float = 0.95) -> Detection:
+    return Detection(x=10.0, y=10.0, w=w or h * 0.78, h=h, score=score)
+
+
+# --- размер ------------------------------------------------------------------------------------
+
+
+def test_default_is_400_px_by_box_height():
+    import parser.analysis.config as config_module
+
+    assert config_module.MIN_FACE_HEIGHT_PX == 0  # в тестах выключено conftest-ом
+    assert dataclasses.replace(STRICT).min_face_height_px == 400
+    # без conftest значение по умолчанию — 400 (правило владельца)
+    old = config_module.MIN_FACE_HEIGHT_PX
+    config_module.MIN_FACE_HEIGHT_PX = 400
+    try:
+        assert AnalysisConfig().min_face_height_px == 400
+    finally:
+        config_module.MIN_FACE_HEIGHT_PX = old
+
+
+def test_size_reason_uses_height_of_the_model_box():
+    assert size_reason(STRICT, det(399), 2000, 2000) == REASON_TOO_SMALL
+    assert size_reason(STRICT, det(400), 2000, 2000) is None
+    # шире, чем выше, — всё равно мерится высота рамки (как лицо видят модели)
+    assert size_reason(STRICT, det(390, w=500), 2000, 2000) == REASON_TOO_SMALL
+    assert size_reason(AnalysisConfig(min_face_height_px=0), det(120), 1000, 1000) is None
+
+
+def test_relevance_reason_rejects_small_face_at_detection():
+    bgr = np.random.default_rng(0).integers(0, 255, (1200, 1200, 3), dtype=np.uint8)  # «фото»: шум, не заливка
+    assert relevance_reason(STRICT, det(300), bgr) == REASON_TOO_SMALL
+    assert relevance_reason(STRICT, det(450), bgr) is None
+
+
+# --- паспорт ----------------------------------------------------------------------------------------
+
+
+def test_passport_hard_and_soft_violations():
+    clean = passport.FaceInputs(numbers={"eye_openness": 0.9, "mouth_openness": 0.02, "icao_dark": 0.0,
+                                         "icao_bright": 0.0, "icao_illumination": 85.0, "icao_luminance": 50.0})
+    assert passport.assess(clean).compliant and not passport.assess(clean).violations
+    closed = passport.FaceInputs(numbers={"eye_openness": 0.2})
+    assert [v.code for v in passport.assess(closed).hard] == ["eyes_closed"]
+    smile = passport.FaceInputs(attributes={"expression": ("smile", 0.9), "glasses": ("eyeglasses", 0.9)},
+                                numbers={"eye_openness": 0.9})
+    verdict = passport.assess(smile)
+    assert verdict.compliant and {v.code for v in verdict.warnings} == {"smile", "eyeglasses"}
+    scream = passport.FaceInputs(numbers={"mouth_openness": 0.7})
+    assert [v.code for v in passport.assess(scream).hard] == ["mouth_wide_open"]
+    dark = passport.FaceInputs(numbers={"icao_dark": 45.0, "icao_illumination": 10.0})
+    assert {v.code for v in passport.assess(dark).hard} == {"too_dark", "side_light"}
+    shades = passport.FaceInputs(attributes={"glasses": ("sunglasses", 0.8), "face_mask": ("medical_mask", 0.9)})
+    assert {v.code for v in passport.assess(shades).hard} == {"sunglasses", "face_mask"}
+    assert not passport.assess(passport.FaceInputs()).assessed
+
+
+def _aligned(value: int = 150) -> np.ndarray:
+    img = np.full((616, 616, 3), value, np.uint8)
+    cv2.ellipse(img, (308, 345), (98, 118), 0, 0, 360, (120, 150, 190), -1)  # «кожа» в эллипсе лица
+    return img
+
+
+def test_icao_measures_on_synthetic_faces():
+    even = icao.measure(_aligned())
+    assert even["icao_illumination"] > 95 and even["icao_dark"] == 0 and even["icao_bright"] == 0
+    assert even["icao_colour"] == 100.0  # BGR (120,150,190): a*, b* в диапазоне кожи
+    assert even["icao_background"] > 95  # однотонный фон
+    side = _aligned().astype(np.float32)
+    side[:, :308] *= 0.15
+    side = icao.measure(side.astype(np.uint8))
+    assert side["icao_illumination"] < passport.ILLUMINATION_HARD
+    dark = icao.measure((_aligned() * 0.1).astype(np.uint8))
+    assert dark["icao_dark"] > passport.DARK_HARD
+    gray = cv2.cvtColor(cv2.cvtColor(_aligned(), cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    assert icao.measure(gray)["icao_colour"] < passport.COLOUR_WARN  # ч/б — неестественный цвет кожи
+    noisy = np.random.default_rng(1).integers(0, 255, (616, 616, 3), dtype=np.uint8)  # пёстрый фон
+    cv2.ellipse(noisy, (308, 345), (98, 118), 0, 0, 360, (120, 150, 190), -1)
+    assert icao.measure(noisy)["icao_background"] < passport.BACKGROUND_WARN
+
+
+# --- ручное решение --------------------------------------------------------------------------------
+
+
+def test_final_reason():
+    assert strict.final_reason(REASON_TOO_SMALL, strict.ACCEPT) is None
+    assert strict.final_reason("duplicate", strict.ACCEPT) == "duplicate"
+    assert strict.final_reason(None, strict.REJECT) == REASON_MANUAL_REJECTED
+    assert strict.final_reason(REASON_PASSPORT, strict.REJECT) == REASON_PASSPORT
+    assert strict.final_reason(REASON_NOT_LIVE, None) == REASON_NOT_LIVE
+
+
+def _db_with_face(tmp_path, reason=None, h=300.0):
+    db = initialize_analysis_database(str(tmp_path / "a.sqlite"))
+    db.execute("INSERT INTO analysis_images (sha256, path, width, height, status) VALUES ('s', 'p', 1000, 1000, 'done')")
+    db.execute("INSERT INTO faces (sha256, x, y, w, h, det_score, detector, reject_reason, created_at) "
+               "VALUES ('s', 10, 10, ?, ?, 0.95, 'consensus', ?, 1)", (h * 0.8, h, reason))
+    return db, int(db.query_one("SELECT face_id FROM faces")["face_id"])
+
+
+def test_selection_accept_reject_and_undo(tmp_path):
+    db, fid = _db_with_face(tmp_path, REASON_TOO_SMALL)
+    try:
+        out = strict.set_selection(db, fid, strict.ACCEPT, reviewer="t", now=10.0)
+        assert out["reject_reason"] is None and strict.manual_selection(db, fid) == strict.ACCEPT
+        jobs = {r["stage"] for r in db.query_all("SELECT stage FROM analysis_jobs WHERE status = 'pending'")}
+        assert {"attributes", "pose", "quality"} <= jobs  # моделей у лица не было — досчитать
+        out = strict.set_selection(db, fid, None, reviewer="t", now=11.0)
+        assert out["reject_reason"] == REASON_TOO_SMALL  # снятое «всё же годное» возвращает отказ
+        db.execute("UPDATE faces SET reject_reason = NULL WHERE face_id = ?", (fid,))
+        assert strict.set_selection(db, fid, strict.REJECT, reviewer="t", now=12.0)["reject_reason"] \
+            == REASON_MANUAL_REJECTED
+        assert strict.set_selection(db, fid, None, reviewer="t", now=13.0)["reject_reason"] is None
+        history = db.query_all("SELECT value, superseded_by FROM manual_labels WHERE attribute = 'selection' ORDER BY id")
+        assert len(history) == 4 and sum(r["superseded_by"] is None for r in history) == 1
+        db.execute("UPDATE faces SET reject_reason = 'duplicate' WHERE face_id = ?", (fid,))
+        with pytest.raises(ValueError):
+            strict.set_selection(db, fid, strict.ACCEPT, reviewer="t", now=14.0)
+    finally:
+        db.close()
+
+
+def test_refilter_applies_new_size_threshold(tmp_path):
+    from parser.analysis.jobs import JobQueue
+
+    db, fid = _db_with_face(tmp_path, None, h=300.0)
+    try:
+        queue = JobQueue(db)
+        assert strict.refilter(db, STRICT, queue, 5.0)["too_small"] == 1
+        assert db.query_one("SELECT reject_reason FROM faces")["reject_reason"] == REASON_TOO_SMALL
+        assert strict.refilter(db, STRICT, queue, 6.0) == {"too_small": 0, "returned": 0, "requeued": 0}
+        lower = AnalysisConfig(min_face_height_px=200)
+        assert strict.refilter(db, lower, queue, 7.0)["returned"] == 1
+        assert db.query_one("SELECT reject_reason FROM faces")["reject_reason"] is None
+        # ручное решение refilter не трогает
+        strict.set_selection(db, fid, strict.ACCEPT, reviewer="t", now=8.0)
+        assert strict.refilter(db, STRICT, queue, 9.0)["too_small"] == 0
+    finally:
+        db.close()
+
+
+def test_not_live_score_and_strict_reasons(tmp_path):
+    db, fid = _db_with_face(tmp_path, None, h=500.0)
+    try:
+        for model, real in (("clip_b16", 0.2), ("clip_b32", 0.4)):
+            db.execute("INSERT INTO face_attribute_predictions (face_id, attribute, value, raw_scores_json, model_name, "
+                       "model_version, computed_at) VALUES (?, 'face_realness', 'drawing', ?, ?, 'v', 1)",
+                       (fid, json.dumps({"real": real, "drawing": 1 - real}), model))
+        assert strict.not_live_score(db, fid) == pytest.approx(0.7)
+        assert strict.strict_reasons(db, fid, AnalysisConfig()) == REASON_NOT_LIVE
+        assert strict.strict_reasons(db, fid, AnalysisConfig(not_live_min=0.8)) is None
+        db.execute("INSERT INTO face_attribute_predictions (face_id, attribute, value_num, model_name, model_version, "
+                   "computed_at) VALUES (?, 'eye_openness', 0.1, 'mp_landmarker', 'v', 2)", (fid,))
+        cfg = AnalysisConfig(not_live_min=2.0)
+        assert strict.strict_reasons(db, fid, cfg) == REASON_PASSPORT
+        assert strict.strict_reasons(db, fid, dataclasses.replace(cfg, passport_filter=False)) is None
+    finally:
+        db.close()
+
+
+# --- весь конвейер: порог, ручное «всё же годное», пересчёт ------------------------------------------------
+
+
+def test_pipeline_size_rule_and_manual_accept(env):  # noqa: F811
+    photo = add_photo(env, "big", (400, 300), 2, [FakeFace((0.3, 0.2, 0.4, 0.55), 0)])  # лицо 165 px
+    run(env, AnalysisConfig(min_face_height_px=200))
+    face = faces_of(photo.sha256)[0]
+    assert face["reject_reason"] == REASON_TOO_SMALL
+    adb = initialize_analysis_database()
+    try:
+        strict.set_selection(adb, int(face["face_id"]), strict.ACCEPT, reviewer="t", now=env.clock())
+    finally:
+        adb.close()
+    run(env, AnalysisConfig(min_face_height_px=200))
+    assert faces_of(photo.sha256)[0]["reject_reason"] is None  # анализ ручное решение не перетёр
+    adb = initialize_analysis_database()
+    try:
+        strict.set_selection(adb, int(face["face_id"]), None, reviewer="t", now=env.clock())
+    finally:
+        adb.close()
+    run(env, AnalysisConfig(min_face_height_px=200))
+    assert faces_of(photo.sha256)[0]["reject_reason"] == REASON_TOO_SMALL
+    run(env, AnalysisConfig(min_face_height_px=100))  # порог ниже — лицо возвращается само
+    assert faces_of(photo.sha256)[0]["reject_reason"] is None
+
+
+def test_search_why_and_filters(env):  # noqa: F811
+    from parser.analysis.search import Query, search
+
+    photo = add_photo(env, "big", (400, 300), 2, [FakeFace((0.3, 0.2, 0.4, 0.55), 0)])
+    cfg = AnalysisConfig(min_face_height_px=200)
+    run(env, cfg)
+    adb = initialize_analysis_database()
+    try:
+        res = search(adb, Query(status="rejected"), cfg)
+        item = next(it for it in res["items"] if it["sha256"] == photo.sha256)
+        assert "165 px по высоте, нужно от 200" in item["why"]
+        assert res["settings"]["min_face_height_px"] == 200
+        assert search(adb, Query(status="rejected", review="unreviewed"), cfg)["total"] == res["total"]
+        strict.set_selection(adb, int(item["face_id"]), strict.REJECT, reviewer="t", now=1.0)
+        got = search(adb, Query(status="rejected", review="reject"), cfg)["items"]
+        assert [it["face_id"] for it in got] == [item["face_id"]] and got[0]["why"].startswith("вы подтвердили отказ")
+        assert search(adb, Query(status="all", min_size=170), cfg)["total"] == 0
+    finally:
+        adb.close()
+
+
+def test_static_strict_js_is_served():
+    from parser.dashboard import server
+
+    static = os.path.join(os.path.dirname(server.__file__), "static")
+    assert os.path.isfile(os.path.join(static, "strict.js"))
+    html = open(os.path.join(static, "review.html"), encoding="utf-8").read()
+    assert '<script src="/static/strict.js"></script>' in html

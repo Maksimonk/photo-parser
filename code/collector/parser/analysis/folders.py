@@ -169,7 +169,8 @@ def eye_angle(face: dict[str, Any]) -> Optional[float]:
 # короткие подписи причин отказа (полные — в базе и в разделе «Разметка»)
 _SHORT_REASON = {"blurry": "blur", "extreme_pose": "pose", "low_confidence": "low", "not_face": "not face", "too_small": "small",
                  "not_photo": "not photo", "duplicate": "dup", "low_quality": "quality",
-                 "pose_not_frontal": "not frontal", "pose_tilted": "tilted", "pose_uncertain": "pose?"}
+                 "pose_not_frontal": "not frontal", "pose_tilted": "tilted", "pose_uncertain": "pose?",
+                 "not_live": "not live", "passport": "passport", "manual_rejected": "you: no"}
 _GREEN, _YELLOW, _ORANGE = (60, 200, 60), (0, 210, 255), (0, 150, 255)
 
 

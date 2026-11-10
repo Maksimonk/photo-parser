@@ -25,8 +25,9 @@ from typing import Any, Iterator, Optional
 from ..db.connection import Database
 from .config import AnalysisConfig
 from .quality import (NOT_REAL_FACES, REASON_BLURRY, REASON_DUPLICATE, REASON_EXTREME_POSE, REASON_LOW_CONFIDENCE,
-                      REASON_LOW_QUALITY, REASON_MANUAL_REMOVED, REASON_NOT_FACE, REASON_NOT_PHOTO,
-                      REASON_POSE_NOT_FRONTAL, REASON_POSE_TILTED, REASON_SOURCE_DELETED, REASON_TOO_SMALL)
+                      REASON_LOW_QUALITY, REASON_MANUAL_REJECTED, REASON_MANUAL_REMOVED, REASON_NOT_FACE,
+                      REASON_NOT_LIVE, REASON_NOT_PHOTO, REASON_PASSPORT, REASON_POSE_NOT_FRONTAL, REASON_POSE_TILTED,
+                      REASON_SOURCE_DELETED, REASON_TOO_SMALL)
 from .taxonomy import UNABLE
 
 # признаки для фильтров: только наблюдаемые (чувствительные — тон кожи, этничность — нет)
@@ -44,7 +45,7 @@ _MANUAL_NOT_FRONTAL = ("slight_turn", "strong_turn", "profile")
 SORTS = {
     "quality": ("COALESCE(quality, -1)", "desc"),
     "frontal": ("COALESCE(cone, 1e9)", "asc"),
-    "size": ("COALESCE(inter_eye_px, 0)", "desc"),
+    "size": ("COALESCE(h, 0)", "desc"),  # линейный размер лица — высота рамки (D-057)
     "date": ("face_id", "desc"),
     "age": ("COALESCE(age, 1e9)", "asc"),  # сначала младшие; без возраста — в конце
     "age_desc": ("COALESCE(age, -1)", "desc"),  # сначала старшие
@@ -71,6 +72,9 @@ class Query:
     reason: Optional[str] = None  # причина отказа (для «отклонённых»), DUP_HIDDEN, POSE_UNCERTAIN
     attributes: dict[str, str] = field(default_factory=dict)
     min_eye: Optional[float] = None  # px между глазами
+    min_size: Optional[float] = None  # px: высота рамки лица (линейный размер, D-057)
+    # ручное решение по отбору: unreviewed — ещё нет; accept — «всё же годное»; reject — отказ подтверждён
+    review: Optional[str] = None
     min_quality: Optional[float] = None  # 0–1
     domain: Optional[str] = None
     person: Optional[int] = None
@@ -98,9 +102,21 @@ class Query:
         person = params.get("person")
         return cls(status=status, max_cone=None if angle in (None, "any", "all") or min_cone is not None else float(angle),
                    min_cone=min_cone, any_angle=angle in ("any", "all"), reason=params.get("reason") or None, attributes=attrs,
-                   min_eye=num("min_eye"), min_quality=num("min_quality"), domain=params.get("domain") or None,
+                   min_eye=num("min_eye"), min_size=num("min_size"), review=_review(params.get("review")),
+                   min_quality=num("min_quality"), domain=params.get("domain") or None,
                    person=int(person) if person not in (None, "") else None,
                    age_min=num("age_min"), age_max=num("age_max"))
+
+
+REVIEWS = ("unreviewed", "accept", "reject")
+
+
+def _review(value: Any) -> Optional[str]:
+    if value in (None, ""):
+        return None
+    if value not in REVIEWS:
+        raise ValueError(f"review {value!r}: есть {', '.join(REVIEWS)}")
+    return str(value)
 
 
 def _attach(db: Database, collector_path: Optional[str]) -> bool:
@@ -140,7 +156,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
         SELECT f.face_id, f.sha256, f.image_id, f.w, f.h, f.det_score, f.reject_reason, f.detector,
                q.total AS quality, q.sharpness, q.inter_eye_px, fq.value_num AS face_quality,
                d.cone, d.yaw, d.pitch, d.roll, d.spread, d.reason AS pose_reason,
-               ml.value AS manual_pose, (ex.face_id IS NOT NULL) AS dup_hidden,
+               ml.value AS manual_pose, (ex.face_id IS NOT NULL) AS dup_hidden, sel.value AS selection,
                EXISTS (SELECT 1 FROM face_dup_face_decisions fd WHERE fd.face_id = f.face_id
                         AND fd.superseded_by IS NULL AND fd.decision = 'drop' AND fd.group_key IS NULL
                         AND fd.source = 'manual') AS user_dropped,
@@ -165,6 +181,8 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
           LEFT JOIN face_attribute_ensemble fq ON fq.face_id = f.face_id AND fq.attribute = 'face_quality'
           LEFT JOIN (SELECT face_id, value FROM manual_labels
                       WHERE attribute = 'head_pose' AND superseded_by IS NULL) ml ON ml.face_id = f.face_id
+          LEFT JOIN (SELECT face_id, value FROM manual_labels
+                      WHERE attribute = 'selection' AND superseded_by IS NULL) sel ON sel.face_id = f.face_id
           LEFT JOIN (SELECT DISTINCT face_id FROM excluded_faces) ex ON ex.face_id = f.face_id
           LEFT JOIN face_person fp ON fp.face_id = f.face_id
           LEFT JOIN face_attribute_ensemble eage ON eage.face_id = f.face_id AND eage.attribute = 'age_estimate'
@@ -248,6 +266,14 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
     if q.min_eye is not None:
         where.append("inter_eye_px >= ?")
         params.append(float(q.min_eye))
+    if q.min_size is not None:
+        where.append("h >= ?")
+        params.append(float(q.min_size))
+    if q.review == "unreviewed":
+        where.append("selection IS NULL")
+    elif q.review:
+        where.append("selection = ?")
+        params.append(q.review)
     if q.min_quality is not None:
         where.append("quality >= ?")
         params.append(float(q.min_quality))
@@ -292,6 +318,7 @@ def search(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality"
         st = it.pop("st")
         # «почти анфас» — только в годных при смягчённом пороге; в отклонённых — обычная причина
         it["status"] = st if st != "near" or q.status == "good" else "rejected"
+        _strict_details(db, it, cfg)
         it["why"] = why(it, cfg)
     cursor = None
     if len(items) == limit:
@@ -302,7 +329,7 @@ def search(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality"
             "facets": facets(db, q, cfg, joined), "reasons": reason_counts(db, q, cfg, joined),
             "domains": domain_counts(db, q, cfg, joined) if joined else {},
             "settings": {"max_cone": _default_cone(cfg), "max_roll": cfg.pose_max_roll,
-                         "min_inter_eye_px": cfg.min_inter_eye_px,
+                         "min_inter_eye_px": cfg.min_inter_eye_px, "min_face_height_px": cfg.min_face_height_px,
                          "angles": [[v, t.format(max=f"{_default_cone(cfg):g}")] for v, t in ANGLES]}}
 
 
@@ -322,11 +349,28 @@ def face_status(db: Database, face_id: int, cfg: AnalysisConfig) -> Optional[dic
     out = dict(row)
     st = out.pop("st")
     out["status"] = "rejected" if st == "near" else st
+    _strict_details(db, out, cfg, warnings=True)
     out["why"] = why(out, cfg)
     out["direction"] = direction(out.get("yaw"), out.get("pitch"))
     out["max_cone"] = _default_cone(cfg)
+    out["size_px"] = out.get("h")
+    out["min_face_height_px"] = cfg.min_face_height_px
     return {k: out.get(k) for k in ("status", "why", "cone", "yaw", "pitch", "roll", "direction", "max_cone",
-                                    "manual_pose", "pose_reason")}
+                                    "manual_pose", "pose_reason", "reject_reason", "selection", "size_px",
+                                    "min_face_height_px", "passport", "not_live")}
+
+
+def _strict_details(db: Database, it: dict[str, Any], cfg: AnalysisConfig, *, warnings: bool = False) -> None:
+    """Строгий отбор (D-057): нарушения «как на паспорт» и вероятность «не живое» для «почему»."""
+    from . import passport, strict
+
+    reason = it.get("reject_reason")
+    if warnings or reason == REASON_PASSPORT:
+        verdict = passport.face_verdict(db, int(it["face_id"]))
+        it["passport"] = verdict.as_dict() if verdict.assessed else None
+    if warnings or reason == REASON_NOT_LIVE:
+        score = strict.not_live_score(db, int(it["face_id"]))
+        it["not_live"] = None if score is None else round(score, 3)
 
 
 def _attach_attributes(db: Database, items: list[dict[str, Any]]) -> None:
@@ -436,6 +480,15 @@ def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
     if row.get("dup_hidden"):
         return "скрыто как дубль: у человека есть лицо лучше"
     reason = row.get("reject_reason")
+    if reason == REASON_MANUAL_REJECTED or (row.get("selection") == "reject" and reason):
+        base = "вы подтвердили отказ"
+        return base if reason == REASON_MANUAL_REJECTED else f"{base}: {_reason_text(row, cfg, reason)}"
+    return _reason_text(row, cfg, reason)
+
+
+def _reason_text(row: dict[str, Any], cfg: AnalysisConfig, reason: Optional[str]) -> Optional[str]:
+    """Причина отказа человеческой фразой с числами."""
+    limit = _default_cone(cfg)
     cone = row.get("cone")
     if reason == REASON_POSE_NOT_FRONTAL:
         if row.get("manual_pose") in _MANUAL_NOT_FRONTAL:
@@ -461,11 +514,21 @@ def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
         return (f"голова наклонена набок на {_deg(roll, cfg.pose_max_roll)}, допустимо до {cfg.pose_max_roll:.0f}°"
                 if roll is not None and cfg.pose_max_roll is not None else "голова наклонена набок")
     if reason == REASON_TOO_SMALL:
+        height = row.get("h")
+        if height is not None and cfg.min_face_height_px > 0 and height < cfg.min_face_height_px:
+            return f"мелкое лицо: {height:.0f} px по высоте, нужно от {cfg.min_face_height_px} px"
         eye = row.get("inter_eye_px")
         if eye is not None and eye < cfg.min_inter_eye_px:
             return f"мелкое лицо: {eye:.0f} px между глазами, нужно от {cfg.min_inter_eye_px:.0f}"
         side = min(row.get("w") or 0, row.get("h") or 0)
         return f"мелкое лицо: {side:.0f} px — меньше {cfg.min_face_px} px или 5 % кадра"
+    if reason == REASON_PASSPORT:
+        hard = [v["text"] for v in ((row.get("passport") or {}).get("hard") or [])]
+        return "не как на документ: " + ("; ".join(hard) if hard else "грубое нарушение ICAO")
+    if reason == REASON_NOT_LIVE:
+        score = row.get("not_live")
+        return ("не живое лицо: рисунок, статуя, маска, рендер или логотип"
+                + (f" (уверенность {score:.0%})" if score is not None else ""))
     if reason == REASON_LOW_QUALITY:
         from .quality_bench import threshold as quality_threshold
 
@@ -512,7 +575,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
     res = search(db, q, cfg, sort=sort, limit=CSV_LIMIT, collector_path=collector_path)
     head = ["лицо №", "статус", "почему не в годных", "поворот от камеры, °",
             "влево (+) / вправо (−), °", "вниз (+) / вверх (−), °", "наклон набок, °",
-            "px между глазами", "качество 0–1", "качество лица 0–100", "возраст, лет",
+            "высота лица, px", "px между глазами", "качество 0–1", "качество лица 0–100", "возраст, лет",
             *[ATTRIBUTE_LABELS.get(a, a) for a in FILTER_ATTRS], "сайт", "человек", "фото №"]
     status_ru = {"good": "годно", "near": "почти анфас", "rejected": "не годно"}
     labels = {a: value_labels(a) for a in FILTER_ATTRS}
@@ -530,7 +593,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
         attrs = it.get("attributes") or {}
         out.writerow([it["face_id"], status_ru.get(it["status"], it["status"]), it.get("why") or "",
                       num(it.get("cone")), num(it.get("yaw")), num(it.get("pitch")), num(it.get("roll")),
-                      num(it.get("inter_eye_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
+                      num(it.get("h"), 0), num(it.get("inter_eye_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
                       num(it.get("age"), 0),
                       *[labels[a].get(attrs[a], attrs[a]) if a in attrs else "" for a in FILTER_ATTRS],
                       it.get("domain") or "", it.get("person_id") or "", it.get("image_id") or ""])
