@@ -143,3 +143,17 @@ def test_questions_the_models_decide_are_optional(adb, tmp_path, monkeypatch):
     with adb.transaction():
         assert mm.retune_optional_flags(adb, AnalysisConfig()) == 2
     assert review.queue_counts(adb)["faces"] == 2
+
+
+def test_unanimity_measure_counts_errors_among_accepted():
+    from parser.analysis.pose.types import PoseEstimate
+    from parser.analysis.pose.unanimity import measure
+
+    def row(gt, final, members):
+        return {"gt": gt, "final": PoseEstimate("e", final, 0.0, 0.0, 0.9, spread=1.0), "members": members}
+
+    rows = [row(5, 5, [4, 5, 6]), row(10, 10, [9, 10, 14]), row(25, 12, [11, 12, 30]), row(30, 30, [30, 30, 30])]
+    base = ConeRules(shift=-1.5)
+    assert measure(rows, base, 3.0) == {"faces": 4, "accepted": 3, "recall": 1.0, "errors": 1, "error_rate": 1 / 3}
+    strict = measure(rows, ConeRules(shift=-1.5, unanimous=True), 3.0)
+    assert (strict["accepted"], strict["errors"], strict["recall"]) == (1, 0, 0.5)
