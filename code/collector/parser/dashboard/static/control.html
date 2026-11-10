@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Управление · photo-parser</title>
+  <script>window.PP_CONTROL_PAGE = true;</script>
+  <script src="/static/nav.js" defer></script>
+  <script src="/static/control.js" defer></script>
+  <style>
+    [hidden] { display: none !important; }
+    :root {
+      --bg: #ececec; --paper: #fff; --line: #c8c8c8; --soft: #e3e3e3; --ink: #222; --muted: #666;
+      --link: #0b57d0; --ok: #0b7a2b; --bad: #b42318; --warn: #8a5a00; --run: #0b57d0;
+      --okbg: #e7f4ea; --badbg: #fdecea; --warnbg: #fff4d6; --runbg: #e8f0fe;
+      --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--ink); }
+    body { font: 13px/1.45 system-ui, "Segoe UI", Tahoma, sans-serif; min-height: 100vh; }
+    a { color: var(--link); }
+    code, .mono { font-family: var(--mono); font-size: 12px; }
+    header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; padding: 10px 16px 8px;
+             background: var(--paper); border-bottom: 1px solid var(--line); }
+    h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    h1 span { color: var(--muted); font-weight: 400; }
+    .hint { color: var(--muted); font-size: 12px; }
+    nav.tabs { display: flex; padding: 0 16px; background: var(--paper); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+    nav.tabs button { background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 8px 12px;
+                      cursor: pointer; font: inherit; color: var(--ink); }
+    nav.tabs button:hover { background: #f3f3f3; }
+    nav.tabs button.active { border-bottom-color: var(--ink); font-weight: 600; }
+    nav.tabs .badge { background: var(--run); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; margin-left: 4px; }
+    nav.tabs .badge:empty { display: none; }
+    main { padding: 12px 16px 48px; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(380px, 44%); gap: 12px; align-items: start; }
+    .layout.full { grid-template-columns: minmax(0, 1fr); }
+    .layout.full #logPane { display: none; }
+    @media (max-width: 1000px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+    .panel { display: none; } .panel.active { display: block; }
+    .card { background: var(--paper); border: 1px solid var(--line); padding: 10px 12px; margin-bottom: 10px; }
+    h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+    h3 { margin: 12px 0 6px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: none; }
+    .muted { color: var(--muted); }
+    .small { font-size: 12px; }
+    .err { color: var(--bad); }
+    .okc { color: var(--ok); }
+    button.btn, a.btn { font: inherit; border: 1px solid var(--line); background: var(--paper); color: var(--ink);
+                        padding: 4px 10px; cursor: pointer; text-decoration: none; display: inline-block; }
+    button.btn:hover, a.btn:hover { background: #f3f3f3; }
+    button.btn.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+    button.btn.primary:hover { background: #000; }
+    button.btn.danger { color: var(--bad); border-color: #e3b4ae; }
+    button.btn:disabled { opacity: .5; cursor: default; }
+    button.link { background: none; border: 0; color: var(--link); padding: 0; font: inherit; cursor: pointer; text-decoration: underline; }
+    /* «Сейчас» */
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-bottom: 10px; }
+    .stat { background: var(--paper); border: 1px solid var(--line); padding: 8px 10px; position: relative; }
+    .stat .l { color: var(--muted); font-size: 12px; }
+    .stat .n { font: 600 20px/1.2 var(--mono); margin-top: 2px; }
+    .stat .s { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .stat.live { border-left: 3px solid var(--ok); }
+    .stat.warn { border-left: 3px solid #d29922; }
+    .next { list-style: none; margin: 0; padding: 0; }
+    .next li { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-top: 1px solid var(--soft); }
+    .next li:first-child { border-top: 0; }
+    .next .what { flex: 1; }
+    .next .tag { font-size: 11px; padding: 0 6px; border-radius: 8px; background: var(--runbg); color: var(--run); white-space: nowrap; }
+    .next .tag.ok { background: var(--okbg); color: var(--ok); }
+    .next .tag.warn { background: var(--warnbg); color: var(--warn); }
+    .proc { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-top: 1px solid var(--soft); flex-wrap: wrap; }
+    .proc:first-of-type { border-top: 0; }
+    .proc .what { flex: 1; min-width: 200px; }
+    /* задачи */
+    .group { margin-bottom: 12px; }
+    .group > h2 { margin: 0 0 6px; }
+    details.task { background: var(--paper); border: 1px solid var(--line); margin-bottom: -1px; }
+    details.task > summary { list-style: none; cursor: pointer; padding: 8px 10px; display: flex; gap: 10px; align-items: baseline; }
+    details.task > summary::-webkit-details-marker { display: none; }
+    details.task > summary::before { content: "▸"; color: var(--muted); width: 10px; flex: none; }
+    details.task[open] > summary::before { content: "▾"; }
+    details.task > summary .t { font-weight: 600; }
+    details.task > summary .c { color: var(--muted); font-family: var(--mono); font-size: 11px; margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+    details.task > summary .run { font-size: 11px; color: #fff; background: var(--run); border-radius: 8px; padding: 0 6px; }
+    details.task[open] { box-shadow: 0 1px 4px rgba(0,0,0,.08); position: relative; z-index: 1; }
+    .tbody { padding: 0 10px 10px 30px; }
+    .tbody p { margin: 0 0 8px; color: var(--muted); }
+    .fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px 14px; margin-bottom: 10px; }
+    .field { display: flex; flex-direction: column; gap: 2px; }
+    .field > span { font-size: 12px; }
+    .field small { color: var(--muted); font-size: 11px; line-height: 1.3; }
+    .field.wide { grid-column: 1 / -1; }
+    .field.check { flex-direction: row; gap: 6px; align-items: flex-start; }
+    .field.check input { margin-top: 2px; }
+    .field.check > div { display: flex; flex-direction: column; gap: 2px; }
+    .multi { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+    .multi label { font-size: 12px; display: flex; gap: 4px; align-items: center; }
+    input[type=number], input[type=text], select, textarea { font: inherit; border: 1px solid var(--line); background: #fff;
+      padding: 4px 6px; color: var(--ink); width: 100%; min-width: 0; }
+    textarea { font-family: var(--mono); font-size: 12px; resize: vertical; }
+    input:focus, select:focus, textarea:focus, button:focus-visible, summary:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
+    .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .note { background: var(--warnbg); border: 1px solid #ecd9a3; padding: 6px 8px; font-size: 12px; margin: 0 0 8px; }
+    .note.info { background: var(--runbg); border-color: #c6d7f8; }
+    .urlinfo { font-size: 12px; color: var(--muted); }
+    /* журнал */
+    #logPane { position: sticky; top: 8px; }
+    #logPane .card { margin-bottom: 0; display: flex; flex-direction: column; max-height: calc(100vh - 24px); }
+    .loghead { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; }
+    .loghead .t { font-weight: 600; flex: 1; min-width: 160px; }
+    .st { font-size: 11px; padding: 1px 7px; border-radius: 8px; white-space: nowrap; background: var(--soft); color: var(--muted); }
+    .st.running, .st.starting, .st.stopping { background: var(--runbg); color: var(--run); }
+    .st.done { background: var(--okbg); color: var(--ok); }
+    .st.warn { background: var(--warnbg); color: var(--warn); }
+    .st.failed, .st.interrupted, .st.killed { background: var(--badbg); color: var(--bad); }
+    .st.stopped { background: var(--soft); color: var(--ink); }
+    .cmd { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all; margin-bottom: 6px; }
+    pre.log { margin: 0; background: #16181b; color: #d7dade; font: 12px/1.45 var(--mono); padding: 8px 10px;
+              overflow: auto; white-space: pre-wrap; word-break: break-word; min-height: 240px; flex: 1; }
+    pre.log .b { color: #ff8b80; } pre.log .o { color: #7ee2a8; } pre.log .w { color: #f2cc60; } pre.log .s { color: #8fb8ff; }
+    .captcha { background: var(--warnbg); border: 1px solid #ecd9a3; padding: 6px 8px; margin-bottom: 6px; font-size: 12px; }
+    .logsrc { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; font-size: 12px; }
+    .logsrc button { font: inherit; font-size: 12px; border: 1px solid var(--line); background: var(--paper); padding: 1px 8px; cursor: pointer; }
+    .logsrc button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+    /* таблица истории */
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 5px 7px; border-bottom: 1px solid #ddd; vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; background: #f6f6f6; }
+    tr.sel td { background: #fff7d6; }
+    tbody tr { cursor: pointer; } tbody tr:hover td { background: #f6f9ff; }
+    /* настройки */
+    .sgroup { margin-bottom: 10px; }
+    .srow { display: grid; grid-template-columns: minmax(180px, 280px) minmax(140px, 220px) minmax(0, 1fr); gap: 4px 14px;
+            padding: 7px 0; border-top: 1px solid var(--soft); align-items: start; }
+    .srow:first-of-type { border-top: 0; }
+    .srow .k { font-weight: 600; font-size: 12px; }
+    .srow .k code { font-weight: 400; color: var(--muted); font-size: 11px; display: block; }
+    .srow .h { color: var(--muted); font-size: 12px; }
+    .srow .d { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .srow.changed { background: #fffbea; }
+    .srow .set { font-size: 10px; background: var(--runbg); color: var(--run); border-radius: 6px; padding: 0 5px; margin-left: 4px; font-weight: 400; }
+    @media (max-width: 760px) { .srow { grid-template-columns: 1fr; } }
+    .savebar { position: sticky; bottom: 0; background: var(--paper); border: 1px solid var(--line); padding: 8px 12px;
+               display: flex; gap: 10px; align-items: center; flex-wrap: wrap; box-shadow: 0 -2px 6px rgba(0,0,0,.06); }
+    #paths code, .archives code { word-break: break-all; }
+    .archives a { font-family: var(--mono); font-size: 12px; }
+    .archives li { padding: 2px 0; }
+    .empty { color: var(--muted); padding: 8px 0; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Управление <span>запуск без терминала</span></h1>
+  <span class="hint">Каждая задача — отдельный процесс на этом компьютере (<code>python -m scraper …</code> из списка ниже).
+    Страницу можно закрыть: задача доработает, журнал и итог останутся.</span>
+</header>
+<nav class="tabs" id="tabs">
+  <button class="active" data-tab="now">Сейчас</button>
+  <button data-tab="tasks">Задачи<span class="badge" id="runBadge"></span></button>
+  <button data-tab="history">Журнал задач</button>
+  <button data-tab="asettings">Настройки анализа</button>
+  <button data-tab="csettings">Настройки сбора</button>
+</nav>
+<main>
+  <div class="layout" id="layout">
+    <div>
+      <section class="panel active" id="now">
+        <div class="stats" id="stats"></div>
+        <div class="card">
+          <h2>Что дальше</h2>
+          <ul class="next" id="next"><li class="muted">загрузка…</li></ul>
+        </div>
+        <div class="card">
+          <h2>Идёт сейчас</h2>
+          <div id="procs" class="muted">загрузка…</div>
+        </div>
+        <div class="card">
+          <h2>Где лежит</h2>
+          <div id="paths" class="small muted"></div>
+        </div>
+      </section>
+      <section class="panel" id="tasks">
+        <div id="taskGroups"><div class="card muted">загрузка…</div></div>
+      </section>
+      <section class="panel" id="history">
+        <div class="card">
+          <div class="actions" style="justify-content: space-between; margin-bottom: 6px">
+            <h2 style="margin:0">Последние задачи</h2>
+            <span class="small muted" id="histDir"></span>
+          </div>
+          <table>
+            <thead><tr><th>Начата</th><th>Задача</th><th>Итог</th><th>Длилась</th><th>Код</th></tr></thead>
+            <tbody id="histBody"><tr><td colspan="5" class="muted">загрузка…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel" id="asettings">
+        <div class="card">
+          <h2>Настройки анализа лиц</h2>
+          <p class="small muted" style="margin:0">Файл <code id="aPath"></code>. Меняются только поля ниже; остальные
+            ключи файла не трогаются. Перед записью — копия в <code id="aBackups"></code>.
+            Новые значения действуют на следующий анализ (фоновый — со следующего прохода);
+            кроп уже готовых лиц — задача «Пересобрать папки фото».</p>
+          <p class="small err" id="aWarn" hidden></p>
+        </div>
+        <div id="aForm"></div>
+        <div class="savebar"><button class="btn primary" id="aSave" disabled>Сохранить</button>
+          <button class="btn" id="aUndo" disabled>Вернуть как было</button><span id="aMsg" class="small"></span></div>
+      </section>
+      <section class="panel" id="csettings">
+        <div class="card">
+          <h2>Настройки сбора</h2>
+          <p class="small muted" style="margin:0">Файл <code id="cPath"></code> (то же, что меню «6) Настройки»).
+            Пусто — «не задано»: берётся значение по умолчанию. Действуют со следующего прогона;
+            поля задачи сбора сильнее этих.</p>
+          <p class="small err" id="cErr" hidden></p>
+        </div>
+        <div id="cForm"></div>
+        <div class="savebar"><button class="btn primary" id="cSave" disabled>Сохранить</button>
+          <button class="btn" id="cUndo" disabled>Вернуть как было</button><span id="cMsg" class="small"></span></div>
+      </section>
+    </div>
+    <aside id="logPane">
+      <div class="card">
+        <div class="logsrc" id="logSrc"></div>
+        <div class="loghead"><span class="t" id="logTitle">Журнал</span><span class="st" id="logStatus" hidden></span>
+          <span class="small muted" id="logTime"></span></div>
+        <div class="cmd" id="logCmd"></div>
+        <div class="captcha" id="logCaptcha" hidden>Сбор ждёт капчу: пройдите её в окне браузера на компьютере, где запущена
+          программа. Сбор продолжит сам, когда капча исчезнет (или через «Ждать капчу» секунд страница отложится).</div>
+        <div class="actions" id="logActions" style="margin-bottom:6px"></div>
+        <pre class="log" id="log" tabindex="0" aria-live="off">Выберите задачу — здесь будет её вывод.</pre>
+      </div>
+    </aside>
+  </div>
+</main>
+</body>
+</html>

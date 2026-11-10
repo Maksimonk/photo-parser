@@ -151,8 +151,11 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
     # нет терминала (cron, nohup, тесты) — тогда страница с капчей откладывается.
     # Воркер живёт без stdin, но человек рядом: капчу можно пройти в его окне, воркер
     # ждёт её исчезновения (Enter туда не дойдёт).
+    # Сбор, запущенный кнопкой в дашборде (PHOTO_PARSER_ATTENDED=1), — тоже без терминала, но
+    # человек у окна браузера: капча ждёт его, как у воркера (раздел «Управление», D-060).
     is_worker = getattr(ns, "slot", None) is not None
-    args.unattended = not is_worker and not _has_tty()
+    attended = os.environ.get("PHOTO_PARSER_ATTENDED") == "1"
+    args.unattended = not is_worker and not attended and not _has_tty()
     args.pause_after_load = bool(getattr(ns, "pause_after_load", False)) and not is_worker
     if getattr(ns, "captcha_timeout", None) is not None:
         args.captcha_timeout = ns.captcha_timeout

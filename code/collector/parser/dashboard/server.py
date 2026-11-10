@@ -41,7 +41,6 @@ APP_NAME = "photo-parser-dashboard"
 HOST = "127.0.0.1"
 PORT_SPAN = 20
 _STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-_STATIC_FILE = re.compile(r"^[a-z0-9_-]+\.(js|css)$")
 
 _start_lock = threading.Lock()
 _handle: Optional["DashboardHandle"] = None
@@ -875,6 +874,34 @@ def export_xlsx(
 
 # --- HTTP --------------------------------------------------------------------
 
+# общие файлы страниц: static/<имя>.js|.css (без подкаталогов и точек в имени)
+_STATIC_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\.(js|css)$")
+_STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
+
+
+def _host_name(value: str) -> str:
+    value = value.strip().lower()
+    if value.startswith("["):
+        return value[: value.find("]") + 1] if "]" in value else value
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def _host_allowed(value: Optional[str], *, required: bool) -> bool:
+    """Host — только 127.0.0.1 / localhost: защита от DNS rebinding (D-060)."""
+    if not value:
+        return not required
+    return _host_name(value) in _LOCAL_HOSTS
+
+
+def _origin_allowed(origin: Optional[str], host: Optional[str]) -> bool:
+    """Origin (если браузер его прислал) — наш же адрес: http://<Host>."""
+    if not origin or origin == "null":
+        return origin is None
+    parsed = urlparse(origin)
+    return (parsed.scheme == "http" and _host_name(parsed.netloc) in _LOCAL_HOSTS
+            and (host is None or parsed.netloc.lower() == host.strip().lower()))
+
 
 @dataclass
 class _DashboardContext:
@@ -892,18 +919,28 @@ def _make_handler(ctx: _DashboardContext):
             return
 
         def do_POST(self) -> None:
-            # запись — только раздел «Разметка» (analysis.sqlite), см. review_api.py
-            from . import review_api
+            # запись — разметка (analysis.sqlite, review_api.py) и «Управление»: задачи из белого
+            # списка и файлы настроек (control_api.py). Защита — D-018, D-060.
+            from . import control_api, review_api
 
             path = unquote(urlparse(self.path).path)
-            if not path.startswith("/api/review/"):
+            if not path.startswith(("/api/review/", "/api/control/")):
                 self._reject_write()
+                return
+            if not _host_allowed(self.headers.get("Host"), required=True) or not _origin_allowed(
+                    self.headers.get("Origin"), self.headers.get("Host")):
+                self._send_json({"error": "чужой адрес: только http://127.0.0.1"}, status=403)
                 return
             if "application/json" not in (self.headers.get("Content-Type") or ""):
                 self._send_json({"error": "нужен application/json"}, status=415)
                 return
+            limit = (control_api.UPLOAD_LIMIT * 4 // 3 + 4096) if path.startswith("/api/control/") else 1 << 20
             try:
-                length = min(int(self.headers.get("Content-Length") or 0), 1 << 20)
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > limit:
+                    self.close_connection = True
+                    self._send_json({"error": "слишком большой запрос"}, status=413)
+                    return
                 body = json.loads(self.rfile.read(length) or b"{}")
             except (ValueError, OSError):
                 self._send_json({"error": "плохой JSON"}, status=400)
@@ -911,7 +948,10 @@ def _make_handler(ctx: _DashboardContext):
             if not isinstance(body, dict):
                 self._send_json({"error": "ожидался объект"}, status=400)
                 return
-            result = review_api.handle_post(path, body, self.headers, ctx)
+            if path.startswith("/api/control/"):
+                result = control_api.handle_post(path, body, self.headers, ctx)
+            else:
+                result = review_api.handle_post(path, body, self.headers, ctx)
             status, payload = result if result else (404, {"error": "not found"})
             self._send_json(payload, status=status)
 
@@ -932,8 +972,39 @@ def _make_handler(ctx: _DashboardContext):
             path = unquote(parsed.path)
             query = parse_qs(parsed.query)
 
+            if not _host_allowed(self.headers.get("Host"), required=False):
+                # DNS rebinding: чужое имя, указывающее на 127.0.0.1, не читает данные дашборда
+                self._send_error(403, "чужой адрес: откройте http://127.0.0.1")
+                return
             if path in ("/", "/index.html"):
                 self._send_static("index.html", "text/html; charset=utf-8")
+                return
+            if path in ("/control", "/control.html"):
+                self._send_static("control.html", "text/html; charset=utf-8")
+                return
+            if path.startswith("/static/"):
+                name = path[len("/static/"):]
+                kind = _STATIC_TYPES.get(os.path.splitext(name)[1])
+                if kind is None or not _STATIC_NAME.match(name):
+                    self._send_error(404, "not found")
+                    return
+                self._send_static(name, kind)
+                return
+            if path == "/api/control/domains.xlsx":
+                from . import control_api
+
+                found = control_api.domains_xlsx()
+                if found is None:
+                    self._send_error(404, "файла Excel/domains.xlsx ещё нет")
+                    return
+                self._send(200, found[0], found[1],
+                           extra={"Content-Disposition": f'attachment; filename="{found[2]}"'})
+                return
+            if path.startswith("/api/control/"):
+                from . import control_api
+
+                status, payload = control_api.handle_get(path, query, ctx) or (404, {"error": "not found"})
+                self._send_json(payload, status=status)
                 return
             if path == "/api/health":
                 self._send_json(
@@ -1024,12 +1095,6 @@ def _make_handler(ctx: _DashboardContext):
                 return
             if path in ("/db", "/db.html"):
                 self._send_static("db.html", "text/html; charset=utf-8")
-                return
-            # скрипты и стили отдельных функций страниц: static/<имя>.js|.css (только плоские имена)
-            if path.startswith("/static/") and _STATIC_FILE.match(path[len("/static/"):]):
-                name = path[len("/static/"):]
-                kind = "text/css" if name.endswith(".css") else "text/javascript"
-                self._send_static(name, f"{kind}; charset=utf-8")
                 return
             if path.startswith("/api/agegender/"):
                 from . import agegender_api

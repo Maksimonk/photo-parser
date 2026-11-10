@@ -33,6 +33,6 @@ def launch_dashboard(
     except Exception as exc:  # noqa: BLE001
         report_exc("dashboard_start", "127.0.0.1", exc)
         return None
-    print(f"[*] Дашборд: {handle.url}  (только просмотр: журнал, терминал, ошибки, SQLite)")
+    print(f"[*] Дашборд: {handle.url}  (просмотр; запуск задач и настройки — /control)")
     activity_log("dashboard_start", handle.url, f"port={handle.port}", level="ok")
     return handle
