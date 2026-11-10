@@ -82,7 +82,8 @@
     .imgwrap.fit { width: fit-content; max-width: 100%; margin-left: auto; margin-right: auto; }
     .imgwrap.fit img { width: auto; max-width: 100%; max-height: 75vh; }
     /* окно фото: снимок слева, разбор поворота (консенсус оценщиков) — справа; разбора нет — снимок во всю ширину */
-    .photogrid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+    .modal .box:has(.photogrid) { max-width: min(1900px, 97vw); }  /* окно фото с разбором — почти во весь экран */
+    .photogrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(760px, 1.25fr); gap: 14px; align-items: start; }
     .photogrid:has(> #posePanel:empty) { grid-template-columns: minmax(0, 1fr); }
     .photogrid > #posePanel .posecard { margin-top: 8px; overflow-x: auto; }
     .photogrid > #posePanel table.posetab td.num { white-space: normal; }
