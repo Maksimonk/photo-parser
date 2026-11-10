@@ -499,7 +499,7 @@ const F = {status: "good", items: [], next: null, loaded: false, data: null, seq
 const F_STATUS = {good: "Годные", rejected: "Отклонённые", all: "Все"};
 const F_ATTRS = ["gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes"];
 const F_MAIN = new Set(["gender", "age_group", "glasses"]);  // на виду; остальные — в «Ещё фильтры»
-const F_REASON_RU = {pose_not_frontal: "поворот головы", pose_uncertain: "поворот: оценщики спорят", pose_tilted: "голова наклонена набок",
+const F_REASON_RU = {pose_not_frontal: "поворот головы", pose_uncertain: "поворот неясен (оценщики не согласны)", pose_tilted: "голова наклонена набок",
   too_small: "мелкое лицо", blurry: "размыто", low_quality: "низкое качество (маска, перекрытие…)", extreme_pose: "сильный поворот (по точкам)", duplicate: "повтор картинки",
   dup_hidden: "скрыто как дубль", user_dropped: "вы убрали (не выгружать)", low_confidence: "детектор не уверен (обычно не лицо)", not_face: "не лицо", not_photo: "не фото",
   manual_removed: "убрано вручную", source_deleted: "файл удалён",

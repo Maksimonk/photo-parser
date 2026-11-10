@@ -84,8 +84,13 @@ def test_live_part_shows_what_each_estimator_saw_and_who_decided(world):
     assert note["mirrored"]["yaw"] == pytest.approx(-9.0) and "взят осторожный" in note["merge_rule"]
     # участники по конусу: a ≈ 6.3°, note ≈ 9.5°, b = 20° → итог — средний (note)
     assert [n for n, _ in live["order"]] == ["fake_a", "fake_note", "fake_b"] and live["chosen"] == "fake_note"
-    assert live["decision"] == "keep" and live["final"]["cone"] == pytest.approx(9.49, abs=0.01)
+    # большинство видит анфас, но fake_b — 20°: единогласия нет (D-062) — «поворот неясен», отказ
+    assert live["decision"] == "reject" and live["reason"] == "pose_uncertain"
+    assert live["final"]["cone"] == pytest.approx(9.49, abs=0.01) and live["filter"]["unanimous"] is True
     assert len(os.listdir(cache)) == 1  # кэш на диске: повтор — без моделей
+    majority = explain.explain(db, 1, AnalysisConfig(pose_unanimous=False), data_dir=data, cache_dir=cache,
+                               live_run=True)
+    assert majority["live"]["decision"] == "keep"  # как до D-062: решает большинство
     pose_fakes.ANSWERS["fake_note"] = (40.0, 0.0, 0.0, 0.9)
     again = explain.explain(db, 1, AnalysisConfig(), data_dir=data, cache_dir=cache, live_run=True)
     assert again["live"]["chosen"] == "fake_note" and again["live"]["final"]["cone"] == pytest.approx(9.49, abs=0.01)

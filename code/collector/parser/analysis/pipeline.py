@@ -1632,6 +1632,11 @@ def run_analysis(
                 rechecked = multimodel.recheck_detection_flags(db, now=now())
                 if rechecked:
                     note(f"флаги детекции по прежним правилам закрыты: {rechecked}")
+            with db.transaction():
+                retuned = multimodel.retune_optional_flags(db, cfg)
+            if retuned:
+                note(f"вопросы, которые модели решают сами (пол, возраст, лицо ли это, поворот): "
+                     f"{'необязательными' if cfg.review_optional_auto else 'снова в очереди'} стали {retuned}")
             if STAGE_ATTRIBUTES in stage_list:
                 # прозрачные снимки (фон удалён), разобранные на прежней заливке, — досчитать
                 measured = alpha.backfill(db, dataset_root, log=log)
@@ -1661,6 +1666,14 @@ def run_analysis(
                 missing = pose_store.images_missing_pose(db, flt.version())
                 if missing:
                     note(f"поза головы: досчитать на {queue.requeue(missing, STAGE_POSE)} картинках")
+                # правила, решаемые по сохранённым ответам (единогласие оценщиков, D-062): без моделей
+                with db.transaction():
+                    redecided = pose_store.redecide(db, flt, now())
+                    for sha in sorted(redecided):
+                        queue.requeue_one(sha, STAGE_QUALITY)
+                if redecided:
+                    note(f"поза головы: решение по сохранённым ответам сменилось на {len(redecided)} картинках "
+                         f"(единогласие оценщиков: {'да' if cfg.pose_unanimous else 'нет'})")
             if reanalyze:
                 # пересчитать этап заново; ответы моделей — новой строкой (версия модели),
                 # ручные метки и решения не трогаются никогда

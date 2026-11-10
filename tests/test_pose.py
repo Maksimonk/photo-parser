@@ -352,6 +352,10 @@ def test_runtime_uses_selection_override_and_fallback(fakes):
     assert out.decision.reason == REASON_UNCERTAIN and out.final.spread == pytest.approx(30)
     cfg.pose_max_spread = 40.0  # настройка сильнее выбора
     out = PoseFilter.from_config(cfg, selection=ens, log=lambda _m: None).evaluate(_inp())
+    # разброс теперь в допуске, но fake_c видит 30°: единогласия нет (D-062) — «поворот неясен»
+    assert out.decision.decision == REJECT and out.decision.reason == REASON_UNCERTAIN
+    cfg.pose_unanimous = False  # как до D-062: решает большинство
+    out = PoseFilter.from_config(cfg, selection=ens, log=lambda _m: None).evaluate(_inp())
     assert out.decision.decision == KEEP
     all_f = PoseFilter.from_config(cfg, override="all", selection=selection, log=lambda _m: None)
     assert "fake_c" in all_f.extra and "fake_c" in all_f.evaluate(_inp()).estimates

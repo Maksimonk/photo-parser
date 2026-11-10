@@ -284,6 +284,86 @@ def close_rejected_flags(db: Database, now: float) -> int:
     return int(cursor.rowcount or 0)
 
 
+# --- необязательные вопросы (D-062) -------------------------------------------------------
+# темы, которые модели решают сами (лучшая оценка консенсуса): пол, возраст, этническая группа и
+# тон кожи, «лицо ли это» (детекторы, релевантность, живое лицо), признаки поворота. Их вопросы —
+# необязательные: важность × OPTIONAL_SCALE (ниже REVIEW_MIN_SEVERITY: вне очереди «Разметить» по
+# умолчанию и вне «ждут разметки»), исходная важность — в details_json.severity_full. Годность
+# лица от них не зависит. Вопрос «поворот головы» при pose_uncertain = ask — обязательный: его
+# включил владелец (причина pose_uncertain)
+AUTO_DECIDED_CHECKS = frozenset({
+    "face_detection", "relevance", "face_realness",
+    "gender", "age_group", "age_estimate",
+    "ethnicity", "ethnic_group", "skin_tone", "skin_ita", "skin_group",
+    "head_pose", "yaw", "pitch", "roll",
+})
+STILL_ASKED = frozenset({"pose_uncertain"})
+OPTIONAL_SCALE = 0.5
+_OPTIONAL: dict[str, Any] = {}
+
+
+def optional_enabled() -> bool:
+    """Настройка ``review_optional_auto`` (кэш по времени файла настроек)."""
+    import os
+
+    from .config import load_config, settings_path
+
+    path = settings_path()
+    try:
+        key: Any = (path, os.path.getmtime(path))
+    except OSError:
+        key = (path, None)
+    if _OPTIONAL.get("key") != key:
+        _OPTIONAL.update(key=key, value=bool(getattr(load_config(path, warn=lambda _m: None),
+                                                     "review_optional_auto", True)))
+    return bool(_OPTIONAL["value"])
+
+
+def is_optional(check: str, reason: str, enabled: Optional[bool] = None) -> bool:
+    """Вопрос по теме, которую модели решают сами (на годность не влияет) — необязательный."""
+    if check not in AUTO_DECIDED_CHECKS or reason in STILL_ASKED:
+        return False
+    return optional_enabled() if enabled is None else bool(enabled)
+
+
+def retune_optional_flags(db: Database, cfg: Any) -> int:
+    """Открытые вопросы тем, которые решают модели, — к текущей настройке ``review_optional_auto``.
+
+    Включена — важность снижается (исходная — в ``severity_full``), выключена — возвращается.
+    Повторный вызов ничего не меняет. Вернуть, сколько вопросов изменено.
+    """
+    enabled = bool(getattr(cfg, "review_optional_auto", True))
+    marks = ",".join("?" * len(AUTO_DECIDED_CHECKS))
+    rows = db.query_all(f"SELECT id, reason, severity, details_json FROM review_flags WHERE status = 'open' "
+                        f"AND face_id IS NOT NULL AND attribute_or_check IN ({marks})", sorted(AUTO_DECIDED_CHECKS))
+    changed = 0
+    for r in rows:
+        if r["reason"] in STILL_ASKED:
+            continue
+        try:
+            body = json.loads(r["details_json"] or "{}")
+        except ValueError:
+            continue
+        if not isinstance(body, dict):
+            continue
+        marked = bool(body.get("optional"))
+        if enabled == marked:
+            continue
+        severity = float(r["severity"] or 0.0)
+        if enabled:
+            body.update(optional=True, severity_full=severity, priority="low")
+            severity = round(severity * OPTIONAL_SCALE, 3)
+        else:
+            severity = float(body.pop("severity_full", severity))
+            body.pop("optional", None)
+            if severity >= REVIEW_MIN_SEVERITY:
+                body.pop("priority", None)
+        db.execute("UPDATE review_flags SET severity = ?, details_json = ? WHERE id = ?",
+                   (severity, json.dumps(body, ensure_ascii=False, default=str), int(r["id"])))
+        changed += 1
+    return changed
+
+
 # причины, которые ведёт не ансамбль, а отдельный этап (фильтр позы — у вопроса «поворот головы»):
 # пересчёт ансамбля их не закрывает
 EXTERNAL_REASONS = frozenset({"pose_uncertain"})
@@ -333,17 +413,22 @@ def sync_flags(db: Database, *, face_id: Optional[int], check: str, flags: Seque
     for flag in flags:
         seen.add(flag.reason)
         body: dict[str, Any] = {"text": flag.text, "models": details}
-        if flag.severity < REVIEW_MIN_SEVERITY:
+        severity = flag.severity
+        if face_id is not None and is_optional(check, flag.reason):
+            # тему решают модели (D-062): вопрос необязательный, на годность не влияет
+            body.update(optional=True, severity_full=severity)
+            severity = round(severity * OPTIONAL_SCALE, 3)
+        if severity < REVIEW_MIN_SEVERITY:
             body["priority"] = "low"  # хранится, но в очередь по умолчанию не идёт
         payload = json.dumps(body, ensure_ascii=False, default=str)
         if flag.reason in existing:
             db.execute("UPDATE review_flags SET severity = ?, details_json = ? WHERE id = ?",
-                       (flag.severity, payload, existing[flag.reason]["id"]))
+                       (severity, payload, existing[flag.reason]["id"]))
         else:
             db.execute(
                 "INSERT INTO review_flags (face_id, person_id, face_pair_json, attribute_or_check, "
                 "reason, severity, details_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)",
-                (face_id, person_id, pair_json, check, flag.reason, flag.severity, payload, now),
+                (face_id, person_id, pair_json, check, flag.reason, severity, payload, now),
             )
             created += 1
     for reason, row in existing.items():
