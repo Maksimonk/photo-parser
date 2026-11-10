@@ -92,7 +92,9 @@ class PoseFilter:
         shift = cfg.pose_shift if cfg.pose_shift is not None else float(sel_rules.get("shift") or 0.0)
         guard = choice.get("guard") or {}
         rules = ConeRules(cfg.pose_max_cone, cfg.pose_max_roll, margin, spread,
-                          float(guard["max_cone"]) if guard.get("max_cone") is not None else None, shift)
+                          float(guard["max_cone"]) if guard.get("max_cone") is not None else None, shift,
+                          unanimous=bool(getattr(cfg, "pose_unanimous", True)),
+                          unanimous_slack=float(getattr(cfg, "pose_unanimous_slack", 0.0) or 0.0))
         conventions = {k: Convention.from_dict(v) for k, v in (sel.get("conventions") or {}).items()}
         fallback = list(sel.get("fallback") or [])
         if SAFETY_NET not in fallback:
@@ -144,7 +146,11 @@ class PoseFilter:
         return self.ensemble.name if self.ensemble else (self.choice_backend or "")
 
     def version(self) -> str:
-        """Версия фильтра (для кэша решений в базе): выбор + пороги + версии оценщиков."""
+        """Версия фильтра (для кэша решений в базе): выбор + пороги + версии оценщиков.
+
+        Единогласие (``unanimous``) в версию не входит: его решение пересчитывается по сохранённым
+        ответам оценщиков (``store.redecide``) — смена настройки не гоняет модели позы заново.
+        """
         parts = [self.name, f"cone{self.rules.max_cone:g}", f"roll{self.rules.max_roll}",
                  f"m{self.rules.margin:g}", f"s{self.rules.max_spread}", f"g{self.guard}>{self.rules.guard_max}",
                  f"shift{self.rules.shift:g}", f"mirror{int(self.mirror)}", f"u:{self.uncertain}"]
@@ -204,8 +210,19 @@ class PoseFilter:
         guard_cone = guard.cone if guard is not None and guard.ok and not fell_back else None
         if guard_cone is not None:
             final = replace(final, guard_cone=guard_cone)
-        decision = decide(final.yaw, final.pitch, final.roll, self.rules, spread=final.spread, guard_cone=guard_cone)
+        decision = decide(final.yaw, final.pitch, final.roll, self.rules, spread=final.spread, guard_cone=guard_cone,
+                          member_cones=self.member_cones(estimates), fell_back=fell_back)
         return PoseOutcome(final, resolve(decision, self.uncertain), estimates, used, fell_back)
+
+    def decision_key(self) -> str:
+        """Версия фильтра вместе с правилами, решаемыми по сохранённым ответам (кэш разбора позы)."""
+        return f"{self.version()}|un{int(self.rules.unanimous)}:{self.rules.unanimous_slack:g}"
+
+    def member_cones(self, estimates: dict[str, PoseEstimate]) -> Optional[list[float]]:
+        """Конусы ответивших участников ансамбля (для единогласия); не ансамбль — None."""
+        if self.ensemble is None:
+            return None
+        return [estimates[n].cone for n in self.ensemble.members if n in estimates and self._ok(estimates[n])]
 
 
 def required_weights(cfg, *, selection: Optional[dict] = None, fallback_heads: int = 2) -> dict[str, list[str]]:

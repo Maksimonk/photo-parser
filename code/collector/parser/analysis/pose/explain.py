@@ -52,7 +52,9 @@ def _est(e: Any) -> Optional[dict[str, Any]]:
 def _filter_info(flt: Any) -> dict[str, Any]:
     mode = flt.ensemble.mode if flt.ensemble else None
     return {"name": flt.name, "members": list(flt.primary), "mode": mode,
-            "mode_text": MODE_TEXT.get(mode or "", "итог — ответ одного оценщика" if not mode else mode),
+            "mode_text": MODE_TEXT.get(mode or "", "итог — ответ одного оценщика" if not mode else mode)
+            + ("; годно, только если каждый оценщик видит анфас (единогласие)" if flt.rules.unanimous and mode else ""),
+            "unanimous": bool(flt.rules.unanimous), "member_limit": round(flt.rules.member_limit, 2),
             "mirror": bool(flt.mirror), "threshold": round(flt.rules.threshold, 2),
             "max_cone": flt.rules.max_cone, "max_roll": flt.rules.max_roll, "guard": flt.guard,
             "source": flt.source}
@@ -72,7 +74,7 @@ def _filter(cfg: Any, extra: bool) -> Any:
     from .runtime import PoseFilter
 
     flt = PoseFilter.from_config(cfg, override="all" if extra else None, log=lambda _m: None)
-    key = flt.version() + ("|all" if extra else "")
+    key = flt.decision_key() + ("|all" if extra else "")
     if key not in _FILTERS:
         _FILTERS.clear()  # сменился выбор — прежние модели не держим
         _FILTERS[key] = flt
@@ -187,7 +189,7 @@ def explain(db: Any, face_id: int, cfg: Any, *, data_dir: str, cache_dir: str, l
         return out
     from .runtime import PoseFilter
 
-    version = PoseFilter.from_config(cfg, override="all" if extra else None, log=lambda _m: None).version()
+    version = PoseFilter.from_config(cfg, override="all" if extra else None, log=lambda _m: None).decision_key()
     key = hashlib.sha1(json.dumps([CACHE_VERSION, face_id, out["box"], out["landmarks5"], version, extra],
                                   default=str).encode()).hexdigest()[:16]
     path = os.path.join(cache_dir, f"{face_id}-{key}.json")

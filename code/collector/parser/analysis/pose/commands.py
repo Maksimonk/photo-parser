@@ -7,7 +7,9 @@
   и все оценщики (метрики только для отчёта, на тестах ничего не подбирается);
 * ``pose check`` — проверка на ваших фото без разметки: меняется ли решение от отражения
   и поворота кадра, насколько оценщики согласны (база — только чтение);
-* ``pose show`` — что выбрано сейчас и как будет работать фильтр.
+* ``pose show`` — что выбрано сейчас и как будет работать фильтр;
+* ``pose unanimity`` — единогласие оценщиков (D-062): запас на валидации AFLW2000-3D, проверка
+  на отложенном тесте и BIWI (по сохранённым ответам оценщиков).
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ def register(subparsers) -> None:
                             ("select", "замер на валидации и выбор → configs/pose_selected.yaml"),
                             ("report", "итог на отложенном тесте (только для отчёта)"),
                             ("check", "проверка на ваших фото без разметки: устойчивость решения и согласие"),
+                            ("unanimity", "единогласие оценщиков (D-062): запас на валидации, проверка на тестах"),
                             ("show", "текущий выбор и настройки фильтра")):
         p = sub.add_parser(name, help=help_text)
         if name != "show":
@@ -125,6 +128,12 @@ def cmd_pose(args: argparse.Namespace, *, out: Callable[[str], None] = print) ->
         return _show(cfg, out)
     if args.pose_command == "check":
         return _check(args, cfg, out)
+    if args.pose_command == "unanimity":
+        from . import unanimity
+
+        result = unanimity.run(cfg, log=out)
+        out(json.dumps(result, ensure_ascii=False, indent=1) if args.json else unanimity.report(result))
+        return 0
     sel = read_selection() or {}
     if args.pose_command == "bench":
         objective = objective_from(cfg)

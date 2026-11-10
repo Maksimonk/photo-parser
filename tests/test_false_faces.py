@@ -178,7 +178,7 @@ def test_flags_of_rejected_faces_are_closed_and_never_opened(env):
         face_id = int(adb.query_one("SELECT face_id FROM faces")["face_id"])
         now = time.time()
         with adb.transaction():
-            mm.sync_flags(adb, face_id=face_id, check="gender",
+            mm.sync_flags(adb, face_id=face_id, check="headwear",
                           flags=[FlagSpec("models_disagree", 0.9, "x"), FlagSpec("low_agreement", 0.4, "y")],
                           details={}, now=now)
         rows = {r["reason"]: r for r in adb.query_all("SELECT * FROM review_flags WHERE face_id = ?", (face_id,))}
@@ -189,7 +189,7 @@ def test_flags_of_rejected_faces_are_closed_and_never_opened(env):
         closed = adb.query_all("SELECT status, resolved_by FROM review_flags WHERE face_id = ?", (face_id,))
         assert {(r["status"], r["resolved_by"]) for r in closed} == {("resolved", mm.RESOLVED_REJECTED)}
         with adb.transaction():
-            assert mm.sync_flags(adb, face_id=face_id, check="gender",
+            assert mm.sync_flags(adb, face_id=face_id, check="headwear",
                                  flags=[FlagSpec("models_disagree", 0.9, "x")], details={}, now=now) == 0
         assert not adb.query_all("SELECT * FROM review_flags WHERE status = 'open'")
     finally:

@@ -1,10 +1,14 @@
 """Поза в базе анализа: ответы оценщиков (``face_pose``) и итог по лицу (``face_pose_decision``).
 
 Итог применяет этап качества: решение reject → причина отказа (``pose_not_frontal`` /
-``pose_tilted``; отказ «не уверен» — тоже ``pose_not_frontal``: анфас не подтверждён,
-подробность — в ``face_pose_decision.reason``); uncertain (настройка ``pose_uncertain =
-ask``) → вопрос человеку (флаг «поворот головы»). Ручная метка «поворот головы» сильнее
-моделей: «анфас» — годно, иначе — отказ ``pose_not_frontal``.
+``pose_tilted``; отказ «поворот неясен» — тоже ``pose_not_frontal``: анфас не подтверждён,
+подробность — в ``face_pose_decision.reason`` = ``pose_uncertain`` / ``pose_unknown``, во «Найдено →
+Отклонённые» это отдельная причина); uncertain (настройка ``pose_uncertain = ask``) → вопрос
+человеку (флаг «поворот головы»). Ручная метка «поворот головы» сильнее моделей: «анфас» —
+годно, иначе — отказ ``pose_not_frontal``.
+
+Единогласие оценщиков (D-062, ``pose_unanimous``) пересчитывается по сохранённым ответам
+(``redecide``): смена настройки моделей позы не перезапускает.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from typing import Optional
 
 from ...db.connection import Database
 from .cone import KEEP, REASON_CONE, REASON_ROLL, REJECT, UNCERTAIN
+from .types import PoseEstimate
 
 POSE_REASONS = frozenset({REASON_CONE, REASON_ROLL})  # причины отказа, которые ставит фильтр позы
 POSE_CHECK = "head_pose"  # вопрос человеку при uncertain — атрибут «поворот головы»
@@ -126,6 +131,42 @@ def apply_manual(db: Database, face_id: int, cfg=None) -> Optional[str]:
 
             close_face_flags(db, face_id, time.time())
     return new
+
+
+def redecide(db: Database, flt, now: float) -> set[str]:
+    """Решения позы текущей версии фильтра — заново по сохранённым ответам оценщиков (без моделей).
+
+    Нужен для правил, не входящих в версию фильтра (единогласие ``pose_unanimous``): поменяли
+    настройку — решение лиц меняется сразу при следующем анализе. Вернуть sha256 картинок, где
+    решение сменилось (их этап качества пересчитает годность). Повторный вызов ничего не меняет.
+    """
+    from .cone import decide, resolve
+
+    version = flt.version()
+    rows = db.query_all(
+        "SELECT d.*, f.sha256 FROM face_pose_decision d JOIN faces f ON f.face_id = d.face_id "
+        "WHERE d.filter_version = ? AND d.yaw IS NOT NULL AND d.pitch IS NOT NULL", (version,))
+    if not rows:
+        return set()
+    ests: dict[int, dict[str, PoseEstimate]] = {}
+    marks = ",".join("?" * len(rows))
+    for p in db.query_all(f"SELECT * FROM face_pose WHERE face_id IN ({marks})", [int(r["face_id"]) for r in rows]):
+        ests.setdefault(int(p["face_id"]), {})[p["backend"]] = PoseEstimate(
+            p["backend"], p["yaw"], p["pitch"], p["roll"], float(p["confidence"] or 0.0), 0.0, p["error"])
+    changed: set[str] = set()
+    for r in rows:
+        face_id = int(r["face_id"])
+        got = ests.get(face_id, {})
+        fell_back = bool(r["fallback"])
+        guard = got.get(flt.guard) if flt.guard else None
+        guard_cone = guard.cone if guard is not None and guard.ok and not fell_back else None
+        out = resolve(decide(r["yaw"], r["pitch"], r["roll"], flt.rules, spread=r["spread"], guard_cone=guard_cone,
+                             member_cones=flt.member_cones(got), fell_back=fell_back), flt.uncertain)
+        if (out.decision, out.reason) != (r["decision"], r["reason"]):
+            db.execute("UPDATE face_pose_decision SET decision = ?, reason = ?, computed_at = ? WHERE face_id = ?",
+                       (out.decision, out.reason, now, face_id))
+            changed.add(r["sha256"])
+    return changed
 
 
 def flag_text(d: dict) -> str:

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -76,6 +76,11 @@ class ConeRules:
     # «годно» → uncertain (ловит редкие грубые промахи одной модели: профиль принят за анфас)
     guard_max: Optional[float] = None
     shift: float = 0.0
+    # единогласие (D-062): годно, только если КАЖДЫЙ ответивший участник ансамбля видит конус
+    # ≤ порога решения + ``unanimous_slack``; иначе (или ансамбль на лице не собрался и решает
+    # запасной оценщик) — uncertain: «поворот неясен». Выбрано на AFLW2000-3D (валидация), проверено на тесте и BIWI
+    unanimous: bool = False
+    unanimous_slack: float = 0.0
 
     @property
     def threshold(self) -> float:
@@ -84,7 +89,8 @@ class ConeRules:
 
     def to_dict(self) -> dict:
         return {"max_cone": self.max_cone, "max_roll": self.max_roll, "margin": self.margin,
-                "max_spread": self.max_spread, "guard_max": self.guard_max, "shift": self.shift}
+                "max_spread": self.max_spread, "guard_max": self.guard_max, "shift": self.shift,
+                "unanimous": self.unanimous, "unanimous_slack": self.unanimous_slack}
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> "ConeRules":
@@ -97,7 +103,14 @@ class ConeRules:
                    margin=float(data.get("margin", 0.0) or 0.0),
                    max_spread=None if spread is None else float(spread),
                    guard_max=None if guard is None else float(guard),
-                   shift=float(data.get("shift", 0.0) or 0.0))
+                   shift=float(data.get("shift", 0.0) or 0.0),
+                   unanimous=bool(data.get("unanimous", False)),
+                   unanimous_slack=float(data.get("unanimous_slack", 0.0) or 0.0))
+
+    @property
+    def member_limit(self) -> float:
+        """Единогласие: конус каждого участника — не больше этого (градусы)."""
+        return self.threshold + self.unanimous_slack
 
 
 @dataclass(frozen=True)
@@ -107,8 +120,13 @@ class Decision:
 
 
 def decide(yaw: Optional[float], pitch: Optional[float], roll: Optional[float], rules: ConeRules,
-           *, spread: Optional[float] = None, guard_cone: Optional[float] = None) -> Decision:
-    """Решение по одной (итоговой) оценке позы; ``guard_cone`` — конус по оценщику-страховке."""
+           *, spread: Optional[float] = None, guard_cone: Optional[float] = None,
+           member_cones: Optional[Sequence[float]] = None, fell_back: bool = False) -> Decision:
+    """Решение по одной (итоговой) оценке позы; ``guard_cone`` — конус по оценщику-страховке.
+
+    ``member_cones`` — конусы ответивших участников ансамбля, ``fell_back`` — ансамбль не ответил
+    и решает запасной оценщик: при ``rules.unanimous`` оба случая дают uncertain, если согласия нет.
+    """
     if yaw is None or pitch is None or not (math.isfinite(yaw) and math.isfinite(pitch)):
         return Decision(UNCERTAIN, REASON_UNKNOWN)
     if rules.max_spread is not None and spread is not None and spread > rules.max_spread:
@@ -120,9 +138,26 @@ def decide(yaw: Optional[float], pitch: Optional[float], roll: Optional[float], 
         return Decision(REJECT, REASON_CONE)
     if rules.guard_max is not None and guard_cone is not None and guard_cone > rules.guard_max:
         return Decision(UNCERTAIN, REASON_UNCERTAIN)  # страховка не согласна: не анфас
+    if rules.unanimous and not unanimous_ok(rules, member_cones, fell_back):
+        return Decision(UNCERTAIN, REASON_UNCERTAIN)  # не все оценщики видят анфас: поворот неясен
     if rules.max_roll is not None and roll is not None and math.isfinite(roll) and abs(roll) > rules.max_roll:
         return Decision(REJECT, REASON_ROLL)
     return Decision(KEEP, None)
+
+
+def unanimous_ok(rules: ConeRules, member_cones: Optional[Sequence[float]], fell_back: bool = False) -> bool:
+    """Единогласие: все ответившие участники видят анфас.
+
+    * ``member_cones`` None — решает одиночный оценщик, выбранный сам по себе (не ансамбль): проверять не с чем;
+    * решает запасной оценщик (``fell_back``), а кто-то из участников ансамбля на этом лице ответил — ансамбль
+      работает, но согласия нет: неясно. Не ответил ни один участник (обычно у них нет весов: так на
+      установке без ``models download``) — решение запасного остаётся, как до D-062.
+    """
+    if fell_back:
+        return not member_cones
+    if not member_cones:
+        return True
+    return max(float(c) for c in member_cones) <= rules.member_limit
 
 
 # что делать с ответом «не уверен»: отказ (по умолчанию — без ручной работы) или вопрос человеку

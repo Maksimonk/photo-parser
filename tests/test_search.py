@@ -121,13 +121,13 @@ def test_why_speaks_plain_words(adb):
     assert why[4].endswith("ещё и размыто")
     assert "наклонена набок на 20°" in why[5]
     assert why[8] == "скрыто как дубль: у человека есть лицо лучше"
-    assert why[9].startswith("оценщики позы расходятся")
+    assert why[9] == "поворот неясен — анфас не подтверждён: оценщики позы расходятся на 2°"
     assert why[10] == "голова наклонена набок на 15.4°, допустимо до 15°"  # у границы — с десятой
     assert why[11] == "мелкое лицо: 9 px между глазами, нужно от 16"
     near = search.search(adb, search.Query.from_params({"max_cone": "18"}), CFG)
     near_why = {i["face_id"]: i["why"] for i in near["items"]}
     assert near_why[3] == "за порогом 15°: голова повёрнута на 17° (влево и вверх)"
-    assert near_why[9] == "оценщики позы спорят: голова повёрнута на 11° (влево и вниз)"
+    assert near_why[9] == "поворот неясен: оценщики позы расходятся на 2°; голова повёрнута на 11° (влево и вниз)"
     assert search.direction(0.0, 0.0) == "" and search.direction(-9.0, 7.0) == "вправо и вниз"
 
 

@@ -38,7 +38,9 @@ ANGLES = (("8", "до 8°"), ("", "до {max}°"), ("any", "все"),
           ("gt8", "больше 8°"), ("gt15", "больше 15°"))
 DUP_HIDDEN = "dup_hidden"  # псевдо-причина: скрыто как дубль (решение по дублям), а не отказ фильтра
 USER_DROPPED = "user_dropped"  # псевдо-причина: человек сказал «не выгружать» вне группы дублей
-POSE_UNCERTAIN = "pose_uncertain"  # отказ «не уверен» — в faces.reject_reason это pose_not_frontal
+POSE_UNCERTAIN = "pose_uncertain"  # отказ «поворот неясен» — в faces.reject_reason это pose_not_frontal
+POSE_UNKNOWN = "pose_unknown"  # ни один оценщик не дал позу — во «Найдено» та же причина «поворот неясен»
+_UNCLEAR = (POSE_UNCERTAIN, POSE_UNKNOWN)
 _MANUAL_NOT_FRONTAL = ("slight_turn", "strong_turn", "profile")
 
 # ключ сортировки: (выражение над колонками выборки, направление)
@@ -155,7 +157,8 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
     sql = f"""
         SELECT f.face_id, f.sha256, f.image_id, f.w, f.h, f.det_score, f.reject_reason, f.detector,
                q.total AS quality, q.sharpness, q.inter_eye_px, fq.value_num AS face_quality,
-               d.cone, d.yaw, d.pitch, d.roll, d.spread, d.reason AS pose_reason,
+               d.cone, d.yaw, d.pitch, d.roll, d.spread, d.reason AS pose_reason, d.fallback AS pose_fallback,
+               d.used AS pose_used,
                ml.value AS manual_pose, (ex.face_id IS NOT NULL) AS dup_hidden, sel.value AS selection,
                EXISTS (SELECT 1 FROM face_dup_face_decisions fd WHERE fd.face_id = f.face_id
                         AND fd.superseded_by IS NULL AND fd.decision = 'drop' AND fd.group_key IS NULL
@@ -199,7 +202,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
 def _reason_expr() -> str:
     """Причина для фильтра «почему отклонено»: скрыто дублем / «не уверен» / reject_reason."""
     return (f"CASE WHEN user_dropped THEN '{USER_DROPPED}' WHEN dup_hidden THEN '{DUP_HIDDEN}' "
-            f"WHEN reject_reason = '{REASON_POSE_NOT_FRONTAL}' AND pose_reason = '{POSE_UNCERTAIN}' "
+            f"WHEN reject_reason = '{REASON_POSE_NOT_FRONTAL}' AND pose_reason IN ('{POSE_UNCERTAIN}', '{POSE_UNKNOWN}') "
             f"THEN '{POSE_UNCERTAIN}' ELSE reject_reason END")
 
 
@@ -319,6 +322,8 @@ def search(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality"
         # «почти анфас» — только в годных при смягчённом пороге; в отклонённых — обычная причина
         it["status"] = st if st != "near" or q.status == "good" else "rejected"
         _strict_details(db, it, cfg)
+    _pose_members(db, items, cfg)
+    for it in items:
         it["why"] = why(it, cfg)
     cursor = None
     if len(items) == limit:
@@ -350,6 +355,7 @@ def face_status(db: Database, face_id: int, cfg: AnalysisConfig) -> Optional[dic
     st = out.pop("st")
     out["status"] = "rejected" if st == "near" else st
     _strict_details(db, out, cfg, warnings=True)
+    _pose_members(db, [out], cfg)
     out["why"] = why(out, cfg)
     out["direction"] = direction(out.get("yaw"), out.get("pitch"))
     out["max_cone"] = _default_cone(cfg)
@@ -472,8 +478,8 @@ def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
         return None
     limit = _default_cone(cfg)
     if status == "near":
-        if row.get("pose_reason") == POSE_UNCERTAIN:
-            return f"оценщики позы спорят: голова {_turned(row, limit)}"
+        if row.get("pose_reason") in _UNCLEAR:
+            return f"поворот неясен: {unclear_text(row, cfg)}; голова {_turned(row, limit)}"
         return f"за порогом {limit:.0f}°: голова {_turned(row, limit)}"
     if row.get("user_dropped"):
         return "вы убрали: не выгружать (файл остаётся)"
@@ -493,10 +499,8 @@ def _reason_text(row: dict[str, Any], cfg: AnalysisConfig, reason: Optional[str]
     if reason == REASON_POSE_NOT_FRONTAL:
         if row.get("manual_pose") in _MANUAL_NOT_FRONTAL:
             return "вы отметили: не анфас"
-        if row.get("pose_reason") == POSE_UNCERTAIN:
-            spread = row.get("spread")
-            return ("оценщики позы расходятся — анфас не подтверждён"
-                    + (f" (на {spread:.0f}°)" if spread is not None else ""))
+        if row.get("pose_reason") in _UNCLEAR:
+            return f"поворот неясен — анфас не подтверждён: {unclear_text(row, cfg)}"
         if cone is None:
             return "поворот головы не удалось оценить"
         text = f"голова {_turned(row, limit)}, допустимо до {limit:.0f}°"
@@ -549,6 +553,49 @@ def _reason_text(row: dict[str, Any], cfg: AnalysisConfig, reason: Optional[str]
         REASON_MANUAL_REMOVED: "убрано вручную",
     }
     return texts.get(reason, reason)
+
+
+def _pose_members(db: Database, items: list[dict[str, Any]], cfg: AnalysisConfig) -> None:
+    """Лицам с неясным поворотом — конусы участников ансамбля и предел единогласия (для «почему»)."""
+    unclear = [it for it in items if it.get("pose_reason") in _UNCLEAR and it.get("face_id") is not None]
+    if not unclear:
+        return
+    from .pose.selector import read_selection
+
+    choice = (read_selection() or {}).get("choice") or {}
+    members = list((choice.get("ensemble") or {}).get("members") or [])
+    shift = cfg.pose_shift if cfg.pose_shift is not None else float((choice.get("rules") or {}).get("shift") or 0.0)
+    limit = float(cfg.pose_max_cone) + float(shift) + float(getattr(cfg, "pose_unanimous_slack", 0.0) or 0.0)
+    ids = [int(it["face_id"]) for it in unclear]
+    got: dict[int, dict[str, float]] = {}
+    if members:
+        rows = db.query_all(
+            f"SELECT face_id, backend, yaw, pitch FROM face_pose WHERE error IS NULL AND yaw IS NOT NULL "
+            f"AND face_id IN ({','.join('?' * len(ids))})", ids)
+        from .pose.cone import cone_angle
+
+        for r in rows:
+            if r["backend"] in members and r["pitch"] is not None:
+                got.setdefault(int(r["face_id"]), {})[r["backend"]] = cone_angle(float(r["yaw"]), float(r["pitch"]))
+    for it in unclear:
+        it["pose_members"] = got.get(int(it["face_id"]), {})
+        it["member_limit"] = limit if getattr(cfg, "pose_unanimous", True) else None
+
+
+def unclear_text(row: dict[str, Any], cfg: AnalysisConfig) -> str:
+    """Почему поворот неясен (D-062): кто из оценщиков не видит анфас, запасной оценщик, разброс."""
+    if row.get("pose_reason") == POSE_UNKNOWN or row.get("cone") is None:
+        return "ни один оценщик позы не дал ответа"
+    if row.get("pose_fallback"):
+        return "ответил только запасной оценщик — согласия моделей нет"
+    members = row.get("pose_members") or {}
+    limit = row.get("member_limit")
+    if members and limit is not None:
+        over = [f"{n} — {c:.0f}°" for n, c in members.items() if c is not None and c > limit]
+        if over:
+            return f"не все оценщики видят анфас ({', '.join(over)}; нужно до {limit:.1f}°)"
+    spread = row.get("spread")
+    return "оценщики позы расходятся" + (f" на {spread:.0f}°" if spread is not None else "")
 
 
 def _low_quality(row: dict[str, Any], cfg: AnalysisConfig) -> bool:
