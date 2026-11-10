@@ -37,10 +37,11 @@
     return p;
   };
 
+  // текст (плитка экранирует его сама): высота лица по рамке моделей; мельче порога — с пометкой
   window.strictSize = (it) => {
     if (it.h == null) return "";
     const small = minSize() && it.h < minSize();
-    return `<span title="высота лица (рамка моделей), px${small ? ` — меньше ${minSize()}` : ""}"${small ? ' style="color:#b91c1c"' : ""}>${Math.round(it.h)} px</span>`;
+    return `${Math.round(it.h)} px${small ? ` < ${minSize()}` : ""}`;
   };
 
   window.strictButtons = (it) => {
@@ -86,7 +87,7 @@
     }
     if (f.not_live != null) parts.push(`не живое лицо (рисунок, статуя, маска…): <b${f.not_live >= 0.6 ? ' class="bad"' : ""}>${Math.round(f.not_live * 100)} %</b>`);
     const sel = f.selection;
-    const can = !NOT_OVERRIDABLE.includes(f.reject_reason);
+    const can = !NOT_OVERRIDABLE.includes(f.reject_reason) && !d.excluded;  // скрытое дублем решается в «Дублях»
     const btns = sel ? `<span class="hint">${esc(SEL_RU[sel] || sel)}</span> <button class="btn" data-sel="none">снять решение</button>`
       : f.status === "good" ? '<button class="btn" data-sel="reject">не годно</button>'
       : can ? '<button class="btn" data-sel="accept">всё же годное</button> <button class="btn" data-sel="reject">подтвердить отказ</button>' : "";

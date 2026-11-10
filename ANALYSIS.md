@@ -221,6 +221,10 @@ SELECT sha256, MIN(image_id), path, …
     меньшая сторона кадра) → `too_small`. 5 % — граница «фон/толпа»: в портрете и
     поясном кадре лицо занимает 15–40 % стороны, в ростовом 8–12 %; 40 px —
     ниже SFace (вход 112×112) выравнивает уже скорее шум;
+  * **строгий отбор (D-057)**: высота итоговой рамки лица (консенсус детекторов, как лицо видят
+    модели, без запаса кропа) < `min_face_height_px` (400 px) → `too_small`; проверяется и здесь
+    (мелким лицам модели атрибутов не считаются), и на этапе качества; смена порога применяется к
+    разобранным лицам в начале анализа (`strict.refilter`);
   * эвристика «рисунок/мультфильм» → `not_photo` (ниже).
 * После детекции обновляется старая таблица `image_analysis` (для счётчика
   дашборда): `has_face` (есть лицо без причины), `face_count`, `metadata_json`;
@@ -396,6 +400,9 @@ x, y, w, h, det_score, detector, embedder` и все компоненты кач
 | `detect_score_floor` / `detect_nms_threshold` / `detect_top_k` | 0.5 / 0.3 / 5000 | параметры YuNet |
 | `min_det_score` | 0.7 | ниже — `low_confidence` |
 | `min_face_fraction` / `min_face_px` | 0.05 / 40 | ниже — `too_small` |
+| `min_face_height_px` | 400 | px, высота рамки лица; ниже — `too_small` (D-057; 0 — не проверять) |
+| `passport_filter` | true | грубые нарушения «как на паспорт» → `passport` (analysis/passport.py) |
+| `not_live_min` | 0.6 | вероятность «не живое лицо» (CLIP `face_realness`) → `not_live`; > 1 — не проверять |
 | `cartoon_filter` / `cartoon_flat_fraction` | true / 0.55 | эвристика `not_photo` |
 | `min_inter_eye_px` / `resolution_target_px` | 16 / 90 | `too_small` по IPD / насыщение resolution |
 | `sharpness_scale` / `blur_min_sharpness` | 20 / 12 | шкала LoG-резкости / порог `blurry` (замеры в config.py) |
