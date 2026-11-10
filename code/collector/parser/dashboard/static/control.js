@@ -1,0 +1,778 @@
+/* «Управление»: задачи кнопками (белый список сервера), живой журнал, история, настройки формой.
+   Сервер: dashboard/control_api.py. Запись — POST JSON с заголовком X-Photo-Parser: 1. */
+(function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmt = (n) => (n == null ? "—" : Number(n).toLocaleString("ru-RU"));
+  const STATUS = { starting: "запускается", running: "идёт", stopping: "останавливается", done: "готово",
+    warn: "готово с предупреждениями", failed: "ошибка", stopped: "остановлено", interrupted: "прервано: процесс исчез",
+    killed: "прервано" };
+
+  async function api(path, body) {
+    const opt = body === undefined ? { cache: "no-store" } : { method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-Photo-Parser": "1" }, body: JSON.stringify(body) };
+    const r = await fetch(path, opt);
+    let data;
+    try { data = await r.json(); } catch (_e) { data = { error: `HTTP ${r.status}` }; }
+    if (!r.ok) { const e = new Error(data.error || `HTTP ${r.status}`); e.status = r.status; throw e; }
+    return data;
+  }
+
+  function when(ts) {
+    if (!ts) return "—";
+    const d = new Date(ts * 1000), now = new Date();
+    const hm = d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    return d.toDateString() === now.toDateString() ? hm : `${d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" })} ${hm}`;
+  }
+  function dur(sec) {
+    if (sec == null || !isFinite(sec)) return "—";
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return `${sec} с`;
+    if (sec < 3600) return `${Math.floor(sec / 60)} мин ${sec % 60} с`;
+    return `${Math.floor(sec / 3600)} ч ${Math.floor((sec % 3600) / 60)} мин`;
+  }
+  function taskSeconds(t) {
+    if (t.seconds != null) return t.seconds;
+    if (t.finished_at && t.started_at) return t.finished_at - t.started_at;
+    if (t.started_at) return Date.now() / 1000 - t.started_at;
+    return null;
+  }
+
+  // --- вкладки (#tab=…&open=…&task=…) ---------------------------------------------------
+  const state = { tab: "now", catalog: null, status: null, tasks: [], view: null, settings: null };
+
+  function parseHash() {
+    const out = {};
+    for (const part of location.hash.replace(/^#/, "").split("&")) {
+      const [k, v] = part.split("=");
+      if (k) out[decodeURIComponent(k)] = decodeURIComponent(v || "");
+    }
+    return out;
+  }
+  function setTab(tab, extra) {
+    if (!$(tab)) tab = "now";
+    state.tab = tab;
+    for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("active", b.dataset.tab === tab);
+    for (const s of document.querySelectorAll("main .panel")) s.classList.toggle("active", s.id === tab);
+    $("layout").classList.toggle("full", tab === "asettings" || tab === "csettings");
+    const hash = `#tab=${tab}` + Object.entries(extra || {}).map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join("");
+    if (location.hash !== hash) history.replaceState(null, "", hash);
+    if ((tab === "asettings" || tab === "csettings") && !state.settings) loadSettings();
+    if (tab === "history") loadTasks();
+  }
+  $("tabs").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-tab]");
+    if (b) setTab(b.dataset.tab);
+  });
+
+  // --- сводка «Сейчас» --------------------------------------------------------------------
+  function jobsPending(a) {
+    let pending = 0, failed = 0;
+    for (const st of Object.values((a && a.jobs) || {})) { pending += (st.pending || 0) + (st.in_progress || 0); failed += st.failed || 0; }
+    return { pending, failed };
+  }
+
+  function renderStatus(s) {
+    state.status = s;
+    if (window.ppAppBar) window.ppAppBar.update(s);
+    const c = s.collector || {}, a = s.analysis || {}, q = s.queue || {}, links = s.links || {};
+    const bg = a.background || {}, fg = a.foreground || {};
+    const jp = jobsPending(a);
+    const ours = (s.tasks || []).filter((t) => t.running);
+    $("runBadge").textContent = ours.length ? String(ours.length) : "";
+    const stats = [];
+    stats.push({ l: "Сбор", n: c.running ? (c.purpose === "watch" ? "автосбор" : "идёт") : "не идёт",
+      s: c.running ? `pid ${c.pid || "?"}${c.since ? ", с " + c.since : ""}${c.stop_requested ? " · останавливается" : ""}`
+        : `страниц разобрано ${fmt(links.parsed)}`, cls: c.running ? "live" : "" });
+    stats.push({ l: "Очередь", n: fmt(q.due_now), s: q.error ? "база занята" : `можно сейчас; всего ждут ${fmt(q.waiting)}`,
+      cls: !c.running && q.due_now ? "warn" : "" });
+    stats.push({ l: "Анализ лиц", n: bg.running ? "в фоне" : fg.running ? "идёт" : "не идёт",
+      s: jp.pending ? `заданий ждут: ${fmt(jp.pending)}` : a.db ? a.db : "новых заданий нет",
+      cls: bg.running || fg.running ? "live" : jp.pending ? "warn" : "" });
+    stats.push({ l: "Годных лиц", n: fmt(a.faces_kept), s: `всего лиц ${fmt(a.faces)}, людей ${fmt(a.persons)}`, href: "/review#tab=found" });
+    stats.push({ l: "Ждут разметки", n: fmt(a.review_open_faces), s: `ручных меток ${fmt(a.manual_labels)}`, href: "/review#tab=label",
+      cls: a.review_open_faces ? "warn" : "" });
+    if (s.disk_free_mb != null) stats.push({ l: "Свободно на диске", n: `${fmt(Math.round(s.disk_free_mb / 1024))} ГБ`, s: "" ,
+      cls: s.disk_free_mb < 2048 ? "warn" : "" });
+    $("stats").innerHTML = stats.map((x) => `<div class="stat ${x.cls || ""}">${x.href ? `<a href="${x.href}" style="color:inherit;text-decoration:none">` : ""}`
+      + `<div class="l">${esc(x.l)}</div><div class="n">${esc(x.n)}</div><div class="s">${esc(x.s)}</div>${x.href ? "</a>" : ""}</div>`).join("");
+    renderNext(s, jp);
+    renderProcs(s, ours);
+    const p = s.paths || {};
+    $("paths").innerHTML = [["Данные", p.data], ["Папки фото", p.photos], ["Выгрузки", p.export], ["Очередь (queue.txt)", p.queue_file],
+      ["Журналы задач", p.tasks]].filter((x) => x[1]).map(([k, v]) => `${esc(k)}: <code>${esc(v)}</code>`).join("<br>");
+  }
+
+  function renderNext(s, jp) {
+    const c = s.collector || {}, a = s.analysis || {}, q = s.queue || {}, links = s.links || {}, m = s.models || {};
+    const out = [];
+    const open = (kind, text) => `<button class="link" data-open="${kind}">${esc(text)}</button>`;
+    if (!s.db_exists || !links.total) {
+      out.push(["Начните со сбора: вставьте ссылки или домены — или загрузите .txt / .xlsx со списком.", open("collect", "Собрать по ссылкам"), "шаг 1"]);
+    }
+    if (c.running) {
+      out.push([`Идёт ${c.purpose === "watch" ? "автосбор" : "сбор"}. Окно браузера — на этом компьютере: если сайт покажет капчу, пройдите её там, сбор ждёт.`,
+        open("stop_collector", "Остановить сбор"), "сейчас"]);
+    } else if (q.due_now) {
+      out.push([`В очереди ${fmt(q.due_now)} страниц можно разобрать сейчас.`, open("queue", "Разобрать очередь"), "сбор"]);
+    }
+    if (q.queue_file_not_imported) {
+      out.push([`В queue.txt ${fmt(q.queue_file_not_imported)} новых ссылок — «Разобрать очередь» подхватит их сама.`, open("queue", "Разобрать очередь"), "сбор"]);
+    }
+    if (m.installed === false) {
+      out.push(["Анализ лиц не установлен — обновление поставит библиотеки и модели.", open("upgrade", "Обновить программу"), "установка"]);
+    } else if (m.missing && m.missing.length) {
+      out.push([`Не хватает весов моделей: ${m.missing.length} (${m.missing.slice(0, 4).join(", ")}${m.missing.length > 4 ? "…" : ""}).`,
+        open("models_download", "Скачать веса"), "модели"]);
+    }
+    const bg = a.background || {}, fg = a.foreground || {};
+    if (bg.running || fg.running) {
+      out.push([`Анализ лиц идёт${bg.running ? " в фоне" : ""}${jp.pending ? `: ждут ${fmt(jp.pending)} заданий` : ""}. Новые лица появляются в «Найдено» по ходу.`,
+        `<button class="link" data-ext="analysis">Журнал анализа</button>`, "сейчас"]);
+    } else if (jp.pending) {
+      out.push([`Ждут анализа ${fmt(jp.pending)} заданий.`, open("analyze", "Анализ лиц — разово"), "анализ"]);
+    }
+    if (jp.failed) out.push([`Заданий анализа с ошибкой: ${fmt(jp.failed)} — подробности в «Обзор сбора» → «Ошибки».`, `<a href="/#tab=errors">Ошибки</a>`, "внимание"]);
+    if (a.faces_kept) {
+      out.push([`Готово годных лиц: ${fmt(a.faces_kept)}. Посмотреть и отобрать — «Найдено»; выгрузить — zip.`,
+        `<a href="/review#tab=found">Найдено</a> · ${open("export_zip", "Выгрузить zip")}`, "результат"]);
+    }
+    if (a.review_open_faces) {
+      out.push([`Модели спорят по ${fmt(a.review_open_faces)} лицам — ответы улучшат ансамбль.`, `<a href="/review#tab=label">Разметить</a>`, "разметка"]);
+    }
+    if (!out.length) out.push(["Всё спокойно: ничего не идёт и не ждёт.", open("collect", "Собрать ещё"), "ok"]);
+    $("next").innerHTML = out.map(([text, act, tag]) => `<li><span class="tag ${tag === "результат" || tag === "ok" ? "ok" : tag === "внимание" || tag === "модели" ? "warn" : ""}">${esc(tag)}</span>`
+      + `<span class="what">${esc(text)}</span><span>${act}</span></li>`).join("");
+  }
+
+  function renderProcs(s, ours) {
+    const c = s.collector || {}, a = s.analysis || {};
+    const rows = [];
+    for (const t of ours) {
+      rows.push(`<div class="proc"><span class="st ${t.status}">${esc(STATUS[t.status] || t.status)}</span><span class="what"><b>${esc(t.title)}</b>`
+        + ` <span class="muted small">с ${when(t.started_at)}, ${dur(taskSeconds(t))}</span></span>`
+        + `<button class="btn" data-view="${t.id}">Журнал</button></div>`);
+    }
+    const oursCollector = ours.some((t) => t.conflict === "collector");
+    if (c.running && !oursCollector) {
+      rows.push(`<div class="proc"><span class="st running">идёт</span><span class="what"><b>${c.purpose === "watch" ? "Автосбор" : "Сбор"}</b>`
+        + ` <span class="muted small">запущен не отсюда (меню / терминал), pid ${esc(c.pid || "?")}${c.since ? ", с " + esc(c.since) : ""}</span></span>`
+        + `<button class="btn" data-ext="console">Терминал</button> <button class="btn danger" data-open="stop_collector">Остановить</button></div>`);
+    }
+    const bg = a.background || {}, fg = a.foreground || {};
+    if (bg.running) {
+      rows.push(`<div class="proc"><span class="st running">идёт</span><span class="what"><b>Анализ лиц в фоне</b>`
+        + ` <span class="muted small">pid ${esc(bg.pid || "?")}${bg.since ? ", с " + esc(bg.since) : ""}; запускается сбором сам и сам заканчивает</span></span>`
+        + `<button class="btn" data-ext="analysis">Журнал</button> <button class="btn danger" data-bgstop="1">Остановить</button></div>`);
+    } else if (fg.running && !ours.some((t) => t.conflict === "analysis")) {
+      rows.push(`<div class="proc"><span class="st running">идёт</span><span class="what"><b>Анализ лиц</b>`
+        + ` <span class="muted small">запущен не отсюда, pid ${esc(fg.pid || "?")}</span></span></div>`);
+    }
+    $("procs").innerHTML = rows.length ? rows.join("") : `<span class="muted">Ничего не идёт.</span>`;
+    // бейдж «идёт» в карточках задач
+    for (const node of document.querySelectorAll("details.task")) {
+      const run = ours.find((t) => t.kind === node.dataset.kind);
+      const badge = node.querySelector(".run");
+      if (badge) badge.hidden = !run;
+    }
+  }
+
+  document.addEventListener("click", async (e) => {
+    const openBtn = e.target.closest("[data-open]");
+    if (openBtn) { e.preventDefault(); openTask(openBtn.dataset.open); return; }
+    const view = e.target.closest("[data-view]");
+    if (view) { e.preventDefault(); showTask(view.dataset.view); return; }
+    const ext = e.target.closest("[data-ext]");
+    if (ext) { e.preventDefault(); showExternal(ext.dataset.ext); return; }
+    const bgstop = e.target.closest("[data-bgstop]");
+    if (bgstop) {
+      e.preventDefault();
+      if (!confirm("Остановить фоновый анализ? Сделанное сохранено; продолжится при следующем сборе или задачей «Анализ лиц».")) return;
+      try { await api("/api/control/background/stop", {}); } catch (err) { alert(err.message); }
+      refreshStatus(true);
+    }
+  });
+
+  let statusTimer = null;
+  async function refreshStatus(fresh) {
+    clearTimeout(statusTimer);
+    try { renderStatus(await api("/api/control/status" + (fresh ? "?fresh=1" : ""))); } catch (_e) { /* следующий раз */ }
+    statusTimer = setTimeout(refreshStatus, document.hidden ? 15000 : 3000);
+  }
+
+  // --- задачи ------------------------------------------------------------------------------
+  function fieldHtml(kind, p) {
+    const id = `f-${kind.id}-${p.name}`;
+    const help = p.help ? `<small>${esc(p.help)}</small>` : "";
+    if (p.kind === "flag") {
+      return `<label class="field check"><input type="checkbox" id="${id}" data-p="${p.name}" ${p.default ? "checked" : ""}>`
+        + `<div><span>${esc(p.label)}</span>${help}</div></label>`;
+    }
+    if (p.kind === "int" || p.kind === "float") {
+      const lim = [p.min != null ? `min="${p.min}"` : "", p.max != null ? `max="${p.max}"` : ""].join(" ");
+      return `<label class="field"><span>${esc(p.label)}</span><input type="number" id="${id}" data-p="${p.name}" ${lim}`
+        + ` step="${p.kind === "int" ? 1 : "any"}" placeholder="${p.default != null ? esc(p.default) : kind.group === "collect" ? "как в настройках" : "по умолчанию"}">${help}</label>`;
+    }
+    if (p.kind === "choice") {
+      const opts = p.choices.map(([v, l]) => `<option value="${esc(v)}" ${v === (p.default || "") ? "selected" : ""}>${esc(l)}</option>`).join("");
+      return `<label class="field"><span>${esc(p.label)}</span><select id="${id}" data-p="${p.name}">${opts}</select>${help}</label>`;
+    }
+    if (p.kind === "multi") {
+      const boxes = p.choices.map(([v, l]) => `<label><input type="checkbox" data-m="${p.name}" value="${esc(v)}">${esc(l)}</label>`).join("");
+      return `<div class="field wide"><span>${esc(p.label)}</span><div class="multi">${boxes || '<span class="muted small">список пуст (анализ не установлен?)</span>'}</div>${help}</div>`;
+    }
+    if (p.kind === "text") {
+      return `<label class="field"><span>${esc(p.label)}</span><input type="text" id="${id}" data-p="${p.name}" placeholder="${esc(p.placeholder || "")}"`
+        + ` autocomplete="off" spellcheck="false">${help}</label>`;
+    }
+    if (p.kind === "urls") {
+      return `<div class="field wide"><span>${esc(p.label)}</span>`
+        + `<textarea id="${id}" data-p="${p.name}" rows="6" spellcheck="false" placeholder="https://example.com/page\nexample.org"></textarea>`
+        + `<div class="actions small"><label class="btn">Загрузить .txt / .csv / .xlsx<input type="file" hidden accept=".txt,.csv,.xlsx,.xlsm,text/plain" data-upload="${id}"></label>`
+        + `<button type="button" class="btn" data-domains="${id}" title="Домены, которые уже спарсены, — для повторного сбора">Взять домены из Excel/domains.xlsx</button>`
+        + `<span class="urlinfo" id="${id}-info"></span></div>${help}</div>`;
+    }
+    return "";
+  }
+
+  function readParams(kind, root) {
+    const out = {};
+    for (const p of kind.params) {
+      if (p.kind === "multi") {
+        out[p.name] = [...root.querySelectorAll(`[data-m="${p.name}"]:checked`)].map((x) => x.value);
+        continue;
+      }
+      const input = root.querySelector(`[data-p="${p.name}"]`);
+      if (!input) continue;
+      if (p.kind === "flag") out[p.name] = input.checked;
+      else if (p.kind === "int" || p.kind === "float") out[p.name] = input.value === "" ? null : Number(input.value);
+      else out[p.name] = input.value;
+    }
+    return out;
+  }
+
+  function renderCatalog(cat) {
+    state.catalog = cat;
+    const html = [];
+    for (const [gid, gname] of cat.groups) {
+      const kinds = cat.kinds.filter((k) => k.group === gid);
+      if (!kinds.length) continue;
+      html.push(`<div class="group"><h2>${esc(gname)}</h2>`);
+      if (gid === "collect") {
+        html.push(`<p class="note">Окно браузера сбора открывается на компьютере, где запущена программа (адрес этой страницы — 127.0.0.1). `
+          + `Если сайт покажет капчу или попросит войти — сделайте это в том окне: с галочкой «Я у этого компьютера» сбор ждёт вас; `
+          + `без неё страница с капчей откладывается и вернётся позже.</p>`);
+      }
+      for (const k of kinds) {
+        html.push(`<details class="task" data-kind="${k.id}" id="task-${k.id}"><summary><span class="t">${esc(k.title)}</span>`
+          + `<span class="run" hidden>идёт</span><span class="c" title="${esc(k.command)}">${esc(k.command)}</span></summary><div class="tbody">`
+          + `<p>${esc(k.help)}</p>${k.params.length ? `<div class="fields">${k.params.map((p) => fieldHtml(k, p)).join("")}</div>` : ""}`
+          + (k.confirm ? `<p class="note">Перед обновлением остановите сбор и анализ. Обновление делает копию баз; после него перезапустите программу `
+            + `(<code>python main.py</code>) — эта страница работает на старом коде, пока её процесс не перезапущен.</p>` : "")
+          + `<div class="actions"><button class="btn primary" data-start="${k.id}">Запустить</button>`
+          + (k.long ? `<span class="small muted">идёт долго — журнал справа, страницу можно закрыть</span>` : "")
+          + `<span class="small err" data-err="${k.id}"></span></div></div></details>`);
+      }
+      if (gid === "export") html.push(`<div class="card archives" id="archives" style="margin-top:8px"><span class="muted">архивы…</span></div>`);
+      html.push(`</div>`);
+    }
+    $("taskGroups").innerHTML = html.join("");
+    const h = parseHash();
+    if (h.open) openTask(h.open, false);
+    loadExports();
+  }
+
+  function openTask(kindId, switchTab = true) {
+    if (switchTab !== false) setTab("tasks", { open: kindId });
+    const node = $(`task-${kindId}`);
+    if (!node) return;
+    node.open = true;
+    node.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+
+  $("taskGroups").addEventListener("click", async (e) => {
+    const start = e.target.closest("[data-start]");
+    if (start) { e.preventDefault(); startTask(start.dataset.start, start); return; }
+    const dom = e.target.closest("[data-domains]");
+    if (dom) {
+      e.preventDefault();
+      try {
+        const ex = await api("/api/control/exports");
+        const list = (ex.domains && ex.domains.list) || [];
+        if (!list.length) { $(`${dom.dataset.domains}-info`).textContent = "в Excel/domains.xlsx пока пусто"; return; }
+        const ta = $(dom.dataset.domains);
+        ta.value = (ta.value.trim() ? ta.value.trim() + "\n" : "") + list.join("\n");
+        $(`${dom.dataset.domains}-info`).textContent = `добавлено доменов: ${list.length}`;
+      } catch (err) { $(`${dom.dataset.domains}-info`).textContent = err.message; }
+    }
+  });
+  $("taskGroups").addEventListener("change", async (e) => {
+    const up = e.target.closest("[data-upload]");
+    if (!up || !up.files.length) return;
+    const file = up.files[0], info = $(`${up.dataset.upload}-info`);
+    info.textContent = `читаю ${file.name}…`;
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+      const res = await api("/api/control/parse-list", { name: file.name, data: btoa(bin) });
+      const ta = $(up.dataset.upload);
+      ta.value = (ta.value.trim() ? ta.value.trim() + "\n" : "") + res.urls.join("\n");
+      info.textContent = `${file.name}: ссылок ${res.count}` + (res.skipped_count ? `, пропущено строк ${res.skipped_count} (не ссылки)` : "");
+    } catch (err) { info.textContent = `${file.name}: ${err.message}`; }
+    up.value = "";
+  });
+
+  async function startTask(kindId, button) {
+    const kind = state.catalog.kinds.find((k) => k.id === kindId);
+    const root = $(`task-${kindId}`);
+    const err = root.querySelector(`[data-err="${kindId}"]`);
+    err.textContent = "";
+    const params = readParams(kind, root);
+    if (kind.confirm) {
+      const word = prompt(`${kind.title}: это git pull + установка библиотек + миграции баз (с копией). Введите «${kind.confirm}», чтобы начать.`);
+      if (word == null) return;
+      params._confirm = word.trim().toLowerCase();
+    }
+    button.disabled = true;
+    try {
+      const t = await api("/api/control/tasks", { kind: kindId, params });
+      if (t.skipped_urls && t.skipped_urls.length) err.textContent = `пропущено (не ссылки): ${t.skipped_urls.slice(0, 3).join(", ")}${t.skipped_urls.length > 3 ? "…" : ""}`;
+      showTask(t.id, t);
+      refreshStatus(true);
+    } catch (e2) {
+      err.textContent = e2.message;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function loadExports() {
+    const box = $("archives");
+    if (!box) return;
+    try {
+      const ex = await api("/api/control/exports");
+      const items = ex.items || [];
+      const d = ex.domains || {};
+      box.innerHTML = `<h2>Готовые архивы</h2>`
+        + (items.length ? `<ul class="archives" style="margin:0;padding-left:18px">${items.slice(0, 12).map((x) => `<li><a href="${esc(x.download)}">${esc(x.name)}</a>`
+          + ` <span class="muted small">${(x.bytes / 1048576).toFixed(1)} МБ · ${esc(x.at)}</span></li>`).join("")}</ul>`
+          : `<div class="empty">Архивов пока нет. Выгрузить: задача выше или «Выгрузить найденное» в <a href="/review#tab=found">«Найдено»</a> — архивы обоих способов появятся здесь.</div>`)
+        + `<p class="small muted" style="margin:8px 0 0">Каталог: <code>${esc(ex.dir || "—")}</code>${ex.best_dir ? ` · лучшие кадры: <code>${esc(ex.best_dir)}</code>` : ""}<br>`
+        + `Учёт доменов: ${d.exists ? `<a href="/api/control/domains.xlsx">Excel/domains.xlsx</a> — доменов ${fmt(d.count)}` : "Excel/domains.xlsx ещё нет (появится после первого сбора)"}</p>`;
+    } catch (e) { box.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  }
+
+  // --- журнал: задача или внешний процесс ------------------------------------------------
+  const logView = { kind: null, id: null, which: null, offset: 0, pending: "", timer: null, lines: 0, task: null, stick: true };
+  const LOG_MAX_LINES = 6000;
+
+  function resetLog(title) {
+    clearTimeout(logView.timer);
+    Object.assign(logView, { offset: 0, pending: "", lines: 0, task: null, stick: true, captcha: false });
+    $("log").textContent = "";
+    $("logTitle").textContent = title;
+    $("logStatus").hidden = true;
+    $("logTime").textContent = "";
+    $("logCmd").textContent = "";
+    $("logActions").innerHTML = "";
+    $("logCaptcha").hidden = true;
+    renderLogSources();
+  }
+
+  function cr(line) {
+    if (line.indexOf("\r") < 0) return line;
+    const parts = line.split("\r").filter((x) => x !== "");
+    return parts.length ? parts[parts.length - 1] : "";
+  }
+  function lineClass(line) {
+    if (/^\s*\[!\]|Traceback|Error|ошибк/i.test(line)) return "b";
+    if (/^\s*\[\+\]/.test(line)) return "o";
+    if (/Похоже на капчу|\[!\] Капча|Пройдите её/.test(line)) return "w";
+    if (/^──/.test(line)) return "s";
+    return "";
+  }
+  function feed(text) {
+    const pre = $("log");
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    logView.pending += text;
+    const parts = logView.pending.split("\n");
+    logView.pending = parts.pop();
+    let partial = pre.querySelector("span.partial");
+    if (partial) partial.remove();
+    const frag = document.createDocumentFragment();
+    for (const raw of parts) {
+      const line = cr(raw);
+      const span = document.createElement("span");
+      const cls = lineClass(line);
+      if (cls) span.className = cls;
+      span.textContent = line + "\n";
+      frag.appendChild(span);
+      logView.lines++;
+    }
+    pre.appendChild(frag);
+    if (logView.pending) {
+      partial = document.createElement("span");
+      partial.className = "partial";
+      partial.textContent = cr(logView.pending);
+      pre.appendChild(partial);
+    }
+    while (logView.lines > LOG_MAX_LINES && pre.firstChild) { pre.firstChild.remove(); logView.lines--; }
+    if (atBottom || logView.stick) { pre.scrollTop = pre.scrollHeight; logView.stick = false; }
+    return parts;
+  }
+
+  function renderLogSources() {
+    const s = state.status || {};
+    const a = s.analysis || {};
+    const btn = (key, label, on) => `<button data-${key} class="${on ? "on" : ""}">${esc(label)}</button>`;
+    const parts = [];
+    const recent = (s.tasks || []).concat(state.tasks.filter((t) => !t.running)).slice(0, 4);
+    if (logView.kind === "task" && logView.task && !recent.some((t) => t.id === logView.id)) recent.unshift(logView.task);
+    for (const t of recent) parts.push(btn(`view="${t.id}"`, t.title, logView.kind === "task" && logView.id === t.id));
+    parts.push(btn('ext="analysis"', "анализ в фоне (analysis.log)" + ((a.background || {}).running ? " ●" : ""), logView.kind === "ext" && logView.which === "analysis"));
+    parts.push(btn('ext="console"', "терминал сбора (console.log)", logView.kind === "ext" && logView.which === "console"));
+    $("logSrc").innerHTML = parts.join("");
+  }
+
+  function renderTaskHead(t) {
+    logView.task = t;
+    $("logTitle").textContent = t.title || t.kind;
+    const st = $("logStatus");
+    st.hidden = false;
+    st.className = `st ${t.status}`;
+    st.textContent = (STATUS[t.status] || t.status) + (t.exit_code != null && !t.running ? ` · код ${t.exit_code}` : "");
+    $("logTime").textContent = `начата ${when(t.started_at)} · ${dur(taskSeconds(t))}`;
+    $("logCmd").textContent = (t.display || []).join("\n") + (t.urls_count ? `\nссылок: ${t.urls_count}` : "");
+    const act = [];
+    if (t.running) {
+      if (t.soft_stop) {
+        act.push(`<button class="btn" data-stop="soft" title="Как python -m scraper stop: дособирает текущую страницу">Остановить после страницы</button>`);
+        act.push(`<button class="btn" data-stop="now" title="SIGTERM: текущая страница вернётся в очередь">Остановить сразу</button>`);
+      } else if (t.stoppable) {
+        act.push(`<button class="btn" data-stop="soft" title="SIGTERM: сделанное сохранено, следующий запуск продолжит">Остановить</button>`);
+      }
+      act.push(`<button class="btn danger" data-stop="kill" title="SIGKILL всем процессам задачи — только если «Остановить» не помогает">Прервать</button>`);
+    } else if (t.status === "done" && (t.kind === "analyze" || t.kind === "follow")) {
+      act.push(`<a class="btn" href="/review#tab=found">Смотреть «Найдено»</a>`);
+    } else if (t.status === "done" && t.kind === "export_zip") {
+      act.push(`<button class="btn" data-open="export_zip">Готовые архивы</button>`);
+    } else if (t.kind === "upgrade" && (t.status === "done" || t.status === "warn")) {
+      act.push(`<span class="small okc">Обновлено. Перезапустите программу (<code>python main.py</code>), чтобы работал новый код.</span>`);
+    }
+    $("logActions").innerHTML = act.join(" ");
+  }
+
+  $("logActions").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-stop]");
+    if (!b || !logView.task) return;
+    const mode = b.dataset.stop;
+    if (mode === "kill" && !confirm("Прервать задачу сразу (SIGKILL)? Сбор вернёт страницы в очередь при следующем запуске; анализ продолжит с места. Обновление прерывать опасно.")) return;
+    b.disabled = true;
+    try { renderTaskHead(await api(`/api/control/tasks/${logView.task.id}/stop`, { mode })); } catch (err) { alert(err.message); }
+    b.disabled = false;
+  });
+
+  async function pollTask() {
+    if (logView.kind !== "task") return;
+    const id = logView.id;
+    let more = false;
+    try {
+      const res = await api(`/api/control/tasks/${id}/log?offset=${logView.offset}`);
+      if (logView.id !== id) return;
+      logView.offset = res.offset;
+      more = res.more;
+      const lines = feed(res.text || "");
+      renderTaskHead(res.task);
+      // «Похоже на капчу…» — сбор ждёт человека; «пройдена» / «таймаут» / «всё ещё видна» — уже нет
+      for (const line of lines) {
+        if (/Похоже на капчу|\[!\] Капча:/.test(line)) logView.captcha = true;
+        if (/Капча, похоже, пройдена|Таймаут ожидания капчи|Enter — продолжаю|Капча всё ещё видна/.test(line)) logView.captcha = false;
+      }
+      $("logCaptcha").hidden = !(res.task.running && logView.captcha);
+      if (!res.task.running && !more) { renderLogSources(); loadTasks(); return; }
+    } catch (_e) { /* сервер перезапускается */ }
+    logView.timer = setTimeout(pollTask, more ? 50 : 1000);
+  }
+
+  function showTask(id, first) {
+    if (state.tab === "asettings" || state.tab === "csettings") setTab("tasks");
+    resetLog(first ? first.title : "Задача");
+    logView.kind = "task";
+    logView.id = id;
+    if (first) renderTaskHead(first);
+    const extra = { task: id };
+    const h = parseHash();
+    if (h.open) extra.open = h.open;
+    history.replaceState(null, "", `#tab=${state.tab}` + Object.entries(extra).map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join(""));
+    renderLogSources();
+    for (const tr of document.querySelectorAll("#histBody tr")) tr.classList.toggle("sel", tr.dataset.view === id);
+    pollTask();
+    if (matchMedia("(max-width: 1000px)").matches) $("logPane").scrollIntoView({ behavior: "smooth" });
+  }
+
+  async function pollExternal() {
+    if (logView.kind !== "ext") return;
+    const which = logView.which;
+    try {
+      const res = await api(`/api/control/external-log?which=${which}` + (logView.offset ? `&offset=${logView.offset}` : ""));
+      if (logView.which !== which) return;
+      if (!res.exists) $("log").textContent = "Журнала пока нет.";
+      if (res.offset < logView.offset) { $("log").textContent = ""; }
+      logView.offset = res.offset;
+      feed(res.text || "");
+      logView.timer = setTimeout(pollExternal, res.more ? 50 : 2000);
+    } catch (_e) { logView.timer = setTimeout(pollExternal, 4000); }
+  }
+
+  function showExternal(which) {
+    if (state.tab === "asettings" || state.tab === "csettings") setTab("now");
+    resetLog(which === "analysis" ? "Анализ лиц в фоне — analysis.log" : "Терминал сбора — console.log");
+    logView.kind = "ext";
+    logView.which = which;
+    $("logCmd").textContent = which === "analysis"
+      ? "Этот анализ запускает сам сбор (python -m scraper analyze --follow); последние 64 КБ журнала и дальше по ходу."
+      : "Вывод сбора и команд, запущенных из меню или терминала (последние 64 КБ).";
+    renderLogSources();
+    pollExternal();
+  }
+  $("logSrc").addEventListener("click", (e) => {
+    const v = e.target.closest("[data-view]");
+    if (v) { showTask(v.dataset.view); return; }
+    const x = e.target.closest("[data-ext]");
+    if (x) showExternal(x.dataset.ext);
+  });
+
+  // --- история -----------------------------------------------------------------------------
+  async function loadTasks() {
+    try {
+      const res = await api("/api/control/tasks");
+      state.tasks = res.items || [];
+      $("histDir").innerHTML = `журналы: <code>${esc(res.dir)}</code>`;
+      $("histBody").innerHTML = state.tasks.length ? state.tasks.map((t) => `<tr data-view="${t.id}" class="${logView.id === t.id ? "sel" : ""}">`
+        + `<td>${when(t.started_at)}</td><td><b>${esc(t.title)}</b><div class="muted small mono">${esc((t.display || [])[0] || "")}</div></td>`
+        + `<td><span class="st ${t.status}">${esc(STATUS[t.status] || t.status)}</span></td><td>${dur(taskSeconds(t))}</td>`
+        + `<td>${t.exit_code == null ? "—" : esc(t.exit_code)}</td></tr>`).join("")
+        : `<tr><td colspan="5" class="muted">Задач ещё не было — вкладка «Задачи».</td></tr>`;
+    } catch (e) { $("histBody").innerHTML = `<tr><td colspan="5" class="err">${esc(e.message)}</td></tr>`; }
+  }
+
+  // --- настройки ---------------------------------------------------------------------------
+  async function loadSettings() {
+    try {
+      state.settings = await api("/api/control/settings");
+      renderAnalysisSettings();
+      renderCollectorSettings();
+    } catch (e) {
+      $("aForm").innerHTML = $("cForm").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+    }
+  }
+
+  function showValue(v) {
+    if (v === true) return "да";
+    if (v === false) return "нет";
+    if (v == null || v === "") return "не задано";
+    return String(v);
+  }
+
+  function groupBy(fields) {
+    const out = new Map();
+    for (const f of fields) { if (!out.has(f.group)) out.set(f.group, []); out.get(f.group).push(f); }
+    return out;
+  }
+
+  function inputFor(f, value, prefix, tri) {
+    const id = `${prefix}-${f.key}`;
+    if (f.kind === "bool" && !tri) return `<label><input type="checkbox" id="${id}" ${value ? "checked" : ""}> да</label>`;
+    if (f.kind === "bool") {
+      const v = value === true ? "true" : value === false ? "false" : "";
+      return `<select id="${id}"><option value="" ${v === "" ? "selected" : ""}>не задано</option><option value="true" ${v === "true" ? "selected" : ""}>да (true)</option>`
+        + `<option value="false" ${v === "false" ? "selected" : ""}>нет (false)</option></select>`;
+    }
+    if (f.kind === "choice" || (f.choices && f.choices.length)) {
+      return `<select id="${id}">${tri ? `<option value="" ${value == null ? "selected" : ""}>не задано</option>` : ""}`
+        + f.choices.map(([v, l]) => `<option value="${esc(v)}" ${String(value) === v ? "selected" : ""}>${esc(l)}</option>`).join("") + `</select>`;
+    }
+    if (f.kind === "int" || f.kind === "float" || f.kind === "optfloat") {
+      const lim = [f.min != null ? `min="${f.min}"` : "", f.max != null ? `max="${f.max}"` : ""].join(" ");
+      return `<input type="number" id="${id}" ${lim} step="${f.kind === "int" ? 1 : f.step || "any"}" value="${value == null ? "" : esc(value)}"`
+        + ` placeholder="${tri || f.kind === "optfloat" ? "не задано" : ""}">`;
+    }
+    return `<input type="text" id="${id}" value="${value == null ? "" : esc(value)}" placeholder="не задано" spellcheck="false">`;
+  }
+
+  function readInput(f, prefix, tri) {
+    const node = $(`${prefix}-${f.key}`);
+    if (!node) return undefined;
+    if (f.kind === "bool" && !tri) return node.checked;
+    if (f.kind === "bool") return node.value === "" ? null : node.value === "true";
+    if (node.tagName === "SELECT") return node.value === "" ? null : node.value;
+    if (f.kind === "int" || f.kind === "float" || f.kind === "optfloat") return node.value === "" ? null : Number(node.value);
+    return node.value === "" ? null : node.value;
+  }
+
+  // анализ
+  function renderAnalysisSettings() {
+    const a = state.settings.analysis;
+    $("aPath").textContent = a.path;
+    $("aBackups").textContent = state.settings.backups;
+    $("aWarn").hidden = !(a.warnings && a.warnings.length);
+    $("aWarn").textContent = (a.warnings || []).join("; ");
+    const html = [];
+    for (const [group, fields] of groupBy(a.fields)) {
+      html.push(`<div class="card sgroup"><h2>${esc(group)}</h2>`);
+      for (const f of fields) {
+        html.push(`<div class="srow" data-akey="${f.key}"><div class="k">${esc(f.label)}${f.in_file ? '<span class="set" title="Задано в файле">задано</span>' : ""}`
+          + `<code>${esc(f.key)}</code></div><div>${inputFor(f, f.value, "a", false)}`
+          + `<div class="d">по умолчанию: ${esc(showValue(f.default))}${f.in_file ? ` · <button class="link" data-areset="${f.key}">вернуть умолчание</button>` : ""}</div></div>`
+          + `<div class="h">${esc(f.help || "")}</div></div>`);
+      }
+      html.push(`</div>`);
+    }
+    if (a.other_keys && a.other_keys.length) {
+      html.push(`<div class="card small muted">Ещё в файле (здесь не меняются, тонкая настройка — ANALYSIS.md): <code>${esc(a.other_keys.join(", "))}</code></div>`);
+    }
+    $("aForm").innerHTML = html.join("");
+    state.aReset = new Set();
+    markAnalysis();
+  }
+  function analysisChanges() {
+    const set = {};
+    for (const f of state.settings.analysis.fields) {
+      if (state.aReset.has(f.key)) continue;
+      const v = readInput(f, "a", false);
+      if (v === undefined) continue;
+      const same = f.kind === "int" || f.kind === "float" || f.kind === "optfloat" ? (v == null ? f.value == null : f.value != null && Math.abs(v - f.value) < 1e-9) : v === f.value;
+      if (!same) set[f.key] = v;
+    }
+    return { set, reset: [...state.aReset] };
+  }
+  function markAnalysis() {
+    const ch = analysisChanges();
+    for (const row of document.querySelectorAll("[data-akey]")) {
+      row.classList.toggle("changed", row.dataset.akey in ch.set || state.aReset.has(row.dataset.akey));
+    }
+    const n = Object.keys(ch.set).length + ch.reset.length;
+    $("aSave").disabled = $("aUndo").disabled = !n;
+    $("aSave").textContent = n ? `Сохранить (${n})` : "Сохранить";
+  }
+  $("aForm").addEventListener("input", markAnalysis);
+  $("aForm").addEventListener("change", markAnalysis);
+  $("aForm").addEventListener("click", (e) => {
+    const r = e.target.closest("[data-areset]");
+    if (!r) return;
+    state.aReset.add(r.dataset.areset);
+    r.replaceWith(document.createTextNode("вернётся к умолчанию после «Сохранить»"));
+    markAnalysis();
+  });
+  $("aUndo").addEventListener("click", () => { renderAnalysisSettings(); $("aMsg").textContent = ""; });
+  $("aSave").addEventListener("click", async () => {
+    const ch = analysisChanges();
+    $("aSave").disabled = true;
+    try {
+      const res = await api("/api/control/settings/analysis", ch);
+      state.settings = res.settings;
+      renderAnalysisSettings();
+      $("aMsg").innerHTML = res.saved ? `<span class="okc">Сохранено.</span> ${res.backup ? `Прежний файл: <code>${esc(res.backup)}</code>` : ""}` : "Без изменений.";
+    } catch (e) { $("aMsg").innerHTML = `<span class="err">${esc(e.message)}</span>`; markAnalysis(); }
+  });
+
+  // сбор
+  const BL = [["domains", "Запрещённые домены", "по одному на строку; поддомены тоже (youtube.com → music.youtube.com)"],
+    ["urls", "Запрещённые ссылки", "по одной на строку"], ["patterns", "Запрещённые шаблоны (regexp)", "одно регулярное выражение на строку; ищется в URL и домене"]];
+  function renderCollectorSettings() {
+    const c = state.settings.collector;
+    $("cPath").textContent = c.path;
+    $("cErr").hidden = !c.error;
+    $("cErr").textContent = c.error ? `Файл не читается (${c.error}) — показаны пустые значения; «Сохранить» перепишет его.` : "";
+    const html = [];
+    for (const [group, fields] of groupBy(c.fields)) {
+      html.push(`<div class="card sgroup"><h2>${esc(group)}</h2>`);
+      for (const f of fields) {
+        html.push(`<div class="srow" data-ckey="${f.key}"><div class="k"><code style="color:var(--ink);font-size:12px">${esc(f.key)}</code>`
+          + `${f.value != null ? '<span class="set">задано</span>' : ""}</div><div>${inputFor(f, f.value, "c", true)}`
+          + `<div class="d">по умолчанию: ${esc(f.default)}</div></div><div class="h">${esc(f.help || "")}</div></div>`);
+      }
+      html.push(`</div>`);
+    }
+    const b = c.blocklist;
+    html.push(`<div class="card sgroup"><h2>Списки запретов</h2><p class="small muted" style="margin:0 0 6px">Каталог <code>${esc(b.path)}</code>; `
+      + `разрешить запрещённое — allow_blocked_* выше. Перед записью — копия в settings_backups.</p><div class="fields">`
+      + BL.map(([k, l, h]) => `<label class="field"><span>${esc(l)}</span><textarea rows="6" id="bl-${k}" spellcheck="false">${esc((b[k] || []).join("\n"))}</textarea><small>${esc(h)}</small></label>`).join("")
+      + `</div></div>`);
+    $("cForm").innerHTML = html.join("");
+    markCollector();
+  }
+  function collectorChanges() {
+    const c = state.settings.collector, set = {}, reset = [];
+    for (const f of c.fields) {
+      const v = readInput(f, "c", true);
+      if (v === undefined) continue;
+      const cur = f.value;
+      const same = v == null ? cur == null : (typeof v === "number" ? cur != null && Math.abs(v - cur) < 1e-9 : String(v) === String(cur));
+      if (same) continue;
+      if (v == null) reset.push(f.key); else set[f.key] = typeof v === "boolean" ? v : String(v);
+    }
+    const blocklist = {};
+    for (const [k] of BL) {
+      const node = $(`bl-${k}`);
+      if (node && node.value.trim() !== (c.blocklist[k] || []).join("\n").trim()) blocklist[k] = node.value;
+    }
+    const body = { set, reset };
+    if (Object.keys(blocklist).length) body.blocklist = blocklist;
+    return body;
+  }
+  function markCollector() {
+    const ch = collectorChanges();
+    for (const row of document.querySelectorAll("[data-ckey]")) {
+      row.classList.toggle("changed", row.dataset.ckey in ch.set || ch.reset.includes(row.dataset.ckey));
+    }
+    const n = Object.keys(ch.set).length + ch.reset.length + Object.keys(ch.blocklist || {}).length;
+    $("cSave").disabled = $("cUndo").disabled = !n;
+    $("cSave").textContent = n ? `Сохранить (${n})` : "Сохранить";
+  }
+  $("cForm").addEventListener("input", markCollector);
+  $("cForm").addEventListener("change", markCollector);
+  $("cUndo").addEventListener("click", () => { renderCollectorSettings(); $("cMsg").textContent = ""; });
+  $("cSave").addEventListener("click", async () => {
+    $("cSave").disabled = true;
+    try {
+      const res = await api("/api/control/settings/collector", collectorChanges());
+      state.settings = res.settings;
+      renderCollectorSettings();
+      renderAnalysisSettings();
+      $("cMsg").innerHTML = res.saved ? `<span class="okc">Сохранено.</span> ${res.backup ? `Прежний файл: <code>${esc(res.backup)}</code>` : ""}` : "Без изменений.";
+    } catch (e) { $("cMsg").innerHTML = `<span class="err">${esc(e.message)}</span>`; markCollector(); }
+  });
+  window.addEventListener("beforeunload", (e) => {
+    if (!state.settings) return;
+    const a = analysisChanges(), c = collectorChanges();
+    if (Object.keys(a.set).length + a.reset.length + Object.keys(c.set).length + c.reset.length + Object.keys(c.blocklist || {}).length) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
+  // --- старт -------------------------------------------------------------------------------
+  async function init() {
+    if (window.ppAppBar) window.ppAppBar.external();
+    const h = parseHash();
+    setTab(h.tab || "now", h.open ? { open: h.open } : undefined);
+    refreshStatus(true);
+    try { renderCatalog(await api("/api/control/catalog")); } catch (e) { $("taskGroups").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
+    await loadTasks();
+    const pick = h.task && state.tasks.find((t) => t.id === h.task) || state.tasks.find((t) => t.running);
+    if (pick) showTask(pick.id, pick);
+    else renderLogSources();
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshStatus(true); });
+    // ссылки вида /control#tab=…&open=… на этой же странице (шапка, «Что дальше»)
+    window.addEventListener("hashchange", () => {
+      const x = parseHash();
+      setTab(x.tab || "now", x.open ? { open: x.open } : undefined);
+      if (x.open) openTask(x.open, false);
+      if (x.task && x.task !== logView.id) showTask(x.task);
+    });
+  }
+  init();
+})();

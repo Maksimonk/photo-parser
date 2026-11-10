@@ -536,6 +536,11 @@ def build_steps(kind: Kind, values: dict[str, Any]) -> list[list[str]]:
     return [[*kind.command, *_flag_args(kind, values)]]
 
 
+def command_steps(kind: Kind, values: dict[str, Any]) -> list[list[str]]:
+    """Полные списки аргументов процессов: ``sys.executable -m scraper …`` (без shell)."""
+    return [[sys.executable, "-m", "scraper", *args] for args in build_steps(kind, values)]
+
+
 # --- хранилище задач -----------------------------------------------------------------------
 
 
@@ -754,7 +759,7 @@ def start_task(kind_id: str, raw_params: Any, ctx: Any) -> dict[str, Any]:
             values["_urls_file"] = base + ".urls.txt"
         skipped = values.pop("_skipped", [])
         shown = {k: v for k, v in values.items() if not k.startswith("_") and k != "urls" and v not in (None, False, [])}
-        steps = [[sys.executable, "-m", "scraper", *args] for args in build_steps(kind, values)]
+        steps = command_steps(kind, values)
         state = {
             "id": task_id, "kind": kind.id, "title": kind.title, "group": kind.group, "conflict": kind.conflict,
             "steps": steps, "cwd": PROJECT_ROOT, "status": "starting", "started_at": time.time(),
