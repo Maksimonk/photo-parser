@@ -1112,6 +1112,30 @@ def _make_handler(ctx: _DashboardContext):
                 status, payload = review_api.handle_get(path, query, ctx) or (404, {"error": "not found"})
                 self._send_json(payload, status=status)
                 return
+            if path.startswith("/static/") and path.endswith((".js", ".css")):
+                # отдельные файлы функций страниц (static/<имя>.js|css); только плоские имена
+                name = path[len("/static/"):]
+                if "/" in name or "\\" in name or name.startswith("."):
+                    self._send_error(404, "not found")
+                    return
+                self._send_static(name, "text/javascript; charset=utf-8" if name.endswith(".js")
+                                  else "text/css; charset=utf-8")
+                return
+            if path in ("/api/balance", "/api/balance.csv"):
+                # «Баланс датасета» (balance_api.py): только чтение
+                from . import balance_api
+
+                if path.endswith(".csv"):
+                    chunks = balance_api.csv_chunks(query, ctx)
+                    if chunks is None:
+                        self._send_error(404, "анализ ещё не запускался")
+                        return
+                    self._send_stream("text/csv; charset=utf-8", chunks, {
+                        "Content-Disposition": 'attachment; filename="balance.csv"'})
+                    return
+                status, payload = balance_api.handle_get(path, query, ctx) or (404, {"error": "not found"})
+                self._send_json(payload, status=status)
+                return
             self._send_error(404, "not found")
 
         def _send_db_api(self, path: str, query: dict[str, list[str]]) -> None:

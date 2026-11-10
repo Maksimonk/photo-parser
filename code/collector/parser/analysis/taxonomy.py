@@ -140,6 +140,13 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
                        "indian", "middle_eastern"), threshold=0.5, sensitive=True,
          min_inter_eye=WHOLE_FACE_PX,
          description="этническая принадлежность по внешности — оценка модели FairFace"),
+    # крупные группы для баланса датасета (D-058): сводятся из 7 классов (сумма вероятностей —
+    # восточную и юго-восточную Азию путают и модели, и люди) и из ITA° (светлая / средняя / тёмная)
+    _cat("ethnic_group", ("white", "black", "asian", "indian", "middle_eastern", "latino_hispanic"),
+         threshold=0.5, sensitive=True, min_inter_eye=WHOLE_FACE_PX,
+         description="крупная этническая группа по внешности — оценка моделей, для баланса датасета"),
+    _cat("skin_group", ("light", "medium", "dark"), threshold=0.5, sensitive=True, min_inter_eye=WHOLE_FACE_PX,
+         description="тон кожи грубо (светлая / средняя / тёмная) по ITA° — для баланса датасета"),
     AttributeSpec("eye_openness", "per_model", description="открытость глаз, своя шкала у модели"),
     AttributeSpec("mouth_openness", "per_model", description="открытость рта, своя шкала у модели"),
     AttributeSpec("face_quality_native", "per_model",
@@ -168,6 +175,8 @@ ATTRIBUTE_LABELS: dict[str, str] = {
     "skin_tone": "Тон кожи (шкала Монка)", "skin_ita": "Тон кожи, ITA°",
     "eye_color": "Цвет глаз",
     "ethnicity": "Этническая принадлежность (по внешности, оценка модели)",
+    "ethnic_group": "Этническая группа (по внешности, оценка модели)",
+    "skin_group": "Тон кожи грубо (оценка по фото)",
 }
 _YES_NO = {"yes": "да", "no": "нет"}
 VALUE_LABELS: dict[str, dict[str, str]] = {
@@ -200,6 +209,10 @@ VALUE_LABELS: dict[str, dict[str, str]] = {
                   "latino_hispanic": "латиноамериканская", "east_asian": "восточноазиатская",
                   "southeast_asian": "юго-восточноазиатская", "indian": "южноазиатская (Индия)",
                   "middle_eastern": "ближневосточная"},
+    "ethnic_group": {"white": "европеоидная (White)", "black": "темнокожие (Black)",
+                     "asian": "восточная и юго-восточная Азия", "indian": "южноазиатская (Индия)",
+                     "middle_eastern": "ближневосточная", "latino_hispanic": "латиноамериканская"},
+    "skin_group": {"light": "светлая", "medium": "средняя", "dark": "тёмная"},
 }
 UNABLE_LABEL = "не определить"
 

@@ -68,6 +68,12 @@ def _mivolo():
     return MiVolo(_path("mivolo"), margin=agegender.mivolo_margin(MiVolo.MARGIN))
 
 
+def _eth_arcface():
+    from .ethnicity import EthnicityArcFace
+
+    return EthnicityArcFace(_path("arcface"))
+
+
 def _ofiq(cls_name: str, *weights: str):
     def build():
         from . import ofiq
@@ -152,6 +158,9 @@ ZOO: dict[str, ZooEntry] = {e.name: e for e in (
              _attr_path("FaceParsing", "parsing_r34", named=True)),
     ZooEntry("fairface", "attributes", BAL, ("fairface",), _attr_path("FairFace", "fairface"),
              "нужен requirements-analysis-full; веса исследовательские"),
+    # этническая группа по внешности: голова по ArcFace (D-058) — только если её выбрал замер
+    ZooEntry("eth_arcface", "attributes", BAL, ("arcface",), _eth_arcface,
+             "голова по ArcFace (обучена на FairFace): этническая группа по внешности, demographics select"),
     ZooEntry("mivolo", "attributes", ALL, ("mivolo",), _mivolo,
              "нужен requirements-analysis-full; MiVOLO v2: возраст и пол (выбор — agegender select)"),
     ZooEntry("magface", "attributes", BAL, ("magface",), _attr_path("MagFaceQuality", "magface"),

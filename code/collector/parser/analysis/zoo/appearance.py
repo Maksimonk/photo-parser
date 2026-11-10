@@ -22,7 +22,8 @@
 from __future__ import annotations
 
 import math
-
+from dataclasses import dataclass
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -92,6 +93,130 @@ def skin_tone(crop_bgr: np.ndarray, skin_mask: np.ndarray, frame_bgr: np.ndarray
         return [Prediction(a_, null_reason="no_color") for a_ in attrs]  # ч/б или тонированный кадр
     return [Prediction.categorical("skin_tone", monk_scores((lightness, a, b))),
             Prediction.numeric("skin_ita", ita_degrees(lightness, b), 0.6)]
+
+
+# --- тон кожи: варианты измерения (замер — analysis/skintone_bench.py, D-058) -------------------
+
+# баланс белого: none — как есть; gw_frame — «серый мир» по кадру (как было); gw_half — его
+# половина (корень из коэффициентов: цветной фон перекрашивает лицо вдвое слабее); gw_bg — «серый
+# мир» по фону вокруг лица (класс «фон» разбора); sclera — по белкам глаз (тот же свет, что на коже)
+# sclera_exp — белки ещё и задают экспозицию (белок → WHITE_LEVEL); frame_exp — экспозиция по светлым
+# участкам кадра (95-й перцентиль яркости → WHITE_LEVEL), цвет — как есть
+WB_MODES = ("none", "gw_frame", "gw_half", "gw_bg", "sclera", "sclera_exp", "frame_exp")
+WHITE_LEVEL = 215.0
+EXPOSURE_RANGE = (0.5, 3.0)
+# какие пиксели кожи: skin — класс «кожа» разбора (без губ, бровей, глаз, носа, волос); eroded —
+# без полосы у краёв (линия волос, борода, тени у носа); upper — eroded выше линии рта (щёки и
+# лоб: щетина и тень под подбородком не затемняют тон мужчин)
+MASK_MODES = ("skin", "eroded", "upper")
+# какие пиксели по светлоте (перцентили L*): отсев теней и бликов
+TRIMS = ((10, 90), (25, 75), (40, 90), (50, 95))
+GAIN_RANGE = (0.7, 1.4)
+
+
+@dataclass(frozen=True)
+class SkinMethod:
+    wb: str = "gw_frame"
+    mask: str = "skin"
+    trim: tuple[int, int] = (10, 90)
+
+    @property
+    def tag(self) -> str:
+        return f"{self.wb}/{self.mask}/{self.trim[0]}-{self.trim[1]}"
+
+    @classmethod
+    def parse(cls, tag: str) -> "SkinMethod":
+        wb, mask, trim = tag.split("/")
+        lo, hi = trim.split("-")
+        if wb not in WB_MODES or mask not in MASK_MODES:
+            raise ValueError(f"способ тона кожи {tag!r}")
+        return cls(wb, mask, (int(lo), int(hi)))
+
+
+def skin_regions(crop_bgr: np.ndarray, seg: np.ndarray, classes: dict[str, int]) -> dict[str, np.ndarray]:
+    """Маски размера кропа: кожа (три варианта), белки/глаза, фон."""
+    h, w = crop_bgr.shape[:2]
+    big = cv2.resize(seg, (w, h), interpolation=cv2.INTER_NEAREST)
+    skin = big == classes["skin"]
+    k = max(3, int(round(0.03 * max(h, w))) | 1)
+    eroded = cv2.erode(skin.astype(np.uint8), np.ones((k, k), np.uint8)).astype(bool)
+    mouth = np.isin(big, [classes["mouth"], classes["u_lip"], classes["l_lip"]])
+    upper = eroded.copy()
+    if mouth.sum() >= 10:
+        upper[int(np.percentile(np.nonzero(mouth)[0], 20)):, :] = False
+    return {"skin": skin, "eroded": eroded, "upper": upper,
+            "eyes": np.isin(big, [classes["l_eye"], classes["r_eye"]]), "background": big == classes["background"]}
+
+
+def _gray_gains(pixels_bgr: np.ndarray) -> np.ndarray:
+    means = pixels_bgr.reshape(-1, 3).astype(np.float64).mean(axis=0)
+    return np.clip(float(means.mean()) / np.maximum(means, 1.0), *GAIN_RANGE)
+
+
+def wb_gains(mode: str, crop_bgr: np.ndarray, regions: dict[str, np.ndarray], frame_bgr: np.ndarray) -> np.ndarray:
+    """Коэффициенты B, G, R баланса белого; нечем считать (мало фона, нет белков) — «серый мир» по кадру."""
+    if mode == "none":
+        return np.ones(3)
+    if mode == "gw_bg" and regions["background"].sum() >= 400:
+        return _gray_gains(crop_bgr[regions["background"]])
+    if mode == "frame_exp":
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        level = float(np.percentile(gray, 95))
+        return np.full(3, float(np.clip(WHITE_LEVEL / max(level, 1.0), *EXPOSURE_RANGE)))
+    if mode in ("sclera", "sclera_exp"):
+        px = crop_bgr[regions["eyes"]].astype(np.float64)
+        if len(px) >= 30:
+            hsv = cv2.cvtColor(px.reshape(-1, 1, 3).astype(np.uint8), cv2.COLOR_BGR2HSV).reshape(-1, 3)
+            v = hsv[:, 2].astype(float)
+            keep = (hsv[:, 1] < 70) & (v >= np.percentile(v, 70)) & (px.max(axis=1) < 250)
+            if keep.sum() >= 8:
+                white = px[keep].mean(axis=0)
+                gains = np.clip(float(white.mean()) / np.maximum(white, 1.0), *GAIN_RANGE)
+                if mode == "sclera_exp":
+                    gains = gains * float(np.clip(WHITE_LEVEL / max(float(white.mean()), 1.0), *EXPOSURE_RANGE))
+                return gains
+        if mode == "sclera_exp":
+            return np.ones(3)  # белков не видно — как есть
+    gains = gray_world_gains(frame_bgr)
+    return np.sqrt(gains) if mode == "gw_half" else gains
+
+
+def skin_lab(crop_bgr: np.ndarray, mask: np.ndarray, gains: np.ndarray,
+             trim: tuple[int, int] = (10, 90)) -> tuple[Optional[tuple[float, float, float]], Optional[str]]:
+    """Медиана Lab пикселей кожи после баланса белого и отсева по светлоте: ((L, a, b), None) или
+    (None, причина): ``too_small`` — мало кожи, ``poor_lighting`` — пересвет / тьма, ``no_color`` — ч/б."""
+    pixels = crop_bgr[mask.astype(bool)].astype(np.float64)
+    if len(pixels) < MIN_SKIN_PX:
+        return None, "too_small"
+    if (pixels > 250).any(axis=1).mean() > 0.25:
+        return None, "poor_lighting"
+    lab = _lab(np.clip(pixels * gains, 0, 255)[:, ::-1])
+    lo, hi = np.percentile(lab[:, 0], list(trim))
+    core = lab[(lab[:, 0] >= lo) & (lab[:, 0] <= hi)]
+    if len(core) < MIN_SKIN_PX // 3:
+        return None, "too_small"
+    lightness, a, b = (float(v) for v in np.median(core, axis=0))
+    return (lightness, a, b), None
+
+
+# тон по ITA: границы между соседними эталонами шкалы Монка по их собственному ITA° (середины)
+MONK_ITA = tuple(ita_degrees(float(lab[0]), float(lab[2])) for lab in MONK_LAB)
+# крупные группы для баланса датасета (по ITA°, D-058): светлая / средняя / тёмная
+SKIN_GROUPS = ("light", "medium", "dark")
+
+
+def monk_from_ita(ita: float, shift: float = 0.0, sigma: float = 6.0) -> dict[str, float]:
+    """ITA° → вероятности тонов 1–10: гауссово по расстоянию до ITA эталонов (``shift`` — поправка
+    снимка к эталону: на фото кожа темнее напечатанной плашки)."""
+    x = ita + shift
+    w = np.exp(-(((np.asarray(MONK_ITA) - x) / sigma) ** 2))
+    if w.sum() <= 1e-12:
+        w = (np.abs(np.asarray(MONK_ITA) - x) == np.abs(np.asarray(MONK_ITA) - x).min()).astype(float)
+    return {str(i + 1): float(v) for i, v in enumerate(w)}
+
+
+def skin_group(ita: float, light_above: float, dark_below: float) -> str:
+    return "light" if ita > light_above else "dark" if ita < dark_below else "medium"
 
 
 # прототипы радужки в CIELAB (L, a, b) — грубые, уточняются калибровкой по ручным меткам
