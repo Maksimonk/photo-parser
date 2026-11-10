@@ -54,7 +54,7 @@ from .quality import NOT_REAL_FACES
 
 XLSX_MAX_ROWS = 200_000
 FALSE_FACES = tuple(sorted(NOT_REAL_FACES))
-DEFAULT_SENSITIVE = frozenset({"skin_tone", "skin_ita", "eye_color", "ethnicity"})
+DEFAULT_SENSITIVE = frozenset({"skin_tone", "skin_ita", "eye_color", "ethnicity", "ethnic_group", "skin_group"})
 _IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".bmp", ".tif", ".tiff"}
 
 

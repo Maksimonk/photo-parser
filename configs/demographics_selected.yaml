@@ -1,0 +1,1696 @@
+# Этническая группа по внешности (оценка модели, не факт): правило, выбранное на открытых
+# наборах (FairFace train — головы, FairFace guard — выбор, FairFace test и UTKFace — проверка).
+# Пишет `python -m scraper demographics select`.
+version: 1
+created: '2026-11-10T08:43:55Z'
+detector: yunet-2023mar/opencv-5.0.0+scrfd-det_10g/insightface-buffalo_l/in640+mp_detector_full-blaze_face_full_range/float16/1
+datasets:
+  ff-train: 11991
+  ff-guard: 3531
+  ff-test: 3459
+  utk-test: 2499
+ethnicity:
+  members:
+  - fairface
+  - arcface
+  - clip_b16
+  variants:
+    fairface: p
+    arcface: p
+    clip_b16: p
+  heads:
+    arcface: ethnicity_heads/arcface.npz
+    clip_b16: ethnicity_heads/clip_b16.npz
+groups:
+  names:
+  - white
+  - black
+  - asian
+  - indian
+  - middle_eastern
+  - latino_hispanic
+  from:
+    white: white
+    black: black
+    east_asian: asian
+    southeast_asian: asian
+    indian: indian
+    middle_eastern: middle_eastern
+    latino_hispanic: latino_hispanic
+heads:
+  arcface:
+    train_faces: 11991
+    C=0.0003:
+      guard_nll: 1.2081
+      guard_acc7: 0.6103
+    C=0.001:
+      guard_nll: 1.1291
+      guard_acc7: 0.618
+    C=0.003:
+      guard_nll: 1.106
+      guard_acc7: 0.6151
+    C=0.01:
+      guard_nll: 1.1026
+      guard_acc7: 0.6131
+    C=0.03:
+      guard_nll: 1.1026
+      guard_acc7: 0.6134
+    C=0.1:
+      guard_nll: 1.1001
+      guard_acc7: 0.6168
+    C=0.3:
+      guard_nll: 1.0942
+      guard_acc7: 0.6188
+    C=1:
+      guard_nll: 1.0918
+      guard_acc7: 0.6182
+    chosen_C: 1.0
+  clip_b16:
+    train_faces: 11991
+    C=0.0003:
+      guard_nll: 0.8022
+      guard_acc7: 0.6992
+    C=0.001:
+      guard_nll: 0.7849
+      guard_acc7: 0.7012
+    C=0.003:
+      guard_nll: 0.7882
+      guard_acc7: 0.699
+    C=0.01:
+      guard_nll: 0.8065
+      guard_acc7: 0.6905
+    C=0.03:
+      guard_nll: 0.8322
+      guard_acc7: 0.6834
+    C=0.1:
+      guard_nll: 0.8625
+      guard_acc7: 0.6794
+    C=0.3:
+      guard_nll: 0.8847
+      guard_acc7: 0.678
+    C=1:
+      guard_nll: 0.8993
+      guard_acc7: 0.6729
+    chosen_C: 0.001
+  clip_b32:
+    train_faces: 11991
+    C=0.0003:
+      guard_nll: 0.7983
+      guard_acc7: 0.7176
+    C=0.001:
+      guard_nll: 0.7773
+      guard_acc7: 0.7162
+    C=0.003:
+      guard_nll: 0.78
+      guard_acc7: 0.7128
+    C=0.01:
+      guard_nll: 0.7993
+      guard_acc7: 0.7057
+    C=0.03:
+      guard_nll: 0.8255
+      guard_acc7: 0.697
+    C=0.1:
+      guard_nll: 0.8561
+      guard_acc7: 0.6888
+    C=0.3:
+      guard_nll: 0.8785
+      guard_acc7: 0.6862
+    C=1:
+      guard_nll: 0.8927
+      guard_acc7: 0.6805
+    chosen_C: 0.001
+select:
+  guard_faces: 3531
+  candidates:
+  - members:
+    - fairface
+    - arcface
+    - clip_b16
+    - clip_b32
+    variants:
+      fairface: p
+      arcface: p
+      clip_b16: p
+      clip_b32: p
+    bal: 0.7741
+    acc: 0.8046
+    bal7: 0.7379
+    acc7: 0.7482
+  - members:
+    - fairface
+    - arcface
+    - clip_b16
+    variants:
+      fairface: p
+      arcface: p
+      clip_b16: p
+    bal: 0.7718
+    acc: 0.802
+    bal7: 0.7343
+    acc7: 0.744
+  - members:
+    - fairface
+    - arcface
+    - clip_b32
+    variants:
+      fairface: p
+      arcface: p
+      clip_b32: p
+    bal: 0.7674
+    acc: 0.7984
+    bal7: 0.7297
+    acc7: 0.74
+  - members:
+    - arcface
+    - clip_b16
+    - clip_b32
+    variants:
+      arcface: p
+      clip_b16: p
+      clip_b32: p
+    bal: 0.7663
+    acc: 0.7984
+    bal7: 0.7273
+    acc7: 0.7392
+  - members:
+    - fairface
+    - clip_b16
+    - clip_b32
+    variants:
+      fairface: p
+      clip_b16: p
+      clip_b32: p
+    bal: 0.7639
+    acc: 0.7938
+    bal7: 0.7239
+    acc7: 0.7344
+  - members:
+    - fairface
+    - clip_b32
+    variants:
+      fairface: p
+      clip_b32: p
+    bal: 0.7581
+    acc: 0.7879
+    bal7: 0.7151
+    acc7: 0.7259
+  - members:
+    - arcface
+    - clip_b16
+    variants:
+      arcface: p
+      clip_b16: p
+    bal: 0.755
+    acc: 0.7862
+    bal7: 0.716
+    acc7: 0.7259
+  - members:
+    - arcface
+    - clip_b32
+    variants:
+      arcface: p
+      clip_b32: p
+    bal: 0.7528
+    acc: 0.785
+    bal7: 0.713
+    acc7: 0.7242
+  - members:
+    - fairface
+    - clip_b16
+    variants:
+      fairface: p
+      clip_b16: p
+    bal: 0.7504
+    acc: 0.7819
+    bal7: 0.7139
+    acc7: 0.7239
+  - members:
+    - fairface
+    - arcface
+    variants:
+      fairface: p
+      arcface: p
+    bal: 0.7482
+    acc: 0.7794
+    bal7: 0.7086
+    acc7: 0.7179
+  - members:
+    - clip_b16
+    - clip_b32
+    variants:
+      clip_b16: p
+      clip_b32: p
+    bal: 0.7462
+    acc: 0.7774
+    bal7: 0.7083
+    acc7: 0.7205
+  - members:
+    - clip_b32
+    variants:
+      clip_b32: p
+    bal: 0.7323
+    acc: 0.7655
+    bal7: 0.6939
+    acc7: 0.706
+  - members:
+    - clip_b16
+    variants:
+      clip_b16: p
+    bal: 0.728
+    acc: 0.7604
+    bal7: 0.6846
+    acc7: 0.6973
+  - members:
+    - fairface
+    variants:
+      fairface: p
+    bal: 0.7106
+    acc: 0.7417
+    bal7: 0.6758
+    acc7: 0.6848
+  - members:
+    - arcface
+    variants:
+      arcface: p
+    bal: 0.6436
+    acc: 0.6774
+    bal7: 0.6052
+    acc7: 0.6103
+test:
+  fairface-test:
+    faces: 3459
+    сейчас (FairFace):
+      n: 3459
+      answered: 1.0
+      acc7: 0.6684
+      bal7: 0.6643
+      recall7:
+        white: 0.7641
+        black: 0.8216
+        latino_hispanic: 0.5075
+        east_asian: 0.7485
+        southeast_asian: 0.6325
+        indian: 0.5941
+        middle_eastern: 0.5818
+      acc: 0.7222
+      bal: 0.6919
+      recall:
+        white: 0.761
+        black: 0.8216
+        asian: 0.893
+        indian: 0.5941
+        middle_eastern: 0.5818
+        latino_hispanic: 0.5
+      confusion:
+        white:
+          white: 500
+          black: 7
+          asian: 36
+          indian: 3
+          middle_eastern: 51
+          latino_hispanic: 60
+        black:
+          white: 6
+          black: 373
+          asian: 22
+          indian: 18
+          middle_eastern: 9
+          latino_hispanic: 26
+        asian:
+          white: 31
+          black: 10
+          asian: 851
+          indian: 15
+          middle_eastern: 23
+          latino_hispanic: 23
+        indian:
+          white: 15
+          black: 39
+          asian: 41
+          indian: 284
+          middle_eastern: 37
+          latino_hispanic: 62
+        middle_eastern:
+          white: 89
+          black: 4
+          asian: 7
+          indian: 9
+          middle_eastern: 224
+          latino_hispanic: 52
+        latino_hispanic:
+          white: 94
+          black: 28
+          asian: 58
+          indian: 43
+          middle_eastern: 43
+          latino_hispanic: 266
+      precision:
+        white: 0.6803
+        black: 0.8091
+        asian: 0.8384
+        indian: 0.7634
+        middle_eastern: 0.5788
+        latino_hispanic: 0.544
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.7222
+        '0.5':
+          coverage: 0.8491
+          acc: 0.7852
+        '0.6':
+          coverage: 0.7499
+          acc: 0.8308
+        '0.7':
+          coverage: 0.647
+          acc: 0.8704
+        '0.8':
+          coverage: 0.551
+          acc: 0.9113
+        '0.9':
+          coverage: 0.4527
+          acc: 0.9419
+      by:
+        gender:
+          female: 0.7278
+          male: 0.717
+        age:
+          0-19: 0.7494
+          20-39: 0.7212
+          40-59: 0.697
+          60+: 0.6831
+    fairface/pf:
+      n: 3459
+      answered: 1.0
+      acc7: 0.68
+      bal7: 0.676
+      recall7:
+        white: 0.7747
+        black: 0.8304
+        latino_hispanic: 0.5244
+        east_asian: 0.7546
+        southeast_asian: 0.6389
+        indian: 0.6088
+        middle_eastern: 0.6
+      acc: 0.7311
+      bal: 0.7017
+      recall:
+        white: 0.7702
+        black: 0.8282
+        asian: 0.8972
+        indian: 0.6067
+        middle_eastern: 0.5948
+        latino_hispanic: 0.5132
+      confusion:
+        white:
+          white: 506
+          black: 6
+          asian: 28
+          indian: 4
+          middle_eastern: 54
+          latino_hispanic: 59
+        black:
+          white: 8
+          black: 376
+          asian: 22
+          indian: 17
+          middle_eastern: 8
+          latino_hispanic: 23
+        asian:
+          white: 30
+          black: 12
+          asian: 855
+          indian: 16
+          middle_eastern: 19
+          latino_hispanic: 21
+        indian:
+          white: 14
+          black: 37
+          asian: 44
+          indian: 290
+          middle_eastern: 37
+          latino_hispanic: 56
+        middle_eastern:
+          white: 87
+          black: 5
+          asian: 6
+          indian: 7
+          middle_eastern: 229
+          latino_hispanic: 51
+        latino_hispanic:
+          white: 91
+          black: 30
+          asian: 53
+          indian: 47
+          middle_eastern: 38
+          latino_hispanic: 273
+      precision:
+        white: 0.6875
+        black: 0.8069
+        asian: 0.8482
+        indian: 0.7612
+        middle_eastern: 0.5948
+        latino_hispanic: 0.5652
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.7311
+        '0.5':
+          coverage: 0.8479
+          acc: 0.7985
+        '0.6':
+          coverage: 0.7421
+          acc: 0.8411
+        '0.7':
+          coverage: 0.6487
+          acc: 0.8779
+        '0.8':
+          coverage: 0.5533
+          acc: 0.9154
+        '0.9':
+          coverage: 0.4507
+          acc: 0.9538
+      by:
+        gender:
+          female: 0.743
+          male: 0.7204
+        age:
+          0-19: 0.7573
+          20-39: 0.7303
+          40-59: 0.706
+          60+: 0.6972
+    arcface/p:
+      n: 3459
+      answered: 1.0
+      acc7: 0.621
+      bal7: 0.6175
+      recall7:
+        white: 0.6469
+        black: 0.7467
+        latino_hispanic: 0.5564
+        east_asian: 0.6784
+        southeast_asian: 0.5662
+        indian: 0.6423
+        middle_eastern: 0.4857
+      acc: 0.6814
+      bal: 0.6514
+      recall:
+        white: 0.6408
+        black: 0.7357
+        asian: 0.8562
+        indian: 0.6402
+        middle_eastern: 0.4831
+        latino_hispanic: 0.5526
+      confusion:
+        white:
+          white: 421
+          black: 40
+          asian: 35
+          indian: 23
+          middle_eastern: 59
+          latino_hispanic: 79
+        black:
+          white: 50
+          black: 334
+          asian: 25
+          indian: 17
+          middle_eastern: 5
+          latino_hispanic: 23
+        asian:
+          white: 39
+          black: 25
+          asian: 816
+          indian: 25
+          middle_eastern: 9
+          latino_hispanic: 39
+        indian:
+          white: 31
+          black: 31
+          asian: 32
+          indian: 306
+          middle_eastern: 28
+          latino_hispanic: 50
+        middle_eastern:
+          white: 82
+          black: 14
+          asian: 12
+          indian: 30
+          middle_eastern: 186
+          latino_hispanic: 61
+        latino_hispanic:
+          white: 83
+          black: 25
+          asian: 38
+          indian: 55
+          middle_eastern: 37
+          latino_hispanic: 294
+      precision:
+        white: 0.5963
+        black: 0.7122
+        asian: 0.8518
+        indian: 0.6711
+        middle_eastern: 0.5741
+        latino_hispanic: 0.5385
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.6814
+        '0.5':
+          coverage: 0.8028
+          acc: 0.7562
+        '0.6':
+          coverage: 0.6716
+          acc: 0.7964
+        '0.7':
+          coverage: 0.549
+          acc: 0.8315
+        '0.8':
+          coverage: 0.4296
+          acc: 0.8715
+        '0.9':
+          coverage: 0.2845
+          acc: 0.9126
+      by:
+        gender:
+          female: 0.7102
+          male: 0.6553
+        age:
+          0-19: 0.746
+          20-39: 0.6695
+          40-59: 0.6358
+          60+: 0.6408
+    clip_b16/p:
+      n: 3459
+      answered: 1.0
+      acc7: 0.6823
+      bal7: 0.6745
+      recall7:
+        white: 0.7869
+        black: 0.8436
+        latino_hispanic: 0.547
+        east_asian: 0.7732
+        southeast_asian: 0.5833
+        indian: 0.6862
+        middle_eastern: 0.5013
+      acc: 0.7398
+      bal: 0.7068
+      recall:
+        white: 0.7808
+        black: 0.8436
+        asian: 0.9056
+        indian: 0.6841
+        middle_eastern: 0.4987
+        latino_hispanic: 0.5282
+      confusion:
+        white:
+          white: 513
+          black: 5
+          asian: 17
+          indian: 9
+          middle_eastern: 52
+          latino_hispanic: 61
+        black:
+          white: 2
+          black: 383
+          asian: 14
+          indian: 21
+          middle_eastern: 3
+          latino_hispanic: 31
+        asian:
+          white: 19
+          black: 16
+          asian: 863
+          indian: 11
+          middle_eastern: 5
+          latino_hispanic: 39
+        indian:
+          white: 7
+          black: 31
+          asian: 26
+          indian: 327
+          middle_eastern: 32
+          latino_hispanic: 55
+        middle_eastern:
+          white: 88
+          black: 5
+          asian: 9
+          indian: 20
+          middle_eastern: 192
+          latino_hispanic: 71
+        latino_hispanic:
+          white: 87
+          black: 25
+          asian: 47
+          indian: 50
+          middle_eastern: 42
+          latino_hispanic: 281
+      precision:
+        white: 0.7165
+        black: 0.8237
+        asian: 0.8842
+        indian: 0.7466
+        middle_eastern: 0.589
+        latino_hispanic: 0.5223
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.7398
+        '0.5':
+          coverage: 0.8049
+          acc: 0.8136
+        '0.6':
+          coverage: 0.6944
+          acc: 0.8609
+        '0.7':
+          coverage: 0.6002
+          acc: 0.896
+        '0.8':
+          coverage: 0.4929
+          acc: 0.9372
+        '0.9':
+          coverage: 0.3524
+          acc: 0.9705
+      by:
+        gender:
+          female: 0.7546
+          male: 0.7264
+        age:
+          0-19: 0.7438
+          20-39: 0.7496
+          40-59: 0.709
+          60+: 0.7394
+    clip_b32/p:
+      n: 3459
+      answered: 1.0
+      acc7: 0.6823
+      bal7: 0.6759
+      recall7:
+        white: 0.7626
+        black: 0.8436
+        latino_hispanic: 0.5508
+        east_asian: 0.7918
+        southeast_asian: 0.5897
+        indian: 0.6862
+        middle_eastern: 0.5065
+      acc: 0.7392
+      bal: 0.7071
+      recall:
+        white: 0.7626
+        black: 0.8414
+        asian: 0.9056
+        indian: 0.6841
+        middle_eastern: 0.5039
+        latino_hispanic: 0.5451
+      confusion:
+        white:
+          white: 501
+          black: 4
+          asian: 16
+          indian: 7
+          middle_eastern: 57
+          latino_hispanic: 72
+        black:
+          white: 4
+          black: 382
+          asian: 16
+          indian: 19
+          middle_eastern: 4
+          latino_hispanic: 29
+        asian:
+          white: 15
+          black: 13
+          asian: 863
+          indian: 17
+          middle_eastern: 3
+          latino_hispanic: 42
+        indian:
+          white: 9
+          black: 31
+          asian: 30
+          indian: 327
+          middle_eastern: 29
+          latino_hispanic: 52
+        middle_eastern:
+          white: 88
+          black: 5
+          asian: 2
+          indian: 23
+          middle_eastern: 194
+          latino_hispanic: 73
+        latino_hispanic:
+          white: 74
+          black: 22
+          asian: 47
+          indian: 63
+          middle_eastern: 36
+          latino_hispanic: 290
+      precision:
+        white: 0.725
+        black: 0.8359
+        asian: 0.886
+        indian: 0.7171
+        middle_eastern: 0.6006
+        latino_hispanic: 0.5197
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.7392
+        '0.5':
+          coverage: 0.8156
+          acc: 0.815
+        '0.6':
+          coverage: 0.695
+          acc: 0.8573
+        '0.7':
+          coverage: 0.586
+          acc: 0.9028
+        '0.8':
+          coverage: 0.4756
+          acc: 0.9435
+        '0.9':
+          coverage: 0.3423
+          acc: 0.9713
+      by:
+        gender:
+          female: 0.7533
+          male: 0.7264
+        age:
+          0-19: 0.7348
+          20-39: 0.7473
+          40-59: 0.7224
+          60+: 0.7465
+    выбрано:
+      n: 3459
+      answered: 1.0
+      acc7: 0.7245
+      bal7: 0.7186
+      recall7:
+        white: 0.8113
+        black: 0.8767
+        latino_hispanic: 0.6128
+        east_asian: 0.7876
+        southeast_asian: 0.6389
+        indian: 0.7134
+        middle_eastern: 0.5896
+      acc: 0.7809
+      bal: 0.7527
+      recall:
+        white: 0.8113
+        black: 0.8767
+        asian: 0.9276
+        indian: 0.7134
+        middle_eastern: 0.5896
+        latino_hispanic: 0.5977
+      confusion:
+        white:
+          white: 533
+          black: 7
+          asian: 11
+          indian: 6
+          middle_eastern: 37
+          latino_hispanic: 63
+        black:
+          white: 1
+          black: 398
+          asian: 9
+          indian: 12
+          middle_eastern: 2
+          latino_hispanic: 32
+        asian:
+          white: 13
+          black: 8
+          asian: 884
+          indian: 14
+          middle_eastern: 2
+          latino_hispanic: 32
+        indian:
+          white: 11
+          black: 20
+          asian: 24
+          indian: 341
+          middle_eastern: 24
+          latino_hispanic: 58
+        middle_eastern:
+          white: 82
+          black: 1
+          asian: 1
+          indian: 18
+          middle_eastern: 227
+          latino_hispanic: 56
+        latino_hispanic:
+          white: 79
+          black: 21
+          asian: 35
+          indian: 50
+          middle_eastern: 29
+          latino_hispanic: 318
+      precision:
+        white: 0.7413
+        black: 0.8747
+        asian: 0.917
+        indian: 0.7732
+        middle_eastern: 0.7072
+        latino_hispanic: 0.5689
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.7809
+        '0.5':
+          coverage: 0.841
+          acc: 0.8439
+        '0.6':
+          coverage: 0.7306
+          acc: 0.886
+        '0.7':
+          coverage: 0.634
+          acc: 0.9184
+        '0.8':
+          coverage: 0.5267
+          acc: 0.9407
+        '0.9':
+          coverage: 0.4004
+          acc: 0.9653
+      by:
+        gender:
+          female: 0.7868
+          male: 0.7755
+        age:
+          0-19: 0.8025
+          20-39: 0.7825
+          40-59: 0.7478
+          60+: 0.7817
+    выбрано/pf:
+      n: 3459
+      answered: 1.0
+      acc7: 0.728
+      bal7: 0.722
+      recall7:
+        white: 0.8158
+        black: 0.8789
+        latino_hispanic: 0.6165
+        east_asian: 0.7918
+        southeast_asian: 0.641
+        indian: 0.7155
+        middle_eastern: 0.5948
+      acc: 0.7843
+      bal: 0.7567
+      recall:
+        white: 0.8143
+        black: 0.8789
+        asian: 0.9276
+        indian: 0.7155
+        middle_eastern: 0.5948
+        latino_hispanic: 0.609
+      confusion:
+        white:
+          white: 535
+          black: 7
+          asian: 13
+          indian: 4
+          middle_eastern: 38
+          latino_hispanic: 60
+        black:
+          white: 2
+          black: 399
+          asian: 10
+          indian: 11
+          middle_eastern: 2
+          latino_hispanic: 30
+        asian:
+          white: 12
+          black: 9
+          asian: 884
+          indian: 14
+          middle_eastern: 2
+          latino_hispanic: 32
+        indian:
+          white: 10
+          black: 19
+          asian: 26
+          indian: 342
+          middle_eastern: 22
+          latino_hispanic: 59
+        middle_eastern:
+          white: 81
+          black: 1
+          asian: 1
+          indian: 18
+          middle_eastern: 229
+          latino_hispanic: 55
+        latino_hispanic:
+          white: 77
+          black: 21
+          asian: 33
+          indian: 48
+          middle_eastern: 29
+          latino_hispanic: 324
+      precision:
+        white: 0.7462
+        black: 0.875
+        asian: 0.9142
+        indian: 0.7826
+        middle_eastern: 0.7112
+        latino_hispanic: 0.5786
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.7843
+        '0.5':
+          coverage: 0.8375
+          acc: 0.8488
+        '0.6':
+          coverage: 0.7361
+          acc: 0.8892
+        '0.7':
+          coverage: 0.6354
+          acc: 0.9213
+        '0.8':
+          coverage: 0.5259
+          acc: 0.9478
+        '0.9':
+          coverage: 0.3972
+          acc: 0.9687
+      by:
+        gender:
+          female: 0.7892
+          male: 0.7799
+        age:
+          0-19: 0.7991
+          20-39: 0.7882
+          40-59: 0.7537
+          60+: 0.7887
+  utkface:
+    faces: 2499
+    сейчас (FairFace):
+      n: 2499
+      answered: 1.0
+      acc: 0.7631
+      bal: 0.7296
+      recall:
+        white: 0.8556
+        black: 0.8139
+        asian: 0.8629
+        indian: 0.3858
+      confusion:
+        white:
+          white: 960
+          black: 11
+          asian: 15
+          indian: 2
+          middle_eastern: 111
+          latino_hispanic: 23
+        black:
+          white: 11
+          black: 433
+          asian: 18
+          indian: 18
+          middle_eastern: 27
+          latino_hispanic: 25
+        asian:
+          white: 36
+          black: 3
+          asian: 340
+          indian: 3
+          middle_eastern: 8
+          latino_hispanic: 4
+        indian:
+          white: 40
+          black: 21
+          asian: 16
+          indian: 174
+          middle_eastern: 127
+          latino_hispanic: 73
+      precision:
+        white: 0.9169
+        black: 0.9252
+        asian: 0.874
+        indian: 0.8832
+      restricted_acc: 0.8615
+      restricted_bal: 0.8253
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.7631
+        '0.5':
+          coverage: 0.8936
+          acc: 0.8204
+        '0.6':
+          coverage: 0.8211
+          acc: 0.8631
+        '0.7':
+          coverage: 0.7439
+          acc: 0.8946
+        '0.8':
+          coverage: 0.6663
+          acc: 0.9255
+        '0.9':
+          coverage: 0.571
+          acc: 0.9552
+      by:
+        gender:
+          female: 0.7766
+          male: 0.7508
+        age:
+          0-19: 0.7691
+          20-39: 0.7354
+          40-59: 0.7803
+          60+: 0.8491
+    fairface/pf:
+      n: 2499
+      answered: 1.0
+      acc: 0.7707
+      bal: 0.7353
+      recall:
+        white: 0.8681
+        black: 0.8195
+        asian: 0.8655
+        indian: 0.388
+      confusion:
+        white:
+          white: 974
+          black: 9
+          asian: 11
+          indian: 2
+          middle_eastern: 102
+          latino_hispanic: 24
+        black:
+          white: 10
+          black: 436
+          asian: 16
+          indian: 14
+          middle_eastern: 29
+          latino_hispanic: 27
+        asian:
+          white: 35
+          black: 3
+          asian: 341
+          indian: 3
+          middle_eastern: 8
+          latino_hispanic: 4
+        indian:
+          white: 34
+          black: 23
+          asian: 11
+          indian: 175
+          middle_eastern: 133
+          latino_hispanic: 75
+      precision:
+        white: 0.925
+        black: 0.9257
+        asian: 0.8997
+        indian: 0.9021
+      restricted_acc: 0.8703
+      restricted_bal: 0.8358
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.7707
+        '0.5':
+          coverage: 0.8956
+          acc: 0.8293
+        '0.6':
+          coverage: 0.8171
+          acc: 0.8697
+        '0.7':
+          coverage: 0.7451
+          acc: 0.9006
+        '0.8':
+          coverage: 0.6659
+          acc: 0.9291
+        '0.9':
+          coverage: 0.5778
+          acc: 0.9522
+      by:
+        gender:
+          female: 0.7791
+          male: 0.763
+        age:
+          0-19: 0.7887
+          20-39: 0.7402
+          40-59: 0.7822
+          60+: 0.8604
+    arcface/p:
+      n: 2499
+      answered: 1.0
+      acc: 0.531
+      bal: 0.4957
+      recall:
+        white: 0.648
+        black: 0.3365
+        asian: 0.5127
+        indian: 0.4856
+      confusion:
+        white:
+          white: 727
+          black: 94
+          asian: 77
+          indian: 58
+          middle_eastern: 82
+          latino_hispanic: 84
+        black:
+          white: 234
+          black: 179
+          asian: 32
+          indian: 30
+          middle_eastern: 22
+          latino_hispanic: 35
+        asian:
+          white: 128
+          black: 30
+          asian: 202
+          indian: 12
+          middle_eastern: 11
+          latino_hispanic: 11
+        indian:
+          white: 115
+          black: 27
+          asian: 15
+          indian: 219
+          middle_eastern: 26
+          latino_hispanic: 49
+      precision:
+        white: 0.6038
+        black: 0.5424
+        asian: 0.6196
+        indian: 0.6865
+      restricted_acc: 0.5898
+      restricted_bal: 0.5413
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.531
+        '0.5':
+          coverage: 0.7007
+          acc: 0.5979
+        '0.6':
+          coverage: 0.5394
+          acc: 0.6365
+        '0.7':
+          coverage: 0.397
+          acc: 0.6774
+        '0.8':
+          coverage: 0.2653
+          acc: 0.724
+        '0.9':
+          coverage: 0.1393
+          acc: 0.8103
+      by:
+        gender:
+          female: 0.5088
+          male: 0.5514
+        age:
+          0-19: 0.7538
+          20-39: 0.4475
+          40-59: 0.5625
+          60+: 0.4755
+    clip_b16/p:
+      n: 2499
+      answered: 1.0
+      acc: 0.8215
+      bal: 0.8046
+      recall:
+        white: 0.8717
+        black: 0.8402
+        asian: 0.9036
+        indian: 0.6031
+      confusion:
+        white:
+          white: 978
+          black: 13
+          asian: 11
+          indian: 4
+          middle_eastern: 80
+          latino_hispanic: 36
+        black:
+          white: 5
+          black: 447
+          asian: 5
+          indian: 26
+          middle_eastern: 8
+          latino_hispanic: 41
+        asian:
+          white: 18
+          black: 2
+          asian: 356
+          indian: 3
+          middle_eastern: 4
+          latino_hispanic: 11
+        indian:
+          white: 14
+          black: 13
+          asian: 8
+          indian: 272
+          middle_eastern: 68
+          latino_hispanic: 76
+      precision:
+        white: 0.9635
+        black: 0.9411
+        asian: 0.9368
+        indian: 0.8918
+      restricted_acc: 0.904
+      restricted_bal: 0.8832
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.8215
+        '0.5':
+          coverage: 0.8788
+          acc: 0.8821
+        '0.6':
+          coverage: 0.7991
+          acc: 0.9209
+        '0.7':
+          coverage: 0.7147
+          acc: 0.9541
+        '0.8':
+          coverage: 0.6166
+          acc: 0.9689
+        '0.9':
+          coverage: 0.4522
+          acc: 0.9823
+      by:
+        gender:
+          female: 0.8167
+          male: 0.8259
+        age:
+          0-19: 0.8344
+          20-39: 0.8003
+          40-59: 0.8447
+          60+: 0.8528
+    clip_b32/p:
+      n: 2499
+      answered: 1.0
+      acc: 0.8299
+      bal: 0.8071
+      recall:
+        white: 0.8966
+        black: 0.8346
+        asian: 0.8985
+        indian: 0.5987
+      confusion:
+        white:
+          white: 1006
+          black: 10
+          asian: 11
+          indian: 5
+          middle_eastern: 51
+          latino_hispanic: 39
+        black:
+          white: 9
+          black: 444
+          asian: 10
+          indian: 25
+          middle_eastern: 8
+          latino_hispanic: 36
+        asian:
+          white: 26
+          black: 2
+          asian: 354
+          indian: 4
+          middle_eastern: 2
+          latino_hispanic: 6
+        indian:
+          white: 23
+          black: 13
+          asian: 9
+          indian: 270
+          middle_eastern: 54
+          latino_hispanic: 82
+      precision:
+        white: 0.9455
+        black: 0.9467
+        asian: 0.9219
+        indian: 0.8882
+      restricted_acc: 0.8904
+      restricted_bal: 0.8645
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.8299
+        '0.5':
+          coverage: 0.8743
+          acc: 0.8975
+        '0.6':
+          coverage: 0.7947
+          acc: 0.9325
+        '0.7':
+          coverage: 0.7227
+          acc: 0.9524
+        '0.8':
+          coverage: 0.6186
+          acc: 0.9735
+        '0.9':
+          coverage: 0.441
+          acc: 0.9864
+      by:
+        gender:
+          female: 0.8209
+          male: 0.8382
+        age:
+          0-19: 0.8388
+          20-39: 0.8083
+          40-59: 0.8466
+          60+: 0.883
+    выбрано:
+      n: 2499
+      answered: 1.0
+      acc: 0.8271
+      bal: 0.7973
+      recall:
+        white: 0.9073
+        black: 0.8534
+        asian: 0.8655
+        indian: 0.5632
+      confusion:
+        white:
+          white: 1018
+          black: 9
+          asian: 9
+          indian: 3
+          middle_eastern: 59
+          latino_hispanic: 24
+        black:
+          white: 12
+          black: 454
+          asian: 7
+          indian: 21
+          middle_eastern: 7
+          latino_hispanic: 31
+        asian:
+          white: 31
+          black: 2
+          asian: 341
+          indian: 6
+          middle_eastern: 4
+          latino_hispanic: 10
+        indian:
+          white: 36
+          black: 15
+          asian: 11
+          indian: 254
+          middle_eastern: 65
+          latino_hispanic: 70
+      precision:
+        white: 0.928
+        black: 0.9458
+        asian: 0.9266
+        indian: 0.8944
+      restricted_acc: 0.8904
+      restricted_bal: 0.8584
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.8271
+        '0.5':
+          coverage: 0.8559
+          acc: 0.9014
+        '0.6':
+          coverage: 0.7727
+          acc: 0.9342
+        '0.7':
+          coverage: 0.6915
+          acc: 0.9612
+        '0.8':
+          coverage: 0.5862
+          acc: 0.9768
+        '0.9':
+          coverage: 0.4222
+          acc: 0.9858
+      by:
+        gender:
+          female: 0.8151
+          male: 0.8382
+        age:
+          0-19: 0.841
+          20-39: 0.7947
+          40-59: 0.8617
+          60+: 0.8868
+    выбрано/pf:
+      n: 2499
+      answered: 1.0
+      acc: 0.8227
+      bal: 0.7914
+      recall:
+        white: 0.9064
+        black: 0.8496
+        asian: 0.8553
+        indian: 0.5543
+      confusion:
+        white:
+          white: 1017
+          black: 9
+          asian: 7
+          indian: 4
+          middle_eastern: 60
+          latino_hispanic: 25
+        black:
+          white: 16
+          black: 452
+          asian: 8
+          indian: 18
+          middle_eastern: 8
+          latino_hispanic: 30
+        asian:
+          white: 36
+          black: 3
+          asian: 337
+          indian: 5
+          middle_eastern: 3
+          latino_hispanic: 10
+        indian:
+          white: 36
+          black: 17
+          asian: 8
+          indian: 250
+          middle_eastern: 75
+          latino_hispanic: 65
+      precision:
+        white: 0.9204
+        black: 0.9397
+        asian: 0.9361
+        indian: 0.9025
+      restricted_acc: 0.8844
+      restricted_bal: 0.8497
+      by_threshold:
+        '0':
+          coverage: 1.0
+          acc: 0.8227
+        '0.5':
+          coverage: 0.8591
+          acc: 0.8989
+        '0.6':
+          coverage: 0.7711
+          acc: 0.9331
+        '0.7':
+          coverage: 0.6899
+          acc: 0.9606
+        '0.8':
+          coverage: 0.5894
+          acc: 0.9783
+        '0.9':
+          coverage: 0.423
+          acc: 0.9849
+      by:
+        gender:
+          female: 0.8084
+          male: 0.8359
+        age:
+          0-19: 0.8453
+          20-39: 0.7851
+          40-59: 0.8561
+          60+: 0.8943
+skin:
+  method: frame_exp/eroded/25-75
+  light_above: 28.2
+  dark_below: 1.6
+  monk_shift: 14.2
+  chosen:
+    select:
+      persons: 77
+      faces: 452
+      icc: 0.3993
+      within_sd: 20.63
+      between_sd: 18.66
+    test:
+      persons: 83
+      faces: 490
+      icc: 0.3514
+      within_sd: 19.07
+      between_sd: 15.93
+    perturb:
+      warm:
+        mean_abs_dita: 11.56
+        group_changed: 0.2083
+      cool:
+        mean_abs_dita: 23.8
+        group_changed: 0.1563
+      green:
+        mean_abs_dita: 6.15
+        group_changed: 0.0752
+      dark:
+        mean_abs_dita: 3.41
+        group_changed: 0.056
+      bright:
+        mean_abs_dita: 4.21
+        group_changed: 0.071
+      gamma_up:
+        mean_abs_dita: 15.51
+        group_changed: 0.3086
+      gamma_down:
+        mean_abs_dita: 15.4
+        group_changed: 0.3242
+      mean: 11.43
+    coverage_lfw: 0.9812
+    coverage_ff: 0.9471
+  current:
+    method: gw_frame/skin/10-90
+    select:
+      persons: 77
+      faces: 458
+      icc: 0.2614
+      within_sd: 47.23
+      between_sd: 33.86
+    test:
+      persons: 83
+      faces: 496
+      icc: 0.2461
+      within_sd: 46.49
+      between_sd: 32.42
+    coverage_lfw: 0.9938
+    perturb:
+      warm:
+        mean_abs_dita: 15.87
+        group_changed: 0.193
+      cool:
+        mean_abs_dita: 8.4
+        group_changed: 0.1028
+      green:
+        mean_abs_dita: 3.71
+        group_changed: 0.0507
+      dark:
+        mean_abs_dita: 58.45
+        group_changed: 0.6095
+      bright:
+        mean_abs_dita: 40.31
+        group_changed: 0.4394
+      gamma_up:
+        mean_abs_dita: 27.08
+        group_changed: 0.2872
+      gamma_down:
+        mean_abs_dita: 33.46
+        group_changed: 0.3174
+      mean: 26.75
+  lfw_test_same_group: 0.5079
+  by_fairface_label:
+    black:
+      n: 91
+      median_ita: -7.4
+      p10: -70.4
+      p90: 30.3
+      light: 0.132
+      medium: 0.33
+      dark: 0.538
+    east_asian:
+      n: 97
+      median_ita: 20.0
+      p10: -22.2
+      p90: 51.3
+      light: 0.371
+      medium: 0.371
+      dark: 0.258
+    indian:
+      n: 95
+      median_ita: 8.5
+      p10: -45.2
+      p90: 37.8
+      light: 0.221
+      medium: 0.368
+      dark: 0.411
+    latino_hispanic:
+      n: 97
+      median_ita: 21.9
+      p10: -26.3
+      p90: 41.7
+      light: 0.371
+      medium: 0.351
+      dark: 0.278
+    middle_eastern:
+      n: 72
+      median_ita: 15.3
+      p10: -32.2
+      p90: 47.8
+      light: 0.347
+      medium: 0.306
+      dark: 0.347
+    southeast_asian:
+      n: 100
+      median_ita: 21.0
+      p10: -29.0
+      p90: 64.6
+      light: 0.33
+      medium: 0.39
+      dark: 0.28
+    white:
+      n: 111
+      median_ita: 29.8
+      p10: -30.1
+      p90: 72.3
+      light: 0.514
+      medium: 0.234
+      dark: 0.252
+  top:
+  - method: frame_exp/skin/25-75
+    icc_select: 0.4049
+    icc_test: 0.3379
+    perturb: 11.63
+  - method: frame_exp/skin/10-90
+    icc_select: 0.4034
+    icc_test: 0.336
+    perturb: 11.81
+  - method: frame_exp/eroded/10-90
+    icc_select: 0.3997
+    icc_test: 0.3484
+    perturb: 11.57
+  - method: frame_exp/eroded/25-75
+    icc_select: 0.3993
+    icc_test: 0.3514
+    perturb: 11.43
+  - method: frame_exp/skin/40-90
+    icc_select: 0.3914
+    icc_test: 0.3418
+    perturb: 12.03
+  - method: frame_exp/upper/25-75
+    icc_select: 0.3839
+    icc_test: 0.3447
+    perturb: 11.44
+  - method: frame_exp/upper/10-90
+    icc_select: 0.3834
+    icc_test: 0.345
+    perturb: 11.51
+  - method: none/eroded/10-90
+    icc_select: 0.3772
+    icc_test: 0.3736
+    perturb: 22.62
+  - method: frame_exp/eroded/40-90
+    icc_select: 0.3717
+    icc_test: 0.3353
+    perturb: 11.5
+  - method: none/eroded/25-75
+    icc_select: 0.371
+    icc_test: 0.3736
+    perturb: 22.42
+  db_persons:
+    frame_exp/eroded/25-75:
+      persons: 13
+      faces: 39
+      icc: 0.7149
+      within_sd: 16.77
+      between_sd: 27.15
+      same_group: 0.6786
+    gw_frame/skin/10-90:
+      persons: 13
+      faces: 39
+      icc: 0.6654
+      within_sd: 22.78
+      between_sd: 33.36
+      same_group: 0.614

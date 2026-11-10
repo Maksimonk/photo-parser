@@ -1191,6 +1191,21 @@ def _make_handler(ctx: _DashboardContext):
                 status, payload = review_api.handle_get(path, query, ctx) or (404, {"error": "not found"})
                 self._send_json(payload, status=status)
                 return
+            if path in ("/api/balance", "/api/balance.csv"):
+                # «Баланс датасета» (balance_api.py): только чтение
+                from . import balance_api
+
+                if path.endswith(".csv"):
+                    chunks = balance_api.csv_chunks(query, ctx)
+                    if chunks is None:
+                        self._send_error(404, "анализ ещё не запускался")
+                        return
+                    self._send_stream("text/csv; charset=utf-8", chunks, {
+                        "Content-Disposition": 'attachment; filename="balance.csv"'})
+                    return
+                status, payload = balance_api.handle_get(path, query, ctx) or (404, {"error": "not found"})
+                self._send_json(payload, status=status)
+                return
             self._send_error(404, "not found")
 
         def _send_db_api(self, path: str, query: dict[str, list[str]]) -> None:

@@ -188,14 +188,20 @@ class FairFace:
             return None
         return cv2.resize(crop, (224, 224))
 
-    def predict(self, ctx: FaceContext) -> list[Prediction]:
+    def logits(self, ctx: FaceContext) -> Optional[np.ndarray]:
+        """18 выходов сети (7 — «раса», 2 — пол, 9 — возраст) или None (лицо не выровнять)."""
         chip = self._chip(ctx)
         if chip is None:
-            return [Prediction(a, null_reason="face_too_small") for a in self.attributes]
+            return None
         rgb = cv2.cvtColor(chip, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         x = ((rgb - self._mean) / self._std).transpose(2, 0, 1)[None]
         with self._torch.no_grad():
-            out = self._net(self._torch.from_numpy(np.ascontiguousarray(x))).numpy()[0].astype(np.float64)
+            return self._net(self._torch.from_numpy(np.ascontiguousarray(x))).numpy()[0].astype(np.float64)
+
+    def predict(self, ctx: FaceContext) -> list[Prediction]:
+        out = self.logits(ctx)
+        if out is None:
+            return [Prediction(a, null_reason="face_too_small") for a in self.attributes]
         race = _softmax(out[0:7])
         gender = _softmax(out[7:9])
         age = _softmax(out[9:18])
@@ -462,6 +468,14 @@ class FaceParsing:
         self.name = name
         # v2: + перекрытие лица (тип и доля) и тон кожи — старые ответы досчитываются по версии
         self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1/v2-occl-skin"
+        # тон кожи — способом, выбранным замером (demographics select, D-058); нет правила — как было
+        from .. import demographics
+
+        tag = demographics.skin_method_tag()
+        self._skin = appearance.SkinMethod.parse(tag) if tag else None
+        self._monk_shift = demographics.monk_shift()
+        if self._skin is not None:
+            self.version += f"/skin-{self._skin.tag}-s{self._monk_shift:g}"
         options = ort.SessionOptions()
         options.log_severity_level = 3
         self._session = ort.InferenceSession(model_path, options, providers=["CPUExecutionProvider"])
@@ -516,8 +530,11 @@ class FaceParsing:
         out.append(Prediction.binary("piercing_visible", sigmoid((earring - 0.0008) / 0.0003)))
         out += occlusion_predictions(seg, inside, center[1], visible)
         crop, _ = ctx.crop(margin=0.4, square=True)
-        out += appearance.skin_tone(crop, appearance.skin_mask_for_crop(seg, _C["skin"], crop.shape[:2]),
-                                    ctx.bgr)
+        if self._skin is not None:
+            out += appearance.skin_tone_by_method(crop, seg, _C, ctx.bgr, self._skin, self._monk_shift)
+        else:
+            out += appearance.skin_tone(crop, appearance.skin_mask_for_crop(seg, _C["skin"], crop.shape[:2]),
+                                        ctx.bgr)
         return out
 
     def _eyes(self, ctx: FaceContext, seg: np.ndarray, ox: int, oy: int, k: float) -> list[Prediction]:
@@ -555,6 +572,9 @@ def load_prompts(path: str = _PROMPTS_PATH) -> dict[str, dict]:
     with open(path, encoding="utf-8") as fh:
         data = json.load(fh)
     return {k: v for k, v in data.items() if not k.startswith("_")}
+
+
+ETHNICITY_CLASSES = ("white", "black", "latino_hispanic", "east_asian", "southeast_asian", "indian", "middle_eastern")
 
 
 class ClipZeroShot:
@@ -597,6 +617,17 @@ class ClipZeroShot:
                     vectors.append((mean / mean.norm()).numpy())
                 self._text[attr] = (classes, np.stack(vectors))
         self.logit_scale = float(self._model.logit_scale.exp().item())
+        # этническая группа по внешности — линейная голова по эмбеддингу лица (D-058), если её
+        # выбрал замер (demographics select): тот же проход CLIP, без лишних вычислений
+        self._eth = None
+        if prompts is None:
+            from .. import demographics
+
+            got = demographics.head_for(name)
+            if got is not None:
+                self._eth = got[0]
+                self.version += f"/eth{got[1]}"
+                self.attributes = (*self.attributes, "ethnicity")
 
     def encode(self, bgr: np.ndarray) -> np.ndarray:
         from PIL import Image
@@ -650,6 +681,10 @@ class ClipZeroShot:
                 # второе числовое мнение о возрасте: матожидание по центрам групп
                 age = sum(scores.get(g, 0.0) * c for g, c in zip(AGE_GROUPS, _AGE_CENTERS, strict=True))
                 out.append(Prediction.numeric("age_estimate", age, max(scores.values())))
+        if self._eth is not None:
+            p = np.exp(self._eth.log_proba(face_emb.astype(np.float64)[None])[0])
+            out.append(Prediction.categorical("ethnicity", dict(zip(ETHNICITY_CLASSES, (float(x) for x in p),
+                                                                    strict=True))))
         return out
 
 

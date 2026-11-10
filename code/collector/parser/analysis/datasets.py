@@ -92,7 +92,16 @@ REGISTRY: dict[str, DatasetSpec] = {
                   "d0cfac2888356b3d3fa3d837bc30961d8c860934e4c5df862e8cb87812bfa137", 63_189_799,
                   "validation.parquet"),),
         license="CC BY 4.0",
-        purpose="возраст и пол: точность моделей вместо ручных меток (метки этничности не используются)"),
+        purpose="возраст, пол; этническая группа по внешности — замер (D-058: метки читает только demographics)"),
+    "fairface_train": DatasetSpec(
+        "fairface_train", "FairFace (обучающая часть, 1-й из 2 файлов, поле 0.25)",
+        # половина обучающей части (43 тыс. лиц из 86 744) — хватает на линейные головы по
+        # эмбеддингам; валидацию FairFace головы не видят
+        (DataFile(f"{_HF}/HuggingFaceM4/FairFace/resolve/main/0.25/train-00000-of-00002-d405faba4f4b9b85.parquet",
+                  "acebfc4a735050d0ee618b3c690ad91e1b11bcc25151f398f06990bc15e99d06", 250_030_031,
+                  "train.parquet"),),
+        license="CC BY 4.0 (Kärkkäinen & Joo, WACV 2021)",
+        purpose="этническая группа по внешности: обучение голов по эмбеддингам (demographics select)"),
     "celeba": DatasetSpec(
         "celeba", "CelebA (выровненные лица, 40 признаков)",
         tuple(DataFile(f"{_HF}/flwrlabs/celeba/resolve/main/img_align%2Bidentity%2Battr/{part}", sha, size,

@@ -468,7 +468,7 @@ def recompute_ensemble(db: Database, face_id: int, rules: EnsembleRules, now: fl
     На отбракованном лице ансамбль считается (дёшево, нужен выгрузке), а флаги — нет:
     ``sync_flags`` закрывает их как ``pipeline:rejected``.
     """
-    from . import agegender
+    from . import agegender, demographics
 
     results: dict[str, EnsembleResult] = {}
     all_votes = load_votes(db, face_id)
@@ -481,6 +481,8 @@ def recompute_ensemble(db: Database, face_id: int, rules: EnsembleRules, now: fl
             results[attribute] = result
     # возраст и пол — по правилу, выбранному на открытых наборах (agegender select), если оно есть
     agegender.apply(results, all_votes)
+    # этническая группа и грубый тон кожи для баланса датасета (D-058)
+    demographics.apply(results, all_votes, geometry)
     for attribute, result in results.items():
         db.execute(
             """
@@ -572,14 +574,16 @@ def load_rules(db: Database) -> EnsembleRules:
     Метка весов по открытым наборам (``configs/attribute_weights.yaml``) — в версии правил:
     сменился файл — строки ансамбля, посчитанные по прежним весам, пересчитаются сами.
     """
-    from . import agegender
+    from . import agegender, demographics
     from .taxonomy import public_weights
 
     row = db.query_one("SELECT rules_json FROM ensemble_rules ORDER BY created_at DESC LIMIT 1")
     rules = EnsembleRules() if row is None else EnsembleRules.from_dict(json.loads(row["rules_json"]))
-    base = "+".join(part for part in rules.version.split("+") if not part.startswith(("pw", "ag")))
-    # метки весов по открытым наборам и правила возраста/пола: сменились — ансамбль пересчитается
-    rules.version = "+".join(part for part in (base, public_weights()[0], agegender.tag()) if part)
+    base = "+".join(part for part in rules.version.split("+") if not part.startswith(("pw", "ag", "dm")))
+    # метки весов по открытым наборам, правила возраста/пола и этнической группы / тона кожи:
+    # сменились — ансамбль пересчитается
+    rules.version = "+".join(part for part in (base, public_weights()[0], agegender.tag(), demographics.tag())
+                             if part)
     return rules
 
 

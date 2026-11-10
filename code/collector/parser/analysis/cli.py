@@ -250,6 +250,18 @@ def register(subparsers: Any) -> None:
                         help="select — замер и выбор; show — коротко; report — таблицы было/стало по наборам и полосам")
     agegen.set_defaults(func=cmd_agegender)
 
+    demo = subparsers.add_parser(
+        "demographics",
+        help="этническая группа и тон кожи по внешности (для баланса датасета): select | show",
+        description="Этническая группа: сеть FairFace и головы по эмбеддингам ArcFace/CLIP (обучены на обучающей "
+                    "части FairFace), выбор состава — на половине валидации FairFace, проверка — на другой половине "
+                    "и UTKFace. Тон кожи: способ измерения ITA° — по устойчивости на LFW (один человек — разные "
+                    "фото) и искусственных порчах света; границы «светлая / средняя / тёмная». Итог — "
+                    "configs/demographics_selected.yaml. Это оценки по внешности, а не факты о людях.",
+    )
+    demo.add_argument("action", choices=("select", "show"))
+    demo.set_defaults(func=cmd_demographics)
+
     qual = subparsers.add_parser(
         "quality",
         help="порог «непригодно» по оценке качества лица — на синтетических порчах LFW и FairFace: select | show",
@@ -716,6 +728,35 @@ def cmd_agegender(args: argparse.Namespace, *, out: Callable[[str], None] = prin
         out(f"[!] {exc}")
         return 1
     out(f"[+] записано: {agegender_bench.write_selection(doc)}")
+    return 0
+
+
+def cmd_demographics(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    from . import demographics, demographics_bench, skintone_bench
+
+    if args.action == "show":
+        doc = demographics.selection()
+        if not doc:
+            out(f"[*] правила нет ({demographics.selection_path()}): python -m scraper demographics select")
+            return 0
+        eth, skin = doc["ethnicity"], doc.get("skin") or {}
+        out(f"[*] этническая группа: {' + '.join(eth['members'])}; тон кожи: {skin.get('method', 'прежний')}, "
+            f"светлая > {skin.get('light_above')}°, тёмная < {skin.get('dark_below')}°")
+        for source, res in (doc.get("test") or {}).items():
+            for name in ("сейчас (FairFace)", "выбрано"):
+                m = res.get(name) or {}
+                out(f"  {source}, {name}: крупные группы {m.get('acc')} (сбаланс. {m.get('bal')})")
+        return 0
+    try:
+        doc, heads = demographics_bench.run(log=out)
+        from ..config import data_root
+
+        data = data_root() if os.path.isfile(os.path.join(data_root(), "database", "analysis.sqlite")) else None
+        doc["skin"] = skintone_bench.select(data_dir=data, log=out)
+    except RuntimeError as exc:
+        out(f"[!] {exc}")
+        return 1
+    out(f"[+] записано: {demographics_bench.write_selection(doc, heads)}")
     return 0
 
 

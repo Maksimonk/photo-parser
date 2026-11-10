@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Разметка · photo-parser</title>
   <script src="/static/nav.js" defer></script>
+  <link rel="stylesheet" href="/static/balance.css">
   <style>
 [hidden] { display: none !important; }
     :root {
@@ -192,6 +193,7 @@
   <button data-tab="verify">Быстрая проверка по признаку</button>
   <button data-tab="photos">Фото</button>
   <button data-tab="base" title="Каждая собранная картинка: сайт и страница, размер, что показал анализ">База фото</button>
+  <button data-tab="balance" title="Распределение лиц по полу, возрасту, этнической группе и тону кожи (оценки моделей), по сайтам">Баланс датасета</button>
 </nav>
 <main>
   <section class="panel active" id="found">
@@ -293,6 +295,8 @@
     <div id="bTable"></div>
     <div class="actions"><button class="btn" id="bMore">Ещё →</button></div>
   </section>
+
+  <section class="panel" id="balance"></section>
 
   <section class="panel" id="dev">
     <div class="bar hint">Для разработчика: как ведут себя модели. Для разметки этот раздел не нужен. <button class="btn" id="devBack">← к разметке</button></div>
@@ -2030,7 +2034,7 @@ document.addEventListener("keydown", (e) => {
     restoreFoundState(st);
     if (st.bKind) B.kind = st.bKind;
     if (st.pView === "table" && st.tab === "photos") st.tab = "base";  // прежняя ссылка на таблицу во «Фото»
-    const tab = ["found", "label", "dups", "verify", "photos", "base", "dev"].includes(st.tab) ? st.tab : "found";
+    const tab = ["found", "label", "dups", "verify", "photos", "base", "balance", "dev"].includes(st.tab) ? st.tab : "found";
     showTab(tab);
     if (/^\d+$/.test(st.photo || "")) openImageById(+st.photo);
     setInterval(() => loadSummary().catch(() => {}), 30000);
@@ -2039,5 +2043,6 @@ document.addEventListener("keydown", (e) => {
 </script>
 <script src="/static/agegender.js"></script>
 <script src="/static/strict.js"></script>
+<script src="/static/balance.js"></script>
 </body>
 </html>

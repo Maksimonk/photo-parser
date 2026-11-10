@@ -92,6 +92,7 @@ def test_public_weights_layer_and_rule_version(tmp_path, monkeypatch):
             return {"rules_json": json.dumps({**EnsembleRules().to_dict(), "version": "auto-1+v3+pwdeadbeef"})}
 
     monkeypatch.setenv("PHOTO_PARSER_AGE_GENDER", str(tmp_path / "нет.yaml"))  # без правила возраста и пола
+    monkeypatch.setenv("PHOTO_PARSER_DEMOGRAPHICS", str(tmp_path / "нет-dm.yaml"))  # и этнической группы (D-058)
     version = multimodel.load_rules(_DB()).version
     assert version.endswith(f"+{tag}") and "pwdeadbeef" not in version  # прежняя метка весов заменена
     # правило возраста и пола (agegender select) — своя метка в версии: сменилось — ансамбль пересчитается
