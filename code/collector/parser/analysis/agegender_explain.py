@@ -100,16 +100,15 @@ def _rule_info(doc: Optional[dict[str, Any]]) -> dict[str, Any]:
     a, g = doc["age"], doc["gender"]
     flip = list(doc.get("flip") or [])
     margin = (doc.get("mivolo") or {}).get("margin")
-    level = bool((doc.get("mivolo") or {}).get("level"))
     single = a["members"] == g["members"] and len(a["members"]) == 1
     text = (f"итог — ответ {a['members'][0]}" if single else
             f"возраст — {' + '.join(a['members'])} ({a['mode']}), пол — {' + '.join(g['members'])}")
     text += "; выбрано на открытых наборах (UTKFace, проверка — UTKFace-тест, FairFace, CACD, CelebA)"
     if "mivolo" in a["members"] + g["members"] and margin is not None:
-        text += f"; MiVOLO видит рамку лица с полем {margin:g}" + (", выпрямленную по линии глаз" if level else "")
+        text += f"; MiVOLO видит рамку лица с полем {margin:g}"
     text += "; отражение: " + (", ".join(flip) if flip else "не нужно (MiVOLO учили на отражённых лицах)")
     return {"present": True, "age_members": list(a["members"]), "gender_members": list(g["members"]),
-            "age_mode": a["mode"], "flip": flip, "margin": margin, "level": level, "text": text,
+            "age_mode": a["mode"], "flip": flip, "margin": margin, "text": text,
             "created": doc.get("created")}
 
 
@@ -239,16 +238,6 @@ def region(name: str, model: Any, ctx: Any) -> Optional[list[list[float]]]:
 
     inner = getattr(model, "model", model)  # agegender.Mirrored
     if name == "mivolo":
-        lvl = getattr(inner, "level_angle", None)
-        angle = lvl(ctx) if callable(lvl) else None
-        if angle:
-            from .agegender import level_context
-
-            lctx, m = level_context(ctx, angle)
-            crop, (x0, y0) = lctx.crop(margin=inner.margin)
-            pts = np.array(_rect(x0, y0, x0 + crop.shape[1], y0 + crop.shape[0]), np.float64)
-            inv = cv2.invertAffineTransform(m)
-            return [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in pts @ inv[:, :2].T + inv[:, 2]]
         crop, (x0, y0) = ctx.crop(margin=inner.margin)
         return _rect(x0, y0, x0 + crop.shape[1], y0 + crop.shape[0])
     if name == "genderage":
