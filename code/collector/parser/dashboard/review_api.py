@@ -408,9 +408,11 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
                 return 200, {"constraints": n}
             if route == "group/merge-persons":
                 # «это один человек»: объединить персоны пары, пару пометить решённой
-                pair = db.query_one("SELECT * FROM face_pairs WHERE pair_id = ?", (int(body["pair_id"]),))
+                pair = db.query_one("SELECT * FROM v_face_pairs WHERE pair_id = ?", (int(body["pair_id"]),))
                 if pair is None:
                     raise KeyError("нет пары")
+                if pair["person_a"] is None or pair["person_b"] is None:
+                    raise ValueError("лицо пары не входит ни в одну персону")
                 keep, other = sorted((int(pair["person_a"]), int(pair["person_b"])))
                 review.merge_persons(db, keep, other, reviewer=who, now=now)
                 face_dups.decide(db, int(body["pair_id"]), "keep_both", reviewer=who, now=now)

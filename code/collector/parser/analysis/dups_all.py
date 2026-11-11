@@ -917,12 +917,12 @@ def _upsert_pairs(db: Database, pairs: list[dict[str, Any]], now: float) -> None
     for p in pairs:
         db.execute(
             """
-            INSERT INTO face_pairs (face_a, face_b, person_a, person_b, kind, similarity, sims_json,
+            INSERT INTO face_pairs (face_a, face_b, kind, similarity, sims_json,
                 models_agree, phash_dist, clip_image_sim, quality_a, quality_b, suggestion, confidence,
                 confident, computed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(face_a, face_b) DO UPDATE SET
-                person_a = excluded.person_a, person_b = excluded.person_b, kind = excluded.kind,
+                kind = excluded.kind,
                 similarity = excluded.similarity, sims_json = excluded.sims_json,
                 models_agree = excluded.models_agree, phash_dist = excluded.phash_dist,
                 clip_image_sim = excluded.clip_image_sim, quality_a = excluded.quality_a,
@@ -930,7 +930,7 @@ def _upsert_pairs(db: Database, pairs: list[dict[str, Any]], now: float) -> None
                 confidence = excluded.confidence, confident = excluded.confident,
                 computed_at = excluded.computed_at
             """,
-            (p["face_a"], p["face_b"], p["person_a"], p["person_b"], p["kind"], p["similarity"],
+            (p["face_a"], p["face_b"], p["kind"], p["similarity"],
              p["sims_json"], p["models_agree"], p["phash_dist"], p["clip_image_sim"], p["quality_a"],
              p["quality_b"], p["suggestion"], p["confidence"], p["confident"], now))
 

@@ -217,3 +217,33 @@ def test_db_restore_refuses_while_collecting_and_from_a_broken_copy(collector_wi
     with pytest.raises(dm.RestoreRefused):
         dm.restore_plan(broken)
     assert _image_count(config.db_path()) == 1  # ничего не тронуто
+
+
+# --- анализ 018: персоны пары — текущие -----------------------------------------------------------
+
+
+def test_analysis_018_pair_persons_follow_face_person(tmp_path):
+    """Пары читают персону лица из face_person: перекластеризация и слияние сразу видны (D-067)."""
+    from parser.analysis import face_groups
+
+    db = Database(str(tmp_path / "analysis.sqlite"))
+    try:
+        apply_migrations(db, upto=17, migrations=ANALYSIS_MIGRATIONS)
+        db.execute("INSERT INTO analysis_images (sha256, status) VALUES ('s1', 'done'), ('s2', 'done')")
+        db.execute("INSERT INTO faces (face_id, sha256, created_at) VALUES (1, 's1', 0), (2, 's2', 0)")
+        db.execute("INSERT INTO persons (person_id, n_faces) VALUES (10, 1), (20, 1), (99, 0)")
+        db.execute("INSERT INTO face_person (face_id, person_id) VALUES (1, 10), (2, 20)")
+        # снимок на момент поиска пары устарел: персона 99 уже без лиц
+        db.execute("INSERT INTO face_pairs (face_a, face_b, person_a, person_b, kind, similarity, computed_at) "
+                   "VALUES (1, 2, 99, 20, 'maybe_same', 0.5, 0)")
+        apply_migrations(db, upto=18, migrations=ANALYSIS_MIGRATIONS)
+        cols = {r["name"] for r in db.query_all("PRAGMA table_info(face_pairs)")}
+        assert not {"person_a", "person_b"} & cols
+        pair = db.query_one("SELECT person_a, person_b FROM v_face_pairs")
+        assert (pair["person_a"], pair["person_b"]) == (10, 20)
+        items = face_groups.merge_candidates(db)["items"]
+        assert [(i["person_a"], i["person_b"]) for i in items] == [(10, 20)]
+        db.execute("UPDATE face_person SET person_id = 10 WHERE face_id = 2")  # слили в одного человека
+        assert face_groups.merge_candidates(db)["items"] == []
+    finally:
+        db.close()

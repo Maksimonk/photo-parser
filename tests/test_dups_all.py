@@ -70,7 +70,7 @@ def clusters(db) -> dict[str, dict]:
 
 
 def pairs(db) -> dict[tuple[int, int], dict]:
-    return {(r["face_a"], r["face_b"]): dict(r) for r in db.query_all("SELECT * FROM face_pairs")}
+    return {(r["face_a"], r["face_b"]): dict(r) for r in db.query_all("SELECT * FROM v_face_pairs")}
 
 
 def test_image_clusters_by_sha_dhash_and_clip_with_cross_domain(adb, collector):

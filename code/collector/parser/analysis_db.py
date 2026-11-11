@@ -867,6 +867,38 @@ def _017_indexes_time_fix(db: Database) -> None:
     analyze(db)
 
 
+# --- 018: персоны пары — текущие, а не снимок на момент расчёта (D-067) -------------------------
+# face_pairs.person_a/person_b записывались при поиске пар и не обновлялись после перекластеризации,
+# слияния персон и ручных переносов: на копии 447 из 479 пар указывали на персоны без лиц, а по ним
+# строились «возможно один человек» и «объединить персоны». Колонки удалены (ошибиться о них больше
+# нельзя), персоны пары — из face_person при чтении: представление v_face_pairs.
+V_FACE_PAIRS = """
+    CREATE VIEW IF NOT EXISTS v_face_pairs AS
+    SELECT p.pair_id, p.face_a, p.face_b, fa.person_id AS person_a, fb.person_id AS person_b,
+           p.kind, p.similarity, p.sims_json, p.models_agree, p.phash_dist, p.clip_image_sim,
+           p.quality_a, p.quality_b, p.suggestion, p.confidence, p.confident, p.computed_at
+      FROM face_pairs p
+      LEFT JOIN face_person fa ON fa.face_id = p.face_a
+      LEFT JOIN face_person fb ON fb.face_id = p.face_b
+"""
+
+
+def _columns(db: Database, table: str) -> set[str]:
+    return {r["name"] for r in db.query_all(f'PRAGMA table_info("{table}")')}
+
+
+def _018_face_pairs_live_persons(db: Database) -> None:
+    from .db.migrations import pre_migration_backup
+
+    pre_migration_backup(db, "pre-018")
+    with db.transaction():
+        db.execute("DROP INDEX IF EXISTS idx_pairs_person")
+        for column in ("person_a", "person_b"):
+            if column in _columns(db, "face_pairs"):
+                db.execute(f"ALTER TABLE face_pairs DROP COLUMN {column}")
+        db.execute(V_FACE_PAIRS)
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -901,6 +933,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(15, "015_face_level", _LEVEL_SCHEMA),
     Migration(16, "016_video_face_tracks", _VIDEO_TRACKS_SCHEMA),
     Migration(17, "017_indexes_time_fix", run=_017_indexes_time_fix),
+    Migration(18, "018_face_pairs_live_persons", run=_018_face_pairs_live_persons),
 )
 
 

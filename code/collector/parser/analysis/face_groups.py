@@ -58,7 +58,8 @@ def rebuild(db: Database, *, now: float, auto_remove: bool = False, one_per_pers
         members.setdefault(int(r["person_id"]), []).append((int(r["face_id"]), r["total"]))
     pairs: dict[int, list[Any]] = {}
     domains = _face_domains(db)
-    for r in db.query_all("SELECT * FROM face_pairs WHERE kind != 'maybe_same' AND person_a = person_b"):
+    # персоны пары — текущие (v_face_pairs: из face_person), не снимок на момент поиска пар (D-067)
+    for r in db.query_all("SELECT * FROM v_face_pairs WHERE kind != 'maybe_same' AND person_a = person_b"):
         pairs.setdefault(int(r["person_a"]), []).append(r)
     auto = groups = person_hidden = 0
     best = {int(r["person_id"]): int(r["best_face_id"]) for r in db.query_all(
@@ -156,11 +157,11 @@ def merge_candidates(db: Database, *, after: Optional[list] = None, limit: int =
                    MIN(p.person_a, p.person_b) AS pa, MAX(p.person_a, p.person_b) AS pb,
                    ROW_NUMBER() OVER (PARTITION BY MIN(p.person_a, p.person_b), MAX(p.person_a, p.person_b)
                                       ORDER BY p.similarity DESC) AS rn
-              FROM face_pairs p
+              FROM v_face_pairs p
               LEFT JOIN face_dup_decisions d ON d.pair_id = p.pair_id AND d.superseded_by IS NULL
              WHERE {' AND '.join(where[:5])}
         ), best AS (SELECT * FROM ranked WHERE rn = 1)
-        SELECT p.* FROM best JOIN face_pairs p ON p.pair_id = best.pair_id
+        SELECT p.* FROM best JOIN v_face_pairs p ON p.pair_id = best.pair_id
          {('WHERE ' + where[5]) if len(where) > 5 else ''}
          ORDER BY best.sim DESC, best.pair_id LIMIT ?
         """,
