@@ -977,6 +977,38 @@ def _020_image_summary_view(db: Database) -> None:
             db.execute("ALTER TABLE image_analysis RENAME TO image_analysis_legacy")
 
 
+# --- 021: одна «текущая» строка ручной истории на ключ (D-067) ---------------------------------------
+# Прежние неуникальные индексы текущей строки становятся уникальными (имена те же — планы запросов
+# прежние); у manual_best_face индекса не было. Код сначала закрывает прежнюю строку, потом вставляет
+# новую (analysis/history.py). Нарушения в данных — миграция не идёт (строки ручных таблиц не
+# удаляются и не правятся никогда), человек решает сам.
+CURRENT_UNIQUE = (
+    ("manual_labels", "idx_ml_current", "face_id, attribute"),
+    ("face_dup_face_decisions", "idx_fdfd_face", "face_id"),
+    ("face_dup_decisions", "idx_fdd_pair", "pair_id"),
+    ("manual_person_assignments", "idx_mpa_face", "face_id"),
+    ("manual_best_face", "idx_mbf_current", "person_id"),
+)
+
+
+def _021_current_manual_unique(db: Database) -> None:
+    from .db.migrations import pre_migration_backup
+
+    clashes = []
+    for table, _name, key in CURRENT_UNIQUE:
+        row = db.query_one(f"SELECT COUNT(*) AS n FROM (SELECT 1 FROM {table} WHERE superseded_by IS NULL "
+                           f"GROUP BY {key} HAVING COUNT(*) > 1)")
+        if row and int(row["n"]):
+            clashes.append(f"{table}: {row['n']} ключей с несколькими текущими строками")
+    if clashes:
+        raise RuntimeError("021: " + "; ".join(clashes) + " — ручные таблицы не правлю, база не тронута")
+    pre_migration_backup(db, "pre-021")
+    with db.transaction():
+        for table, name, key in CURRENT_UNIQUE:
+            db.execute(f"DROP INDEX IF EXISTS {name}")
+            db.execute(f"CREATE UNIQUE INDEX {name} ON {table}({key}) WHERE superseded_by IS NULL")
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. Сводка по картинке для дашборда — v_image_summary (020).
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -1014,6 +1046,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(18, "018_face_pairs_live_persons", run=_018_face_pairs_live_persons),
     Migration(19, "019_drop_face_embedding_copy", run=_019_drop_face_embedding_copy),
     Migration(20, "020_image_summary_view", run=_020_image_summary_view),
+    Migration(21, "021_current_manual_unique", run=_021_current_manual_unique),
 )
 
 

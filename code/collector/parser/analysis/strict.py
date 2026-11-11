@@ -95,11 +95,10 @@ def set_selection(db: Database, face_id: int, value: Optional[str], *, reviewer:
     note = f"{_WAS}{current}" if current else (f"{_WAS}{was}" if was and before == value else None)
     queue = JobQueue(db)
     with db.transaction():
-        cur = db.execute("INSERT INTO manual_labels (face_id, attribute, value, reviewer, created_at, note) "
-                         "VALUES (?, ?, ?, ?, ?, ?)", (int(face_id), SELECTION, value, reviewer, now, note))
-        new_id = int(cur.lastrowid)
-        if previous is not None:
-            db.execute("UPDATE manual_labels SET superseded_by = ? WHERE id = ?", (new_id, previous["id"]))
+        from .history import append_current
+
+        new_id, _ = append_current(db, "manual_labels", {"face_id": int(face_id), "attribute": SELECTION},
+                                   {"value": value, "reviewer": reviewer, "created_at": now, "note": note})
         if value == ACCEPT:
             new = None
         elif value == REJECT:

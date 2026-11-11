@@ -162,12 +162,13 @@ def test_failed_retraining_withdraws_previous_probe(adb):
                          (probes.PROBE_MODEL,))["n"] == 40
     # человек переразметил всё наугад: новая проверка не в пользу зонда — прежний снят
     rng = np.random.default_rng(5)
+    from parser.analysis.history import append_current
+
     with adb.transaction():
         for face_id in range(1, 41):
-            prev = adb.query_one("SELECT id FROM manual_labels WHERE face_id = ? AND superseded_by IS NULL", (face_id,))
-            _label(adb, face_id, "eyes", str(rng.choice(["open", "closed"])))
-            new_id = adb.query_one("SELECT MAX(id) AS id FROM manual_labels")["id"]
-            adb.execute("UPDATE manual_labels SET superseded_by = ? WHERE id = ?", (new_id, prev["id"]))
+            # прежняя метка закрывается до вставки новой: текущая на ключ одна (D-067)
+            append_current(adb, "manual_labels", {"face_id": face_id, "attribute": "eyes"},
+                           {"value": str(rng.choice(["open", "closed"])), "reviewer": "me", "created_at": 1})
     report = _train(adb)
     assert report.results[0].status == "trained"
     assert adb.query_one("SELECT COUNT(*) AS n FROM probe_models WHERE deployed = 1")["n"] == 0

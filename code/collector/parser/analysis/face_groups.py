@@ -182,18 +182,14 @@ def _has_decisions(db: Database, faces: Iterable[int]) -> bool:
 
 def _write(db: Database, group_key: int, *, keep: Iterable[int], drop: Iterable[int], source: str,
            reviewer: Optional[str], now: float, undone: Iterable[int] = ()) -> int:
+    from .history import append_current
+
     n = 0
     for decision, faces in (("keep", keep), ("drop", drop), ("undone", undone)):
         for face_id in faces:
-            prev = db.query_one("SELECT id FROM face_dup_face_decisions WHERE face_id = ? "
-                                "AND superseded_by IS NULL", (int(face_id),))
-            cursor = db.execute(
-                "INSERT INTO face_dup_face_decisions (face_id, group_key, decision, source, reviewer, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (int(face_id), group_key, decision, source, reviewer, now))
-            if prev is not None:
-                db.execute("UPDATE face_dup_face_decisions SET superseded_by = ? WHERE id = ?",
-                           (int(cursor.lastrowid), prev["id"]))
+            append_current(db, "face_dup_face_decisions", {"face_id": int(face_id)},
+                           {"group_key": group_key, "decision": decision, "source": source, "reviewer": reviewer,
+                            "created_at": now})
             n += 1
     return n
 

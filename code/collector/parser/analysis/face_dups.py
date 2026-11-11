@@ -224,16 +224,11 @@ def current_decision(db: Database, pair_id: int) -> Optional[Any]:
 
 def _insert_decision(db: Database, pair_id: int, face_a: int, face_b: int, decision: str,
                      source: str, reviewer: Optional[str], now: float) -> int:
-    previous = current_decision(db, pair_id)
-    cursor = db.execute(
-        "INSERT INTO face_dup_decisions (pair_id, face_a, face_b, decision, source, reviewer, "
-        "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (pair_id, face_a, face_b, decision, source, reviewer, now),
-    )
-    new_id = int(cursor.lastrowid)
-    if previous is not None:
-        db.execute("UPDATE face_dup_decisions SET superseded_by = ? WHERE id = ?",
-                   (new_id, previous["id"]))
+    from .history import append_current
+
+    new_id, _ = append_current(db, "face_dup_decisions", {"pair_id": pair_id},
+                               {"face_a": face_a, "face_b": face_b, "decision": decision, "source": source,
+                                "reviewer": reviewer, "created_at": now})
     return new_id
 
 

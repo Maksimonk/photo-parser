@@ -220,14 +220,11 @@ def set_label(db: Database, face_id: int, attribute: str, value: Optional[str], 
         value = _numeric_label(spec, value)
     if spec.kind == "per_model":
         raise ValueError(f"{attribute}: у каждой модели своя шкала — ручная метка не предусмотрена")
-    previous = _current(db, face_id, attribute)
+    from .history import append_current
+
     with db.transaction():
-        cursor = db.execute(
-            "INSERT INTO manual_labels (face_id, attribute, value, reviewer, created_at, note) "
-            "VALUES (?, ?, ?, ?, ?, ?)", (face_id, attribute, value, reviewer, now, note))
-        new_id = int(cursor.lastrowid)
-        if previous is not None:
-            db.execute("UPDATE manual_labels SET superseded_by = ? WHERE id = ?", (new_id, previous["id"]))
+        new_id, _ = append_current(db, "manual_labels", {"face_id": face_id, "attribute": attribute},
+                                   {"value": value, "reviewer": reviewer, "created_at": now, "note": note})
         if value is not None:
             db.execute(
                 "UPDATE review_flags SET status = 'resolved', resolved_at = ?, resolved_by = ? "
@@ -666,14 +663,11 @@ def _close_flags(db: Database, flag_ids: list[int], status: str, *, reviewer: st
 
 def exclude_face(db: Database, face_id: int, *, reviewer: str, now: float) -> int:
     """«Не выгружать (файл остаётся)»: решение по лицу вне группы дублей. Вернуть id решения."""
-    prev = db.query_one("SELECT id FROM face_dup_face_decisions WHERE face_id = ? AND superseded_by IS NULL",
-                        (face_id,))
-    cursor = db.execute(
-        "INSERT INTO face_dup_face_decisions (face_id, group_key, decision, source, reviewer, created_at) "
-        "VALUES (?, NULL, 'drop', 'manual', ?, ?)", (face_id, reviewer, now))
-    new_id = int(cursor.lastrowid)
-    if prev is not None:
-        db.execute("UPDATE face_dup_face_decisions SET superseded_by = ? WHERE id = ?", (new_id, prev["id"]))
+    from .history import append_current
+
+    new_id, _ = append_current(db, "face_dup_face_decisions", {"face_id": face_id},
+                               {"group_key": None, "decision": "drop", "source": "manual", "reviewer": reviewer,
+                                "created_at": now})
     return new_id
 
 
@@ -745,6 +739,8 @@ def undo_answers(db: Database, token: dict[str, Any], *, reviewer: str, now: flo
     ограничение «тот же / разные» — помечено отменённым (``superseded_by`` = свой id),
     «не выгружать» — прежним решением или ``undone``.
     """
+    from .history import append_current
+
     at = float(token["at"])
     done = {"labels": 0, "flags": 0, "constraints": 0, "decisions": 0}
     with db.transaction():
@@ -754,11 +750,9 @@ def undo_answers(db: Database, token: dict[str, Any], *, reviewer: str, now: flo
                 continue
             earlier = db.query_one("SELECT value FROM manual_labels WHERE superseded_by = ? ORDER BY id DESC "
                                    "LIMIT 1", (row["id"],))
-            cursor = db.execute(
-                "INSERT INTO manual_labels (face_id, attribute, value, reviewer, created_at, note) "
-                "VALUES (?, ?, ?, ?, ?, 'undo')",
-                (row["face_id"], row["attribute"], earlier["value"] if earlier else None, reviewer, now))
-            db.execute("UPDATE manual_labels SET superseded_by = ? WHERE id = ?", (int(cursor.lastrowid), row["id"]))
+            append_current(db, "manual_labels", {"face_id": row["face_id"], "attribute": row["attribute"]},
+                           {"value": earlier["value"] if earlier else None, "reviewer": reviewer,
+                            "created_at": now, "note": "undo"})
             _after_label(db, int(row["face_id"]), row["attribute"])
             done["labels"] += 1
         for flag_id in token.get("flags") or []:
@@ -790,13 +784,10 @@ def undo_answers(db: Database, token: dict[str, Any], *, reviewer: str, now: flo
                 continue
             earlier = db.query_one("SELECT decision, group_key FROM face_dup_face_decisions WHERE superseded_by = ? "
                                    "ORDER BY id DESC LIMIT 1", (row["id"],))
-            cursor = db.execute(
-                "INSERT INTO face_dup_face_decisions (face_id, group_key, decision, source, reviewer, created_at) "
-                "VALUES (?, ?, ?, 'manual', ?, ?)",
-                (row["face_id"], earlier["group_key"] if earlier else None,
-                 earlier["decision"] if earlier else "undone", reviewer, now))
-            db.execute("UPDATE face_dup_face_decisions SET superseded_by = ? WHERE id = ?",
-                       (int(cursor.lastrowid), row["id"]))
+            append_current(db, "face_dup_face_decisions", {"face_id": row["face_id"]},
+                           {"group_key": earlier["group_key"] if earlier else None,
+                            "decision": earlier["decision"] if earlier else "undone", "source": "manual",
+                            "reviewer": reviewer, "created_at": now})
             done["decisions"] += 1
     return done
 
@@ -902,13 +893,9 @@ def person_detail(db: Database, person_id: int) -> dict[str, Any]:
 
 def _append_manual(db: Database, table: str, key: str, key_value: int, columns: dict[str, Any],
                    now: float) -> int:
-    prev = db.query_one(f"SELECT id FROM {table} WHERE {key} = ? AND superseded_by IS NULL", (key_value,))
-    cols = {key: key_value, **columns, "created_at": now}
-    cursor = db.execute(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                        list(cols.values()))
-    new_id = int(cursor.lastrowid)
-    if prev is not None:
-        db.execute(f"UPDATE {table} SET superseded_by = ? WHERE id = ?", (new_id, prev["id"]))
+    from .history import append_current
+
+    new_id, _ = append_current(db, table, {key: key_value}, {**columns, "created_at": now})
     return new_id
 
 

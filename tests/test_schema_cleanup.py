@@ -327,3 +327,44 @@ def test_analysis_020_summary_view_replaces_the_table(tmp_path):
         assert (rows[2]["has_face"], rows[2]["quality_score"]) == (0, None)
     finally:
         db.close()
+
+
+# --- анализ 021: одна текущая строка ручной истории --------------------------------------------------
+
+
+def test_analysis_021_one_current_row_per_key(tmp_path):
+    from parser.analysis.history import append_current
+
+    db = Database(str(tmp_path / "analysis.sqlite"))
+    try:
+        apply_migrations(db, upto=21, migrations=ANALYSIS_MIGRATIONS)
+        first, closed = append_current(db, "manual_labels", {"face_id": 1, "attribute": "gender"},
+                                       {"value": "male", "reviewer": "a", "created_at": 1.0})
+        second, closed = append_current(db, "manual_labels", {"face_id": 1, "attribute": "gender"},
+                                        {"value": "female", "reviewer": "a", "created_at": 2.0})
+        assert closed == first
+        rows = {r["id"]: r["superseded_by"] for r in db.query_all("SELECT id, superseded_by FROM manual_labels")}
+        assert rows == {first: second, second: None}
+        with pytest.raises(Exception, match="UNIQUE"):  # вторая текущая на тот же ключ — отказ базы
+            db.execute("INSERT INTO manual_labels (face_id, attribute, value, created_at) VALUES (1, 'gender', 'x', 3)")
+        for table, key in (("face_dup_face_decisions", "face_id"), ("manual_best_face", "person_id")):
+            extra = {"decision": "drop"} if table == "face_dup_face_decisions" else {"face_id": 5}
+            append_current(db, table, {key: 7}, {**extra, "created_at": 1.0})
+            append_current(db, table, {key: 7}, {**extra, "created_at": 2.0})
+            assert db.query_one(f"SELECT COUNT(*) AS n FROM {table} WHERE superseded_by IS NULL")["n"] == 1
+    finally:
+        db.close()
+
+
+def test_analysis_021_refuses_when_history_already_has_two_current_rows(tmp_path):
+    db = Database(str(tmp_path / "analysis.sqlite"))
+    try:
+        apply_migrations(db, upto=20, migrations=ANALYSIS_MIGRATIONS)
+        db.execute("INSERT INTO manual_labels (face_id, attribute, value, created_at) VALUES "
+                   "(1, 'gender', 'male', 1), (1, 'gender', 'female', 2)")
+        with pytest.raises(RuntimeError, match="manual_labels"):
+            apply_migrations(db, migrations=ANALYSIS_MIGRATIONS)
+        assert db.query_one("SELECT COUNT(*) AS n FROM manual_labels WHERE superseded_by IS NULL")["n"] == 2
+        assert db.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 20
+    finally:
+        db.close()
