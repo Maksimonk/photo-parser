@@ -56,3 +56,58 @@ def test_two_workers_share_queue_without_double_work(site, chromium, tmp_path):
     verify = subprocess.run([sys.executable, "-m", "scraper", "verify"], cwd=ROOT, env=env,
                             capture_output=True, text=True, timeout=120)
     assert verify.returncode == 0, verify.stdout
+
+
+def test_three_browsers_on_one_site_share_pages_and_crawl_delay(site, chromium, tmp_path):
+    """Сценарий «одна ссылка, несколько браузеров, весь сайт» на локальном сайте (D-072).
+
+    Первый браузер открывает стартовую, остальные ждут найденных ссылок и разбирают их в
+    своих окнах; каждая страница — ровно один раз; одновременно — не больше --per-site;
+    начала загрузок страниц сайта всеми браузерами — не чаще Crawl-delay robots.txt (1 с).
+    Прежняя очередь (чужая ссылка, поставленная раньше) с --only-given не трогается.
+    """
+    from fixture_site import FAN_PAGES
+
+    use_local_browsers()
+    data = tmp_path / "data"
+    env = dict(os.environ, PHOTO_PARSER_DATA_DIR=str(data), PHOTO_PARSER_DASHBOARD="0",
+               PHOTO_PARSER_ENV=str(tmp_path / "absent.env"), PHOTO_PARSER_MIN_DOMAIN_DELAY="0")
+    old = site.url("/page/1.html").replace("127.0.0.1", "localhost")
+    added = subprocess.run([sys.executable, "-m", "scraper", "add", old], cwd=ROOT, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    assert added.returncode == 0, added.stdout + added.stderr
+    site.stats.reset()
+    proc = subprocess.run(
+        [sys.executable, "-m", "scraper", "run", site.url("/fan/index.html"), "--whole-site",
+         "--only-given", "--workers", "3", "--per-site", "3", "--fast", "--headless",
+         "--analysis", "manual", "--time-limit", "400"],
+        cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600,
+    )
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    hits = site.stats.snapshot_hosts()
+    pages = {key: n for key, n in hits.items() if "/fan/" in key and key.endswith(".html")}
+    expected = {"127.0.0.1/fan/index.html", *(f"127.0.0.1/fan/{k}.html" for k in range(1, FAN_PAGES + 1))}
+    assert set(pages) == expected, pages
+    assert all(n == 1 for n in pages.values()), pages  # ни одной страницы дважды
+    stats = site.stats
+    assert 2 <= stats.fan_max_inflight <= 3, stats.fan_max_inflight  # параллельно, но в пределе
+    starts = sorted(stats.fan_starts)
+    gaps = [b - a for a, b in zip(starts, starts[1:], strict=False)]
+    # Crawl-delay: 1 — на сайт целиком: окна начала через 1 с (общие в БД); запрос доходит до
+    # сервера с разной задержкой браузера, поэтому — в среднем и с запасом на каждый промежуток
+    assert starts[-1] - starts[0] >= 0.9 * (len(starts) - 1), gaps
+    assert min(gaps) >= 0.25, gaps
+    assert not any(k.startswith("localhost/") for k in hits)  # прежняя очередь не тронута
+    conn = sqlite3.connect(data / "database" / "database.sqlite")
+    try:
+        runs = conn.execute("SELECT status FROM runs").fetchall()
+        assert len(runs) == 3 and {r[0] for r in runs} == {"finished"}
+        assert conn.execute("SELECT COUNT(*) FROM links WHERE status = 'parsing'").fetchone()[0] == 0
+        old_rows = conn.execute("SELECT status, batch_id FROM links WHERE url LIKE 'http://localhost:%'"
+                                ).fetchall()
+        assert old_rows == [(None, None)]
+        browsers = conn.execute("SELECT COUNT(DISTINCT last_run_id) FROM links WHERE url LIKE '%/fan/%' "
+                                "AND status = 'parsed'").fetchone()[0]
+        assert browsers >= 2  # статьи разошлись по разным браузерам
+    finally:
+        conn.close()
