@@ -124,7 +124,8 @@ def test_setup_prints_one_apt_command_and_stops_without_python(tmp_path):
         f"#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *ensurepip*) exit 1;; esac; done\nexec {real} \"$@\"\n")
     for f in bindir.iterdir():
         f.chmod(0o755)
-    env = dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin")
+    # системные python3.12 / 3.14 образа нашлись бы раньше — подсовываем «Python без venv» явно
+    env = dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin", PHOTO_PARSER_PYTHON=str(bindir / "python3"))
     proc = subprocess.run(["bash", str(root / "setup.sh")], capture_output=True, text=True, env=env,
                           cwd=str(root), timeout=120)
     assert proc.returncode == 4, proc.stdout + proc.stderr
