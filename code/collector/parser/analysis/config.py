@@ -313,6 +313,10 @@ def apply_cache_env(*, offline: bool = True) -> None:
     появляются только командой ``models download`` (там ``offline=False``).
     Уже заданные пользователем переменные не трогаем.
     """
+    from ..browsers import pin as pin_browsers
+
+    # до подмены XDG_CACHE_HOME: иначе Playwright на Linux искал бы Chromium в ./.cache (D-068)
+    pin_browsers()
     root = cache_dir()
     os.environ.setdefault("HF_HOME", os.path.join(root, "huggingface"))
     os.environ.setdefault("TORCH_HOME", os.path.join(root, "torch"))

@@ -9,6 +9,14 @@ import pytest
 
 from parser.db import Database, ImageRepository, RunRepository, initialize_database
 
+# Каталог Chromium — до любого теста: анализ (apply_cache_env) подменяет XDG_CACHE_HOME, и на Linux
+# Playwright искал бы браузер в ./.cache проекта (D-068). Сначала .venv/ms-playwright, если есть.
+from e2e_support import use_local_browsers  # noqa: E402
+from parser.browsers import pin as _pin_browsers  # noqa: E402
+
+use_local_browsers()
+_pin_browsers()
+
 # Строгий порог размера лица (400 px по высоте рамки, D-057) — правило владельца для настоящих
 # снимков. Тестовые картинки мелкие, и многие модули тестов создают настройки при импорте, поэтому
 # правило выключено на весь сеанс заранее (до сбора тестов); свои тесты — test_strict, с явным порогом.

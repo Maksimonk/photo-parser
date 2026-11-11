@@ -12,3 +12,4 @@ mediapipe>=0.10.14         # Face Detector, Face Landmarker (478 точек, ble
 scikit-learn>=1.4          # кластеризация, метрики сравнения моделей
 faiss-cpu>=1.8             # индекс эмбеддингов по модели
 pyarrow>=14                # открытые наборы в parquet (CelebA, FairFace) для выбора моделей
+pyyaml>=6.0                # выборы по открытым наборам (configs/*.yaml): без него правила молча не читаются

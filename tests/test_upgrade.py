@@ -194,6 +194,10 @@ def test_browser_step_retries_with_long_timeout(monkeypatch, tmp_path):
         ok = len(runs) == 3
         return subprocess.CompletedProcess(cmd, 0 if ok else 1, "", "" if ok else "Error: timed out after 30000ms")
 
+    from parser import browsers
+
+    # системные библиотеки Chromium (Linux) — отдельный тест в test_linux_server
+    monkeypatch.setattr(browsers, "missing_system_packages", lambda: [])
     monkeypatch.setattr(upgrade.subprocess, "run", fake_run)
     out = []
     status, _ = upgrade.install_browser(str(tmp_path), upgrade.Report(out=out.append), pause=0)
