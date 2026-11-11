@@ -15,7 +15,9 @@
    ``--with`` / ``--without`` меняют выбор и запоминаются): ставится недостающее и
    то, чего требуют новые минимальные версии; ``--latest`` — обновить всё до
    последних допустимых. Затем ``pip check`` (конфликт — предупреждение).
-5. **Браузер:** ``playwright install chromium`` — версия браузера под версию Playwright.
+5. **Браузер:** ``playwright install chromium`` — версия браузера под версию Playwright, в
+   закреплённый каталог (``parser/browsers.py``); на Linux — проверка системных библиотек
+   Chromium (``--system-deps`` — поставить их через sudo, только по явной просьбе).
 6. Дальше — **новым кодом** в свежем процессе (``--upgrade-finish``):
    **миграции** обеих баз, **модели** анализа профиля — все веса, в том числе кэш
    библиотек (CLIP, FaceNet): сверка sha256, докачка недостающих и битых; не
@@ -27,6 +29,9 @@
 
 Коды выхода: 0 — всё в порядке; 1 — ошибка; 2 — отказ до изменений (ничего не
 тронуто); 3 — сделано, но с предупреждениями (pip check, необязательная модель).
+
+Служба systemd (``parser/service.py``, Linux): работает — останавливается на время обновления
+и запускается снова новым кодом; обновление из дашборда самой службы в конце перезапускает её.
 
 Повторный запуск безопасен (каждый шаг идемпотентен). Откат — в конце печатается
 готовая инструкция: ``git checkout <старый коммит>`` и восстановление баз из копии.
@@ -366,6 +371,20 @@ def requirement_files(root: str, *, groups: Optional[Sequence[str]] = None) -> l
     return requirement_paths(root, chosen)
 
 
+TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
+
+
+def torch_index(files: Sequence[str]) -> Optional[str]:
+    """Linux: torch с PyPI — сборка CUDA (несколько ГБ библиотек nvidia), серверу без видеокарты
+    нужна CPU-сборка с индекса PyTorch. ``PHOTO_PARSER_TORCH_INDEX`` — свой индекс или пусто (выкл)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    if not any(os.path.basename(f) == "requirements-analysis-full.txt" for f in files):
+        return None
+    value = os.environ.get("PHOTO_PARSER_TORCH_INDEX")
+    return TORCH_CPU_INDEX if value is None else (value.strip() or None)
+
+
 def install_libraries(root: str, report: Report, *, latest: bool = False,
                       groups: Optional[Sequence[str]] = None,
                       choice: Optional[dict] = None) -> tuple[str, str]:
@@ -373,6 +392,9 @@ def install_libraries(root: str, report: Report, *, latest: bool = False,
     files = requirement_files(root, groups=groups)
     cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
     cmd += ["--upgrade"] if latest else ["--upgrade-strategy", "only-if-needed"]
+    index = torch_index(files)
+    if index:
+        cmd += ["--extra-index-url", index]  # torch/torchvision — CPU-сборки (+cpu выше по версии)
     for path in files:
         cmd += ["-r", path]
     _run(cmd, cwd=root, report=report, timeout=3600)
@@ -388,31 +410,19 @@ def install_libraries(root: str, report: Report, *, latest: bool = False,
 
 
 BROWSER_ATTEMPTS = 3
-BROWSER_TIMEOUT_MS = 600_000  # у Playwright по умолчанию 30 с на соединение — мало для медленной сети
 
 
 def install_browser(root: str, report: Report, *, attempts: int = BROWSER_ATTEMPTS,
-                    pause: float = 10.0) -> tuple[str, str]:
-    """Chromium под текущую версию Playwright; обрыв/таймаут — повтор (докачка с нуля)."""
-    if importlib.util.find_spec("playwright") is None:
-        return "fail", "нет пакета playwright"
-    env = dict(os.environ)
-    env.setdefault("PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT", str(BROWSER_TIMEOUT_MS))
-    cmd = [sys.executable, "-m", "playwright", "install", "chromium"]
-    for attempt in range(1, attempts + 1):
-        report.line(f"   $ {' '.join(cmd)}" + (f"   (попытка {attempt}/{attempts})" if attempt > 1 else ""))
-        proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=3600)
-        noise = ("    at ", "|")
-        for text in ((proc.stdout or "") + (proc.stderr or "")).splitlines()[-30:]:
-            if text.strip() and not text.lstrip().startswith(noise):
-                report.line(f"     {text}")
-        if proc.returncode == 0:
-            return "ok", "Chromium для текущей версии Playwright на месте"
-        if attempt < attempts:
-            time.sleep(pause * attempt)
-    return "fail", ("Chromium не скачался (сеть/CDN Playwright не ответил). Сбор без него не запустится: "
-                    "повторите позже python main.py --upgrade (уже сделанное не повторится) или "
-                    "python -m playwright install chromium")
+                    pause: float = 10.0, system_deps: bool = False) -> tuple[str, str]:
+    """Chromium под текущую версию Playwright; обрыв/таймаут — повтор (докачка с нуля).
+
+    Та же установка, что ``python -m scraper browser install`` и CI (``parser/browsers.py``):
+    один каталог браузеров для установки и для запуска.
+    """
+    from . import browsers
+
+    return browsers.install(with_deps=system_deps, log=report.line, capture=True, attempts=attempts,
+                            pause=pause)
 
 
 # --- стадия 2 (новый код после pull) ----------------------------------------------
@@ -587,6 +597,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-pull", action="store_true", help="не обновлять код (git pull)")
     ap.add_argument("--skip-deps", action="store_true", help="не ставить библиотеки")
     ap.add_argument("--skip-browser", action="store_true", help="не ставить Chromium для Playwright")
+    ap.add_argument("--system-deps", action="store_true",
+                    help="Linux: и системные библиотеки Chromium (sudo python -m playwright install-deps "
+                         "chromium) — только по этой явной просьбе")
     ap.add_argument("--skip-models", action="store_true", help="не проверять и не качать модели анализа")
     ap.add_argument("--skip-datasets", action="store_true",
                     help="не качать открытые наборы для выбора моделей (BIWI, CelebA и др., ≈7 ГБ)")
@@ -612,6 +625,21 @@ def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str =
     report = Report(log_path=args.upgrade_log or os.path.join(cfg.database_dir(), "upgrade.log"), out=out)
     if args.upgrade_finish:
         return finish(args, report)
+    from . import service
+
+    # служба systemd держит фоновый анализ (его база не мигрирует на ходу) — на время обновления стоп
+    stopped = service.pause_for_upgrade(report.line)
+    try:
+        code = _stage_one(args, report, root)
+    finally:
+        if stopped:
+            service.resume_after_upgrade(report.line)
+    if not stopped and service.inside_service() and code in (EXIT_OK, EXIT_DEGRADED):
+        service.restart_later(report.line)  # обновляли из дашборда службы — она должна взять новый код
+    return code
+
+
+def _stage_one(args: argparse.Namespace, report: Report, root: str) -> int:
     report.line(f"photo-parser: обновление · {_dt.datetime.now():%Y-%m-%d %H:%M} · python {sys.version.split()[0]}"
                 f" · {sys.prefix}")
     fresh = is_fresh_install()
@@ -676,7 +704,8 @@ def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str =
     if args.skip_browser:
         report.steps.append(Step("5. Браузер", "skip", "--skip-browser"))
     else:
-        report.run("5. Браузер", lambda: install_browser(root, report))
+        report.run("5. Браузер", lambda: install_browser(root, report,
+                                                         system_deps=getattr(args, "system_deps", False)))
     # дальше — новым кодом: этот процесс держит в памяти старый
     cmd = [sys.executable, os.path.join(root, "main.py"), "--upgrade-finish", "--upgrade-log", report.log_path or "",
            "--upgrade-backup", holder.get("backup", ""), "--upgrade-from", old_commit]

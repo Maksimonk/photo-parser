@@ -12,13 +12,14 @@ import mimetypes
 import os
 import re
 import signal
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import activity as activity_journal
@@ -69,8 +70,15 @@ def start_dashboard(
     data_dir: Optional[str] = None,
     analysis_path: Optional[str] = None,
     port: Optional[int] = None,
+    host: Optional[str] = None,
+    allow_hosts: Sequence[str] = (),
 ) -> DashboardHandle:
-    """Поднять сервер в фоне. Повторный вызов в том же процессе возвращает тот же handle."""
+    """Поднять сервер в фоне. Повторный вызов в том же процессе возвращает тот же handle.
+
+    ``host`` — адрес, на котором слушать (по умолчанию 127.0.0.1). Другой адрес открывает
+    дашборд без пароля всей сети: разрешает его только явный флаг ``serve --allow-remote``
+    (D-068). Заголовок Host тогда сверяется с этим адресом, именем машины и ``allow_hosts``.
+    """
     global _handle
     with _start_lock:
         if _handle is not None and _handle.alive:
@@ -91,6 +99,7 @@ def start_dashboard(
 
         initialize_analysis_database(analysis_path).close()
 
+        _configure_hosts(host, allow_hosts)
         _reclaim_previous(preferred)
         server, bound = _bind_server(preferred)
 
@@ -111,7 +120,7 @@ def start_dashboard(
         _start_autocalibrate(analysis_path)
         _start_domains_checker(db_path)
         handle = DashboardHandle(
-            url=f"http://{HOST}:{bound}/",
+            url=f"http://{_url_host()}:{bound}/",
             port=bound,
             db_path=db_path,
             data_dir=data_dir,
@@ -252,7 +261,7 @@ def _stop_pid(pid: int) -> None:
 
 
 def _probe_health(port: int, timeout: float = 0.4) -> Optional[dict[str, Any]]:
-    url = f"http://{HOST}:{port}/api/health"
+    url = f"http://{_url_host()}:{port}/api/health"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -274,6 +283,7 @@ def _reclaim_previous(preferred: int) -> None:
     from ..locks import locked_holder_pid
 
     pids: set[int] = set()
+    service_pids: set[int] = set()
     collector_pid = locked_holder_pid(config.collector_lock_path())
     lock = _read_lock()
     if lock:
@@ -286,6 +296,8 @@ def _reclaim_previous(preferred: int) -> None:
             health = _probe_health(lock_port) if lock_port else None
             if health is not None and health.get("pid") == lock_pid:
                 pids.add(lock_pid)
+                if health.get("service"):
+                    service_pids.add(lock_pid)
     for port in {preferred, int(lock.get("port") or 0) if lock else 0}:
         if not port:
             continue
@@ -298,9 +310,17 @@ def _reclaim_previous(preferred: int) -> None:
             other = 0
         if other and other != os.getpid():
             pids.add(other)
+            if health.get("service"):
+                service_pids.add(other)
     if collector_pid is not None and collector_pid in pids:
         pids.discard(collector_pid)
         print(f"[*] Дашборд: процесс {collector_pid} сейчас собирает — не трогаю, беру другой порт")
+    if os.environ.get("PHOTO_PARSER_SERVICE") != "1":
+        # дашборд службы systemd (service.py) не отнимаем: она бы перезапустилась и отняла порт обратно
+        for pid in sorted(service_pids):
+            if pid in pids:
+                pids.discard(pid)
+                print(f"[*] Дашборд службы уже работает (pid {pid}) — не трогаю, беру другой порт")
     for pid in pids:
         _stop_pid(pid)
     if pids:
@@ -312,11 +332,71 @@ class _DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+class _DashboardServer6(_DashboardServer):
+    address_family = socket.AF_INET6
+
+
+def _server_class() -> type:
+    return _DashboardServer6 if ":" in _BIND_HOST else _DashboardServer
+
+
+# адрес, на котором слушает дашборд, и имена, которые принимаются в заголовке Host (D-060, D-068)
+_BIND_HOST = HOST
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", ""})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _url_host() -> str:
+    """Адрес для своих запросов и для ссылки в терминале."""
+    if _BIND_HOST in _WILDCARD_HOSTS or _BIND_HOST in _LOOPBACK_HOSTS:
+        return HOST
+    return f"[{_BIND_HOST}]" if ":" in _BIND_HOST else _BIND_HOST
+
+
+def _machine_names() -> set[str]:
+    """Имена и адреса этой машины — для заголовка Host при --host 0.0.0.0."""
+    names: set[str] = set()
+    for name in (socket.gethostname(), socket.getfqdn()):
+        if name:
+            names.add(name.lower())
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            names.add(str(info[4][0]).lower())
+    except OSError:
+        pass
+    try:  # основной исходящий адрес (пакет не отправляется: UDP connect только выбирает маршрут)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("192.0.2.1", 9))
+            names.add(probe.getsockname()[0])
+        finally:
+            probe.close()
+    except OSError:
+        pass
+    return {f"[{n}]" if ":" in n and not n.startswith("[") else n for n in names}
+
+
+def _configure_hosts(host: Optional[str], allow_hosts: Sequence[str] = ()) -> None:
+    global _BIND_HOST, _ALLOWED_HOSTS
+    _BIND_HOST = (host or HOST).strip().strip("[]") or HOST
+    allowed = set(_LOCAL_HOSTS)
+    if _BIND_HOST not in _LOOPBACK_HOSTS:
+        if _BIND_HOST not in _WILDCARD_HOSTS:
+            allowed.add(f"[{_BIND_HOST}]" if ":" in _BIND_HOST else _BIND_HOST.lower())
+        else:
+            allowed |= _machine_names()
+    for name in allow_hosts:
+        name = (name or "").strip().lower()
+        if name:
+            allowed.add(f"[{name.strip('[]')}]" if ":" in name else name)
+    _ALLOWED_HOSTS = frozenset(allowed)
+
+
 def _bind_server(preferred: int) -> tuple[ThreadingHTTPServer, int]:
     last_error: Optional[OSError] = None
     for port in range(preferred, preferred + PORT_SPAN):
         try:
-            return _DashboardServer((HOST, port), BaseHTTPRequestHandler), port
+            return _server_class()((_BIND_HOST, port), BaseHTTPRequestHandler), port
         except OSError as exc:
             last_error = exc
             continue
@@ -883,6 +963,7 @@ def export_xlsx(
 _STATIC_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\.(js|css)$")
 _STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
+_ALLOWED_HOSTS = _LOCAL_HOSTS  # + адрес из --host и --allow-host (_configure_hosts)
 
 
 def _host_name(value: str) -> str:
@@ -893,10 +974,13 @@ def _host_name(value: str) -> str:
 
 
 def _host_allowed(value: Optional[str], *, required: bool) -> bool:
-    """Host — только 127.0.0.1 / localhost: защита от DNS rebinding (D-060)."""
+    """Host — только 127.0.0.1 / localhost (или явно разрешённый адрес): защита от DNS rebinding (D-060).
+
+    SSH-туннель (``ssh -L 8765:127.0.0.1:8765``) приходит с Host 127.0.0.1:<локальный порт> — проходит.
+    """
     if not value:
         return not required
-    return _host_name(value) in _LOCAL_HOSTS
+    return _host_name(value) in _ALLOWED_HOSTS
 
 
 def _origin_allowed(origin: Optional[str], host: Optional[str]) -> bool:
@@ -904,7 +988,7 @@ def _origin_allowed(origin: Optional[str], host: Optional[str]) -> bool:
     if not origin or origin == "null":
         return origin is None
     parsed = urlparse(origin)
-    return (parsed.scheme == "http" and _host_name(parsed.netloc) in _LOCAL_HOSTS
+    return (parsed.scheme == "http" and _host_name(parsed.netloc) in _ALLOWED_HOSTS
             and (host is None or parsed.netloc.lower() == host.strip().lower()))
 
 
@@ -1021,6 +1105,7 @@ def _make_handler(ctx: _DashboardContext):
                         "db_path": ctx.db_path,
                         "data_dir": ctx.data_dir,
                         "readonly": True,
+                        "service": os.environ.get("PHOTO_PARSER_SERVICE") == "1",
                     }
                 )
                 return
