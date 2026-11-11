@@ -82,8 +82,16 @@ def busy() -> Optional[str]:
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
+    """Жив ли процесс досчёта. Наш дочерний (запустил этот процесс дашборда) после выхода — зомби:
+    ``kill(0)`` его ещё видит, поэтому сначала забрать код выхода (``waitpid``)."""
     if not pid:
         return False
+    try:
+        done, _status = os.waitpid(int(pid), os.WNOHANG)
+        if done:
+            return False
+    except (ChildProcessError, ValueError, OSError):
+        pass  # не наш дочерний — спросим ОС как есть
     try:
         os.kill(int(pid), 0)
     except (ProcessLookupError, ValueError):

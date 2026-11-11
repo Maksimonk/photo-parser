@@ -363,3 +363,16 @@ def test_audit_is_read_only(env):
     before = open(path, "rb").read()
     check(env)
     assert open(path, "rb").read() == before
+
+
+def test_finished_child_is_not_taken_for_alive():
+    """Досчёт — дочерний процесс дашборда: после выхода он зомби, kill(0) его видит — waitpid забирает."""
+    import subprocess
+    import sys
+    import time
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    deadline = time.monotonic() + 20
+    while sched._pid_alive(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not sched._pid_alive(proc.pid)

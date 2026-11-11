@@ -201,6 +201,56 @@
     statusTimer = setTimeout(refreshStatus, document.hidden ? 15000 : 3000);
   }
 
+  // --- полнота расчёта (D-069) ----------------------------------------------------------------
+  const STAGE_RU = { all: "полный проход", video: "разбор видео", prefilter: "регистрация", detect: "поиск лиц",
+    pose: "поворот головы", attributes: "признаки", quality: "качество", embed: "векторы лиц", cluster: "персоны",
+    best: "лучший кадр" };
+  function renderCompleteness(c) {
+    const r = c.report;
+    const head = [];
+    head.push(c.last_check ? `Последняя проверка: <b>${when(c.last_check)}</b>` + (r ? ` (${r.seconds} с)` : "") : "Проверки ещё не было");
+    if (!c.enabled) head.push("регламент выключен (PHOTO_PARSER_COMPLETENESS=0)");
+    else if (c.minutes > 0) head.push(`следующая — ${c.next_check ? when(c.next_check) : "скоро"} (раз в ${c.minutes} мин)`);
+    else head.push("регламентная проверка выключена (0 мин)");
+    if (c.mode === "manual") head.push("режим анализа manual — только показ");
+    if (c.action) head.push(`итог: ${esc(c.action)}`);
+    if (c.launch_running && c.launch) head.push(`идёт досчёт (pid ${esc(c.launch.pid)}) — <button class="link" data-ext="analysis">журнал анализа</button>`);
+    $("cmpHead").innerHTML = head.join(" · ");
+    if (!r) { $("cmpBody").innerHTML = `<tr><td colspan="4" class="muted">нет данных</td></tr>`; $("cmpUnable").innerHTML = ""; return; }
+    const stuck = c.stuck || {};
+    const row = (i) => {
+      const s = stuck[i.key];
+      const note = [i.detail ? esc(i.detail) : "", s ? `<span class="err">отложено до ${when(s.retry_at)}: ${esc(s.reason)}</span>` : ""].filter(Boolean).join("<br>");
+      return `<tr><td>${esc(i.title)}</td><td class="${i.count ? (s ? "err" : "") : "okc"}"><b>${fmt(i.count)}</b> ${esc(i.unit)}</td>`
+        + `<td class="muted">${esc(STAGE_RU[i.stage] || i.stage)}</td><td class="small">${note}</td></tr>`;
+    };
+    const todo = r.items.filter((i) => i.kind === "todo");
+    const bad = todo.filter((i) => i.count), ok = todo.filter((i) => !i.count);
+    $("cmpBody").innerHTML = bad.map(row).join("")
+      + (ok.length ? `<tr><td colspan="4" class="okc small"><details><summary>Посчитано полностью: ${ok.length} пунктов${bad.length ? "" : " — всё"}</summary>`
+        + `${ok.map((i) => esc(i.title)).join("; ")}</details></td></tr>` : "")
+      + (r.errors.length ? `<tr><td colspan="4" class="err small">Проверка не удалась: ${r.errors.map(esc).join("; ")}</td></tr>` : "");
+    const unable = r.items.filter((i) => i.kind === "unable" && i.count);
+    $("cmpUnable").innerHTML = unable.length ? `<h3>Не удаётся посчитать</h3><table><tbody>${unable.map((i) =>
+      `<tr><td>${esc(i.title)}</td><td class="err"><b>${fmt(i.count)}</b> ${esc(i.unit)}</td><td class="small">${esc(i.detail)}`
+      + `${i.retry_due ? ` — повтор при следующей проверке: ${fmt(i.retry_due)}` : ""}</td></tr>`).join("")}</tbody></table>` : "";
+  }
+  let cmpTimer = null;
+  async function refreshCompleteness() {
+    clearTimeout(cmpTimer);
+    try { renderCompleteness(await api("/api/control/completeness")); } catch (e) { $("cmpHead").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+    cmpTimer = setTimeout(refreshCompleteness, document.hidden ? 60000 : 15000);
+  }
+  for (const [id, force] of [["cmpCheck", false], ["cmpForce", true]]) {
+    $(id).addEventListener("click", async () => {
+      if (force && !confirm("Запустить фоновый анализ по недосчитанному сейчас (и в режиме manual, и по отложенному)?")) return;
+      $(id).disabled = true;
+      try { renderCompleteness(await api("/api/control/completeness/check", { force })); refreshStatus(true); }
+      catch (e) { alert(e.message); }
+      finally { $(id).disabled = false; }
+    });
+  }
+
   // --- задачи ------------------------------------------------------------------------------
   function fieldHtml(kind, p) {
     const id = `f-${kind.id}-${p.name}`;
@@ -760,6 +810,7 @@
     const h = parseHash();
     setTab(h.tab || "now", h.open ? { open: h.open } : undefined);
     refreshStatus(true);
+    refreshCompleteness();
     try { renderCatalog(await api("/api/control/catalog")); } catch (e) { $("taskGroups").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
     await loadTasks();
     const pick = h.task && state.tasks.find((t) => t.id === h.task) || state.tasks.find((t) => t.running);
