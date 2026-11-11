@@ -9,6 +9,10 @@
 Состояние живёт в памяти процесса и сохраняется в ``sites`` (``delay_s``,
 ``max_concurrency``), поэтому следующий прогон начинает с выученного темпа.
 Один экземпляр на процесс; потокобезопасен (страницы и загрузчик в разных потоках).
+
+``shared_pace`` (страницы): несколько процессов-воркеров на одном сайте (``--per-site``)
+делят паузу домена через ``sites.last_page_at``: каждый занимает окно «прошлое начало +
+пауза» атомарным UPDATE, поэтому crawl-delay соблюдается на домен в целом, а не на воркера.
 """
 
 from __future__ import annotations
@@ -50,6 +54,8 @@ class DomainThrottle:
         crawl_delay: Optional[Callable[[str], Optional[float]]] = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        shared_pace: bool = False,
+        log: Optional[Callable[[str], None]] = None,
     ):
         self.min_delay = max(0.0, float(min_delay))
         self.max_delay = max(self.min_delay, float(max_delay))
@@ -61,6 +67,8 @@ class DomainThrottle:
         self.crawl_delay = crawl_delay
         self.sleep = sleep
         self.clock = clock
+        self.shared_pace = bool(shared_pace) and sites is not None
+        self.log = log
         self._lock = threading.Condition()
         self._state: dict[str, DomainState] = {}
         self._floor: dict[str, float] = {}
@@ -117,7 +125,8 @@ class DomainThrottle:
                 if state.in_flight < state.concurrency and wait <= 0:
                     state.in_flight += 1
                     state.last_request = now
-                    return domain
+                    delay = state.delay
+                    break
                 timeout = wait if wait > 0 else 0.5
                 # Condition.wait отпускает замок: другие домены не ждут этот
                 if self.sleep is time.sleep:
@@ -128,6 +137,23 @@ class DomainThrottle:
                         self.sleep(max(timeout, 0.0))
                     finally:
                         self._lock.acquire()
+        if self.shared_pace and domain != NO_DOMAIN:
+            self._wait_shared(domain, delay)
+        return domain
+
+    def _wait_shared(self, domain: str, delay: float) -> None:
+        """Общее на все процессы окно начала загрузки страницы домена (``sites.last_page_at``)."""
+        try:
+            start = float(self.sites.reserve_page_start(domain, delay))
+        except Exception:  # noqa: BLE001 — БД занята/старая схема: хватит паузы своего процесса
+            return
+        wait = start - time.time()
+        if wait <= 0:
+            return
+        if wait >= 1.0 and self.log is not None:
+            self.log(f"[*] {domain}: жду {wait:.1f} с — пауза домена общая для всех браузеров "
+                     f"(не чаще раза в {delay:g} с)")
+        self.sleep(wait)
 
     def busy_domains(self) -> list[str]:
         """Домены, к которым сейчас без ожидания нельзя: заняты все слоты или идёт пауза."""

@@ -2,7 +2,9 @@
 
 Сбор::
 
-    run [URL ...]     собрать; без URL — разобрать очередь (queue.txt подхватывается сам)
+    run [URL ...]     собрать; без URL — разобрать очередь (queue.txt подхватывается сам);
+                      --only-given — только эти ссылки и найденное от них (старая очередь ждёт);
+                      --workers N --per-site M — N браузеров, до M страниц одного сайта сразу
     resume            то же, что run без URL
     add URL [URL …]   поставить ссылки в очередь, ничего не открывая
     watch             автосбор: следить за queue.txt и очередью, разбирать новое, спать без дела
@@ -135,6 +137,7 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
         args.time_limit_seconds = ns.time_limit
     if ns.max_attempts is not None:
         args.max_attempts = ns.max_attempts
+    args.per_site = clamp_per_site(getattr(ns, "per_site", None))
     # окно по умолчанию: человек может пройти капчу / cookie / вход, пока сбор ждёт.
     # --headed / --headless сильнее настройки headed в settings.json.
     if getattr(ns, "headed", None) is not None:
@@ -173,6 +176,40 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
     return args
 
 
+def clamp_per_site(value: Optional[int]) -> int:
+    """Страниц одного сайта одновременно: 1 (по умолчанию, вежливо) … 8 (= числу браузеров)."""
+    from .db.repository import MAX_PER_SITE
+
+    try:
+        number = int(value) if value is not None else 1
+    except (TypeError, ValueError):
+        number = 1
+    return max(1, min(MAX_PER_SITE, number))
+
+
+def _per_site_type(raw: str) -> int:
+    from .db.repository import MAX_PER_SITE
+
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("нужно целое число") from None
+    if not 1 <= value <= MAX_PER_SITE:
+        raise argparse.ArgumentTypeError(f"от 1 до {MAX_PER_SITE}")
+    return value
+
+
+def _read_urls_file(path: str) -> list[str]:
+    """Ссылки из txt (по одной на строку, # — комментарий) — для ``run --urls-file``."""
+    out: list[str] = []
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        for line in fh:
+            text = line.strip()
+            if text and not text.startswith("#"):
+                out.append(text)
+    return out
+
+
 def cmd_run(ns: argparse.Namespace) -> int:
     _bootstrap()
     db = _open_db(ns.db)
@@ -186,22 +223,48 @@ def cmd_run(ns: argparse.Namespace) -> int:
         images = ImageRepository(db)
         runs = RunRepository(db)
         links = LinkRepository(db)
-        for raw in ns.urls:
-            url = stored_http_url(raw if "://" in raw else f"https://{raw}")
-            if not is_followable(url):
-                print(f"[!] не страница, пропускаю: {raw}")
-                continue
-            if ns.force:
-                links.reset_links(url=url)
-            added = links.add_discovered([url], source_url=url, depth=0)
-            row = links.get(url)
-            state = row["status"] if row is not None else None
-            print(f"[*] {url}: {'новая' if added else f'уже в базе ({state or 'в очереди'})'}")
+        if getattr(ns, "urls_file", None):
+            try:
+                ns.urls = [*ns.urls, *_read_urls_file(ns.urls_file)]
+            except OSError as exc:
+                print(f"[!] не прочитать файл ссылок {ns.urls_file}: {exc}")
+                return EXIT_PROBLEMS
+        only_given = bool(getattr(ns, "only_given", False))
+        if only_given and not ns.urls:
+            print("[!] --only-given: нужны ссылки (run URL … --only-given); без ссылок разбирается очередь")
+            return EXIT_PROBLEMS
+        # пачка «только ваши ссылки»: номер у ссылок и у всего, что обход найдёт от них
+        batch_id = links.new_batch_id() if only_given else getattr(ns, "batch", None)
+        shown = 0
+        with links.db.transaction():
+            for raw in ns.urls:
+                url = stored_http_url(raw if "://" in raw else f"https://{raw}")
+                if not is_followable(url):
+                    print(f"[!] не страница, пропускаю: {raw}")
+                    continue
+                if ns.force:
+                    links.reset_links(url=url)
+                added = links.add_discovered([url], source_url=url, depth=0,
+                                             batch_id=batch_id if only_given else None)
+                shown += 1
+                if shown <= 50:
+                    row = links.get(url)
+                    state = row["status"] if row is not None else None
+                    print(f"[*] {url}: {'новая' if added else f'уже в базе ({state or 'в очереди'})'}")
+        if shown > 50:
+            print(f"[*] … и ещё ссылок: {shown - 50}")
+        if only_given:
+            print(f"[*] Только ваши ссылки и найденное от них (пачка {batch_id}); "
+                  "прежняя очередь не трогается и ждёт")
         args = build_run_args(ns, db)
+        args.batch_id = batch_id
         slot = getattr(ns, "slot", None)
         if slot is not None:
             args.worker_slot = int(slot)
             args.url = f"воркер {slot}"
+            if getattr(ns, "since", None):
+                # начало всего прогона (родителя): «одна страница после 429» и stop — от него
+                args.stop_since = float(ns.since)
         elif not ns.urls:
             from .queuefile import begin_queue_run
             from .settings import load_settings
@@ -230,8 +293,10 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     """Родитель: держит главный lock сбора и запускает N процессов-воркеров.
 
     Каждый воркер — свой Chromium (сторож убивает только своих потомков), свой
-    слот-lock, общая очередь в SQLite через аренды; на домене одна страница за раз.
-    Настройки (глубина, лимиты) вычислены здесь один раз и переданы явно.
+    слот-lock, общая очередь в SQLite через аренды и эксклюзивный захват (одну ссылку
+    не откроют двое); на домене — до ``--per-site`` страниц сразу (по умолчанию одна),
+    начала загрузок домена — не чаще его паузы / crawl-delay на всех вместе.
+    Настройки (глубина, лимиты, пачка --only-given) вычислены здесь один раз и переданы явно.
     SIGTERM/SIGINT пересылаются воркерам; код выхода — худший из воркеров.
     """
     import signal
@@ -252,7 +317,7 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         from .analysis_background import start_background_analysis
 
         start_background_analysis()
-    common = worker_flags(ns, args)
+    common = worker_flags(ns, args) + ["--since", repr(time.time())]
     procs: list[subprocess.Popen] = []
     previous = {}
 
@@ -266,8 +331,10 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
 
     for sig in (signal.SIGTERM, signal.SIGHUP):
         previous[sig] = signal.signal(sig, forward)
-    print(f"[*] Запускаю воркеров: {workers} (на домене — одна страница за раз)")
-    activity_log("scraper_workers", "run", f"workers={workers}", level="ok")
+    per_site = clamp_per_site(getattr(args, "per_site", None))
+    print(f"[*] Запускаю браузеров: {workers} (страниц одного сайта сразу — не больше {per_site}; "
+          "одну ссылку двое не откроют)")
+    activity_log("scraper_workers", "run", f"workers={workers} per_site={per_site}", level="ok")
     try:
         for slot in range(workers):
             db_flag = ["--db", ns.db] if ns.db else []
@@ -304,6 +371,9 @@ def worker_flags(ns: argparse.Namespace, args: argparse.Namespace) -> list[str]:
         common += ["--max-attempts", str(ns.max_attempts)]
     if ns.captcha_timeout is not None:
         common += ["--captcha-timeout", str(ns.captcha_timeout)]
+    common += ["--per-site", str(clamp_per_site(getattr(args, "per_site", None)))]
+    if getattr(args, "batch_id", None) is not None:
+        common += ["--batch", str(args.batch_id)]
     video = getattr(ns, "video_mode", None) or getattr(args, "video_mode", None)
     if video:
         common += ["--video", video]
@@ -451,7 +521,8 @@ def _as_run_ns(ns: argparse.Namespace) -> argparse.Namespace:
                   max_pages=ns.max_pages, whole_site=ns.whole_site, time_limit=ns.time_limit,
                   max_attempts=ns.max_attempts, headed=ns.headed, captcha_timeout=ns.captcha_timeout,
                   pause_after_load=False, video_mode=ns.video_mode, analysis_mode=ns.analysis_mode,
-                  no_profile=ns.no_profile, fast=ns.fast)
+                  no_profile=ns.no_profile, fast=ns.fast, per_site=None, only_given=False,
+                  urls_file=None)
     return argparse.Namespace(**fields)
 
 
@@ -895,18 +966,33 @@ def build_parser() -> argparse.ArgumentParser:
         _old_name(p, "--no-user-data-dir", "--no-profile", "no_profile", store_true=True)
         p.add_argument("--fast", action="store_true", help="без фиксированных пауз (ждём по факту сети)")
 
+    def per_site(p) -> None:
+        p.add_argument("--per-site", type=_per_site_type, default=None, metavar="N",
+                       help="с --workers: страниц одного сайта одновременно (1 — по умолчанию, вежливо; "
+                            "до 8). Больше 1 — быстрее, но нагрузка на сайт выше; crawl-delay из "
+                            "robots.txt соблюдается на сайт целиком, после 429/капчи — снова 1")
+
     run = sub.add_parser("run", help="собрать URL; без URL — разобрать очередь")
     run.add_argument("urls", nargs="*", help="стартовые URL (без них — разобрать очередь)")
     crawl_limits(run)
     browser_mode(run)
     run.add_argument("--force", action="store_true", help="разобрать стартовые URL заново")
     run.add_argument("--workers", type=int, default=1,
-                     help="процессов-браузеров параллельно (на домене всё равно одна страница)")
+                     help="процессов-браузеров параллельно (окон Chromium)")
+    per_site(run)
+    run.add_argument("--only-given", action="store_true",
+                     help="только эти ссылки и найденное обходом от них в этом прогоне; "
+                          "очередь с прошлых раз не трогать (она останется в очереди)")
+    run.add_argument("--urls-file", default=None, metavar="FILE",
+                     help="ещё ссылки из txt (по одной на строку) — как URL в командной строке")
     run.set_defaults(func=cmd_run)
 
     worker = sub.add_parser("worker", help=argparse.SUPPRESS)
     worker.add_argument("--slot", type=int, required=True)
+    worker.add_argument("--batch", type=int, default=None, help=argparse.SUPPRESS)
+    worker.add_argument("--since", type=float, default=None, help=argparse.SUPPRESS)
     crawl_limits(worker)
+    per_site(worker)
     browser_mode(worker, pause=False)
     worker.set_defaults(func=cmd_run, urls=[], force=False, workers=1)
 
@@ -914,6 +1000,7 @@ def build_parser() -> argparse.ArgumentParser:
     crawl_limits(resume)
     browser_mode(resume)
     resume.add_argument("--workers", type=int, default=1)
+    per_site(resume)
     resume.set_defaults(func=cmd_run, urls=[], force=False)
 
     add = sub.add_parser("add", help="поставить ссылки в очередь, ничего не открывая")

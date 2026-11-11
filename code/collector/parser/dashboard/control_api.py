@@ -87,6 +87,7 @@ class Param:
     placeholder: str = ""
     required: bool = False
     env: str = ""  # flag: не аргумент, а переменная окружения задачи (=1)
+    flag_off: str = ""  # flag: флаг CLI, когда галка СНЯТА (галка по умолчанию стоит)
 
 
 @dataclass(frozen=True)
@@ -107,8 +108,16 @@ class Kind:
     long: bool = False  # идёт долго / до остановки
 
 
-def _crawl_params(*, workers: bool, force: bool) -> tuple[Param, ...]:
-    out = [
+def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tuple[Param, ...]:
+    out = []
+    if old_queue:
+        # по умолчанию стоит: как раньше — хвост прошлых прогонов (часто — прерванный сбор)
+        # дочищается вместе с вашими ссылками; снята — run --only-given
+        out.append(Param("old_queue", "flag", "Разобрать и прежнюю очередь",
+                         "снимите — разобрать только эти ссылки и найденное обходом от них (в пределах "
+                         "глубины / весь сайт); то, что осталось в очереди с прошлых раз, не трогается и "
+                         "ждёт", default=True, flag_off="--only-given"))
+    out += [
         Param("depth", "int", "Глубина обхода", "0 — только ваши страницы; 1 — и ссылки с них; пусто — как в "
               "настройках сбора (или прерванного прогона)", flag="--depth", minimum=0, maximum=1000),
         Param("max_pages", "int", "Страниц за прогон", "пусто — как в настройках", flag="--max-pages",
@@ -137,8 +146,12 @@ def _crawl_params(*, workers: bool, force: bool) -> tuple[Param, ...]:
               "(входы на сайты не сохранятся)", flag="--no-profile"),
     ]
     if workers:
-        out.append(Param("workers", "int", "Браузеров параллельно", "на одном домене всё равно одна страница "
-                         "за раз", flag="--workers", minimum=1, maximum=8))
+        out.append(Param("workers", "int", "Браузеров параллельно", "сколько окон Chromium разбирают очередь "
+                         "вместе; одну ссылку два окна не откроют", flag="--workers", minimum=1, maximum=8))
+        out.append(Param("per_site", "int", "Страниц одного сайта одновременно",
+                         "пусто — 1 (вежливо). Больше 1 — быстрее, но нагрузка на сайт выше; сайты с "
+                         "crawl-delay всё равно ограничат скорость; после 429 / капчи на сайте — снова 1 "
+                         "до конца прогона", flag="--per-site", minimum=1, maximum=8, placeholder="1"))
     if force:
         out.append(Param("force", "flag", "Разобрать заново", "ваши ссылки, уже разобранные раньше, — ещё раз",
                          flag="--force"))
@@ -146,12 +159,15 @@ def _crawl_params(*, workers: bool, force: bool) -> tuple[Param, ...]:
 
 
 def _collect_steps(values: dict[str, Any]) -> list[list[str]]:
-    """«Собрать по ссылкам»: до 300 ссылок — ``run … -- URL…``; больше — файл, ``import`` и ``run``."""
+    """«Собрать по ссылкам»: до 300 ссылок — ``run … -- URL…``; больше — файл: ``import`` и ``run``,
+    а без прежней очереди — ``run --only-given --urls-file`` (ссылки той же пачки)."""
     links = values.pop("urls")
     flags = _flag_args(KINDS["collect"], values)
     if len(links) <= MAX_URLS_IN_ARGV:
         return [["run", *flags, "--", *links]]
     path = values["_urls_file"]
+    if values.get("old_queue") is False:
+        return [["run", *flags, "--urls-file", path]]
     return [["import", path], ["run", *flags]]
 
 
@@ -169,10 +185,12 @@ KIND_LIST: tuple[Kind, ...] = (
     # --- сбор ---
     Kind("collect", "collect", "Собрать по ссылкам",
          "Ваши ссылки или домены — в очередь и сразу разобрать (как python -m scraper run URL…). "
-         "Очередь, оставшаяся с прошлых раз, разбирается тоже.",
+         "С галкой «Разобрать и прежнюю очередь» — и то, что осталось в очереди с прошлых раз; без неё — "
+         "только эти ссылки и найденное от них (run --only-given). Несколько браузеров делят одну очередь: "
+         "первый открывает стартовую, остальные ждут найденных ссылок и разбирают их в своих окнах.",
          ("run",), params=(Param("urls", "urls", "Ссылки или домены", "по одной на строку; можно загрузить "
                                  ".txt / .csv / .xlsx", required=True),
-                           *_crawl_params(workers=True, force=True)),
+                           *_crawl_params(workers=True, force=True, old_queue=True)),
          conflict="collector", soft_stop="collector", build=_collect_steps, long=True),
     Kind("queue", "collect", "Разобрать очередь",
          "Всё, что ждёт в очереди и в queue.txt (как python -m scraper run без ссылок): ваши ссылки — всегда, "
@@ -511,6 +529,10 @@ def _flag_args(kind: Kind, values: dict[str, Any]) -> list[str]:
     positional: list[str] = []
     for p in kind.params:
         value = values.get(p.name)
+        if p.kind == "flag" and p.flag_off and not p.env:
+            if value is False:
+                out.append(p.flag_off)
+            continue
         if p.env or p.kind == "urls" or value in (None, False, "", []):
             continue
         if p.kind == "flag":

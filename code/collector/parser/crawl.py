@@ -12,12 +12,12 @@ from . import urls
 from .activity import log as activity_log
 from .block import BlockPolicy, notify_blocked
 from .db import DEFAULT_MAX_ATTEMPTS, BlockedAttemptRepository, LinkRepository
-from .db.repository import backoff_delay
+from .db.repository import DOMAIN_FULL, backoff_delay
 from .errors import report
 from .filters import IMAGE_EXT
 from . import netguard
 from .netguard import NetworkDown
-from .outcomes import BrowserCrashed, CrawlInterrupted, HttpErrorPage, PageOutcome
+from .outcomes import BrowserCrashed, CrawlInterrupted, DomainPaused, HttpErrorPage, PageOutcome
 from .stopkey import pause_keys
 
 # первая пауза перед повтором временного отказа (429/503/5xx), дальше ×2
@@ -216,6 +216,9 @@ def crawl_site(
     robots: Optional[Callable[[str], Optional[str]]] = None,
     worker_mode: bool = False,
     idle_wait_seconds: float = 2.0,
+    per_site: int = 1,
+    solo_since: Optional[float] = None,
+    batch_id: Optional[int] = None,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -251,8 +254,13 @@ def crawl_site(
     (стартовая, depth 0) открываются с предупреждением.
     ``worker_mode`` — один из нескольких процессов-воркеров над общей очередью:
     захват страницы эксклюзивный (``mark_parsing(exclusive=True)``), домены,
-    где уже работает сосед, пропускаются (одна страница на домен за раз), а
-    пустая очередь при живых соседях — повод подождать: они могут найти ссылки.
+    где у соседей уже ``per_site`` страниц в работе, пропускаются (по умолчанию —
+    одна страница на домен за раз; 1 и после 429/503/капчи на домене с ``solo_since``,
+    начала прогона), а пустая очередь при живых соседях — повод подождать: они
+    могут найти ссылки (так 8 воркеров на одной стартовой странице ждут, пока первый
+    её разберёт, и расходятся по найденным).
+    ``batch_id`` — только ссылки этой пачки (``run --only-given``): ваши ссылки и
+    найденное обходом от них; прежний хвост очереди не трогается.
     ``resume`` — продолжить очередь без стартовой страницы: все не разобранные
     ссылки глубиной 0…``crawl_depth`` (включая прерванные стартовые), новые
     ссылки в пределах глубины тоже берутся — до пустой очереди.
@@ -285,11 +293,12 @@ def crawl_site(
             (seed["domain"] if seed is not None else "") or page_domain(start_url)
         )
     elif resume:
-        resume_domains = links.seed_domains() if same_domain_only else None
+        resume_domains = links.seed_domains(batch_id) if same_domain_only else None
         seed = links.next_unparsed("", max_depth=max(crawl_depth, 0), min_depth=0,
-                                   allowed_domains=resume_domains)
+                                   allowed_domains=resume_domains, batch_id=batch_id)
         start_domain = site_domain or ((seed["domain"] if seed is not None else "") or "")
-        if seed is None:
+        # воркер: стартовую уже взял сосед — не уходим, ждём найденных им ссылок
+        if seed is None and not (worker_mode and links.others_busy(owner)):
             print("[*] очередь пуста: продолжать нечего")
             activity_log("resume", "links", "empty")
             return CrawlStats()
@@ -433,7 +442,13 @@ def crawl_site(
             lease_seconds=lease_seconds,
             run_id=run_id,
             exclusive=worker_mode,
+            per_site=per_site if worker_mode else None,
+            solo_since=solo_since,
         )
+        if worker_mode and attempt == DOMAIN_FULL:
+            # на домене уже столько страниц у соседей, сколько разрешено: ссылка ждёт в очереди
+            attempted.discard(urls.page_url_key(url))
+            return
         if worker_mode and attempt == 0:
             return  # страницу перехватил другой воркер
 
@@ -461,7 +476,7 @@ def crawl_site(
                 )
                 links.reset_links(url=found)
             stored = links.add_discovered(
-                followable, source_url=url, depth=depth + 1
+                followable, source_url=url, depth=depth + 1, batch_id=batch_id
             )
             stats.links_stored += stored
 
@@ -483,6 +498,12 @@ def crawl_site(
                 links.mark_parsed(final_url, source_url=url, depth=depth)
         except PageOutcome as outcome:
             handle_outcome(url, outcome, attempt)
+            return
+        except DomainPaused as paused:
+            # сосед поймал 429/капчу, пока мы ждали очереди к домену: страницу не открывали
+            links.release(url, keep_attempt=False, forget_run=True)
+            attempted.discard(urls.page_url_key(url))
+            print(f"[*] {url}: {paused} — вернул в очередь, не открывая")
             return
         except CrawlInterrupted as exc:
             links.release(url, keep_attempt=exc.keep_attempt)
@@ -561,6 +582,25 @@ def crawl_site(
         if maybe_abort_after_page():
             return stats
 
+    def pick_next() -> Optional[Mapping[str, Any]]:
+        if queue_only:
+            return links.next_queued(current_domain, planned or (), attempted)
+        return links.next_unparsed(
+            current_domain,
+            max_depth=crawl_depth,
+            # с run_id «уже пробовали» отсекает колонка last_run_id в SQL
+            exclude_keys=() if run_id is not None else attempted,
+            same_domain_only=same_domain_only and not resume,
+            start_domain=start_domain,
+            run_id=run_id,
+            min_depth=0 if resume else 1,
+            allowed_domains=resume_domains,
+            busy_owner=owner if worker_mode else None,
+            per_site=per_site,
+            solo_since=solo_since,
+            batch_id=batch_id,
+        )
+
     while stats.pages < max_pages and (crawl_depth >= 1 or queue_only or resume):
         if timed_out():
             print("[*] Лимит времени прогона исчерпан")
@@ -571,26 +611,15 @@ def crawl_site(
         if stop and stop():
             activity_log("crawl_stop", current_domain, "остановлено")
             break
-        if queue_only:
-            nxt = links.next_queued(current_domain, planned or (), attempted)
-        else:
-            nxt = links.next_unparsed(
-                current_domain,
-                max_depth=crawl_depth,
-                # с run_id «уже пробовали» отсекает колонка last_run_id в SQL
-                exclude_keys=() if run_id is not None else attempted,
-                same_domain_only=same_domain_only and not resume,
-                start_domain=start_domain,
-                run_id=run_id,
-                min_depth=0 if resume else 1,
-                allowed_domains=resume_domains,
-                busy_owner=owner if worker_mode else None,
-            )
-        if nxt is None:
-            if worker_mode and links.others_busy(owner):
+        nxt = pick_next()
+        if nxt is None and worker_mode:
+            if links.others_busy(owner):
                 # соседи ещё разбирают страницы и могут добавить ссылки — подождём
                 time.sleep(idle_wait_seconds)
                 continue
+            # сосед мог дописать ссылки и закончить между двумя запросами — взглянуть ещё раз
+            nxt = pick_next()
+        if nxt is None:
             break
         url = nxt["url"]
         depth = int(nxt["depth"])
