@@ -83,13 +83,15 @@ class DupSettings:
     faiss_batch: int = 250_000  # FAISS: запросов на один запуск дочернего процесса
     auto_remove: bool = False
     one_per_person: bool = False  # один человек — одно лицо (D-064)
+    primary: str = "arcface"  # модель личности (cluster_embedder): её векторы — в face_embeddings
 
     @classmethod
     def from_config(cls, cfg: Any, **overrides: Any) -> "DupSettings":
         base = cls(k=cfg.face_dup_k, min_similarity=cfg.face_dup_min_similarity,
                    phash=cfg.face_dup_phash, clip=cfg.face_dup_clip,
                    auto_remove=cfg.face_dup_auto_remove,
-                   one_per_person=getattr(cfg, "person_one_face", False))
+                   one_per_person=getattr(cfg, "person_one_face", False),
+                   primary=getattr(cfg, "cluster_embedder", "arcface"))
         return replace(base, **{k: v for k, v in overrides.items() if v is not None})
 
     def image_params(self, model: str, version: str) -> str:
@@ -367,10 +369,10 @@ class _Collector:
             return out
         for part in _chunks(list(shas)):
             for r in self.conn.execute(
-                    f"SELECT sha256, source_url, page_url, page_domain, domain FROM images "
+                    f"SELECT sha256, source_url, page_url, domain FROM images "
                     f"WHERE sha256 IN ({_marks(len(part))})", list(part)):
                 item = out.setdefault(r["sha256"], {"domains": set(), "urls": set(), "pages": set()})
-                for d in (_norm_domain(r["page_domain"]) or _norm_domain(r["domain"]), _host(r["page_url"])):
+                for d in (_norm_domain(r["domain"]), _host(r["page_url"])):
                     if d:
                         item["domains"].add(d)
                 if r["source_url"]:
@@ -656,22 +658,32 @@ def _image_totals(db: Database) -> dict[str, int]:
 # --- проход 2: лица ----------------------------------------------------------------------
 
 
-def _primary(db: Database, max_face: int) -> tuple[str, str, int, int]:
-    """Основной эмбеддер (faces.embedding): самая частая размерность."""
+def _primary(db: Database, max_face: int, preferred: Optional[str] = None) -> tuple[str, str, int, int]:
+    """Модель личности (face_embeddings, D-064/D-067): имя, новейшая версия, самая частая
+    размерность её векторов и сколько их."""
+    from .cluster import primary_model
+
+    model = primary_model(db, preferred)
     row = db.query_one(
-        "SELECT embedding_dim AS dim, COUNT(*) AS n, MAX(embedder) AS embedder, "
-        "MAX(embedder_version) AS version FROM faces WHERE embedding IS NOT NULL AND face_id <= ? "
-        "GROUP BY embedding_dim ORDER BY n DESC LIMIT 1", (max_face,))
+        "SELECT model_version AS version, dim, COUNT(*) AS n FROM face_embeddings "
+        "WHERE model_name = ? AND face_id <= ? GROUP BY model_version, dim ORDER BY n DESC LIMIT 1",
+        (model, max_face))
     if row is None:
         return "", "", 0, 0
-    return row["embedder"] or "", row["version"] or "", int(row["dim"]), int(row["n"])
+    return model, row["version"] or "", int(row["dim"]), int(row["n"])
 
 
-_FACE_META_SQL = """
-    SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.embedding, f.embedding_dim, f.embedder,
+def _face_meta_sql(marks: str) -> str:
+    from .cluster import PRIMARY_VECTOR_COLS, PRIMARY_VECTOR_JOIN
+
+    # вектор модели личности — LEFT: лицо без вектора тоже сверяется по рамке (копия снимка)
+    join = PRIMARY_VECTOR_JOIN.replace("JOIN face_embeddings", "LEFT JOIN face_embeddings", 1)
+    return f"""
+    SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, {PRIMARY_VECTOR_COLS}, pe.model_name AS embedder,
            f.reject_reason, fp.person_id, q.total AS quality, q.inter_eye_px, a.phash,
            a.width AS img_w, a.height AS img_h
       FROM faces f
+      {join}
       JOIN analysis_images a ON a.sha256 = f.sha256
       LEFT JOIN face_person fp ON fp.face_id = f.face_id
       LEFT JOIN face_quality q ON q.face_id = f.face_id
@@ -707,7 +719,7 @@ def _iou(a: tuple[float, ...], b: tuple[float, ...]) -> Optional[float]:
 def scan_faces(db: Database, s: DupSettings, *, scope: str, rebuild: bool, now: Callable[[], float],
                image_params: str, tmpdir: str, log: Callable[[str], None]) -> dict[str, Any]:
     max_face = int(db.query_one("SELECT COALESCE(MAX(face_id), 0) AS m FROM faces")["m"])
-    model, version, dim, n_vec = _primary(db, max_face)
+    model, version, dim, n_vec = _primary(db, max_face, s.primary)
     params = s.face_params(model, version, image_params)
     state = get_state(db, METHOD_FACES)
     reason = _need_new_pass(state, model, version, params, scope, rebuild)
@@ -730,8 +742,9 @@ def scan_faces(db: Database, s: DupSettings, *, scope: str, rebuild: bool, now: 
         return result
     base = fknn = None
     if n_vec:
-        rows = db.execute("SELECT face_id, embedding, embedding_dim FROM faces WHERE embedding IS NOT NULL "
-                          "AND embedding_dim = ? AND face_id <= ? ORDER BY face_id", (dim, max_face))
+        rows = db.execute("SELECT face_id, vector, dim FROM face_embeddings WHERE model_name = ? "
+                          "AND model_version = ? AND dim = ? AND face_id <= ? ORDER BY face_id",
+                          (model, version, dim, max_face))
         base = _Base(tmpdir, "faces", ((r[0], r[1], r[2]) for r in rows), n_vec, dim)
         fknn = _Knn(base, s.k + 1, s)
         result["backend"] = fknn.backend
@@ -751,7 +764,7 @@ def scan_faces(db: Database, s: DupSettings, *, scope: str, rebuild: bool, now: 
         ready, stalled = _ready_cut(rows, lambda r: not r["busy"] and int(r["rid"]) <= img_mark)
         if ready:
             pairs, part = _face_chunk(db, [int(r["face_id"]) for r in ready], base, fknn, pair_settings, s,
-                                      model or "sface")
+                                      model or s.primary)
             stats = _add_stats(stats, part)
             last = int(ready[-1]["face_id"])
             t = now()
@@ -792,7 +805,7 @@ def _face_chunk(db: Database, face_ids: list[int], base: Optional[_Base], fknn: 
                         continue
                     other = int(base.keys[j])
                     candidates.setdefault((min(me, other), max(me, other)), None)
-    meta = _face_meta(db, face_ids)
+    meta = _face_meta(db, face_ids, primary)
     # кластеры картинок: снимки порции и их «копии»
     shas = sorted({m["sha256"] for m in meta.values()})
     cluster_of: dict[str, int] = {}
@@ -816,7 +829,7 @@ def _face_chunk(db: Database, face_ids: list[int], base: Optional[_Base], fknn: 
                               (*part, *PAIRABLE_REJECTS)):
             faces_on.setdefault(r["sha256"], []).append(int(r["face_id"]))
     extra = sorted({f for lst in faces_on.values() for f in lst} - set(meta))
-    meta.update(_face_meta(db, extra))
+    meta.update(_face_meta(db, extra, primary))
     for fid in face_ids:
         fa = meta.get(fid)
         if fa is None or not _pairable(fa) or fa["sha256"] not in cluster_of:
@@ -832,7 +845,7 @@ def _face_chunk(db: Database, face_ids: list[int], base: Optional[_Base], fknn: 
                 iou = _iou(box_a, box_b) if box_b else None
                 if iou is not None and iou >= s.bbox_iou:
                     candidates[(min(fid, gid), max(fid, gid))] = iou
-    meta.update(_face_meta(db, sorted({f for pair in candidates for f in pair} - set(meta))))
+    meta.update(_face_meta(db, sorted({f for pair in candidates for f in pair} - set(meta)), primary))
     ids = sorted({f for pair in candidates for f in pair})
     other_models = [m["model_name"] for m in db.query_all("SELECT DISTINCT model_name FROM face_embeddings")]
     per_model = {m: _model_vectors(db, m, ids) for m in other_models}
@@ -860,10 +873,10 @@ def _face_chunk(db: Database, face_ids: list[int], base: Optional[_Base], fknn: 
     return out, counts
 
 
-def _face_meta(db: Database, ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+def _face_meta(db: Database, ids: Sequence[int], model: str) -> dict[int, dict[str, Any]]:
     out: dict[int, dict[str, Any]] = {}
     for part in _chunks(list(ids)):
-        for r in db.query_all(_FACE_META_SQL.format(marks=_marks(len(part))), list(part)):
+        for r in db.query_all(_face_meta_sql(_marks(len(part))), (model, *part)):
             out[int(r["face_id"])] = dict(r)
     return out
 
@@ -917,12 +930,12 @@ def _upsert_pairs(db: Database, pairs: list[dict[str, Any]], now: float) -> None
     for p in pairs:
         db.execute(
             """
-            INSERT INTO face_pairs (face_a, face_b, person_a, person_b, kind, similarity, sims_json,
+            INSERT INTO face_pairs (face_a, face_b, kind, similarity, sims_json,
                 models_agree, phash_dist, clip_image_sim, quality_a, quality_b, suggestion, confidence,
                 confident, computed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(face_a, face_b) DO UPDATE SET
-                person_a = excluded.person_a, person_b = excluded.person_b, kind = excluded.kind,
+                kind = excluded.kind,
                 similarity = excluded.similarity, sims_json = excluded.sims_json,
                 models_agree = excluded.models_agree, phash_dist = excluded.phash_dist,
                 clip_image_sim = excluded.clip_image_sim, quality_a = excluded.quality_a,
@@ -930,7 +943,7 @@ def _upsert_pairs(db: Database, pairs: list[dict[str, Any]], now: float) -> None
                 confidence = excluded.confidence, confident = excluded.confident,
                 computed_at = excluded.computed_at
             """,
-            (p["face_a"], p["face_b"], p["person_a"], p["person_b"], p["kind"], p["similarity"],
+            (p["face_a"], p["face_b"], p["kind"], p["similarity"],
              p["sims_json"], p["models_agree"], p["phash_dist"], p["clip_image_sim"], p["quality_a"],
              p["quality_b"], p["suggestion"], p["confidence"], p["confident"], now))
 

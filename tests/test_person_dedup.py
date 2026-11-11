@@ -29,9 +29,12 @@ def add_face(adb, sha, vector, *, fq, cone, iod=80.0, reason=None, embedder="arc
     adb.execute("INSERT OR IGNORE INTO analysis_images (sha256, image_id, path, status) VALUES (?, 1, 'x.jpg', 'done')",
                 (sha,))
     face_id = int(adb.execute(
-        "INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, embedding, embedder, embedding_dim, reject_reason, "
-        "created_at) VALUES (?, 1, 0, 0, 10, 10, 0.9, ?, ?, ?, ?, 0)",
-        (sha, to_blob(vector), embedder, int(vector.size), reason)).lastrowid)
+        "INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, reject_reason, "
+        "created_at) VALUES (?, 1, 0, 0, 10, 10, 0.9, ?, 0)",
+        (sha, reason)).lastrowid)
+    # вектор лица — только в face_embeddings (D-067)
+    adb.execute("INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+                "VALUES (?, ?, 'v1', ?, ?, 0)", (face_id, embedder, int(vector.size), to_blob(vector)))
     adb.execute("INSERT INTO face_quality (face_id, total, inter_eye_px) VALUES (?, 0.5, ?)", (face_id, iod))
     adb.execute("INSERT INTO face_attribute_ensemble (face_id, attribute, value_num, computed_at) "
                 "VALUES (?, 'face_quality', ?, 0)", (face_id, fq))
@@ -85,11 +88,18 @@ def test_one_face_per_person_hides_the_rest_and_respects_manual(adb):
 
 
 def test_switch_primary_embedder_from_stored_vectors(adb):
+    """Персоны собраны SFace, личность теперь ArcFace (векторы уже посчитаны) — пересобрать (D-064)."""
     old = add_face(adb, "e1", unit(5, 16), fq=50, cone=2, embedder="sface")
     arc = unit(6, 32)
     adb.execute("INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
                 "VALUES (?, 'arcface', 'v1', 32, ?, 0)", (old, to_blob(arc)))
-    assert C.sync_primary_embedding(adb, "arcface") == 1
-    row = adb.query_one("SELECT embedder, embedding_dim FROM faces WHERE face_id = ?", (old,))
-    assert (row["embedder"], row["embedding_dim"]) == ("arcface", 32)
-    assert C.sync_primary_embedding(adb, "arcface") == 0  # уже переключено
+    person = adb.execute("INSERT INTO persons (n_faces, embedder) VALUES (1, 'sface')").lastrowid
+    adb.execute("INSERT INTO face_person (face_id, person_id) VALUES (?, ?)", (old, person))
+    assert C.persons_on_other_model(adb, "arcface") == 1
+    # векторов выбранной модели нет — личность по той, чьих векторов больше (здесь поровну: по имени)
+    assert C.primary_model(adb, "facenet") == "arcface"
+    C.recluster_all(adb, 0.3, max_faces=100, now=1.0, model="arcface")
+    assert C.persons_on_other_model(adb, "arcface") == 0  # уже переключено
+    row = adb.query_one("SELECT p.embedder, p.centroid FROM persons p JOIN face_person fp "
+                        "ON fp.person_id = p.person_id WHERE fp.face_id = ?", (old,))
+    assert row["embedder"] == "arcface" and len(row["centroid"]) == 32 * 4

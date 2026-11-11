@@ -155,8 +155,8 @@ def test_analysis_database_is_created_empty(dataset):
             row["name"]
             for row in db.query_all("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
-        assert "image_analysis" in tables
-        n = db.query_one("SELECT COUNT(*) AS n FROM image_analysis")
+        assert "image_analysis_legacy" in tables and "image_analysis" not in tables
+        n = db.query_one("SELECT COUNT(*) AS n FROM v_image_summary")
         assert n["n"] == 0
     finally:
         db.close()

@@ -13,9 +13,9 @@ def _world(tmp_path):
     with cdb.transaction():
         for i, (sha, status) in enumerate((("good", "downloaded"), ("empty", "downloaded"), ("new", "downloaded"),
                                            (None, "failed"), ("small", "downloaded")), 1):
-            cdb.execute("INSERT INTO images (image_id, source_url, source_url_key, page_url, page_title, page_domain, "
-                        "domain, sha256, download_status, width, height, discovered_at, created_at, updated_at) "
-                        "VALUES (?, ?, ?, 'https://a.ru/p', 'Страница', 'a.ru', 'a.ru', ?, ?, 640, 480, 'x', 'x', 'x')",
+            cdb.execute("INSERT INTO images (image_id, source_url, source_url_key, page_url, page_title, "
+                        "domain, sha256, download_status, width, height, created_at, updated_at) "
+                        "VALUES (?, ?, ?, 'https://a.ru/p', 'Страница', 'a.ru', ?, ?, 640, 480, 'x', 'x')",
                         (i, f"https://a.ru/{i}.jpg", f"k{i}", sha, status))
     cdb.close()
     adb = initialize_analysis_database(str(tmp_path / "analysis.sqlite"))

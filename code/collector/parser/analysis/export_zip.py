@@ -210,7 +210,7 @@ def _table_exists(conn: sqlite3.Connection, name: str, schema: str = "main") -> 
 
 _FACES_SQL = """
     SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.landmarks_json, f.det_score, f.detector,
-           f.detector_version, f.embedder, f.reject_reason, a.path AS a_path, a.width AS img_w,
+           f.detector_version, pe.embedder, f.reject_reason, a.path AS a_path, a.width AS img_w,
            a.height AS img_h, a.source_kind, a.image_id AS a_image_id, a.alpha_share,
            {quality}, fp.person_id, COALESCE(fp.is_best, 0) AS is_best,
            (ex.face_id IS NOT NULL) AS excluded,
@@ -222,6 +222,8 @@ _FACES_SQL = """
       LEFT JOIN face_quality q ON q.face_id = f.face_id
       LEFT JOIN face_pose_decision pd ON pd.face_id = f.face_id
       LEFT JOIN face_person fp ON fp.face_id = f.face_id
+      -- модель личности, которой построен человек лица (копии вектора в faces нет, D-067)
+      LEFT JOIN persons pe ON pe.person_id = fp.person_id
       LEFT JOIN (SELECT DISTINCT face_id FROM excluded_faces) ex ON ex.face_id = f.face_id
      WHERE {where}
      ORDER BY f.face_id
@@ -276,10 +278,10 @@ def _sources(conn: sqlite3.Connection, has_collector: bool, shas: Sequence[str])
 
     for part in _chunks(list(shas)):
         for r in conn.execute(
-                f"SELECT image_id, sha256, source_url, page_url, page_title, page_domain, domain, path "
+                f"SELECT image_id, sha256, source_url, page_url, page_title, domain, path "
                 f"FROM c.images WHERE sha256 IN ({_marks(len(part))}) ORDER BY image_id", list(part)):
             item = out.get(r["sha256"])
-            domain = _norm_domain(r["page_domain"]) or _norm_domain(r["domain"]) or _host(r["page_url"])
+            domain = _norm_domain(r["domain"]) or _host(r["page_url"])
             if item is None:
                 item = out[r["sha256"]] = {**dict(r), "domain": domain, "domains": set()}
             if domain:
@@ -579,8 +581,10 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
             rows_by_sha: dict[str, list[list[Any]]] = {sha: [] for sha in part}
             if has_collector:
                 for r in conn.execute(
-                        f"SELECT image_id, sha256, source_url, page_url, page_title, COALESCE(page_domain, domain) AS d, "
-                        f"discovered_at FROM c.images WHERE sha256 IN ({_marks(len(part))}) ORDER BY image_id",
+                        f"SELECT image_id, sha256, source_url, page_url, page_title, domain AS d, "
+                        # прежнее имя колонки выгрузки: images.discovered_at всегда равнялся created_at (D-067)
+                        f"created_at AS discovered_at FROM c.images WHERE sha256 IN ({_marks(len(part))}) "
+                        f"ORDER BY image_id",
                         list(part)):
                     rows_by_sha[r["sha256"]].append(["image", r["image_id"], r["source_url"], r["page_url"],
                                                      r["page_title"], r["d"], r["discovered_at"]])
@@ -695,8 +699,7 @@ def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig
     for sql in ("SELECT DISTINCT model_name, model_version FROM face_attribute_predictions",
                 "SELECT DISTINCT model_name, model_version FROM face_embeddings",
                 "SELECT DISTINCT model_name, model_version FROM image_embeddings",
-                "SELECT DISTINCT detector, detector_version FROM faces WHERE detector IS NOT NULL",
-                "SELECT DISTINCT embedder, embedder_version FROM faces WHERE embedder IS NOT NULL"):
+                "SELECT DISTINCT detector, detector_version FROM faces WHERE detector IS NOT NULL"):
         for name, version in conn.execute(sql):
             models.setdefault(str(name), set()).add(str(version or ""))
     migrations = {"analysis": [r[0] for r in conn.execute("SELECT name FROM schema_migrations ORDER BY version")]}

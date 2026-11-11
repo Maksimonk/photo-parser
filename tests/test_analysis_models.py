@@ -83,9 +83,10 @@ def test_real_models_one_person_best_is_undegraded(variants):
     summary = run_analysis(AnalysisConfig(phash_threshold=-1), log=lambda _m: None)
     assert summary["detector"] == "yunet" and summary["embedder"] == "arcface"
     faces = rows(
-        "SELECT f.sha256, f.reject_reason, f.embedding_dim, fp.person_id, fp.is_best, "
+        "SELECT f.sha256, f.reject_reason, e.dim AS embedding_dim, fp.person_id, fp.is_best, "
         "q.total, q.exposure_score, q.sharpness FROM faces f "
-        "LEFT JOIN face_person fp USING (face_id) LEFT JOIN face_quality q USING (face_id)"
+        "LEFT JOIN face_embeddings e ON e.face_id = f.face_id AND e.model_name = 'arcface' "
+        "LEFT JOIN face_person fp ON fp.face_id = f.face_id LEFT JOIN face_quality q ON q.face_id = f.face_id"
     )
     per_image = {}
     for face in faces:

@@ -172,18 +172,24 @@ def adb(tmp_path):
     db.close()
 
 
-def add_face(adb, sha, vector, *, total, reason=None, image_status="done", near_dup=None):
+def add_face(adb, sha, vector, *, total, reason=None, image_status="done", near_dup=None, model="sface"):
     adb.execute(
         "INSERT OR IGNORE INTO analysis_images (sha256, image_id, path, status, near_dup_of) "
         "VALUES (?, 1, 'x.jpg', ?, ?)",
         (sha, image_status, near_dup),
     )
     cursor = adb.execute(
-        "INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, embedding, embedding_dim, "
-        "reject_reason, created_at) VALUES (?, 1, 0, 0, 10, 10, 0.9, ?, ?, ?, 0)",
-        (sha, to_blob(vector), int(np.asarray(vector).size), reason),
+        "INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, "
+        "reject_reason, created_at) VALUES (?, 1, 0, 0, 10, 10, 0.9, ?, 0)",
+        (sha, reason),
     )
     face_id = int(cursor.lastrowid)
+    # вектор лица — только в face_embeddings (D-067)
+    adb.execute(
+        "INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+        "VALUES (?, ?, 'v1', ?, ?, 0)",
+        (face_id, model, int(np.asarray(vector).size), to_blob(vector)),
+    )
     adb.execute(
         "INSERT INTO face_quality (face_id, total, inter_eye_px) VALUES (?, ?, 40)",
         (face_id, total),
@@ -251,7 +257,7 @@ def test_recluster_ignores_embeddings_of_another_model(adb):
     a = identity(1)
     for i in range(3):
         add_face(adb, f"a{i}", noisy(a, rng), total=0.5)
-    stray = add_face(adb, "other-model", unit(rng.normal(size=8)), total=0.9)
+    stray = add_face(adb, "other-model", unit(rng.normal(size=8)), total=0.9, model="other")
     result = C.recluster_all(adb, 0.4, max_faces=100, now=1.0)
     assert result["faces"] == 3 and result["persons"] == 1
     assert adb.query_one("SELECT * FROM face_person WHERE face_id = ?", (stray,)) is None
@@ -272,7 +278,7 @@ def test_detach_faces_updates_person(adb):
     person = adb.query_one("SELECT * FROM persons WHERE person_id = ?", (person["person_id"],))
     assert person["n_faces"] == 1
     assert person["best_face_id"] is None  # лучший ушёл — выберет этап best
-    vector = from_blob(adb.query_one("SELECT embedding FROM faces WHERE face_id = ?", (f1,))["embedding"])
+    vector = from_blob(adb.query_one("SELECT vector FROM face_embeddings WHERE face_id = ?", (f1,))["vector"])
     assert from_blob(person["centroid"]) == pytest.approx(vector, abs=1e-6)
     C.update_best_shots(adb, now=4.0)
     assert adb.query_one("SELECT best_face_id FROM persons")["best_face_id"] == f1

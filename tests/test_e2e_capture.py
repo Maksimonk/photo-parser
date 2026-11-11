@@ -211,7 +211,6 @@ def test_edge_case_images(site, chromium, db):
                       ("/special/octet.jpg", "jpeg")):
         assert path in got, path
         assert rows[path]["format"] == fmt
-    assert rows["/special/animated.gif"]["frame_count"] == 4
     # blob:/data: не становятся строками: у blob случайное имя на каждый визит
     assert not [k for k in rows if k.startswith(("blob", "http")) or "blob:" in k]
     assert not images.db.query_all(

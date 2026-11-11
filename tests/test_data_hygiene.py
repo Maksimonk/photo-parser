@@ -12,7 +12,7 @@ import pytest
 from parser import config, data_dictionary as dd
 from parser.analysis_db import ANALYSIS_MIGRATIONS, initialize_analysis_database
 from parser.db import Database, apply_migrations, initialize_database
-from parser.db.migrations import LATEST_VERSION
+from parser.db.migrations import LATEST_VERSION, MIGRATIONS
 from parser.db_maintenance import (
     archive_superseded_predictions,
     backup_daily,
@@ -73,7 +73,7 @@ def test_user_version_mirrors_schema_version(dataset):
     collector = initialize_database()
     analysis = initialize_analysis_database()
     try:
-        assert collector.user_version == LATEST_VERSION == 3
+        assert collector.user_version == LATEST_VERSION == MIGRATIONS[-1].version
         assert analysis.user_version == ANALYSIS_MIGRATIONS[-1].version
     finally:
         collector.close()
@@ -97,9 +97,9 @@ def test_meta_columns_are_seeded_and_reseeded_when_dictionary_changes(dataset, m
     try:
         n = db.query_one("SELECT COUNT(*) AS n FROM meta_columns")["n"]
         assert n == len(dd.rows_for(dd.COLLECTOR))
-        row = db.query_one("SELECT description, deprecated FROM meta_columns "
-                           "WHERE db = 'collector' AND tbl = 'sites' AND col = 'settings_json'")
-        assert row["deprecated"] == 1
+        row = db.query_one("SELECT description, unit, deprecated FROM meta_columns "
+                           "WHERE db = 'collector' AND tbl = 'sites' AND col = 'backoff_until'")
+        assert row["description"] and row["unit"] == "epoch" and row["deprecated"] == 0
         assert dd.sync_meta_columns(db, dd.COLLECTOR) is False  # без изменений — не трогаем
     finally:
         db.close()

@@ -49,7 +49,7 @@ def _attach(db: Database, collector_path: str) -> bool:
 
 
 _BASE = f"""
-    SELECT ci.image_id, ci.page_domain, ci.page_url, ci.page_title, ci.source_url, ci.alt_text, ci.format,
+    SELECT ci.image_id, ci.domain AS page_domain, ci.page_url, ci.page_title, ci.source_url, ci.alt_text, ci.format,
            ci.width, ci.height, ci.file_size, ci.download_status, ci.downloaded_at, ci.created_at, ci.sha256,
            ci.source_type, a.status AS a_status, a.reject_reason AS a_reason,
            (SELECT COUNT(*) FROM faces f WHERE f.sha256 = ci.sha256 AND {_REAL}) AS faces,

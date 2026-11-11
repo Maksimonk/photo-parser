@@ -31,7 +31,7 @@ from parser.analysis import detectors as detectors_module  # noqa: E402
 from parser.analysis.config import AnalysisConfig, lock_path  # noqa: E402
 from parser.analysis.export import export_best  # noqa: E402
 from parser.analysis.lock import AnalysisLockedError, analysis_lock  # noqa: E402
-from parser.analysis.pipeline import Pipeline, run_analysis  # noqa: E402
+from parser.analysis.pipeline import run_analysis  # noqa: E402
 from parser.analysis.source import open_collector_readonly  # noqa: E402
 from parser.analysis_db import initialize_analysis_database  # noqa: E402
 from parser.db import Database, ImageRepository, apply_migrations, initialize_database  # noqa: E402
@@ -43,7 +43,6 @@ TABLES = (
     "persons",
     "face_person",
     "analysis_jobs",
-    "image_analysis",
 )
 
 GOOD_BOX = (0.35, 0.25, 0.30, 0.40)
@@ -207,8 +206,8 @@ def test_full_pipeline_outcomes(env, scene):
     assert 0 < quality["total"] <= 1
     assert json.loads(quality["weights_json"])["pose"] == pytest.approx(0.25)
 
-    # старая таблица image_analysis для дашборда
-    legacy = {r["image_id"]: r for r in query("SELECT * FROM image_analysis")}
+    # сводка по картинке для дашборда — представление (D-067)
+    legacy = {r["image_id"]: r for r in query("SELECT * FROM v_image_summary")}
     assert legacy[scene.a1.image_id]["has_face"] == 1
     assert legacy[scene.a1.image_id]["face_count"] == 1
     assert legacy[scene.a1.image_id]["quality_score"] is not None
@@ -404,17 +403,22 @@ def test_expired_lease_of_dead_process_is_reclaimed_without_lock(env):
 
 
 def test_failure_inside_transaction_rolls_back_and_retries(env, monkeypatch):
+    from parser.analysis.jobs import JobQueue
+    from parser.analysis.pipeline import STAGE_POSE
+
     sha = add_photo(env, "flaky", (320, 240), 31, [FakeFace(GOOD_BOX, 0)]).sha256
-    original = Pipeline._upsert_legacy
+    original = JobQueue.enqueue
     calls = {"n": 0}
 
-    def flaky(self, *args, **kwargs):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("диск отвалился")
-        return original(self, *args, **kwargs)
+    def flaky(self, sha256, stage):
+        # задание позы ставит этап detect — в той же транзакции, что и вставка лиц
+        if stage == STAGE_POSE:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("диск отвалился")
+        return original(self, sha256, stage)
 
-    monkeypatch.setattr(Pipeline, "_upsert_legacy", flaky)
+    monkeypatch.setattr(JobQueue, "enqueue", flaky)
     summary = run(env)
     assert summary["stages"]["detect"]["failed"] == 1
     assert faces_of(sha) == []  # INSERT лиц откатился вместе с ошибкой

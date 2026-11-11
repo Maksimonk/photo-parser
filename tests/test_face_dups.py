@@ -31,9 +31,10 @@ def add_face(db, *, face_id: int, sha: str, person: int, vec: np.ndarray, qualit
     with db.transaction():
         db.execute("INSERT OR IGNORE INTO analysis_images (sha256, status, phash) VALUES (?, 'done', ?)",
                    (sha, phash))
-        db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, embedding, embedder, embedding_dim, "
-                   "created_at) VALUES (?, ?, 0, 0, 100, 100, ?, 'sface', 128, 0)",
-                   (face_id, sha, to_blob(vec)))
+        db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, created_at) VALUES (?, ?, 0, 0, 100, 100, 0)",
+                   (face_id, sha))
+        db.execute("INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+                   "VALUES (?, 'sface', 'v1', 128, ?, 0)", (face_id, to_blob(vec)))
         db.execute("INSERT OR IGNORE INTO persons (person_id, n_faces) VALUES (?, 0)", (person,))
         db.execute("INSERT INTO face_person (face_id, person_id) VALUES (?, ?)", (face_id, person))
         db.execute("INSERT INTO face_quality (face_id, total, inter_eye_px) VALUES (?, ?, ?)",
@@ -145,9 +146,10 @@ def test_pair_count_grows_linearly_not_quadratically(adb):
             sha = f"img{i}"
             adb.execute("INSERT INTO analysis_images (sha256, status, phash) VALUES (?, 'done', ?)",
                         (sha, f"{rng.integers(0, 2**63):016x}"))
-            adb.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, embedding, embedder, "
-                        "embedding_dim, created_at) VALUES (?, ?, 0, 0, 1, 1, ?, 'sface', 128, 0)",
-                        (i + 1, sha, to_blob(vec)))
+            adb.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, created_at) VALUES (?, ?, 0, 0, 1, 1, 0)",
+                        (i + 1, sha))
+            adb.execute("INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+                        "VALUES (?, 'sface', 'v1', 128, ?, 0)", (i + 1, to_blob(vec)))
             adb.execute("INSERT OR IGNORE INTO persons (person_id, n_faces) VALUES (?, 0)", (person + 1,))
             adb.execute("INSERT INTO face_person (face_id, person_id) VALUES (?, ?)", (i + 1, person + 1))
     started = time.monotonic()

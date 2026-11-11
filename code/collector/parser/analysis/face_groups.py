@@ -58,7 +58,8 @@ def rebuild(db: Database, *, now: float, auto_remove: bool = False, one_per_pers
         members.setdefault(int(r["person_id"]), []).append((int(r["face_id"]), r["total"]))
     pairs: dict[int, list[Any]] = {}
     domains = _face_domains(db)
-    for r in db.query_all("SELECT * FROM face_pairs WHERE kind != 'maybe_same' AND person_a = person_b"):
+    # персоны пары — текущие (v_face_pairs: из face_person), не снимок на момент поиска пар (D-067)
+    for r in db.query_all("SELECT * FROM v_face_pairs WHERE kind != 'maybe_same' AND person_a = person_b"):
         pairs.setdefault(int(r["person_a"]), []).append(r)
     auto = groups = person_hidden = 0
     best = {int(r["person_id"]): int(r["best_face_id"]) for r in db.query_all(
@@ -156,11 +157,11 @@ def merge_candidates(db: Database, *, after: Optional[list] = None, limit: int =
                    MIN(p.person_a, p.person_b) AS pa, MAX(p.person_a, p.person_b) AS pb,
                    ROW_NUMBER() OVER (PARTITION BY MIN(p.person_a, p.person_b), MAX(p.person_a, p.person_b)
                                       ORDER BY p.similarity DESC) AS rn
-              FROM face_pairs p
+              FROM v_face_pairs p
               LEFT JOIN face_dup_decisions d ON d.pair_id = p.pair_id AND d.superseded_by IS NULL
              WHERE {' AND '.join(where[:5])}
         ), best AS (SELECT * FROM ranked WHERE rn = 1)
-        SELECT p.* FROM best JOIN face_pairs p ON p.pair_id = best.pair_id
+        SELECT p.* FROM best JOIN v_face_pairs p ON p.pair_id = best.pair_id
          {('WHERE ' + where[5]) if len(where) > 5 else ''}
          ORDER BY best.sim DESC, best.pair_id LIMIT ?
         """,
@@ -181,18 +182,14 @@ def _has_decisions(db: Database, faces: Iterable[int]) -> bool:
 
 def _write(db: Database, group_key: int, *, keep: Iterable[int], drop: Iterable[int], source: str,
            reviewer: Optional[str], now: float, undone: Iterable[int] = ()) -> int:
+    from .history import append_current
+
     n = 0
     for decision, faces in (("keep", keep), ("drop", drop), ("undone", undone)):
         for face_id in faces:
-            prev = db.query_one("SELECT id FROM face_dup_face_decisions WHERE face_id = ? "
-                                "AND superseded_by IS NULL", (int(face_id),))
-            cursor = db.execute(
-                "INSERT INTO face_dup_face_decisions (face_id, group_key, decision, source, reviewer, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (int(face_id), group_key, decision, source, reviewer, now))
-            if prev is not None:
-                db.execute("UPDATE face_dup_face_decisions SET superseded_by = ? WHERE id = ?",
-                           (int(cursor.lastrowid), prev["id"]))
+            append_current(db, "face_dup_face_decisions", {"face_id": int(face_id)},
+                           {"group_key": group_key, "decision": decision, "source": source, "reviewer": reviewer,
+                            "created_at": now})
             n += 1
     return n
 

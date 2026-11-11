@@ -38,10 +38,10 @@ def world(tmp_path):
                         "VALUES (?, ?, ?, 600, 400, 'done')", (sha, i, rel))
         with cdb.transaction():
             cdb.execute(
-                "INSERT INTO images (image_id, source_url, source_url_key, page_url, page_title, page_domain, domain, "
-                "path, sha256, download_status, discovered_at, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'downloaded', 'x', 'x', 'x')",
-                (i, f"{page}/img.jpg", f"{page}/img.jpg", page, f"Страница {i}", page.split("/")[2],
+                "INSERT INTO images (image_id, source_url, source_url_key, page_url, page_title, domain, "
+                "path, sha256, download_status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'downloaded', 'x', 'x')",
+                (i, f"{page}/img.jpg", f"{page}/img.jpg", page, f"Страница {i}",
                  page.split("/")[2], rel, sha))
             cdb.execute("INSERT INTO image_occurrences (image_id, page_key, page_url, first_seen_at) "
                         "VALUES (?, ?, ?, 1.0)", (i, f"k{i}", page))

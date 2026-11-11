@@ -1,7 +1,7 @@
 """Отдельная БД анализа содержимого фото. Коллектор только создаёт пустую схему.
 
 Связь с коллектором — тот же ``image_id``. JOIN: ``ATTACH DATABASE``.
-В ``image_analysis`` допустимы только id из ``database.sqlite:images``.
+В ``analysis_images.image_id`` допустимы только id из ``database.sqlite:images``.
 
 Миграция 002 добавляет таблицы конвейера лиц (``parser/analysis``):
 ``analysis_images`` / ``faces`` / ``face_quality`` / ``persons`` /
@@ -831,8 +831,186 @@ _VIDEO_TRACKS_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_vft_frame ON video_face_tracks(frame_sha256)",
 )
 
+# --- 017: индексы и время updated_at в формате кода (D-067) -------------------------------------
+# idx_faces_good — годные лица (reject_reason IS NULL): поиск, разметка, сводка, фото — их
+# единицы процентов, без индекса каждый такой запрос шёл полным проходом faces.
+# idx_fap_attr (attribute, value) ни один запрос не использовал; idx_fap_model (model_name,
+# model_version) заменён на (model_name, attribute) — так ищут зонды (probes: ответы своей модели
+# по атрибуту). Триггер image_analysis — как у сбора (миграция 004): формат clock.stamp, не ISO.
+def _touch_stamp_sql() -> str:
+    from .db.migrations import STAMP_SQL
+
+    return f"""
+    CREATE TRIGGER IF NOT EXISTS analysis_touch_updated_at
+    AFTER UPDATE ON image_analysis FOR EACH ROW
+    WHEN NEW.updated_at = OLD.updated_at
+    BEGIN
+        UPDATE image_analysis
+           SET updated_at = strftime({STAMP_SQL}, 'now')
+         WHERE image_id = NEW.image_id;
+    END
+"""
+
+
+def _017_indexes_time_fix(db: Database) -> None:
+    from .db.migrations import analyze, iso_to_stamp_sql, pre_migration_backup
+
+    pre_migration_backup(db, "pre-017")
+    with db.transaction():
+        db.execute("CREATE INDEX IF NOT EXISTS idx_faces_good ON faces(face_id) WHERE reject_reason IS NULL")
+        db.execute("DROP INDEX IF EXISTS idx_fap_attr")
+        db.execute("DROP INDEX IF EXISTS idx_fap_model")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_fap_model_attr ON face_attribute_predictions(model_name, attribute)")
+        db.execute("DROP TRIGGER IF EXISTS analysis_touch_updated_at")
+        db.execute(_touch_stamp_sql())
+        db.execute(iso_to_stamp_sql("image_analysis", "updated_at"))
+    analyze(db)
+
+
+# --- 018: персоны пары — текущие, а не снимок на момент расчёта (D-067) -------------------------
+# face_pairs.person_a/person_b записывались при поиске пар и не обновлялись после перекластеризации,
+# слияния персон и ручных переносов: на копии 447 из 479 пар указывали на персоны без лиц, а по ним
+# строились «возможно один человек» и «объединить персоны». Колонки удалены (ошибиться о них больше
+# нельзя), персоны пары — из face_person при чтении: представление v_face_pairs.
+V_FACE_PAIRS = """
+    CREATE VIEW IF NOT EXISTS v_face_pairs AS
+    SELECT p.pair_id, p.face_a, p.face_b, fa.person_id AS person_a, fb.person_id AS person_b,
+           p.kind, p.similarity, p.sims_json, p.models_agree, p.phash_dist, p.clip_image_sim,
+           p.quality_a, p.quality_b, p.suggestion, p.confidence, p.confident, p.computed_at
+      FROM face_pairs p
+      LEFT JOIN face_person fa ON fa.face_id = p.face_a
+      LEFT JOIN face_person fb ON fb.face_id = p.face_b
+"""
+
+
+def _columns(db: Database, table: str) -> set[str]:
+    return {r["name"] for r in db.query_all(f'PRAGMA table_info("{table}")')}
+
+
+def _018_face_pairs_live_persons(db: Database) -> None:
+    from .db.migrations import pre_migration_backup
+
+    pre_migration_backup(db, "pre-018")
+    with db.transaction():
+        db.execute("DROP INDEX IF EXISTS idx_pairs_person")
+        for column in ("person_a", "person_b"):
+            if column in _columns(db, "face_pairs"):
+                db.execute(f"ALTER TABLE face_pairs DROP COLUMN {column}")
+        db.execute(V_FACE_PAIRS)
+
+
+# --- 019: вектор лица — только в face_embeddings (D-067) ----------------------------------------
+# faces.embedding/embedder/embedder_version/embedding_dim копировали ответ основного эмбеддера из
+# face_embeddings (кроме профиля с одним эмбеддером — там вектор жил только в faces). Перед удалением
+# такие векторы переносятся в face_embeddings, затем сверка: каждый прежний вектор есть там байт в
+# байт, иначе миграция прерывается (копия базы уже в backups/). Модель, которой построены персоны,
+# теперь в persons.embedder (по ней видно, что эмбеддер личности сменился и персоны пора пересобрать).
+_FACE_EMBEDDING_COPY = ("embedding", "embedder", "embedder_version", "embedding_dim")
+
+
+def _019_drop_face_embedding_copy(db: Database) -> None:
+    from .db.migrations import pre_migration_backup
+
+    pre_migration_backup(db, "pre-019")
+    with db.transaction():
+        cols = _columns(db, "faces")
+        if "embedder" not in _columns(db, "persons"):
+            db.execute("ALTER TABLE persons ADD COLUMN embedder TEXT")
+        if "embedding" in cols:
+            db.execute(
+                "INSERT OR IGNORE INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+                "SELECT face_id, COALESCE(embedder, 'legacy'), COALESCE(embedder_version, ''), "
+                "COALESCE(embedding_dim, length(embedding) / 4), embedding, COALESCE(created_at, 0) "
+                "FROM faces WHERE embedding IS NOT NULL")
+            lost = db.query_one(
+                "SELECT COUNT(*) AS n FROM faces f WHERE f.embedding IS NOT NULL AND NOT EXISTS ("
+                "SELECT 1 FROM face_embeddings e WHERE e.face_id = f.face_id AND e.vector = f.embedding)")
+            if lost and int(lost["n"]):
+                raise RuntimeError(f"019: у {lost['n']} лиц вектор faces.embedding не совпал с face_embeddings — "
+                                   "колонки не удалены, база не тронута (копия в backups/)")
+            db.execute(
+                "UPDATE persons SET embedder = (SELECT f.embedder FROM face_person fp JOIN faces f "
+                "ON f.face_id = fp.face_id WHERE fp.person_id = persons.person_id AND f.embedder IS NOT NULL "
+                "GROUP BY f.embedder ORDER BY COUNT(*) DESC, f.embedder LIMIT 1) WHERE embedder IS NULL")
+        for column in _FACE_EMBEDDING_COPY:
+            if column in cols:
+                db.execute(f"ALTER TABLE faces DROP COLUMN {column}")
+
+
+# --- 020: сводка по картинке — представление, а не таблица (D-067) --------------------------------
+# image_analysis целиком выводилась из других таблиц (face_count = analysis_images.face_count,
+# quality_score = max(face_quality.total) — совпало на 431 из 431 строк копии) и устаревала
+# (person_count — у 2 строк): после правок лиц её никто не пересчитывал. Теперь v_image_summary
+# считает то же при чтении. Таблица переименована в image_analysis_legacy (данные целы, код её не
+# пишет и не читает); удалить — отдельной миграцией через релиз.
+V_IMAGE_SUMMARY = """
+    CREATE VIEW IF NOT EXISTS v_image_summary AS
+    SELECT a.image_id, a.sha256, a.face_count,
+           EXISTS (SELECT 1 FROM faces f WHERE f.sha256 = a.sha256 AND (f.reject_reason IS NULL
+                   OR f.reject_reason NOT IN ('duplicate', 'not_photo', 'not_face', 'low_confidence', 'too_small',
+                                              'source_deleted', 'manual_removed', 'not_live'))) AS has_face,
+           EXISTS (SELECT 1 FROM faces f WHERE f.sha256 = a.sha256 AND f.reject_reason IS NULL) AS has_person,
+           (SELECT COUNT(*) FROM faces f WHERE f.sha256 = a.sha256 AND f.reject_reason IS NULL) AS person_count,
+           COALESCE((SELECT MAX(q.total) FROM faces f JOIN face_quality q ON q.face_id = f.face_id
+                      WHERE f.sha256 = a.sha256 AND f.reject_reason IS NULL),
+                    (SELECT MAX(q.total) FROM faces f JOIN face_quality q ON q.face_id = f.face_id
+                      WHERE f.sha256 = a.sha256)) AS quality_score,
+           (SELECT MAX(q.sharpness) FROM faces f JOIN face_quality q ON q.face_id = f.face_id
+             WHERE f.sha256 = a.sha256) AS blur_score,
+           a.detector, a.analyzed_at
+      FROM analysis_images a
+     WHERE a.image_id IS NOT NULL AND a.detector IS NOT NULL
+"""
+
+
+def _020_image_summary_view(db: Database) -> None:
+    from .db.migrations import pre_migration_backup
+
+    pre_migration_backup(db, "pre-020")
+    with db.transaction():
+        db.execute(V_IMAGE_SUMMARY)
+        tables = {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "image_analysis" in tables and "image_analysis_legacy" not in tables:
+            db.execute("DROP TRIGGER IF EXISTS analysis_touch_updated_at")  # таблицу больше никто не пишет
+            db.execute("DROP INDEX IF EXISTS idx_analysis_needs_person")
+            db.execute("DROP INDEX IF EXISTS idx_analysis_needs_face")
+            db.execute("ALTER TABLE image_analysis RENAME TO image_analysis_legacy")
+
+
+# --- 021: одна «текущая» строка ручной истории на ключ (D-067) ---------------------------------------
+# Прежние неуникальные индексы текущей строки становятся уникальными (имена те же — планы запросов
+# прежние); у manual_best_face индекса не было. Код сначала закрывает прежнюю строку, потом вставляет
+# новую (analysis/history.py). Нарушения в данных — миграция не идёт (строки ручных таблиц не
+# удаляются и не правятся никогда), человек решает сам.
+CURRENT_UNIQUE = (
+    ("manual_labels", "idx_ml_current", "face_id, attribute"),
+    ("face_dup_face_decisions", "idx_fdfd_face", "face_id"),
+    ("face_dup_decisions", "idx_fdd_pair", "pair_id"),
+    ("manual_person_assignments", "idx_mpa_face", "face_id"),
+    ("manual_best_face", "idx_mbf_current", "person_id"),
+)
+
+
+def _021_current_manual_unique(db: Database) -> None:
+    from .db.migrations import pre_migration_backup
+
+    clashes = []
+    for table, _name, key in CURRENT_UNIQUE:
+        row = db.query_one(f"SELECT COUNT(*) AS n FROM (SELECT 1 FROM {table} WHERE superseded_by IS NULL "
+                           f"GROUP BY {key} HAVING COUNT(*) > 1)")
+        if row and int(row["n"]):
+            clashes.append(f"{table}: {row['n']} ключей с несколькими текущими строками")
+    if clashes:
+        raise RuntimeError("021: " + "; ".join(clashes) + " — ручные таблицы не правлю, база не тронута")
+    pre_migration_backup(db, "pre-021")
+    with db.transaction():
+        for table, name, key in CURRENT_UNIQUE:
+            db.execute(f"DROP INDEX IF EXISTS {name}")
+            db.execute(f"CREATE UNIQUE INDEX {name} ON {table}({key}) WHERE superseded_by IS NULL")
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
-# миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
+# миграциями в конце, не правкой 001. Сводка по картинке для дашборда — v_image_summary (020).
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         1,
@@ -864,6 +1042,11 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(14, "014_alpha_cutouts", _ALPHA_SCHEMA),
     Migration(15, "015_face_level", _LEVEL_SCHEMA),
     Migration(16, "016_video_face_tracks", _VIDEO_TRACKS_SCHEMA),
+    Migration(17, "017_indexes_time_fix", run=_017_indexes_time_fix),
+    Migration(18, "018_face_pairs_live_persons", run=_018_face_pairs_live_persons),
+    Migration(19, "019_drop_face_embedding_copy", run=_019_drop_face_embedding_copy),
+    Migration(20, "020_image_summary_view", run=_020_image_summary_view),
+    Migration(21, "021_current_manual_unique", run=_021_current_manual_unique),
 )
 
 
@@ -902,8 +1085,8 @@ _MAX_TERMINAL_ORPHANS = 10
 def orphan_analysis_image_ids(
     collector_path: str, analysis_path: str
 ) -> list[int]:
-    """id из analysis.image_analysis, которых нет в collector.images."""
-    db = Database(collector_path)
+    """id из analysis.analysis_images, которых нет в collector.images (только чтение)."""
+    db = Database(collector_path, read_only=True)
     try:
         db.execute(
             "ATTACH DATABASE ? AS analysis_src",
@@ -913,9 +1096,9 @@ def orphan_analysis_image_ids(
             rows = db.query_all(
                 """
                 SELECT a.image_id AS image_id
-                  FROM analysis_src.image_analysis AS a
+                  FROM analysis_src.analysis_images AS a
                   LEFT JOIN images AS i ON i.image_id = a.image_id
-                 WHERE i.image_id IS NULL
+                 WHERE a.image_id IS NOT NULL AND i.image_id IS NULL
                  ORDER BY a.image_id
                 """
             )
@@ -927,10 +1110,10 @@ def orphan_analysis_image_ids(
 
 
 def _analysis_image_ids(path: str) -> list[int]:
-    db = Database(path)
+    db = Database(path, read_only=True)
     try:
         rows = db.query_all(
-            "SELECT image_id FROM image_analysis ORDER BY image_id"
+            "SELECT image_id FROM analysis_images WHERE image_id IS NOT NULL ORDER BY image_id"
         )
         return [int(row["image_id"]) for row in rows]
     finally:
@@ -945,16 +1128,16 @@ def _report_orphans(
     collector_name = os.path.basename(collector_path)
     analysis_name = os.path.basename(analysis_path)
     print(
-        f"[!] базы не совпадают: {analysis_name}:image_analysis содержит "
+        f"[!] базы не совпадают: {analysis_name}:analysis_images содержит "
         f"image_id, которых нет в {collector_name}:images ({len(orphans)})"
     )
     for image_id in orphans:
-        where = f"{analysis_name}:image_analysis.image_id={image_id}"
+        where = f"{analysis_name}:analysis_images.image_id={image_id}"
         error = f"нет {collector_name}:images.image_id={image_id}"
         report("analysis_orphan", where, error, quiet=True)
     for image_id in orphans[:_MAX_TERMINAL_ORPHANS]:
         print(
-            f"[!] analysis_orphan: {analysis_name}:image_analysis.image_id="
+            f"[!] analysis_orphan: {analysis_name}:analysis_images.image_id="
             f"{image_id}: нет {collector_name}:images.image_id={image_id}"
         )
     rest = len(orphans) - _MAX_TERMINAL_ORPHANS
@@ -1006,9 +1189,13 @@ def count_rows(path: Optional[str] = None) -> int:
     target = path or analysis_db_path()
     if not os.path.isfile(target):
         return 0
-    db = Database(target)
     try:
-        row = db.query_one("SELECT COUNT(*) AS n FROM image_analysis")
+        db = Database(target, read_only=True)  # счётчик главной дашборда: только чтение
+    except Exception:  # noqa: BLE001
+        return 0
+    try:
+        # разобранные анализом картинки (сводка — представление, D-067)
+        row = db.query_one("SELECT COUNT(*) AS n FROM v_image_summary")
         return int(row["n"]) if row else 0
     except Exception:  # noqa: BLE001 — дашборд не должен падать из-за пустого файла
         return 0

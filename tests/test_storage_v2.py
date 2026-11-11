@@ -208,13 +208,14 @@ def _make_v1_database(path: str, data_dir: str, old: int = 1) -> str:
         with open(os.path.join(data_dir, rel), "wb") as fh:
             fh.write(body)
         db.execute("INSERT INTO runs (run_id, status, started_at) VALUES (1, 'running', 'x')")
-        db.execute(
-            "INSERT INTO images (image_id, run_id, source_url, source_url_key, page_url, path, "
-            "sha256, download_status, discovered_at, created_at, updated_at) "
-            "VALUES (1, 1, 'https://cdn.example.com/a.png', 'cdn.example.com/a.png', "
-            "'https://example.com/p', ?, ?, 'downloaded', 'x', 'x', 'x')",
-            (rel, digest),
-        )
+        # discovered_at (NOT NULL до миграции 005, D-067) — только если колонка в этой версии схемы есть
+        cols = "image_id, run_id, source_url, source_url_key, page_url, path, sha256, download_status, " \
+               "created_at, updated_at"
+        values = "1, 1, 'https://cdn.example.com/a.png', 'cdn.example.com/a.png', 'https://example.com/p', " \
+                 "?, ?, 'downloaded', 'x', 'x'"
+        if "discovered_at" in {r["name"] for r in db.query_all("PRAGMA table_info(images)")}:
+            cols, values = cols + ", discovered_at", values + ", 'x'"
+        db.execute(f"INSERT INTO images ({cols}) VALUES ({values})", (rel, digest))
         db.execute(
             "INSERT INTO image_files (sha256, path, first_seen_at) VALUES (?, ?, 'x')", (digest, rel)
         )

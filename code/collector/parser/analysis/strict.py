@@ -95,11 +95,10 @@ def set_selection(db: Database, face_id: int, value: Optional[str], *, reviewer:
     note = f"{_WAS}{current}" if current else (f"{_WAS}{was}" if was and before == value else None)
     queue = JobQueue(db)
     with db.transaction():
-        cur = db.execute("INSERT INTO manual_labels (face_id, attribute, value, reviewer, created_at, note) "
-                         "VALUES (?, ?, ?, ?, ?, ?)", (int(face_id), SELECTION, value, reviewer, now, note))
-        new_id = int(cur.lastrowid)
-        if previous is not None:
-            db.execute("UPDATE manual_labels SET superseded_by = ? WHERE id = ?", (new_id, previous["id"]))
+        from .history import append_current
+
+        new_id, _ = append_current(db, "manual_labels", {"face_id": int(face_id), "attribute": SELECTION},
+                                   {"value": value, "reviewer": reviewer, "created_at": now, "note": note})
         if value == ACCEPT:
             new = None
         elif value == REJECT:
@@ -208,7 +207,7 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
         if small and most_severe(reason, REASON_TOO_SMALL) == REASON_TOO_SMALL and reason != REASON_TOO_SMALL:
             with db.transaction():
                 db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (REASON_TOO_SMALL, face_id))
-                clustering.detach_faces(db, [face_id], now)
+                clustering.detach_faces(db, [face_id], now, model=cfg.cluster_embedder)
                 close_face_flags(db, face_id, now)
                 queue.requeue_one(r["sha256"], STAGE_QUALITY)
             out["too_small"] += 1

@@ -358,11 +358,108 @@ def _003_dictionary_views(db: Database) -> None:
     analyze(db)
 
 
+# --- 004: индексы очереди и путей, время updated_at в формате кода (D-067) -----------------
+# Триггер ставил updated_at в ISO (``2026-10-11T21:12:24Z``), код — ``clock.stamp()``
+# (``11.10.2026 21:12:24 UTC``): в одной колонке жили два формата. Теперь и триггер пишет
+# формат кода, а старые ISO-строки пересчитаны. UPDATE пересчёта триггер не запускает:
+# его условие — updated_at не изменился, а здесь он меняется.
+STAMP_SQL = "'%d.%m.%Y %H:%M:%S UTC'"  # = clock.DISPLAY_FORMAT для strftime SQLite
+
+_IMAGES_TOUCH_STAMP = f"""
+CREATE TRIGGER images_touch_updated_at
+AFTER UPDATE ON images FOR EACH ROW
+WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE images
+       SET updated_at = strftime({STAMP_SQL}, 'now')
+     WHERE image_id = NEW.image_id;
+END
+"""
+
+
+def iso_to_stamp_sql(table: str, column: str) -> str:
+    """UPDATE: ISO-метки колонки → формат ``clock.stamp`` (неразборчивое остаётся как было)."""
+    return (f"UPDATE {table} SET {column} = COALESCE(strftime({STAMP_SQL}, {column}), {column}) "
+            f"WHERE {column} LIKE '____-__-__T%'")
+
+
+_004_STATEMENTS = (
+    # очередь страниц «чужие домены» (_next_unparsed_row, domain != ?): порядок depth, link_id
+    # без временного B-дерева. Частичный индекс WHERE status IS NULL планировщик не берёт:
+    # условие очереди — OR из трёх статусов (проверено EXPLAIN на копии, D-067)
+    "CREATE INDEX IF NOT EXISTS idx_links_order ON links(depth, link_id)",
+    # photo_base.mark_files_deleted: UPDATE images … WHERE path = ? (D-065) — без полного прохода
+    "CREATE INDEX IF NOT EXISTS idx_images_path ON images(path) WHERE path IS NOT NULL",
+    "DROP TRIGGER IF EXISTS images_touch_updated_at",
+    _IMAGES_TOUCH_STAMP,
+    iso_to_stamp_sql("images", "updated_at"),
+    # мусорная строка темпа «домена» адреса без хоста (throttle.NO_DOMAIN): её больше не пишут
+    "DELETE FROM sites WHERE domain = '?' AND base_url IS NULL AND robots_txt IS NULL",
+)
+
+
+def _004_indexes_time_fix(db: Database) -> None:
+    pre_migration_backup(db, "pre-004")
+    with db.transaction():
+        for statement in _004_STATEMENTS:
+            db.execute(statement)
+    analyze(db)
+
+
+# --- 005: лишние колонки (решение владельца, D-067) ----------------------------------------------
+# Только писались и не читались: images.color_mode/etag/last_modified/frame_url — переезжают в
+# images.metadata_json под теми же ключами (код пишет их туда же, models.METADATA_FIELDS);
+# images.frame_count (всегда 1), image_domain (выводится из source_url) — удаляются; page_domain
+# совпадал с domain, discovered_at — с created_at (683 из 683 на копии): читатели переведены на
+# domain / created_at. runs.metadata_json, sites.settings_json — всегда NULL. ALTER TABLE … DROP
+# COLUMN, а не перестройка таблицы: при foreign_keys=ON DROP TABLE images каскадом стёр бы
+# image_occurrences.
+MOVED_TO_METADATA = ("color_mode", "etag", "last_modified", "frame_url")
+_005_DROP = {
+    "images": ("frame_count", "image_domain", "page_domain", "discovered_at", *MOVED_TO_METADATA),
+    "runs": ("metadata_json",),
+    "sites": ("settings_json",),
+}
+
+
+def _table_columns(db: Database, table: str) -> set[str]:
+    return {r["name"] for r in db.query_all(f'PRAGMA table_info("{table}")')}
+
+
+def _005_drop_dead_columns(db: Database) -> None:
+    pre_migration_backup(db, "pre-005")
+    with db.transaction():
+        cols = _table_columns(db, "images")
+        moved = [c for c in MOVED_TO_METADATA if c in cols]
+        if moved:
+            bad = db.query_one("SELECT COUNT(*) AS n FROM images WHERE metadata_json IS NOT NULL "
+                               "AND NOT json_valid(metadata_json)")
+            if bad and int(bad["n"]):
+                raise RuntimeError(f"005: у {bad['n']} строк images metadata_json — не JSON; колонки не тронуты")
+            pairs = ", ".join(f"'{c}', {c}" for c in moved)
+            # json_patch: ключ со значением NULL не добавляется (а прежнего такого ключа и не было)
+            db.execute(f"UPDATE images SET metadata_json = json_patch(COALESCE(metadata_json, '{{}}'), "
+                       f"json_object({pairs})) WHERE " + " OR ".join(f"{c} IS NOT NULL" for c in moved))
+            for column in moved:
+                lost = db.query_one(f"SELECT COUNT(*) AS n FROM images WHERE {column} IS NOT NULL AND "
+                                    f"json_extract(metadata_json, '$.{column}') IS NOT {column}")
+                if lost and int(lost["n"]):
+                    raise RuntimeError(f"005: images.{column} не перенёсся в metadata_json у {lost['n']} строк")
+        for table, columns in _005_DROP.items():
+            present = _table_columns(db, table)
+            for column in columns:
+                if column in present:
+                    db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    analyze(db)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
     Migration(2, "002_videos", _002_VIDEOS),
     Migration(3, "003_dictionary_views", run=_003_dictionary_views),
+    Migration(4, "004_indexes_time_fix", run=_004_indexes_time_fix),
+    Migration(5, "005_drop_dead_columns", run=_005_drop_dead_columns),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

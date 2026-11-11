@@ -46,10 +46,11 @@ def add_image(db, sha: str, *, phash: str | None = None, w: int = 1000, h: int =
 
 def add_face(db, face_id: int, sha: str, *, vec=None, person=None, box=(100, 100, 200, 200), quality=0.8,
              reject=None) -> None:
-    db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, embedding, embedder, embedding_dim, "
-               "reject_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'sface', ?, ?, 0)",
-               (face_id, sha, *box, to_blob(vec) if vec is not None else None,
-                vec.size if vec is not None else None, reject))
+    db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, reject_reason, created_at) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?, 0)", (face_id, sha, *box, reject))
+    if vec is not None:  # вектор лица — только в face_embeddings (D-067)
+        db.execute("INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+                   "VALUES (?, 'sface', 'v1', ?, ?, 0)", (face_id, vec.size, to_blob(vec)))
     db.execute("INSERT INTO face_quality (face_id, total, inter_eye_px) VALUES (?, ?, 50)", (face_id, quality))
     if person is not None:
         db.execute("INSERT OR IGNORE INTO persons (person_id, n_faces) VALUES (?, 0)", (person,))
@@ -59,10 +60,10 @@ def add_face(db, face_id: int, sha: str, *, vec=None, person=None, box=(100, 100
 def add_source(cdb, image_id: int, sha: str, url: str, page: str) -> None:
     domain = page.split("/")[2]
     cdb.execute(
-        "INSERT INTO images (image_id, source_url, source_url_key, page_url, page_domain, domain, sha256, "
-        "download_status, discovered_at, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 'downloaded', 'x', 'x', 'x')",
-        (image_id, url, url, page, domain, domain, sha))
+        "INSERT INTO images (image_id, source_url, source_url_key, page_url, domain, sha256, "
+        "download_status, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'downloaded', 'x', 'x')",
+        (image_id, url, url, page, domain, sha))
 
 
 def clusters(db) -> dict[str, dict]:
@@ -70,7 +71,7 @@ def clusters(db) -> dict[str, dict]:
 
 
 def pairs(db) -> dict[tuple[int, int], dict]:
-    return {(r["face_a"], r["face_b"]): dict(r) for r in db.query_all("SELECT * FROM face_pairs")}
+    return {(r["face_a"], r["face_b"]): dict(r) for r in db.query_all("SELECT * FROM v_face_pairs")}
 
 
 def test_image_clusters_by_sha_dhash_and_clip_with_cross_domain(adb, collector):

@@ -72,17 +72,21 @@ def update_pairs(db: Database, settings: Optional[PairSettings] = None, *, now: 
                  primary: str = "sface", log: Callable[[str], None] = print) -> dict[str, int]:
     """Найти пары для лиц, которые ещё не сравнивались. Вернуть счётчики."""
     s = settings or PairSettings()
+    from .cluster import PRIMARY_VECTOR_COLS, PRIMARY_VECTOR_JOIN, primary_model
+
+    primary = primary_model(db, primary)  # векторы модели личности — в face_embeddings (D-067)
     rows = db.query_all(
-        """
-        SELECT f.face_id, f.sha256, f.embedding, f.embedding_dim, f.embedder,
+        f"""
+        SELECT f.face_id, f.sha256, {PRIMARY_VECTOR_COLS}, ? AS embedder,
                fp.person_id, q.total AS quality, q.inter_eye_px, ai.phash
           FROM faces f
+          {PRIMARY_VECTOR_JOIN}
           JOIN face_person fp ON fp.face_id = f.face_id
           LEFT JOIN face_quality q ON q.face_id = f.face_id
           LEFT JOIN analysis_images ai ON ai.sha256 = f.sha256
-         WHERE f.embedding IS NOT NULL
          ORDER BY f.face_id
-        """
+        """,
+        (primary, primary),
     )
     faces = [r for r in rows if from_blob(r["embedding"], r["embedding_dim"]) is not None]
     if len(faces) < 2:
@@ -118,12 +122,11 @@ def update_pairs(db: Database, settings: Optional[PairSettings] = None, *, now: 
             pair = _measure(fa, fb, vectors[a], vectors[b], primary, per_model, clip, s)
             cursor = db.execute(
                 """
-                INSERT INTO face_pairs (face_a, face_b, person_a, person_b, kind, similarity,
+                INSERT INTO face_pairs (face_a, face_b, kind, similarity,
                     sims_json, models_agree, phash_dist, clip_image_sim, quality_a, quality_b,
                     suggestion, confidence, confident, computed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(face_a, face_b) DO UPDATE SET
-                    person_a = excluded.person_a, person_b = excluded.person_b,
                     kind = excluded.kind, similarity = excluded.similarity,
                     sims_json = excluded.sims_json, models_agree = excluded.models_agree,
                     phash_dist = excluded.phash_dist, clip_image_sim = excluded.clip_image_sim,
@@ -131,7 +134,7 @@ def update_pairs(db: Database, settings: Optional[PairSettings] = None, *, now: 
                     suggestion = excluded.suggestion, confidence = excluded.confidence,
                     confident = excluded.confident, computed_at = excluded.computed_at
                 """,
-                (int(fa["face_id"]), int(fb["face_id"]), fa["person_id"], fb["person_id"],
+                (int(fa["face_id"]), int(fb["face_id"]),
                  pair["kind"], pair["similarity"], json.dumps(pair["sims"]), int(pair["agree"]),
                  pair["phash"], pair["clip"], fa["quality"], fb["quality"], pair["suggestion"],
                  pair["confidence"], int(pair["confident"]), now),
@@ -221,16 +224,11 @@ def current_decision(db: Database, pair_id: int) -> Optional[Any]:
 
 def _insert_decision(db: Database, pair_id: int, face_a: int, face_b: int, decision: str,
                      source: str, reviewer: Optional[str], now: float) -> int:
-    previous = current_decision(db, pair_id)
-    cursor = db.execute(
-        "INSERT INTO face_dup_decisions (pair_id, face_a, face_b, decision, source, reviewer, "
-        "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (pair_id, face_a, face_b, decision, source, reviewer, now),
-    )
-    new_id = int(cursor.lastrowid)
-    if previous is not None:
-        db.execute("UPDATE face_dup_decisions SET superseded_by = ? WHERE id = ?",
-                   (new_id, previous["id"]))
+    from .history import append_current
+
+    new_id, _ = append_current(db, "face_dup_decisions", {"pair_id": pair_id},
+                               {"face_a": face_a, "face_b": face_b, "decision": decision, "source": source,
+                                "reviewer": reviewer, "created_at": now})
     return new_id
 
 
@@ -299,7 +297,7 @@ def list_pairs(db: Database, *, section: str = "manual", kind: Optional[str] = N
     rows = db.query_all(
         f"""
         SELECT p.*, d.decision AS decision, d.source AS decision_source, d.reviewer AS reviewer
-          FROM face_pairs p
+          FROM v_face_pairs p
           LEFT JOIN face_dup_decisions d ON d.pair_id = p.pair_id AND d.superseded_by IS NULL
          WHERE {' AND '.join(where)}
          ORDER BY p.similarity DESC, p.pair_id
