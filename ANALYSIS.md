@@ -104,14 +104,14 @@ SELECT sha256, MIN(image_id), path, …
 
 ## Схема `analysis.sqlite` (`001_baseline_2026_10`)
 
-Время в новых таблицах — epoch REAL (UTC). Миграция 001 (`image_analysis`) не тронута.
+Время в новых таблицах — epoch REAL (UTC). Сводка по картинке для дашборда — представление `v_image_summary` (прежняя таблица `image_analysis` с миграции 020 — `image_analysis_legacy`, D-067).
 
 | Таблица | Что лежит |
 |---------|-----------|
 | `analysis_images` | строка на sha256: `image_id`, `path`, размеры после EXIF-поворота, `decoded`, `phash`, `near_dup_of`, `status` (`pending`/`done`/`rejected`), `reject_reason`, `face_count`, `detector`, `detector_version`, `analyzed_at` |
-| `faces` | лицо: рамка `x,y,w,h` (в координатах повёрнутого исходника), `landmarks_json` (5 точек, `null` — неизвестна), `det_score`, детектор и версия, `embedding` (float32 LE), эмбеддер, версия, `embedding_dim`, `reject_reason` |
+| `faces` | лицо: рамка `x,y,w,h` (в координатах повёрнутого исходника), `landmarks_json` (5 точек, `null` — неизвестна), `det_score`, детектор и версия, `reject_reason`. Вектор лица — только в `face_embeddings` (по строке на эмбеддер; личность — `cluster_embedder`, D-064/D-067) |
 | `face_quality` | все компоненты качества, `total`, `weights_json` (с какими весами считали) |
-| `persons` | персона: `centroid` (нормированное среднее эмбеддингов), `n_faces`, `best_face_id`, `best_fallback` |
+| `persons` | персона: `centroid` (нормированное среднее эмбеддингов), `n_faces`, `embedder` (модель личности, которой собрана), `best_face_id`, `best_fallback` |
 | `face_person` | лицо → персона: `similarity` (средний косинус к лицам персоны), `is_best`, `duplicate_of_person` |
 | `analysis_jobs` | очередь: `(sha256, stage)` уникально, `status`, `attempts`, `last_error`, `next_retry_at`, `lease_owner`, `lease_expires_at` |
 
@@ -226,9 +226,9 @@ SELECT sha256, MIN(image_id), path, …
     (мелким лицам модели атрибутов не считаются), и на этапе качества; смена порога применяется к
     разобранным лицам в начале анализа (`strict.refilter`);
   * эвристика «рисунок/мультфильм» → `not_photo` (ниже).
-* После детекции обновляется старая таблица `image_analysis` (для счётчика
-  дашборда): `has_face` (есть лицо без причины), `face_count`, `metadata_json`;
-  после quality — `quality_score` (max total) и `blur_score` (max резкость).
+* Сводка по картинке для счётчика дашборда — представление `v_image_summary` (D-067): `face_count`,
+  `has_face` (есть настоящее лицо), `has_person` / `person_count` (годные лица), `quality_score` (лучшее
+  качество годного лица) и `blur_score` (наибольшая резкость) — считаются при чтении, не устаревают.
 
 **`not_photo` — честно о точности.** Считается доля «идеально плоских» пикселей
 внутри рамки (без 15 % краёв): все три канала совпадают с соседями справа и снизу.

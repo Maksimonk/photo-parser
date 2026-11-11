@@ -358,10 +358,17 @@ python -m scraper sweep
 python -m scraper sweep --apply
 
 # обслуживание баз: копия за сегодня (backups/, 7 дневных + 4 недельных; автосбор делает её сам),
-# старые версии ответов моделей — в архив, повторы открытых флагов — закрыть
+# старые версии ответов моделей — в архив (анализ делает это сам после каждого прохода),
+# повторы открытых флагов — закрыть
 python -m scraper db backup
 python -m scraper db archive-predictions
 python -m scraper db dedupe-flags
+
+# вернуть базу из копии: список копий, план (проверка integrity, схема этого кода), замена.
+# Сбор и анализ должны быть остановлены; текущая база сначала уходит в backups/*.pre-restore.*.bak
+python -m scraper db backups
+python -m scraper db restore data/database/backups/<файл>.bak          # только план
+python -m scraper db restore data/database/backups/<файл>.bak --yes    # восстановить
 
 # перевести старую базу на новую схему: сначала пробно на копии, потом всерьёз
 python -m scraper migrate --dry-run
@@ -1714,7 +1721,7 @@ WAL создаёт рядом `database.sqlite-wal` и `-shm` — это нор�
 | `parser_version` | TEXT | версия парсера — видно, чем именно собрана каждая картинка |
 | `started_at`, `finished_at` | TEXT (UTC, `12.09.2026 19:57:23 UTC`) | время прогона |
 | `saved`, `skipped_duplicates`, `skipped_empty`, `capture_errors` | INTEGER | итоги |
-| `metadata_json` | TEXT | место для редких полей |
+| `config_json`, `stats_json` | TEXT | настройки и итоги прогона (JSON) |
 
 ### Таблица `images` — по строке на найденный URL картинки
 
@@ -1722,33 +1729,35 @@ WAL создаёт рядом `database.sqlite-wal` и `-shm` — это нор�
 Ключевые группы:
 
 ```text
-идентификация     image_id, source_type, domain, page_domain, image_domain,
-                  source_url, source_url_key, page_url, page_title, run_id
-файл              path, format, file_size, width, height,
-                  color_mode, frame_count
+идентификация     image_id, source_type, domain, source_url, source_url_key,
+                  page_url, page_title, run_id
+файл              path, format, file_size, width, height
 дедупликация      sha256, phash, phash_algo, duplicate_of
-скачивание        discovered_at, downloaded_at, download_status, download_attempts,
-                  http_status, error
-HTTP              etag, last_modified
+скачивание        downloaded_at, download_status, download_attempts, http_status, error
 подписи           alt_text, title, caption
-служебные         metadata_json, created_at, updated_at
+служебные         metadata_json, created_at (= когда найдена), updated_at
 ```
+
+`domain` — домен страницы (без `www`); у картинки без страницы — домен самой картинки.
+Отдельных `page_domain` / `image_domain` и `discovered_at` нет (D-067: они совпадали с
+`domain` и `created_at`; в zip колонка по-прежнему называется `discovered_at`).
 
 **Подписи.** `alt_text` и `title` — атрибуты `<img>`; `caption` — `<figcaption>`, а если
 его нет — текст ссылки/карточки вокруг картинки (на новостных сайтах это заголовок).
 Пусто — значит, на странице подписи нет (сайт её не даёт), а не ошибка. Подпись
 привязывается ко всем вариантам картинки (`srcset`, `<picture>`): сохраняется обычно
 самый крупный, а показан на странице другой, и раньше подпись к нему не доходила.
-**`metadata_json`** — `{"exif": …, "page": …}`: EXIF файла (дата съёмки, камера,
-объектив, экспозиция, автор, ориентация; **координаты GPS не читаются**) и контекст со
-страницы (откуда подпись, ссылка вокруг картинки, размер показа и исходный, число
-вариантов `srcset`, `loading`).
+**`metadata_json`** — `{"exif": …, "page": …, "color_mode", "etag", "last_modified",
+"frame_url"}`: EXIF файла (дата съёмки, камера, объектив, экспозиция, автор, ориентация;
+**координаты GPS не читаются**), контекст со страницы (откуда подпись, ссылка вокруг
+картинки, размер показа и исходный, число вариантов `srcset`, `loading`) и сведения ответа:
+цветовой режим файла, `ETag` / `Last-Modified` сервера, адрес фрейма (до D-067 — свои колонки).
 
 Один и тот же адрес картинки **не пишется второй строкой**. Уникален не сырой
 `source_url` (там могут отличаться `http`/`https`, `www`, `utm_*`, `#якорь`),
 а нормализованный `source_url_key` — уникальный индекс
 `idx_images_source_url_key`. Повтор — `INSERT … ON CONFLICT DO UPDATE`:
-та же `image_id`, `discovered_at` / `created_at` не трогаются.
+та же `image_id`, `created_at` не трогается.
 Это не то же самое, что дубль по `sha256`: разные URL одного файла — две строки
 (`duplicate` + `duplicate_of`); один и тот же URL — всегда одна строка.
 
@@ -1768,7 +1777,10 @@ https://cdn.example.com/a.jpg?w=300
         → разные ключи: другой размер — другой файл
 ```
 
-Разметка содержимого (лица, keep/reject, скоры) — в **`analysis.sqlite`**, таблица `image_analysis`, ключ `image_id`. Коллектор её не заполняет.
+Разметка содержимого (лица, люди, качество) — в **`analysis.sqlite`**: сводка по картинке —
+представление `v_image_summary` (ключ `image_id`, считается при чтении из `analysis_images`,
+`faces`, `face_quality`; прежняя таблица — `image_analysis_legacy`, её никто не пишет). Коллектор
+туда не пишет.
 
 ### Таблица `links` — очередь страниц сайта
 
@@ -1815,7 +1827,7 @@ SELECT url, source_url, domain FROM links WHERE status = 'parsed';
 в `urls.url_key()`: схема отбрасывается, `www.` снимается, fragment выбрасывается,
 tracking вычищается, остальные параметры сортируются. Значимые вроде `?w=1200`
 остаются — они меняют файл. Домен входит в ключ, отдельный `(domain, source_url)`
-не нужен. `discovered_at` и `created_at` при повторе не перезаписываются. В том
+не нужен. `created_at` при повторе не перезаписывается. В том
 же прогоне повтор того же ключа не становится `duplicate` сам на себя — строка
 уже есть.
 
@@ -2000,12 +2012,12 @@ WHERE download_status = 'failed' AND download_attempts < 3;
 -- содержимое (лица, люди) смотреть в analysis.sqlite, JOIN по image_id
 ATTACH DATABASE 'data/database/analysis.sqlite' AS analysis;
 SELECT i.image_id, i.path, a.has_face, a.person_count
-FROM images i LEFT JOIN analysis.image_analysis a ON a.image_id = i.image_id;
+FROM images i LEFT JOIN analysis.v_image_summary a ON a.image_id = i.image_id;
 
 -- сироты анализа: id, которых нет в исходнике (при старте будет предупреждение)
-SELECT a.image_id FROM analysis.image_analysis a
+SELECT a.image_id FROM analysis.analysis_images a
 LEFT JOIN images i ON i.image_id = a.image_id
-WHERE i.image_id IS NULL;
+WHERE a.image_id IS NOT NULL AND i.image_id IS NULL;
 
 -- дубликаты и их оригиналы
 SELECT d.image_id, d.source_url, o.image_id AS original, o.path
@@ -2040,8 +2052,8 @@ ORDER BY run_id DESC;
 -- коллектор: техника
 SELECT image_id, path FROM images WHERE phash IS NULL AND download_status = 'downloaded';
 
--- анализ: содержимое (отдельный файл)
-SELECT image_id FROM image_analysis WHERE has_face IS NULL;
+-- анализ: содержимое (отдельный файл) — картинки, где детектор ещё не прошёл
+SELECT sha256, image_id FROM analysis_images WHERE detector IS NULL;
 ```
 
 В коллекторе это `ImageRepository.iter_where()` + `code/collector/parser/enrich.py`:
