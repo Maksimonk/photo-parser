@@ -5,8 +5,14 @@ on:
   pull_request:
 
 jobs:
+  # Тесты на обеих LTS: Ubuntu 24.04 и 26.04 (ubuntu-latest — 26.04)
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     env:
       # E2E с настоящим Chromium здесь обязателен: пропуск = ошибка
       PHOTO_PARSER_REQUIRE_E2E: "1"
@@ -19,8 +25,89 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
       - name: Install Chromium for E2E
-        run: python -m playwright install --with-deps chromium-headless-shell
+        # та же команда, что у --upgrade и человека: один каталог браузеров для установки и запуска;
+        # системные библиотеки — sudo apt-get с повторами (зеркала Azure иногда не отвечают)
+        run: python -m scraper browser install --with-deps --only-shell
       - name: Lint
         run: python -m ruff check code tests
       - name: Run tests
         run: python -m pytest -q -m "not slow"
+
+  # Установка с нуля, как на сервере: системный Python, ./setup.sh, сбор без экрана, дашборд, служба
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Server without Google Chrome and without a screen
+        run: |
+          # на сервере обычно нет Google Chrome — профиль парсера должен открыться в Chromium Playwright
+          if [ -d /opt/google/chrome ]; then sudo mv /opt/google/chrome /opt/google/chrome.off; fi
+          echo "DISPLAY=" >> "$GITHUB_ENV"
+      - name: Missing packages are reported as one command
+        run: python3 -I code/collector/parser/sysdeps.py command
+      - name: setup.sh from scratch
+        run: |
+          code=0
+          ./setup.sh --system-deps --skip-pull --profile fast --skip-models --skip-datasets --skip-doctor || code=$?
+          echo "setup.sh exit code: $code"
+          test "$code" -eq 0
+      - name: Doctor (Chromium launch, databases)
+        run: |
+          code=0
+          .venv/bin/python -m scraper doctor || code=$?
+          # без весов моделей (--skip-models) самопроверка честно ругается на веса — это код 1;
+          # здесь важен Chromium: его проверка обязана пройти
+          .venv/bin/python -m scraper doctor --json > doctor.json || true
+          python3 -c "import json,sys; d=json.load(open('doctor.json')); c=[x for x in d['checks'] if x['name'].lower().startswith('chromium')]; print(c); sys.exit(0 if c and c[0]['status']=='ok' else 1)"
+      - name: Headless collection without DISPLAY
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          cp tests/fixtures/faces/astronaut.jpg "$RUNNER_TEMP/site/photo.jpg"
+          printf '<!doctype html><html><body><h1>t</h1><img src="photo.jpg" width="400"></body></html>' > "$RUNNER_TEMP/site/index.html"
+          python3 -m http.server 8999 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" >/dev/null 2>&1 &
+          sleep 1
+          env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m scraper run http://127.0.0.1:8999/index.html --depth 0 --fast --analysis manual </dev/null | tee run.log
+          grep -q "Экрана нет" run.log
+          .venv/bin/python -m scraper status --json > status.json
+          python3 -c "import json,sys; d=json.load(open('status.json')); print(d['images']); sys.exit(0 if sum(int(v) for v in d['images'].values()) >= 1 else 1)"
+      - name: Menu without a terminal exits instead of waiting
+        run: |
+          code=0
+          timeout 60 .venv/bin/python main.py </dev/null || code=$?
+          echo "exit code: $code"
+          test "$code" -eq 2
+      - name: Dashboard host checks
+        run: |
+          .venv/bin/python -m scraper serve --port 8765 > serve.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8765/api/health && break; sleep 1; done
+          curl -sf http://127.0.0.1:8765/api/health
+          # чужое имя (DNS rebinding) — 403; как через SSH-туннель (Host 127.0.0.1:<другой порт>) — 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example:8765' http://127.0.0.1:8765/)" = "403"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: 127.0.0.1:9000' http://127.0.0.1:8765/)" = "200"
+          code=0
+          .venv/bin/python -m scraper serve --host 0.0.0.0 --port 8790 || code=$?
+          test "$code" -eq 2
+          kill %1 || true
+      - name: systemd user service, upgrade restarts it
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for i in $(seq 1 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
+          .venv/bin/python -m scraper service install
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8765/api/health && break; sleep 1; done
+          curl -sf http://127.0.0.1:8765/api/health | grep -q '"service": true'
+          .venv/bin/python -m scraper service status
+          # обновление при работающей службе: остановит и запустит снова
+          .venv/bin/python main.py --upgrade --skip-pull --skip-deps --skip-browser --skip-models --skip-datasets --skip-doctor | tee upgrade.log
+          grep -q "останавливаю на время обновления" upgrade.log
+          grep -q "снова запущена" upgrade.log
+          systemctl --user is-active photo-parser.service
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8765/api/health && break; sleep 1; done
+          journalctl --user -u photo-parser -n 30 --no-pager || true
+          .venv/bin/python -m scraper service uninstall
+          test ! -f ~/.config/systemd/user/photo-parser.service
