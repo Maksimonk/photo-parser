@@ -17,6 +17,7 @@
     verify [--hash]   согласованность БД и файлов (только чтение)
     sweep [--apply]   сироты: *.tmp, файлы без строк (в карантин), строки без файлов
     migrate           перевести старую БД на новую схему (--dry-run — на копии)
+    db backup|backups|restore FILE --yes   копии баз: сделать, список, вернуть из копии
     doctor            самопроверка установки (то же — последний шаг --upgrade)
     upgrade           обновить всё (= python main.py --upgrade)
 
@@ -718,6 +719,16 @@ def cmd_db(ns: argparse.Namespace) -> int:
             if res["removed"]:
                 print(f"    убраны старые ежедневные копии: {len(res['removed'])}")
         return EXIT_PROBLEMS if problems else EXIT_OK
+    if ns.db_action == "backups":
+        items = dm.list_backups()
+        if not items:
+            print(f"[-] копий нет: {config.backups_dir()}")
+        for item in items:
+            when = time.strftime("%d.%m.%Y %H:%M:%S UTC", time.gmtime(item["mtime"]))
+            print(f"    {when}  {item['kind']:<9} {item['bytes'] / 2**20:7.1f} МБ  {item['path']}")
+        return EXIT_OK
+    if ns.db_action == "restore":
+        return _db_restore(ns, dm)
     from .analysis_db import initialize_analysis_database
 
     adb = initialize_analysis_database()
@@ -730,6 +741,35 @@ def cmd_db(ns: argparse.Namespace) -> int:
             print(f"[+] Закрыто повторов открытых флагов: {n}")
     finally:
         adb.close()
+    return EXIT_OK
+
+
+def _db_restore(ns: argparse.Namespace, dm) -> int:
+    """Вернуть базу из копии ``backups/``: проверка, план, затем (с ``--yes``) замена."""
+    if not ns.file:
+        print("[!] укажите файл копии: python -m scraper db restore <путь> (список — python -m scraper db backups)")
+        return EXIT_PROBLEMS
+    try:
+        plan = dm.restore_plan(ns.file)
+    except dm.RestoreRefused as exc:
+        print(f"[!] {exc}")
+        return EXIT_PROBLEMS
+    print(f"[*] копия {plan['source']}: {plan['kind']}, схема v{plan['schema']} (код v{plan['latest']}), "
+          f"integrity_check {plan['check']}, {plan['bytes'] / 2**20:.1f} МБ")
+    print(f"[*] заменит {plan['target']}; текущая база сначала копируется в backups/ (*.pre-restore.*.bak)")
+    if not ns.yes:
+        print("[!] ничего не сделано: добавьте --yes, чтобы восстановить")
+        return EXIT_PROBLEMS
+    try:
+        res = dm.restore_backup(ns.file)
+    except dm.RestoreRefused as exc:
+        print(f"[!] {exc}")
+        return EXIT_PROBLEMS
+    if res["safety_copy"]:
+        print(f"[+] прежняя база сохранена: {res['safety_copy']}")
+    print(f"[+] восстановлено: {res['target']} (quick_check {res['restored_check']}); схема догонится "
+          "при следующем открытии. Открытый дашборд лучше перезапустить.")
+    activity_log("db_restore", res["target"], f"from={res['source']} safety={res['safety_copy']}", level="warn")
     return EXIT_OK
 
 
@@ -905,11 +945,15 @@ def build_parser() -> argparse.ArgumentParser:
     dom.set_defaults(func=cmd_domains)
 
     dbp = sub.add_parser("db", help="обслуживание баз: копия за день, архив старых ответов, повторы флагов")
-    dbp.add_argument("db_action", choices=("backup", "archive-predictions", "dedupe-flags"),
+    dbp.add_argument("db_action", choices=("backup", "backups", "restore", "archive-predictions", "dedupe-flags"),
                      help="backup — ежедневная копия обеих баз (7 дневных + 4 недельных); "
+                          "backups — список копий; restore <файл> --yes — вернуть базу из копии "
+                          "(проверка integrity, при остановленных сборе и анализе); "
                           "archive-predictions — старые версии ответов моделей в архив; "
                           "dedupe-flags — закрыть повторы открытых флагов")
+    dbp.add_argument("file", nargs="?", default="", help="restore: файл копии из backups/")
     dbp.add_argument("--force", action="store_true", help="backup: сделать копию, даже если за сегодня есть")
+    dbp.add_argument("--yes", action="store_true", help="restore: подтвердить замену базы")
     dbp.set_defaults(func=cmd_db)
 
     up = sub.add_parser("upgrade", help="обновить всё (= python main.py --upgrade)", add_help=False)

@@ -157,3 +157,63 @@ def test_superseded_predictions_are_archived_after_each_pass(env):
     archived = _rows("SELECT model_version FROM prediction_archive")
     assert [r["model_version"] for r in archived] == ["1"]
     assert "archived_predictions" not in _run(env, {"gender-fake": Gender("2")})  # повтор — нечего переносить
+
+
+# --- db restore ---------------------------------------------------------------------------------
+
+
+def _image_count(path: str) -> int:
+    db = Database(path, read_only=True)
+    try:
+        return int(db.query_one("SELECT COUNT(*) AS n FROM images")["n"])
+    finally:
+        db.close()
+
+
+@pytest.fixture
+def collector_with_backup(dataset):
+    from parser import config, db_maintenance as dm
+    from parser.db import ImageRecord, ImageRepository, initialize_database
+
+    db = initialize_database()
+    repo = ImageRepository(db)
+    for i in range(3):
+        repo.save(ImageRecord(source_url=f"https://example.com/{i}.jpg", page_url="https://example.com/"))
+    db.close()
+    backup = dm.backup_daily(config.db_path())["path"]
+    db = Database(config.db_path())
+    db.execute("DELETE FROM images WHERE image_id > 1")
+    db.close()
+    return backup
+
+
+def test_db_restore_brings_the_copy_back_and_keeps_the_current_base(collector_with_backup, capsys):
+    from parser import config
+    from parser.cli import main
+
+    assert _image_count(config.db_path()) == 1
+    assert main(["db", "restore", collector_with_backup]) == 1  # без --yes — только план
+    assert _image_count(config.db_path()) == 1 and "добавьте --yes" in capsys.readouterr().out
+    assert main(["db", "restore", collector_with_backup, "--yes"]) == 0
+    assert _image_count(config.db_path()) == 3
+    safety = [n for n in os.listdir(os.path.join(config.database_dir(), "backups")) if ".pre-restore." in n]
+    assert len(safety) == 1
+    assert _image_count(os.path.join(config.database_dir(), "backups", safety[0])) == 1
+    assert main(["db", "backups"]) == 0 and "pre-restore" in capsys.readouterr().out
+
+
+def test_db_restore_refuses_while_collecting_and_from_a_broken_copy(collector_with_backup, capsys):
+    from parser import config, db_maintenance as dm
+    from parser.locks import ProcessLock
+
+    with ProcessLock(config.collector_lock_path(), purpose="test collector"):
+        with pytest.raises(dm.RestoreRefused, match="сбор"):
+            dm.restore_backup(collector_with_backup)
+    broken = os.path.join(os.path.dirname(collector_with_backup), "database.sqlite.broken.bak")
+    with open(collector_with_backup, "rb") as src, open(broken, "wb") as dst:
+        data = bytearray(src.read())
+        data[5000:9000] = b"\xff" * 4000  # испорченные страницы
+        dst.write(bytes(data))
+    with pytest.raises(dm.RestoreRefused):
+        dm.restore_plan(broken)
+    assert _image_count(config.db_path()) == 1  # ничего не тронуто
