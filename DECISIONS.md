@@ -1156,3 +1156,103 @@ predictions.pipeline_version` — оставлен: та же колонка е�
 внешние ключи с перестройкой, справочник моделей, вынос архива и векторов) — не трогал по решению
 владельца. Перекосы, найденные по ходу: `next_queued` всё так же читает всю очередь в Python,
 фильтры дашборда грузят таблицы целиком — вне объёма.
+
+## D-068. Сервер Ubuntu: установка парой команд, без экрана, служба systemd пользователя, зелёный CI
+
+Цель — надёжный запуск на Ubuntu 24.04 и 26.04 LTS (x86_64 и aarch64, Python 3.12–3.14): установка с
+нуля, обновление одной командой, работа без экрана и как служба. Проверка на Linux — только CI (Docker
+на машине разработки нет), поэтому CI стал двухчастным: тесты на `ubuntu-24.04` и `ubuntu-26.04`
+(`ubuntu-latest` — уже 26.04) и задача `install` — установка с нуля системным Python образа (на 26.04
+это 3.14) так же, как на сервере.
+
+**Почему CI был красным много коммитов подряд** (`gh run view … --log-failed`):
+* `XDG_CACHE_HOME` → `./.cache`. `analysis/config.apply_cache_env` направляет кэши HuggingFace/torch
+  в проект и для этого задаёт `XDG_CACHE_HOME`. На Linux Playwright по нему же ищет браузеры
+  (`$XDG_CACHE_HOME/ms-playwright`), поэтому после первого теста анализа все E2E падали с «Executable
+  doesn't exist at …/photo-parser/.cache/ms-playwright/…», а CI ставил браузер в `~/.cache`. На macOS
+  Playwright берёт `~/Library/Caches` и XDG не смотрит — локально ошибки не было. Это не только CI:
+  на сервере тот же процесс (дашборд, фоновый анализ, сбор после анализа) не нашёл бы Chromium.
+  Решение — `parser/browsers.py`: путь закрепляется в `PLAYWRIGHT_BROWSERS_PATH` до любой подмены
+  (`main.py`, `python -m scraper`, `apply_cache_env`, `tests/conftest.py`), от пользовательского XDG
+  (наш `./.cache` игнорируется). Ставит туда же одна функция: `--upgrade`, `python -m scraper browser
+  install [--with-deps] [--only-shell]` и CI. Явная переменная человека не трогается.
+* Нет `pyyaml` в `requirements-analysis.txt`: он приезжал только с torch-группой (timm/huggingface).
+  На профиле `fast` (и в CI) `configs/*.yaml` молча не читались (`except Exception` → правило «нет»),
+  отсюда ≈ 55 упавших тестов возраста/пола, поз, качества, поиска. Это и баг продукта: выбор моделей
+  по открытым наборам на `fast` не применялся.
+* apt на 26.04: «Temporary failure resolving …» — сбой DNS зеркал Azure, не несовместимость
+  (Playwright 1.65 ставит зависимости 26.04 по списку 24.04 — работает). `browser install --with-deps`
+  повторяет `install-deps` 3 раза с паузами; загрузка Chromium — 3 раза с таймаутом соединения 600 с.
+
+**Системные пакеты** — `parser/sysdeps.py` (только stdlib, запускается системным `python3 -I` ещё до
+окружения): Python с `ensurepip` (на Ubuntu — пакет `python3.X-venv`), `git`, библиотеки Chromium
+(имена с `t64` на Ubuntu ≥ 24.04 / Debian ≥ 13, без — на 22.04 / Debian 12), шрифты, `libgl1` (OpenCV из
+insightface — `opencv-python`, не headless, грузит libGL даже без экрана). `./setup.sh` на
+Debian/Ubuntu печатает одну команду `sudo apt-get update && sudo apt-get install -y …`; нет Python/venv/git —
+выход с кодом 4, не хватает только библиотек Chromium — ставит остальное и напоминает в конце.
+`--system-deps` (только по этому флагу) выполняет её сам и затем `sudo .venv/bin/python -m playwright
+install-deps chromium` — точный список своей версии Playwright (наш — запасной, пока её нет). Шаг 5
+`--upgrade` без флага сверяет `install-deps --dry-run` с dpkg и даёт предупреждение с командой; doctor
+при упавшем Chromium подсказывает то же. Колёса всех зависимостей на PyPI есть для manylinux x86_64 и
+aarch64 на cp312–cp314 (insightface 2.x теперь чистый `py3-none-any`, компилятор не нужен). torch с
+PyPI на Linux — CUDA-сборка с гигабайтами библиотек nvidia: `install_libraries` на Linux добавляет
+`--extra-index-url https://download.pytorch.org/whl/cpu` (у CPU-сборок локальная версия `+cpu` старше
+по PEP 440), `PHOTO_PARSER_TORCH_INDEX` — свой индекс или пусто.
+
+**Без экрана** (`parser/hostenv.py`). По умолчанию сбор с окном; на Linux без `DISPLAY`/`WAYLAND_DISPLAY`
+`browser_session` сам ставит headless и пишет об этом — так покрыты все пути (меню, `main.py URL`,
+`scraper run`, задачи дашборда, воркеры). Помощник капчи без экрана окно не открывает. Явный
+`--headed` без экрана тоже становится headless с тем же сообщением (иначе Chromium падает «Missing X
+server»). Найдено попутно: профиль парсера по умолчанию открывался каналом `chrome` (Google Chrome) —
+на сервере его нет, запуск падал; теперь `chrome` только если он установлен (по путям, где его ищет
+Playwright), иначе Chromium Playwright с сообщением; явный `--channel` не подменяется.
+`chromium_sandbox=True` у постоянного профиля на Ubuntu 24.04+ не стартует («No usable sandbox»):
+AppArmor закрывает непривилегированные user namespaces программам без профиля, под root песочницы нет
+вовсе — тогда она выключается (как у Playwright по умолчанию); у Google Chrome из .deb есть
+setuid-помощник — ему оставляем. Меню `python main.py` без TTY не ждёт `input()`, а выходит с кодом 2 и
+подсказкой (проверка — в `main.py`, а не в `run_menu`, чтобы тесты меню с подменённым вводом работали).
+
+**Служба** — systemd пользователя (`parser/service.py`, шаблон `deploy/photo-parser.service`), root не
+нужен: `python -m scraper service install|status|start|stop|restart|logs|show|uninstall`; работа после
+выхода из SSH — `sudo loginctl enable-linger $USER` (печатается, сами не делаем). Служба —
+`serve --port 8765 --with-analysis`: дашборд и при старте фоновый анализ неразобранного; сбор из
+дашборда запускает свой фоновый анализ как раньше. В окружении службы `PHOTO_PARSER_SERVICE=1` и
+`PHOTO_PARSER_UNATTENDED=1` (капча откладывается). `serve` по SIGTERM выходит, как по Ctrl+C.
+`KillMode` по умолчанию (control-group): `stop` шлёт SIGTERM и задачам дашборда — сбор дособирает
+страницу (`TimeoutStopSec=90`), анализ продолжится. Отвергнуто: `KillMode=mixed` (остальным —
+SIGKILL), system-юнит от root (лишние права, правило «ничего глобально»), launchd для macOS (не
+просили; там — терминал). Дашборд службы `/api/health` помечает `service: true`, и чужой запуск
+(меню) его порт не отнимает (`_reclaim_previous`), а берёт соседний — иначе systemd перезапускал бы
+службу, и они отнимали бы порт друг у друга.
+
+**Обновление при службе.** `--upgrade` (и `./setup.sh`) до проверок останавливает работающую службу
+(её фоновый анализ держит `analysis.follow.lock`, базы нельзя мигрировать на ходу) и в `finally`
+запускает снова — новым кодом. Если идёт сбор — службу не трогаем (её `stop` оборвал бы сбор,
+запущенный из дашборда), а обновление отказывается, как и раньше, с объяснением. Обновление кнопкой из
+дашборда идёт внутри службы — себя оно не останавливает, а в конце просит `systemctl --user --no-block
+restart` (дашборд вернётся через несколько секунд на новом коде).
+
+**Дашборд на сервере.** Основной доступ — SSH-туннель `ssh -N -L 8765:127.0.0.1:8765 user@server`:
+Host приходит как `127.0.0.1:<локальный порт>`, проверки D-060 его пропускают (сверяется имя, не
+порт). `serve --host <адрес>` — только с явным `--allow-remote` и предупреждением (без него — код 2);
+в Host тогда принимаются адрес из `--host` (для `0.0.0.0`/`::` — имя машины и её адреса), loopback и
+`--allow-host`; чужие имена (DNS rebinding) — по-прежнему 403. Tailscale — не предлагаем (решение
+владельца). Пароль на дашборд — не делали: туннель уже даёт аутентификацию SSH.
+
+**Проверено, менять не нужно:** ONNX Runtime везде с `CPUExecutionProvider` (insightface — `ctx_id=-1`),
+CoreML нигде не включается; torch без выбора устройства (CPU), MPS не используется; mediapipe — делегат
+по умолчанию (CPU); `multiprocessing` не используется (FAISS — отдельным `subprocess`, потоки — только
+`threading`), так что `fork` после загрузки моделей не случается; `fcntl.flock` работает на Linux;
+`ps -A -o pid=,ppid=,comm=` — и macOS, и procps (имя `chrome-headless-shell` в `comm` обрезается до 15
+символов, но «chrome» в нём остаётся); `clonefile` — только под `darwin`, иначе обычная копия;
+`/tmp` и `~/Library` в коде не зашиты (кроме путей профиля Chrome по ОС); имена файлов и ссылки
+статики совпадают по регистру; открытие файлов — с `encoding="utf-8"`; служба задаёт `PYTHONUTF8=1`.
+
+**Как проверено.** CI `install` на обеих LTS: `./setup.sh --system-deps --skip-pull --profile fast` с
+системным Python, doctor (Chromium открыл `about:blank`), сбор локальной страницы без `DISPLAY` и без
+Google Chrome (`/opt/google/chrome` убран) — «Экрана нет», Chromium вместо Chrome, песочница выключена
+(AppArmor на образе), 1 фото сохранено; меню без TTY — код 2; Host `evil.example` — 403, Host
+`127.0.0.1:9000` (как через туннель) — 200, `--host 0.0.0.0` без флага — 2; `service install` под
+`systemctl --user` (linger включён), `/api/health` — `service: true`, `--upgrade` остановил службу и
+запустил снова, `service uninstall`. Плюс `tests/test_linux_server.py` (в том числе вывод одной
+apt-команды `setup.sh` с поддельными dpkg/apt — только на Linux).

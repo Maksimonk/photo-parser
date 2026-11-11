@@ -455,6 +455,13 @@ def main() -> int:
         return 1
 
 
+def _stdin_is_terminal() -> bool:
+    try:
+        return bool(sys.stdin) and sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 def _main() -> int:
     ap = build_parser()
     args = ap.parse_args()
@@ -511,6 +518,13 @@ def _main() -> int:
         wait_until_interrupt()
         return 0
     if args.menu or not has_action:
+        if not _stdin_is_terminal():
+            # служба, cron, nohup: меню ждало бы ввода, которого не будет (D-068)
+            print("[!] Меню нужно терминалу, а его нет (stdin не TTY). Без терминала:\n"
+                  "    python -m scraper run URL | watch   — сбор\n"
+                  "    python -m scraper serve             — дашборд (и задачи кнопками в /control)\n"
+                  "    python -m scraper service install   — служба systemd (Linux)", file=sys.stderr)
+            return 2
         start_live_dashboard()
         return run_menu(
             db_path=args.db or None,

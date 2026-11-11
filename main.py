@@ -12,6 +12,11 @@ _COLLECTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "code", "c
 if _COLLECTOR not in sys.path:
     sys.path.insert(0, _COLLECTOR)
 
+from parser.browsers import pin as _pin_browsers  # noqa: E402
+
+# путь Chromium — до всего остального (анализ подменяет XDG_CACHE_HOME), D-068
+_pin_browsers()
+
 if __name__ == "__main__" and ({"--upgrade", "--upgrade-finish"} & set(sys.argv[1:])):
     # обновление — до проверки зависимостей: оно их и ставит (модуль только на stdlib)
     from parser.upgrade import main as _upgrade  # noqa: E402

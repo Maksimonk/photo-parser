@@ -179,18 +179,33 @@ _CHROMIUM_SCRIPT = (
 )
 
 
+def _chromium_hint() -> str:
+    """Что делать, если Chromium не стартует: на Linux чаще всего — нет системных библиотек."""
+    from . import browsers
+
+    try:
+        lack = browsers.missing_system_packages()
+    except Exception:  # noqa: BLE001 — подсказка не должна ронять проверку
+        lack = []
+    if lack:
+        return f"не хватает системных библиотек ({', '.join(lack[:4])}…): {browsers.deps_hint()}"
+    return "python -m scraper browser install"
+
+
 def check_chromium(ctx: dict[str, Any]) -> tuple[str, str, str]:
     if importlib.util.find_spec("playwright") is None:
         return "fail", "нет пакета playwright", "python main.py --upgrade"
+    from . import browsers
+
+    browsers.pin()  # тот же каталог, куда ставит --upgrade (D-068)
     try:
         proc = subprocess.run([sys.executable, "-c", _CHROMIUM_SCRIPT], capture_output=True, text=True,
                               timeout=CHROMIUM_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return ("fail", f"Chromium не открыл about:blank за {int(CHROMIUM_TIMEOUT)} с",
-                "python -m playwright install chromium")
+        return ("fail", f"Chromium не открыл about:blank за {int(CHROMIUM_TIMEOUT)} с", _chromium_hint())
     if proc.returncode != 0:
         tail = [x for x in (proc.stderr or proc.stdout or "").splitlines() if x.strip()][-2:]
-        return "fail", "Chromium не запустился: " + " ".join(tail)[:300], "python -m playwright install chromium"
+        return "fail", "Chromium не запустился: " + " ".join(tail)[:300], _chromium_hint()
     return "ok", f"Chromium {proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ''} открыл about:blank", ""
 
 

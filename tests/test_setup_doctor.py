@@ -29,7 +29,7 @@ def test_scripts_parse_and_are_executable(name):
     text = open(path, encoding="utf-8").read()
     assert text.startswith("#!/usr/bin/env bash")
     if name == "setup.sh":
-        assert "set -euo pipefail" in text and 'exec "$PY" "$ROOT/main.py" --upgrade "$@"' in text
+        assert "set -euo pipefail" in text and '"$PY" "$ROOT/main.py" --upgrade "$@" || code=$?' in text
 
 
 FAKE_PY = """#!/usr/bin/env bash

@@ -1,0 +1,27 @@
+# photo-parser — служба systemd ПОЛЬЗОВАТЕЛЯ (без root): дашборд на 127.0.0.1:@PORT@ и фоновый
+# анализ лиц. Не копируйте вручную: python -m scraper service install подставит пути проекта
+# и окружения и положит юнит в ~/.config/systemd/user/. Работа после выхода из SSH и старт
+# после перезагрузки — один раз: sudo loginctl enable-linger $USER
+# Журнал: journalctl --user -u photo-parser -f   Доступ: ssh -N -L @PORT@:127.0.0.1:@PORT@ user@сервер
+
+[Unit]
+Description=photo-parser: dashboard and background face analysis
+Documentation=file://@ROOT@/README.md
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+# признак службы: обновление не останавливает само себя, дашборд службы не отнимают другие запуски
+Environment=PHOTO_PARSER_SERVICE=1
+# без человека: капча откладывается, вопросов в терминале нет
+Environment=PHOTO_PARSER_UNATTENDED=1
+ExecStart=@PYTHON@ -m scraper serve @ARGS@
+Restart=on-failure
+RestartSec=10
+# сбор, запущенный из дашборда, по SIGTERM дособирает страницу и выходит
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

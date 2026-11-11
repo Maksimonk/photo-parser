@@ -1,6 +1,7 @@
 """Общий код E2E-тестов: настоящий headless Chromium против локального сайта-фикстуры.
 
-Браузер берётся из ``.venv/ms-playwright`` (если есть), ничего не ставится глобально.
+Браузер берётся из ``.venv/ms-playwright`` (если есть), иначе — из каталога ``parser.browsers``
+(туда его ставят ``--upgrade``, ``python -m scraper browser install`` и CI).
 Если в среде нельзя открыть порт или запустить Chromium (песочница, CI без браузеров),
 тесты пропускаются, а не падают.
 """
@@ -36,9 +37,13 @@ FAST_PAGE = dict(
 
 
 def use_local_browsers() -> None:
-    """Playwright ищет браузеры в .venv проекта, если путь не задан явно."""
+    """Playwright ищет браузеры в .venv проекта, если путь не задан явно; иначе — там же, куда их
+    ставит ``python -m scraper browser install`` (``parser.browsers``)."""
     if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH") and os.path.isdir(LOCAL_BROWSERS):
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = LOCAL_BROWSERS
+    from parser.browsers import pin
+
+    pin()
 
 
 _LAUNCH_OK: Optional[str] = None

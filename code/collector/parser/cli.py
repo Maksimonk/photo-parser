@@ -13,7 +13,9 @@
 Состояние и обслуживание::
 
     status [--all] [--json]   сбор, очередь, прогоны, паузы доменов; --all — и анализ, разметка, модели
-    serve [--port N]  дашборд и раздел «Разметка» в браузере
+    serve [--port N]  дашборд и раздел «Разметка» в браузере (127.0.0.1; с сервера — SSH-туннелем)
+    service install|status|restart|logs|uninstall   служба systemd пользователя (Linux)
+    browser install [--with-deps]|path|deps          Chromium для Playwright
     verify [--hash]   согласованность БД и файлов (только чтение)
     sweep [--apply]   сироты: *.tmp, файлы без строк (в карантин), строки без файлов
     migrate           перевести старую БД на новую схему (--dry-run — на копии)
@@ -494,15 +496,45 @@ def cmd_stop(ns: argparse.Namespace) -> int:
     return EXIT_PROBLEMS if ns.wait else EXIT_OK
 
 
+_LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
 def cmd_serve(ns: argparse.Namespace) -> int:
-    """Дашборд (127.0.0.1) с разделом «Разметка»; работает, пока не нажмут Ctrl+C."""
+    """Дашборд (127.0.0.1) с разделом «Разметка»; работает, пока не нажмут Ctrl+C (или SIGTERM службы)."""
+    import signal as _signal
     import time as _time
 
     from .dashboard.server import start_dashboard
 
-    handle = start_dashboard(db_path=ns.db or None, port=getattr(ns, "port", None))
+    host = (getattr(ns, "host", "") or "").strip()
+    if host and host not in _LOOPBACK:
+        if not getattr(ns, "allow_remote", False):
+            print(f"[!] --host {host}: дашборд без пароля станет доступен всей сети (просмотр фото, запуск "
+                  "задач). Нужен явный флаг --allow-remote. Безопаснее SSH-туннель:\n"
+                  "    ssh -N -L 8765:127.0.0.1:8765 user@сервер   → http://127.0.0.1:8765/", file=sys.stderr)
+            return 2
+        print(f"[!] ВНИМАНИЕ: дашборд слушает {host} — без пароля, для всех, кто видит этот адрес. "
+              "Закройте порт брандмауэром для чужих или используйте SSH-туннель.", flush=True)
+
+    def _stop(_signum, _frame):  # systemctl stop: выйти так же чисто, как по Ctrl+C
+        raise KeyboardInterrupt
+
+    try:
+        _signal.signal(_signal.SIGTERM, _stop)
+    except (ValueError, OSError):  # не главный поток (тесты)
+        pass
+    handle = start_dashboard(db_path=ns.db or None, port=getattr(ns, "port", None), host=host or None,
+                             allow_hosts=getattr(ns, "allow_host", None) or ())
     print(f"[+] Дашборд: {handle.url}", flush=True)
     print(f"[+] Разметка: {handle.url.rstrip('/')}/review")
+    if not host or host in _LOOPBACK:
+        print(f"[*] С другого компьютера — SSH-туннелем: ssh -N -L {handle.port}:127.0.0.1:{handle.port} "
+              f"user@этот-сервер, затем http://127.0.0.1:{handle.port}/")
+    if getattr(ns, "with_analysis", False):
+        # служба: при старте — разобрать то, что ещё не разобрано (сбор потом запускает свой анализ сам)
+        from .analysis_background import start_background_analysis
+
+        start_background_analysis(log=lambda text: print(text, flush=True))
     print("[*] Ctrl+C — остановить", flush=True)
     try:
         while handle.alive:
@@ -512,6 +544,18 @@ def cmd_serve(ns: argparse.Namespace) -> int:
     finally:
         handle.stop()
     return EXIT_OK
+
+
+def cmd_service(ns: argparse.Namespace) -> int:
+    from .service import main as service_main
+
+    return service_main([ns.service_action, *(getattr(ns, "extra", None) or [])])
+
+
+def cmd_browser(ns: argparse.Namespace) -> int:
+    from .browsers import main as browsers_main
+
+    return browsers_main([ns.browser_action, *(getattr(ns, "extra", None) or [])])
 
 
 def cmd_status(ns: argparse.Namespace) -> int:
@@ -899,7 +943,24 @@ def build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve", help="дашборд и раздел «Разметка» в браузере (до Ctrl+C)")
     serve.add_argument("--port", type=int, default=None, help="порт (по умолчанию первый свободный)")
     _old_name(serve, "--dashboard-port", "--port", "port", type=int)
+    serve.add_argument("--host", default="", help="адрес (по умолчанию 127.0.0.1; другой — только с --allow-remote)")
+    serve.add_argument("--allow-remote", action="store_true",
+                       help="разрешить --host не 127.0.0.1: дашборд без пароля для всей сети (лучше SSH-туннель)")
+    serve.add_argument("--allow-host", action="append", default=[], metavar="ИМЯ",
+                       help="ещё имя/адрес в заголовке Host, по которому откроют дашборд (с --host)")
+    serve.add_argument("--with-analysis", action="store_true",
+                       help="при старте запустить фоновый анализ неразобранного (так делает служба)")
     serve.set_defaults(func=cmd_serve)
+
+    svc = sub.add_parser("service", help="служба systemd (Linux): install | status | restart | logs | uninstall",
+                         add_help=False)
+    svc.add_argument("service_action", nargs="?", default="--help", metavar="действие")
+    svc.set_defaults(func=cmd_service, accepts_extra=True)
+
+    brw = sub.add_parser("browser", help="Chromium для Playwright: install [--with-deps] | path | deps",
+                         add_help=False)
+    brw.add_argument("browser_action", nargs="?", default="--help", metavar="действие")
+    brw.set_defaults(func=cmd_browser, accepts_extra=True)
 
     st = sub.add_parser("status", help="очередь, прогоны, паузы доменов; --all — всё сразу")
     st.add_argument("--all", action="store_true",

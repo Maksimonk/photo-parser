@@ -13,6 +13,14 @@ from parser.browser import (
 )
 from parser.settings import RunSettings, apply_assignment
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _chrome_is_installed(monkeypatch):
+    """Профиль парсера — в Google Chrome, если он есть (на сервере его обычно нет — свой тест ниже)."""
+    monkeypatch.setattr("parser.hostenv.google_chrome_installed", lambda: True)
+
 
 def test_default_profile_is_parser_chrome():
     path, channel = resolve_launch_profile(user_data_dir=None)
@@ -25,6 +33,16 @@ def test_empty_and_auto_are_parser_profile():
         path, channel = resolve_launch_profile(user_data_dir=raw, channel="chromium")
         assert path == parser_profile_dir()
         assert channel == "chrome"
+
+
+def test_without_google_chrome_parser_profile_opens_in_playwright_chromium(monkeypatch, capsys):
+    """Сервер Linux без Google Chrome: launch(channel="chrome") упал бы — берём Chromium Playwright."""
+    monkeypatch.setattr("parser.hostenv.google_chrome_installed", lambda: False)
+    path, channel = resolve_launch_profile(user_data_dir=None)
+    assert path == parser_profile_dir() and channel == "chromium"
+    assert "Google Chrome не установлен" in capsys.readouterr().out
+    # явный выбор человека не подменяется
+    assert resolve_launch_profile(user_data_dir=None, channel="chrome")[1] == "chrome"
 
 
 def test_no_user_data_dir_is_ephemeral():
