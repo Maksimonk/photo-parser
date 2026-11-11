@@ -1830,6 +1830,14 @@ def run_analysis(
                 calibrated = run_if_due(db, cfg, log=log, now=now())
                 if calibrated and calibrated.get("calibrated"):
                     summary["auto_calibrate"] = {k: calibrated[k] for k in ("rule_version", "calibrated")}
+                # ответы старых версий моделей (есть ответ новее той же модели) — в prediction_archive:
+                # раньше только миграцией 009 и вручную (db archive-predictions), копились (D-067)
+                from ..db_maintenance import archive_superseded_predictions
+
+                archived = archive_superseded_predictions(db, now=now())
+                if archived:
+                    summary["archived_predictions"] = archived
+                    note(f"устаревшие ответы моделей перенесены в архив: {archived}")
             # подставленные модели (тесты) — без папок; настоящий анализ — всегда
             if cfg.photos_folders and use_zoo and (STAGE_QUALITY in stage_list or STAGE_DETECT in stage_list):
                 # папки для человека: все фото, каждое лицо, фото с рамками (только новое)

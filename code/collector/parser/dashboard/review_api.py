@@ -23,12 +23,13 @@ WRITE_HEADER = "X-Photo-Parser"
 THUMB_SIZE = 256
 
 
-def _db(path: str) -> Optional[Database]:
+def _db(path: str, *, write: bool = False) -> Optional[Database]:
+    """Соединение с analysis.sqlite: GET — только чтение (``mode=ro``: ни миграций, ни
+    PRAGMA optimize, ни записи); POST — на запись. Схему догоняет старт дашборда, один раз
+    (``start_dashboard``), а не каждый запрос (D-067)."""
     if not os.path.isfile(path):
         return None
-    from ..analysis_db import initialize_analysis_database
-
-    return initialize_analysis_database(path)
+    return Database(path, read_only=not write)
 
 
 def _one(query: dict[str, list[str]], key: str, default: Any = None) -> Any:
@@ -333,7 +334,7 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
         return 403, {"error": f"нужен заголовок {WRITE_HEADER}: 1"}
     from ..analysis import face_dups, review
 
-    db = _db(ctx.analysis_path)
+    db = _db(ctx.analysis_path, write=True)
     if db is None:
         return 409, {"error": "нет analysis.sqlite"}
     who = reviewer_of(headers, body)

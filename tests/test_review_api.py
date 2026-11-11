@@ -94,3 +94,25 @@ def test_search_route_and_export_guards(ctx):
 def test_summary_counts_found_faces(ctx):
     assert review_api.handle_get("/api/review/summary", {}, ctx)[1]["found"] == 1
     assert b"".join(review_api.search_csv({}, ctx)).decode("utf-8-sig").count("\n") == 2
+
+
+def test_get_routes_open_the_database_read_only(ctx, monkeypatch):
+    """GET не пишет в analysis.sqlite (D-067): ни миграций, ни PRAGMA optimize — только mode=ro."""
+    from parser.db.connection import Database
+
+    opened = []
+    real_init = Database.__init__
+
+    def spy(self, path, **kw):
+        opened.append(kw.get("read_only", False))
+        real_init(self, path, **kw)
+
+    monkeypatch.setattr(Database, "__init__", spy)
+    import parser.analysis_db as adb
+
+    monkeypatch.setattr(adb, "apply_migrations", lambda *a, **k: pytest.fail("миграции на GET"))
+    for route in ("summary", "faces", "flags", "queue", "face/1", "pairs", "groups", "merge-candidates",
+                  "models", "images", "search", "photos"):
+        status, _ = review_api.handle_get(f"/api/review/{route}", {}, ctx)
+        assert status == 200, route
+    assert opened and all(opened), "GET открыл базу на запись"

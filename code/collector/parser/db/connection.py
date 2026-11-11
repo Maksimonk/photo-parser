@@ -157,11 +157,13 @@ class Database:
 
     def close(self) -> None:
         with self._lock:
-            try:
-                # даёт планировщику свежую статистику для следующих запусков
-                self.conn.execute("PRAGMA optimize")
-            except sqlite3.Error:
-                pass
+            if not self.read_only:
+                try:
+                    # даёт планировщику свежую статистику для следующих запусков
+                    # (только у пишущего соединения: чтение базу не трогает)
+                    self.conn.execute("PRAGMA optimize")
+                except sqlite3.Error:
+                    pass
             self.conn.close()
 
     def __enter__(self) -> "Database":

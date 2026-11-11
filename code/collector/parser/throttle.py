@@ -20,6 +20,10 @@ from typing import Callable, Optional
 
 from . import urls
 
+# «домен» адреса без хоста (в очередь когда-то попал текст вместо URL): темп для него
+# держится в памяти, но в ``sites`` не пишется — иначе там появляется строка ``domain='?'``
+NO_DOMAIN = "?"
+
 
 @dataclass
 class DomainState:
@@ -81,7 +85,7 @@ class DomainThrottle:
         if state is None:
             floor = self._floor_for(domain, url)
             delay, conc = floor, self.start_concurrency
-            if self.sites is not None:
+            if self.sites is not None and domain != NO_DOMAIN:
                 row = self.sites.get(domain)
                 if row is not None:
                     if row["delay_s"] is not None:
@@ -104,7 +108,7 @@ class DomainThrottle:
 
     def acquire(self, url: str) -> str:
         """Дождаться своей очереди к домену. Вернуть домен (для ``release``)."""
-        domain = urls.normalize_domain(url) or "?"
+        domain = urls.normalize_domain(url) or NO_DOMAIN
         with self._lock:
             state = self._get(domain, url)
             while True:
@@ -156,7 +160,7 @@ class DomainThrottle:
             self._lock.notify_all()
 
     def _persist(self, domain: str, state: DomainState) -> None:
-        if self.sites is None:
+        if self.sites is None or domain == NO_DOMAIN:
             return
         try:
             self.sites.ensure(domain)

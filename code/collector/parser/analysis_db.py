@@ -1006,7 +1006,10 @@ def count_rows(path: Optional[str] = None) -> int:
     target = path or analysis_db_path()
     if not os.path.isfile(target):
         return 0
-    db = Database(target)
+    try:
+        db = Database(target, read_only=True)  # счётчик главной дашборда: только чтение
+    except Exception:  # noqa: BLE001
+        return 0
     try:
         row = db.query_one("SELECT COUNT(*) AS n FROM image_analysis")
         return int(row["n"]) if row else 0

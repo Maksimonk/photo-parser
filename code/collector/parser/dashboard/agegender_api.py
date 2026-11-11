@@ -30,9 +30,9 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
         if not os.path.isfile(ctx.analysis_path):
             return 404, {"error": "анализ ещё не запускался"}
         from ..analysis import agegender_explain
-        from ..analysis_db import initialize_analysis_database
+        from ..db.connection import Database
 
-        db = initialize_analysis_database(ctx.analysis_path)
+        db = Database(ctx.analysis_path, read_only=True)  # GET: только чтение (D-067)
         try:
             data = agegender_explain.explain(
                 db, face_id, data_dir=ctx.data_dir,

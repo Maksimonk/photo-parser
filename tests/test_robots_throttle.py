@@ -122,3 +122,14 @@ def test_crawl_delay_is_a_floor_and_state_persists(db):
     t.release(t.acquire("https://example.com/a"), ok=True)
     assert t.snapshot()["example.com"]["delay_s"] == 7.0  # не быстрее Crawl-delay
     assert sites.get("example.com")["delay_s"] == 7.0
+
+
+def test_address_without_host_is_throttled_but_not_written_to_sites(db):
+    """Текст вместо URL в очереди (D-067): темп в памяти есть, строки sites.domain='?' — нет."""
+    sites = SiteRepository(db)
+    clock = FakeClock()
+    t = DomainThrottle(min_delay=1.0, sites=sites, clock=clock, sleep=clock.sleep)
+    domain = t.acquire("[*] объём: depth=0, pages=1")
+    t.release(domain, ok=False, throttled=True)
+    assert domain == "?" and "?" in t.snapshot()
+    assert db.query_one("SELECT COUNT(*) AS n FROM sites")["n"] == 0

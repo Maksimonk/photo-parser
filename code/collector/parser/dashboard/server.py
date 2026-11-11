@@ -86,6 +86,10 @@ def start_dashboard(
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
         bootstrap = initialize_database(db_path)
         bootstrap.close()
+        # схема анализа — один раз при старте: запросы страниц читают базу только на чтение
+        from ..analysis_db import initialize_analysis_database
+
+        initialize_analysis_database(analysis_path).close()
 
         _reclaim_previous(preferred)
         server, bound = _bind_server(preferred)
@@ -490,9 +494,10 @@ def _empty_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str
 
 
 def _open_collector(db_path: str) -> Optional[Database]:
+    """database.sqlite пишет только сбор (D-027): страницы дашборда читают её ``mode=ro``."""
     if not os.path.isfile(db_path):
         return None
-    return Database(db_path)
+    return Database(db_path, read_only=True)
 
 
 def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, Any]:
