@@ -208,7 +208,7 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
         if small and most_severe(reason, REASON_TOO_SMALL) == REASON_TOO_SMALL and reason != REASON_TOO_SMALL:
             with db.transaction():
                 db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (REASON_TOO_SMALL, face_id))
-                clustering.detach_faces(db, [face_id], now)
+                clustering.detach_faces(db, [face_id], now, model=cfg.cluster_embedder)
                 close_face_flags(db, face_id, now)
                 queue.requeue_one(r["sha256"], STAGE_QUALITY)
             out["too_small"] += 1

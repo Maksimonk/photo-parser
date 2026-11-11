@@ -46,10 +46,11 @@ def add_image(db, sha: str, *, phash: str | None = None, w: int = 1000, h: int =
 
 def add_face(db, face_id: int, sha: str, *, vec=None, person=None, box=(100, 100, 200, 200), quality=0.8,
              reject=None) -> None:
-    db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, embedding, embedder, embedding_dim, "
-               "reject_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'sface', ?, ?, 0)",
-               (face_id, sha, *box, to_blob(vec) if vec is not None else None,
-                vec.size if vec is not None else None, reject))
+    db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, reject_reason, created_at) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?, 0)", (face_id, sha, *box, reject))
+    if vec is not None:  # вектор лица — только в face_embeddings (D-067)
+        db.execute("INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+                   "VALUES (?, 'sface', 'v1', ?, ?, 0)", (face_id, vec.size, to_blob(vec)))
     db.execute("INSERT INTO face_quality (face_id, total, inter_eye_px) VALUES (?, ?, 50)", (face_id, quality))
     if person is not None:
         db.execute("INSERT OR IGNORE INTO persons (person_id, n_faces) VALUES (?, 0)", (person,))

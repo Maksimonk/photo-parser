@@ -825,7 +825,6 @@ def face_detail(db: Database, face_id: int, collector_path: Optional[str] = None
     if face is None:
         return None
     out = dict(face)
-    out.pop("embedding", None)
     attrs: dict[str, dict[str, Any]] = {}
     # последняя версия каждой модели (старые версии — в БД, для истории и сравнения)
     latest: dict[tuple[str, str], Any] = {}

@@ -17,7 +17,11 @@
 остаётся редуцируемой, поэтому цепочка корректна. Больше
 ``recluster_max_faces`` лиц — жадный однопроходный вариант (O(n·k)).
 
-Какие лица участвуют: с эмбеддингом, картинка — не почти-дубликат, и
+Вектор лица — ответ основного эмбеддера личности в ``face_embeddings`` (``cluster_embedder``,
+D-064; ``primary_model``). Копии вектора в ``faces`` больше нет (D-067): модель, которой
+построены персоны, записана в ``persons.embedder``.
+
+Какие лица участвуют: с вектором основной модели, картинка — не почти-дубликат, и
 ``reject_reason`` не из ``CLUSTER_EXCLUDED`` (duplicate / not_photo /
 low_confidence / too_small). blurry и extreme_pose участвуют: человек на них
 узнаваем, а лучшим кадром они становятся только если других нет.
@@ -41,16 +45,54 @@ from .quality import CLUSTER_EXCLUDED
 
 _EXCLUDED_SQL = ", ".join(f"'{reason}'" for reason in sorted(CLUSTER_EXCLUDED))
 
-# лица, которые вообще могут входить в персоны
+# модель личности по умолчанию (= AnalysisConfig.cluster_embedder, D-064)
+DEFAULT_PRIMARY = "arcface"
+
+# вектор основной модели лица ``f``: строка face_embeddings этой модели, новейшая версия;
+# параметр — имя модели. Колонки: embedding, embedding_dim (как прежние faces.*).
+PRIMARY_VECTOR_JOIN = """
+    JOIN face_embeddings AS pe ON pe.face_id = f.face_id AND pe.model_name = ?
+     AND pe.rowid = (SELECT e2.rowid FROM face_embeddings AS e2
+                      WHERE e2.face_id = f.face_id AND e2.model_name = pe.model_name
+                      ORDER BY e2.computed_at DESC LIMIT 1)
+"""
+PRIMARY_VECTOR_COLS = "pe.vector AS embedding, pe.dim AS embedding_dim"
+
+# лица, которые вообще могут входить в персоны (параметр — модель личности)
 ELIGIBLE_FACES_SQL = f"""
-    SELECT f.face_id AS face_id, f.sha256 AS sha256, f.embedding AS embedding,
-           f.embedding_dim AS embedding_dim
+    SELECT f.face_id AS face_id, f.sha256 AS sha256, {PRIMARY_VECTOR_COLS}
       FROM faces AS f
+      {PRIMARY_VECTOR_JOIN}
       JOIN analysis_images AS a ON a.sha256 = f.sha256
-     WHERE f.embedding IS NOT NULL
-       AND (f.reject_reason IS NULL OR f.reject_reason NOT IN ({_EXCLUDED_SQL}))
+     WHERE (f.reject_reason IS NULL OR f.reject_reason NOT IN ({_EXCLUDED_SQL}))
        AND a.near_dup_of IS NULL
 """
+
+
+def primary_model(db: Database, preferred: Optional[str] = None) -> str:
+    """Модель личности, векторами которой строятся персоны и пары.
+
+    ``preferred`` (``cluster_embedder``), если её векторы в ``face_embeddings`` есть; иначе —
+    модель с наибольшим числом векторов (единственный эмбеддер профиля, подставленный в тестах);
+    векторов нет совсем — ``preferred``."""
+    preferred = preferred or DEFAULT_PRIMARY
+    if db.query_one("SELECT 1 AS x FROM face_embeddings WHERE model_name = ? LIMIT 1", (preferred,)):
+        return preferred
+    row = db.query_one("SELECT model_name, COUNT(*) AS n FROM face_embeddings GROUP BY model_name "
+                       "ORDER BY n DESC, model_name LIMIT 1")
+    return str(row["model_name"]) if row else preferred
+
+
+def with_primary_vector(db: Database, face_ids: Sequence[int], model: str) -> set[int]:
+    """Какие из лиц уже имеют вектор модели ``model``."""
+    ids = [int(f) for f in face_ids]
+    out: set[int] = set()
+    for start in range(0, len(ids), 900):
+        chunk = ids[start:start + 900]
+        out |= {int(r["face_id"]) for r in db.query_all(
+            f"SELECT DISTINCT face_id FROM face_embeddings WHERE model_name = ? "
+            f"AND face_id IN ({','.join('?' * len(chunk))})", (model, *chunk))}
+    return out
 
 
 # решения «один человек — одно лицо» (face_groups, D-064) пишутся с этим reviewer
@@ -99,18 +141,18 @@ class PersonIndex:
         return list(self._ids)
 
     @classmethod
-    def load(cls, db: Database, dim: Optional[int] = None) -> "PersonIndex":
-        """Собрать суммы по текущим участникам (одно чтение на прогон)."""
+    def load(cls, db: Database, dim: Optional[int] = None, *, model: Optional[str] = None) -> "PersonIndex":
+        """Собрать суммы по текущим участникам (одно чтение на прогон), векторы модели ``model``."""
         index = cls(dim)
         rows = db.query_all(
-            """
-            SELECT fp.person_id AS person_id, f.embedding AS embedding,
-                   f.embedding_dim AS embedding_dim
+            f"""
+            SELECT fp.person_id AS person_id, {PRIMARY_VECTOR_COLS}
               FROM face_person AS fp
               JOIN faces AS f ON f.face_id = fp.face_id
-             WHERE f.embedding IS NOT NULL
+              {PRIMARY_VECTOR_JOIN}
              ORDER BY fp.person_id, fp.face_id
-            """
+            """,
+            (primary_model(db, model),),
         )
         for row in rows:
             vector = from_blob(row["embedding"], row["embedding_dim"])
@@ -393,11 +435,10 @@ def centroid_of(vectors: Iterable[np.ndarray]) -> Optional[np.ndarray]:
 # --- запись в БД -------------------------------------------------------------------
 
 
-def eligible_faces(db: Database) -> list[tuple[int, str, np.ndarray]]:
-    """Лица для перекластеризации. Если в базе эмбеддинги разной длины (сменили
-    эмбеддер, не пересчитав старые лица), берётся самая частая длина: векторы
-    разных моделей сравнивать нельзя."""
-    rows = db.query_all(ELIGIBLE_FACES_SQL + " ORDER BY f.face_id")
+def eligible_faces(db: Database, model: Optional[str] = None) -> list[tuple[int, str, np.ndarray]]:
+    """Лица для перекластеризации — с вектором модели личности. Векторы разной длины (битые
+    строки) не смешиваются: берётся самая частая длина."""
+    rows = db.query_all(ELIGIBLE_FACES_SQL + " ORDER BY f.face_id", (primary_model(db, model),))
     result = []
     for row in rows:
         vector = from_blob(row["embedding"], row["embedding_dim"])
@@ -410,34 +451,31 @@ def eligible_faces(db: Database) -> list[tuple[int, str, np.ndarray]]:
     return result
 
 
-def sync_primary_embedding(db: Database, model: str) -> int:
-    """Основной эмбеддинг лиц (``faces.embedding``) — от модели ``model``, если её вектор уже есть.
+def persons_on_other_model(db: Database, model: Optional[str] = None) -> int:
+    """Сколько персон с лицами построено другой моделью личности (``persons.embedder``).
 
-    Смена эмбеддера личности (D-064: SFace → ArcFace) без пересчёта сетей: вектор берётся из
-    ``face_embeddings`` (там ответы всех эмбеддеров профиля). Вернуть, у скольких лиц сменился —
-    тогда персоны нужно пересобрать (``recluster_all``): старые центроиды в шкале прежней модели.
-    """
-    rows = db.query_all(
-        "SELECT f.face_id, e.model_version, e.vector, e.dim FROM faces f "
-        "JOIN face_embeddings e ON e.face_id = f.face_id AND e.model_name = ? "
-        "WHERE f.embedder IS NULL OR f.embedder != ?", (model, model))
-    if not rows:
+    Смена эмбеддера личности (D-064: SFace → ArcFace) без пересчёта сетей: векторы всех
+    эмбеддеров профиля уже в ``face_embeddings``; больше нуля — персоны пересобрать
+    (``recluster_all``): их состав подбирался в шкале прежней модели. Векторов модели нет
+    вовсе — 0 (пересобирать не из чего)."""
+    model = primary_model(db, model)
+    if not db.query_one("SELECT 1 AS x FROM face_embeddings WHERE model_name = ? LIMIT 1", (model,)):
         return 0
-    with db.transaction():
-        for r in rows:
-            db.execute("UPDATE faces SET embedding = ?, embedder = ?, embedder_version = ?, embedding_dim = ? "
-                       "WHERE face_id = ?", (r["vector"], model, r["model_version"], int(r["dim"]), int(r["face_id"])))
-    return len(rows)
+    row = db.query_one("SELECT COUNT(*) AS n FROM persons WHERE n_faces > 0 AND embedder IS NOT NULL "
+                       "AND embedder != ?", (model,))
+    return int(row["n"]) if row else 0
 
 
-def refresh_persons(db: Database, person_ids: Iterable[int], now: float) -> None:
+def refresh_persons(db: Database, person_ids: Iterable[int], now: float, *, model: Optional[str] = None) -> None:
     """Пересчитать центроид и n_faces персон по текущим участникам (внутри транзакции)."""
+    model = primary_model(db, model)
     for person_id in sorted({int(p) for p in person_ids}):
+        members = db.query_one("SELECT COUNT(*) AS n FROM face_person WHERE person_id = ?", (person_id,))
         rows = db.query_all(
-            "SELECT f.embedding AS embedding, f.embedding_dim AS embedding_dim "
-            "FROM face_person AS fp JOIN faces AS f ON f.face_id = fp.face_id "
+            f"SELECT {PRIMARY_VECTOR_COLS} "
+            f"FROM face_person AS fp JOIN faces AS f ON f.face_id = fp.face_id {PRIMARY_VECTOR_JOIN} "
             "WHERE fp.person_id = ?",
-            (person_id,),
+            (model, person_id),
         )
         vectors = [
             v for v in (from_blob(r["embedding"], r["embedding_dim"]) for r in rows) if v is not None
@@ -446,6 +484,7 @@ def refresh_persons(db: Database, person_ids: Iterable[int], now: float) -> None
         # лучший кадр, ушедший из персоны, сбрасываем; новый выберет этап best
         db.execute(
             "UPDATE persons SET centroid = ?, n_faces = ?, updated_at = ?, "
+            "embedder = CASE WHEN ? THEN ? ELSE embedder END, "
             "best_face_id = CASE WHEN best_face_id IN "
             "(SELECT face_id FROM face_person WHERE person_id = ?) "
             "THEN best_face_id ELSE NULL END, "
@@ -455,8 +494,10 @@ def refresh_persons(db: Database, person_ids: Iterable[int], now: float) -> None
             "WHERE person_id = ?",
             (
                 to_blob(centroid) if centroid is not None else None,
-                len(rows),
+                int(members["n"]) if members else len(rows),
                 now,
+                int(centroid is not None),
+                model,
                 person_id,
                 person_id,
                 person_id,
@@ -464,7 +505,7 @@ def refresh_persons(db: Database, person_ids: Iterable[int], now: float) -> None
         )
 
 
-def detach_faces(db: Database, face_ids: Sequence[int], now: float) -> list[int]:
+def detach_faces(db: Database, face_ids: Sequence[int], now: float, *, model: Optional[str] = None) -> list[int]:
     """Убрать лица из персон (картинка стала дубликатом). Возвращает задетые персоны."""
     ids = [int(f) for f in face_ids]
     if not ids:
@@ -475,7 +516,7 @@ def detach_faces(db: Database, face_ids: Sequence[int], now: float) -> list[int]
     )
     persons = [int(r["person_id"]) for r in rows]
     db.execute(f"DELETE FROM face_person WHERE face_id IN ({marks})", ids)
-    refresh_persons(db, persons, now)
+    refresh_persons(db, persons, now, model=model)
     return persons
 
 
@@ -485,9 +526,11 @@ def recluster_all(
     *,
     max_faces: int,
     now: float,
+    model: Optional[str] = None,
 ) -> dict[str, object]:
     """Пересобрать persons/face_person по всем подходящим лицам одной транзакцией."""
-    faces = eligible_faces(db)
+    model = primary_model(db, model)
+    faces = eligible_faces(db, model)
     face_ids = [f[0] for f in faces]
     groups = [f[1] for f in faces]
     vectors = (
@@ -519,16 +562,16 @@ def recluster_all(
             blob = to_blob(centroid) if centroid is not None else None
             if person_id is None:
                 cursor = db.execute(
-                    "INSERT INTO persons (centroid, n_faces, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (blob, len(items), now, now),
+                    "INSERT INTO persons (centroid, n_faces, embedder, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (blob, len(items), model, now, now),
                 )
                 person_id = int(cursor.lastrowid)
             else:
                 db.execute(
-                    "UPDATE persons SET centroid = ?, n_faces = ?, updated_at = ?, "
+                    "UPDATE persons SET centroid = ?, n_faces = ?, embedder = ?, updated_at = ?, "
                     "best_face_id = NULL, best_fallback = 0 WHERE person_id = ?",
-                    (blob, len(items), now, person_id),
+                    (blob, len(items), model, now, person_id),
                 )
             kept.add(person_id)
             for i in items:

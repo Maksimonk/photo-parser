@@ -33,10 +33,13 @@ def ctx(dataset):
     analysis.execute("INSERT INTO analysis_images (sha256, status) VALUES (?, 'done')", ("a" * 64,))
     for i in range(1, 121):
         analysis.execute(
-            "INSERT INTO faces (face_id, sha256, det_score, embedding, landmarks_json, created_at, reject_reason) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (i, "a" * 64, (i % 10) / 10, b"\x00" * 16, json.dumps({"p": [i, i]}), 1_790_000_000 + i,
+            "INSERT INTO faces (face_id, sha256, det_score, landmarks_json, created_at, reject_reason) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (i, "a" * 64, (i % 10) / 10, json.dumps({"p": [i, i]}), 1_790_000_000 + i,
              None if i % 3 else "too_small"))
+        analysis.execute(
+            "INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+            "VALUES (?, 'arcface', '1', 4, ?, 0)", (i, b"\x00" * 16))
     analysis.execute("INSERT INTO review_flags (face_id, attribute_or_check, reason, created_at) "
                      "VALUES (5, 'gender', 'low_conf', 1790000000)")
     analysis.close()
@@ -69,7 +72,7 @@ def test_schema_has_descriptions_fk_links_and_fill(ctx):
     cols = {c["name"]: c for c in data["columns"]}
     assert cols["face_id"]["pk"] == 1 and cols["face_id"]["description"]
     assert cols["sha256"]["fk"] == {"table": "analysis_images", "column": "sha256"}
-    assert cols["embedding"]["deprecated"] is True
+    assert cols["face_id"]["deprecated"] is False
     assert cols["created_at"]["unit"] == "epoch"
     assert cols["face_id"]["link"]["kind"] == "face"
     assert data["fill"]["total"] == 120 and data["fill"]["columns"]["reject_reason"] == pytest.approx(40 / 120)
@@ -96,10 +99,11 @@ def test_rows_encode_blob_and_filters(ctx):
     status, data = _get(ctx, "/api/db/analysis/faces/rows", f__reject_reason="notnull", f__det_score="range:0.5..0.7",
                         limit="200")
     assert status == 200
-    idx = data["columns"].index("embedding")
-    assert all(r[idx] == {"$blob": 16} for r in data["rows"])
     ids = [r[0] for r in data["rows"]]
     assert ids and all(i % 3 == 0 and 5 <= i % 10 <= 7 for i in ids)
+    status, blobs = _get(ctx, "/api/db/analysis/face_embeddings/rows", limit="5")
+    idx = blobs["columns"].index("vector")
+    assert status == 200 and blobs["rows"] and all(r[idx] == {"$blob": 16} for r in blobs["rows"])
     assert data["units"]["created_at"] == "epoch" and data["links"]["sha256"]["kind"] == "sha"
     _, like = _get(ctx, "/api/db/analysis/faces/rows", f__reject_reason="like:small")
     assert like["rows"]
@@ -145,7 +149,9 @@ def test_csv_export_respects_filters_and_cap(ctx, monkeypatch):
     text = b"".join(chunks).decode("utf-8-sig")
     rows = list(csv.reader(io.StringIO(text)))
     assert name == "analysis-faces.csv" and rows[0][0] == "face_id" and len(rows) == 41
-    assert rows[1][rows[0].index("embedding")] == "<blob 16 байт>"
+    _, blobs = db_api.table_csv(ctx, "analysis", "face_embeddings", {})
+    vectors = list(csv.reader(io.StringIO(b"".join(blobs).decode("utf-8-sig"))))
+    assert vectors[1][vectors[0].index("vector")] == "<blob 16 байт>"
     monkeypatch.setattr(db_api, "CSV_MAX_ROWS", 10)
     _, chunks = db_api.table_csv(ctx, "analysis", "faces", {})
     assert len(list(csv.reader(io.StringIO(b"".join(chunks).decode("utf-8-sig"))))) == 11

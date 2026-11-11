@@ -226,7 +226,17 @@ class Pipeline:
         self.log = log
         self._dup_index: Optional[NearDupIndex] = None
         self._person_index: Optional[clustering.PersonIndex] = None
+        self._primary: Optional[str] = None
         self.pose_filter = pose_filter  # analysis/pose: None — создаётся по настройкам при первом лице
+
+    @property
+    def primary(self) -> str:
+        """Модель личности (D-064, D-067): её векторы в face_embeddings строят персоны и пары.
+        Запоминается на этап (``run_stage`` сбрасывает): эмбеддер этапа embed пишет ту же."""
+        if self._primary is None:
+            preferred = self.embedder.name if self.embedder is not None else self.cfg.cluster_embedder
+            self._primary = clustering.primary_model(self.db, preferred)
+        return self._primary
 
     # --- синхронизация с коллектором ------------------------------------------------
 
@@ -356,7 +366,7 @@ class Pipeline:
                         "UPDATE faces SET reject_reason = ? WHERE sha256 = ?",
                         (REASON_SOURCE_DELETED, sha),
                     )
-                    clustering.detach_faces(self.db, face_ids, now)
+                    clustering.detach_faces(self.db, face_ids, now, model=self.primary)
                 self.db.execute(
                     "UPDATE analysis_images SET status = 'rejected', reject_reason = ?, "
                     "analyzed_at = ? WHERE sha256 = ?",
@@ -434,8 +444,9 @@ class Pipeline:
                 stats.note = f"возвращено в очередь после появления модели: {requeued}"
         if stage == STAGE_PREFILTER:
             self._dup_index = self._load_dup_index()
+        self._primary = None
         if stage == STAGE_CLUSTER:
-            self._person_index = clustering.PersonIndex.load(self.db)
+            self._person_index = clustering.PersonIndex.load(self.db, model=self.primary)
         processed = 0
         batch = max(1, int(self.cfg.batch_size))
         while limit is None or processed < limit:
@@ -640,7 +651,7 @@ class Pipeline:
             self.db.execute(
                 "UPDATE faces SET reject_reason = ? WHERE sha256 = ?", (REASON_DUPLICATE, old)
             )
-            clustering.detach_faces(self.db, face_ids, now)
+            clustering.detach_faces(self.db, face_ids, now, model=self.primary)
 
     # --- detect ----------------------------------------------------------------------
 
@@ -984,7 +995,7 @@ class Pipeline:
             with self.db.transaction():
                 self.db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?",
                                 (REASON_NOT_FACE, face_id))
-                clustering.detach_faces(self.db, [face_id], now)
+                clustering.detach_faces(self.db, [face_id], now, model=self.primary)
                 multimodel.close_face_flags(self.db, face_id, now)
                 # число людей на снимке и лучший кадр — пересчитает этап качества
                 self.queue.requeue_one(r["sha256"], STAGE_QUALITY)
@@ -1357,10 +1368,13 @@ class Pipeline:
             self._complete(job)
             stats.done += 1
             return
+        faces = self._faces(job.sha256)
+        # основной вектор — только в face_embeddings (копии в faces нет, D-067)
+        done = clustering.with_primary_vector(self.db, [int(f["face_id"]) for f in faces], self.embedder.name)
         todo = [
             face
-            for face in self._faces(job.sha256)
-            if face["embedding"] is None and clustering.is_cluster_eligible(face["reject_reason"])
+            for face in faces
+            if int(face["face_id"]) not in done and clustering.is_cluster_eligible(face["reject_reason"])
         ]
         vectors: list[tuple[int, np.ndarray]] = []
         extra: list[tuple[int, str, str, np.ndarray]] = []
@@ -1385,20 +1399,14 @@ class Pipeline:
         now = self.now()
         with self.db.transaction():
             for face_id, vector in vectors:
-                if len(self.embedders) > 1:
-                    multimodel.store_embedding(self.db, face_id, self.embedder.name,
-                                               self.embedder.version, vector, now)
+                multimodel.store_embedding(self.db, face_id, self.embedder.name,
+                                           self.embedder.version, vector, now)
             for face_id, name, version, vector in extra:
                 multimodel.store_embedding(self.db, face_id, name, version, vector, now)
-            for face_id, vector in vectors:
-                self.db.execute(
-                    "UPDATE faces SET embedding = ?, embedder = ?, embedder_version = ?, "
-                    "embedding_dim = ? WHERE face_id = ?",
-                    (to_blob(vector), self.embedder.name, self.embedder.version, int(vector.size), face_id),
-                )
             ready = self.db.query_one(
-                "SELECT COUNT(*) AS n FROM faces WHERE sha256 = ? AND embedding IS NOT NULL",
-                (job.sha256,),
+                "SELECT COUNT(*) AS n FROM faces f WHERE f.sha256 = ? AND EXISTS (SELECT 1 FROM "
+                "face_embeddings e WHERE e.face_id = f.face_id AND e.model_name = ?)",
+                (job.sha256, self.embedder.name),
             )
             if ready and int(ready["n"]):
                 self.queue.enqueue(job.sha256, STAGE_CLUSTER)
@@ -1417,15 +1425,15 @@ class Pipeline:
             stats.done += 1
             return
         rows = self.db.query_all(
-            """
-            SELECT f.face_id AS face_id, f.embedding AS embedding,
-                   f.embedding_dim AS embedding_dim, f.reject_reason AS reject_reason
+            f"""
+            SELECT f.face_id AS face_id, {clustering.PRIMARY_VECTOR_COLS}, f.reject_reason AS reject_reason
               FROM faces AS f
+              {clustering.PRIMARY_VECTOR_JOIN}
               LEFT JOIN face_person AS fp ON fp.face_id = f.face_id
-             WHERE f.sha256 = ? AND f.embedding IS NOT NULL AND fp.face_id IS NULL
+             WHERE f.sha256 = ? AND fp.face_id IS NULL
              ORDER BY f.face_id
             """,
-            (job.sha256,),
+            (self.primary, job.sha256),
         )
         face_ids: list[int] = []
         vectors: list[np.ndarray] = []
@@ -1441,7 +1449,7 @@ class Pipeline:
             face_ids,
             np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32),
             index,
-            self.cfg.threshold_for(self.embedder.name if self.embedder else None),
+            self.cfg.threshold_for(self.primary),
         )
         now = self.now()
         applied: list[tuple[Optional[int], int, np.ndarray]] = []
@@ -1449,9 +1457,9 @@ class Pipeline:
             for assignment, vector in zip(plan, vectors, strict=True):  # по назначению на лицо
                 if assignment.person_id is None:
                     cursor = self.db.execute(
-                        "INSERT INTO persons (centroid, n_faces, created_at, updated_at) "
-                        "VALUES (?, 1, ?, ?)",
-                        (to_blob(vector), now, now),
+                        "INSERT INTO persons (centroid, n_faces, embedder, created_at, updated_at) "
+                        "VALUES (?, 1, ?, ?, ?)",
+                        (to_blob(vector), self.primary, now, now),
                     )
                     person_id = int(cursor.lastrowid)
                     applied.append((None, person_id, vector))
@@ -1527,11 +1535,13 @@ class Pipeline:
     # --- глобальные шаги ---------------------------------------------------------------
 
     def recluster(self) -> dict[str, Any]:
+        self._primary = None
         result = clustering.recluster_all(
             self.db,
-            self.cfg.threshold_for(self.embedder.name if self.embedder else None),
+            self.cfg.threshold_for(self.primary),
             max_faces=self.cfg.recluster_max_faces,
             now=self.now(),
+            model=self.primary,
         )
         self._person_index = None
         return result
@@ -1784,9 +1794,10 @@ def run_analysis(
             if STAGE_CLUSTER in stage_list and not do_recluster:
                 # сменился эмбеддер личности (D-064: SFace → ArcFace): основной вектор — из уже
                 # посчитанных, персоны — пересобрать в новой шкале (сети заново не гоняются)
-                switched = clustering.sync_primary_embedding(db, cfg.cluster_embedder)
+                switched = clustering.persons_on_other_model(db, cfg.cluster_embedder)
                 if switched:
-                    note(f"личность: эмбеддер {cfg.cluster_embedder} у {switched} лиц — персоны пересобираются")
+                    note(f"личность: эмбеддер {cfg.cluster_embedder}, а {switched} персон построены другим — "
+                         "персоны пересобираются")
                     do_recluster = True
             for stage in stage_list:
                 if stage == STAGE_BEST:
@@ -1812,7 +1823,7 @@ def run_analysis(
                     now=now(), primary=cfg.cluster_embedder, log=log)
             if STAGE_CLUSTER in stage_list or do_recluster:
                 # лица одного следа в видео — один человек (D-066): свести в одну персону до выбора лучшего
-                tracks = video_tracks.merge_tracks(db, now())
+                tracks = video_tracks.merge_tracks(db, now(), model=cfg.cluster_embedder)
                 if tracks["tracks"]:
                     summary["video_tracks"] = tracks
             if STAGE_BEST in stage_list or do_recluster:

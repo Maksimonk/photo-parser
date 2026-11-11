@@ -247,3 +247,54 @@ def test_analysis_018_pair_persons_follow_face_person(tmp_path):
         assert face_groups.merge_candidates(db)["items"] == []
     finally:
         db.close()
+
+
+# --- анализ 019: вектор лица — только в face_embeddings ------------------------------------------
+
+
+def _analysis_at_18_with_vectors(path: str) -> Database:
+    db = Database(path)
+    apply_migrations(db, upto=18, migrations=ANALYSIS_MIGRATIONS)
+    db.execute("INSERT INTO analysis_images (sha256, status) VALUES ('s', 'done')")
+    synced, only_faces = b"\x01" * 16, b"\x02" * 16
+    # лицо 1: копия вектора из face_embeddings (несколько эмбеддеров); лицо 2: один эмбеддер —
+    # вектор жил только в faces
+    db.execute("INSERT INTO faces (face_id, sha256, embedding, embedder, embedder_version, embedding_dim, created_at) "
+               "VALUES (1, 's', ?, 'arcface', 'v1', 4, 5), (2, 's', ?, 'sface', 'v2', 4, 6), (3, 's', NULL, NULL, NULL, "
+               "NULL, 7)", (synced, only_faces))
+    db.execute("INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+               "VALUES (1, 'arcface', 'v1', 4, ?, 1), (1, 'sface', 'v2', 4, ?, 1)", (synced, b"\x03" * 16))
+    db.execute("INSERT INTO persons (person_id, n_faces) VALUES (10, 2), (20, 0)")
+    db.execute("INSERT INTO face_person (face_id, person_id) VALUES (1, 10), (2, 10)")
+    return db
+
+
+def test_analysis_019_moves_lone_vectors_and_drops_the_copy(tmp_path):
+    db = _analysis_at_18_with_vectors(str(tmp_path / "analysis.sqlite"))
+    try:
+        assert apply_migrations(db, upto=19, migrations=ANALYSIS_MIGRATIONS) == ["019_drop_face_embedding_copy"]
+        cols = {r["name"] for r in db.query_all("PRAGMA table_info(faces)")}
+        assert not {"embedding", "embedder", "embedder_version", "embedding_dim"} & cols
+        vectors = {(r["face_id"], r["model_name"]): (r["model_version"], r["vector"]) for r in db.query_all(
+            "SELECT * FROM face_embeddings")}
+        assert vectors[(2, "sface")] == ("v2", b"\x02" * 16)  # перенесён, не потерян
+        assert vectors[(1, "arcface")] == ("v1", b"\x01" * 16) and len(vectors) == 3
+        persons = {r["person_id"]: r["embedder"] for r in db.query_all("SELECT person_id, embedder FROM persons")}
+        assert persons == {10: "arcface", 20: None}  # 1 arcface + 1 sface — поровну, по имени
+        assert any(".pre-019." in n for n in os.listdir(tmp_path / "backups"))
+    finally:
+        db.close()
+
+
+def test_analysis_019_stops_when_a_vector_would_be_lost(tmp_path):
+    db = _analysis_at_18_with_vectors(str(tmp_path / "analysis.sqlite"))
+    try:
+        # тот же ключ (лицо, модель, версия), другие байты — переносить нельзя, удалять тоже
+        db.execute("INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+                   "VALUES (2, 'sface', 'v2', 4, ?, 1)", (b"\x09" * 16,))
+        with pytest.raises(RuntimeError, match="не совпал"):
+            apply_migrations(db, migrations=ANALYSIS_MIGRATIONS)
+        assert "embedding" in {r["name"] for r in db.query_all("PRAGMA table_info(faces)")}
+        assert db.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 18
+    finally:
+        db.close()

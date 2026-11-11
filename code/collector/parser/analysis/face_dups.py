@@ -72,17 +72,21 @@ def update_pairs(db: Database, settings: Optional[PairSettings] = None, *, now: 
                  primary: str = "sface", log: Callable[[str], None] = print) -> dict[str, int]:
     """Найти пары для лиц, которые ещё не сравнивались. Вернуть счётчики."""
     s = settings or PairSettings()
+    from .cluster import PRIMARY_VECTOR_COLS, PRIMARY_VECTOR_JOIN, primary_model
+
+    primary = primary_model(db, primary)  # векторы модели личности — в face_embeddings (D-067)
     rows = db.query_all(
-        """
-        SELECT f.face_id, f.sha256, f.embedding, f.embedding_dim, f.embedder,
+        f"""
+        SELECT f.face_id, f.sha256, {PRIMARY_VECTOR_COLS}, ? AS embedder,
                fp.person_id, q.total AS quality, q.inter_eye_px, ai.phash
           FROM faces f
+          {PRIMARY_VECTOR_JOIN}
           JOIN face_person fp ON fp.face_id = f.face_id
           LEFT JOIN face_quality q ON q.face_id = f.face_id
           LEFT JOIN analysis_images ai ON ai.sha256 = f.sha256
-         WHERE f.embedding IS NOT NULL
          ORDER BY f.face_id
-        """
+        """,
+        (primary, primary),
     )
     faces = [r for r in rows if from_blob(r["embedding"], r["embedding_dim"]) is not None]
     if len(faces) < 2:

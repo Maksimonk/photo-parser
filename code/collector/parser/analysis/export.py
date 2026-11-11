@@ -83,7 +83,7 @@ _CANDIDATES_SQL = """
            p.best_face_id AS best_face_id,
            f.face_id AS face_id, f.sha256 AS sha256, f.image_id AS image_id,
            f.x AS x, f.y AS y, f.w AS w, f.h AS h, f.det_score AS det_score,
-           f.detector AS detector, f.embedder AS embedder, f.reject_reason AS reject_reason,
+           f.detector AS detector, p.embedder AS embedder, f.reject_reason AS reject_reason,
            a.path AS source_path,
            q.yaw AS yaw, q.pitch AS pitch, q.roll AS roll, q.pose_score AS pose_score,
            q.sharpness AS sharpness, q.sharpness_score AS sharpness_score,

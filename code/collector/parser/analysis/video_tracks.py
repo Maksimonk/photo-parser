@@ -151,7 +151,7 @@ def _match_face(faces: Sequence[Any], box: tuple[float, float, float, float]) ->
     return best
 
 
-def merge_tracks(db: Any, now: float) -> dict[str, int]:
+def merge_tracks(db: Any, now: float, model: Optional[str] = None) -> dict[str, int]:
     """Лица одного следа — в одну персону (большинство); вернуть, сколько лиц перенесено."""
     from . import cluster
 
@@ -184,7 +184,7 @@ def merge_tracks(db: Any, now: float) -> dict[str, int]:
                     touched.update({p, target})
                     moved += 1
         if touched:
-            cluster.refresh_persons(db, touched, now)
+            cluster.refresh_persons(db, touched, now, model=model)
     return {"tracks": len(tracks), "moved": moved}
 
 

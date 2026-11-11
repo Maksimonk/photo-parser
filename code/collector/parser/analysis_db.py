@@ -899,6 +899,44 @@ def _018_face_pairs_live_persons(db: Database) -> None:
         db.execute(V_FACE_PAIRS)
 
 
+# --- 019: вектор лица — только в face_embeddings (D-067) ----------------------------------------
+# faces.embedding/embedder/embedder_version/embedding_dim копировали ответ основного эмбеддера из
+# face_embeddings (кроме профиля с одним эмбеддером — там вектор жил только в faces). Перед удалением
+# такие векторы переносятся в face_embeddings, затем сверка: каждый прежний вектор есть там байт в
+# байт, иначе миграция прерывается (копия базы уже в backups/). Модель, которой построены персоны,
+# теперь в persons.embedder (по ней видно, что эмбеддер личности сменился и персоны пора пересобрать).
+_FACE_EMBEDDING_COPY = ("embedding", "embedder", "embedder_version", "embedding_dim")
+
+
+def _019_drop_face_embedding_copy(db: Database) -> None:
+    from .db.migrations import pre_migration_backup
+
+    pre_migration_backup(db, "pre-019")
+    with db.transaction():
+        cols = _columns(db, "faces")
+        if "embedder" not in _columns(db, "persons"):
+            db.execute("ALTER TABLE persons ADD COLUMN embedder TEXT")
+        if "embedding" in cols:
+            db.execute(
+                "INSERT OR IGNORE INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+                "SELECT face_id, COALESCE(embedder, 'legacy'), COALESCE(embedder_version, ''), "
+                "COALESCE(embedding_dim, length(embedding) / 4), embedding, COALESCE(created_at, 0) "
+                "FROM faces WHERE embedding IS NOT NULL")
+            lost = db.query_one(
+                "SELECT COUNT(*) AS n FROM faces f WHERE f.embedding IS NOT NULL AND NOT EXISTS ("
+                "SELECT 1 FROM face_embeddings e WHERE e.face_id = f.face_id AND e.vector = f.embedding)")
+            if lost and int(lost["n"]):
+                raise RuntimeError(f"019: у {lost['n']} лиц вектор faces.embedding не совпал с face_embeddings — "
+                                   "колонки не удалены, база не тронута (копия в backups/)")
+            db.execute(
+                "UPDATE persons SET embedder = (SELECT f.embedder FROM face_person fp JOIN faces f "
+                "ON f.face_id = fp.face_id WHERE fp.person_id = persons.person_id AND f.embedder IS NOT NULL "
+                "GROUP BY f.embedder ORDER BY COUNT(*) DESC, f.embedder LIMIT 1) WHERE embedder IS NULL")
+        for column in _FACE_EMBEDDING_COPY:
+            if column in cols:
+                db.execute(f"ALTER TABLE faces DROP COLUMN {column}")
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -934,6 +972,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(16, "016_video_face_tracks", _VIDEO_TRACKS_SCHEMA),
     Migration(17, "017_indexes_time_fix", run=_017_indexes_time_fix),
     Migration(18, "018_face_pairs_live_persons", run=_018_face_pairs_live_persons),
+    Migration(19, "019_drop_face_embedding_copy", run=_019_drop_face_embedding_copy),
 )
 
 
