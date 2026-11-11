@@ -27,7 +27,7 @@ from .models import (
 
 # колонки, которые нельзя перетирать при повторной встрече того же URL:
 # первое обнаружение и создание записи — исторические факты
-_UPSERT_KEEP_ORIGINAL = frozenset({"image_id", "source_url_key", "discovered_at", "created_at"})
+_UPSERT_KEEP_ORIGINAL = frozenset({"image_id", "source_url_key", "created_at"})
 
 # скачанный/удалённый файл нельзя «понизить» повторным 404 того же URL:
 # байты на диске и решение --delete-run важнее транзитной ошибки сети
@@ -74,17 +74,16 @@ class ImageRepository:
         source_url = urls.stored_http_url(row["source_url"])
         row["source_url"] = source_url
         row["source_url_key"] = urls.url_key(source_url)
-        row.setdefault("image_domain", urls.normalize_domain(source_url))
         page_url = row.get("page_url")
+        page_domain = None
         if page_url:
             page_url = urls.stored_http_url(page_url)
             row["page_url"] = page_url
-            row.setdefault("page_domain", urls.normalize_domain(page_url))
+            page_domain = urls.normalize_domain(page_url)
         # domain = домен страницы, а не CDN: датасет группируется по сайтам-источникам,
-        # а картинки одного сайта могут лежать на десятке разных CDN
-        row.setdefault("domain", row.get("page_domain") or row["image_domain"])
+        # а картинки одного сайта могут лежать на десятке разных CDN (нет страницы — домен картинки)
+        row.setdefault("domain", page_domain or urls.normalize_domain(source_url))
         now = utcnow()
-        row.setdefault("discovered_at", now)
         row["created_at"] = row.get("created_at") or now
         row["updated_at"] = now
         if row.get("download_status") == DOWNLOAD_DOWNLOADED:

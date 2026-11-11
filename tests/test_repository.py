@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from parser.db import (
@@ -21,16 +23,15 @@ def test_insert_and_get_by_id(images):
     row = images.get(image_id)
     assert row["source_url"].endswith("person_123456.jpg")
     assert row["file_size"] == 1234
-    assert row["discovered_at"] and row["created_at"] and row["updated_at"]
+    assert row["created_at"] and row["updated_at"]
 
 
 def test_domains_are_normalised(images):
     image_id = images.save(record())
     row = images.get(image_id)
-    # domain = домен страницы (без www), CDN хранится отдельно
+    # domain = домен страницы (без www), не CDN; отдельных page_domain/image_domain нет (D-067)
     assert row["domain"] == "example.com"
-    assert row["page_domain"] == "example.com"
-    assert row["image_domain"] == "cdn.example.com"
+    assert "page_domain" not in row.keys() and "image_domain" not in row.keys()
 
 
 def test_nullable_fields_stay_null(images):
@@ -111,10 +112,23 @@ def test_mark_failed_does_not_un_download(images):
     assert row["download_attempts"] == 1
 
 
-def test_discovered_at_is_not_overwritten_on_update(images):
-    image_id = images.save(record(discovered_at="2020-01-01T00:00:00+00:00"))
-    images.save(record(discovered_at="2026-01-01T00:00:00+00:00"))
-    assert images.get(image_id)["discovered_at"].startswith("2020-01-01")
+def test_created_at_is_not_overwritten_on_update(images):
+    """Когда найдена — created_at (бывший discovered_at всегда был ему равен, D-067)."""
+    image_id = images.save(record())
+    images.db.execute("UPDATE images SET created_at = '01.01.2020 00:00:00 UTC' WHERE image_id = ?", (image_id,))
+    images.save(record(file_size=10))
+    assert images.get(image_id)["created_at"] == "01.01.2020 00:00:00 UTC"
+
+
+def test_response_details_live_in_metadata_json(images):
+    """color_mode, etag, last_modified, frame_url — ключи metadata_json, повторная запись их не теряет."""
+    image_id = images.save(record(color_mode="RGB", etag='"abc"', last_modified="Mon, 01 Jan 2026 00:00:00 GMT",
+                                  frame_url="https://www.example.com/frame", metadata={"page": {"k": 1}}))
+    images.save(record(file_size=10))  # проход без этих сведений
+    meta = json.loads(images.get(image_id)["metadata_json"])
+    assert meta == {"page": {"k": 1}, "color_mode": "RGB", "etag": '"abc"',
+                    "last_modified": "Mon, 01 Jan 2026 00:00:00 GMT", "frame_url": "https://www.example.com/frame"}
+    assert not {"color_mode", "etag", "last_modified", "frame_url"} & set(images.get(image_id).keys())
 
 
 def test_find_by_sha256_returns_earliest_row(images):

@@ -24,10 +24,12 @@ def _db(tmp_path):
             db.execute("INSERT INTO links (link_id, url, source_url, status, url_key, domain, discovered_at, "
                        "lease_expires_at) VALUES (?, ?, ?, ?, ?, ?, 'x', ?)",
                        (i, url, url, status, url, url.split("/")[2], lease))
-        db.execute("INSERT INTO images (image_id, source_url, source_url_key, page_url, page_domain, domain, path, "
-                   "sha256, download_status, discovered_at, created_at, updated_at) VALUES "
-                   "(1, 'https://cdn.e.ru/p.jpg', 'k1', 'https://e.ru/1', 'e.ru', 'cdn.e.ru', 'x.jpg', 's', "
-                   "'downloaded', 'x', 'x', 'x')")
+        # domain картинки со страницей — домен страницы (не CDN); без страницы — домен картинки, не сайт
+        db.execute("INSERT INTO images (image_id, source_url, source_url_key, page_url, domain, path, "
+                   "sha256, download_status, created_at, updated_at) VALUES "
+                   "(1, 'https://cdn.e.ru/p.jpg', 'k1', 'https://e.ru/1', 'e.ru', 'x.jpg', 's', "
+                   "'downloaded', 'x', 'x'), (2, 'https://cdn.z.ru/q.jpg', 'k2', NULL, 'cdn.z.ru', 'y.jpg', 't', "
+                   "'downloaded', 'x', 'x')")
         host = socket.gethostname()
         for run_id, status, url, pid in ((1, "finished", "https://www.f.ru/", None),
                                          (2, "running", "https://g.ru/", 999999),   # процесс умер — не «сейчас»

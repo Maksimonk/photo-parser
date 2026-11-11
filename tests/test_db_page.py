@@ -26,8 +26,8 @@ def ctx(dataset):
     collector = initialize_database()
     for i in range(1, 8):
         collector.execute(
-            "INSERT INTO runs (run_id, status, started_at, metadata_json) VALUES (?, ?, ?, ?)",
-            (i, "finished" if i % 2 else "running", f"0{i}.10.2026 10:00:00 UTC", None))
+            "INSERT INTO runs (run_id, status, started_at) VALUES (?, ?, ?)",
+            (i, "finished" if i % 2 else "running", f"0{i}.10.2026 10:00:00 UTC"))
     collector.close()
     analysis = initialize_analysis_database()
     analysis.execute("INSERT INTO analysis_images (sha256, status) VALUES (?, 'done')", ("a" * 64,))

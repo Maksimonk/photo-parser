@@ -97,9 +97,9 @@ def test_meta_columns_are_seeded_and_reseeded_when_dictionary_changes(dataset, m
     try:
         n = db.query_one("SELECT COUNT(*) AS n FROM meta_columns")["n"]
         assert n == len(dd.rows_for(dd.COLLECTOR))
-        row = db.query_one("SELECT description, deprecated FROM meta_columns "
-                           "WHERE db = 'collector' AND tbl = 'sites' AND col = 'settings_json'")
-        assert row["deprecated"] == 1
+        row = db.query_one("SELECT description, unit, deprecated FROM meta_columns "
+                           "WHERE db = 'collector' AND tbl = 'sites' AND col = 'backoff_until'")
+        assert row["description"] and row["unit"] == "epoch" and row["deprecated"] == 0
         assert dd.sync_meta_columns(db, dd.COLLECTOR) is False  # без изменений — не трогаем
     finally:
         db.close()

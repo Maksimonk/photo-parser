@@ -60,10 +60,10 @@ def add_face(db, face_id: int, sha: str, *, vec=None, person=None, box=(100, 100
 def add_source(cdb, image_id: int, sha: str, url: str, page: str) -> None:
     domain = page.split("/")[2]
     cdb.execute(
-        "INSERT INTO images (image_id, source_url, source_url_key, page_url, page_domain, domain, sha256, "
-        "download_status, discovered_at, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 'downloaded', 'x', 'x', 'x')",
-        (image_id, url, url, page, domain, domain, sha))
+        "INSERT INTO images (image_id, source_url, source_url_key, page_url, domain, sha256, "
+        "download_status, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'downloaded', 'x', 'x')",
+        (image_id, url, url, page, domain, sha))
 
 
 def clusters(db) -> dict[str, dict]:

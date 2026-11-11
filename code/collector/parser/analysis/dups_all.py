@@ -369,10 +369,10 @@ class _Collector:
             return out
         for part in _chunks(list(shas)):
             for r in self.conn.execute(
-                    f"SELECT sha256, source_url, page_url, page_domain, domain FROM images "
+                    f"SELECT sha256, source_url, page_url, domain FROM images "
                     f"WHERE sha256 IN ({_marks(len(part))})", list(part)):
                 item = out.setdefault(r["sha256"], {"domains": set(), "urls": set(), "pages": set()})
-                for d in (_norm_domain(r["page_domain"]) or _norm_domain(r["domain"]), _host(r["page_url"])):
+                for d in (_norm_domain(r["domain"]), _host(r["page_url"])):
                     if d:
                         item["domains"].add(d)
                 if r["source_url"]:

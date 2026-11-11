@@ -369,7 +369,6 @@ class ImageStore:
                 width=info.width,
                 height=info.height,
                 color_mode=info.color_mode,
-                frame_count=info.frame_count,
                 sha256=digest,
                 phash=verdict.phash,
                 phash_algo=imageinfo.PHASH_ALGO if verdict.phash else None,

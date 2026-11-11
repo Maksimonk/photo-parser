@@ -278,10 +278,10 @@ def _sources(conn: sqlite3.Connection, has_collector: bool, shas: Sequence[str])
 
     for part in _chunks(list(shas)):
         for r in conn.execute(
-                f"SELECT image_id, sha256, source_url, page_url, page_title, page_domain, domain, path "
+                f"SELECT image_id, sha256, source_url, page_url, page_title, domain, path "
                 f"FROM c.images WHERE sha256 IN ({_marks(len(part))}) ORDER BY image_id", list(part)):
             item = out.get(r["sha256"])
-            domain = _norm_domain(r["page_domain"]) or _norm_domain(r["domain"]) or _host(r["page_url"])
+            domain = _norm_domain(r["domain"]) or _host(r["page_url"])
             if item is None:
                 item = out[r["sha256"]] = {**dict(r), "domain": domain, "domains": set()}
             if domain:
@@ -581,8 +581,10 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
             rows_by_sha: dict[str, list[list[Any]]] = {sha: [] for sha in part}
             if has_collector:
                 for r in conn.execute(
-                        f"SELECT image_id, sha256, source_url, page_url, page_title, COALESCE(page_domain, domain) AS d, "
-                        f"discovered_at FROM c.images WHERE sha256 IN ({_marks(len(part))}) ORDER BY image_id",
+                        f"SELECT image_id, sha256, source_url, page_url, page_title, domain AS d, "
+                        # прежнее имя колонки выгрузки: images.discovered_at всегда равнялся created_at (D-067)
+                        f"created_at AS discovered_at FROM c.images WHERE sha256 IN ({_marks(len(part))}) "
+                        f"ORDER BY image_id",
                         list(part)):
                     rows_by_sha[r["sha256"]].append(["image", r["image_id"], r["source_url"], r["page_url"],
                                                      r["page_title"], r["d"], r["discovered_at"]])

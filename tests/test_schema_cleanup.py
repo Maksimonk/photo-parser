@@ -53,6 +53,40 @@ def test_collector_004_indexes_trigger_and_iso_times(tmp_path):
         db.close()
 
 
+# --- сбор 005 -----------------------------------------------------------------------------------
+
+
+def test_collector_005_moves_response_details_to_metadata_and_drops_columns(tmp_path):
+    import json
+
+    db = Database(str(tmp_path / "database.sqlite"))
+    try:
+        apply_migrations(db, upto=4)
+        db.execute("INSERT INTO runs (run_id, status, started_at) VALUES (1, 'finished', 'x')")
+        db.execute("INSERT INTO images (image_id, source_url, source_url_key, page_url, domain, page_domain, "
+                   "image_domain, color_mode, frame_count, etag, last_modified, frame_url, discovered_at, "
+                   "created_at, updated_at, metadata_json) VALUES "
+                   "(1, 'https://c/1.jpg', 'c/1.jpg', 'https://a/p', 'a', 'a', 'c', 'RGB', 1, '\"e1\"', 'Mon', "
+                   "'https://a/f', 'x', 'x', 'x', '{\"page\": {\"k\": 1}}'), "
+                   "(2, 'https://c/2.jpg', 'c/2.jpg', NULL, 'c', NULL, 'c', NULL, NULL, NULL, NULL, NULL, 'x', 'x', "
+                   "'x', NULL)")
+        assert apply_migrations(db, upto=5) == ["005_drop_dead_columns"]
+        cols = {r["name"] for r in db.query_all("PRAGMA table_info(images)")}
+        gone = {"page_domain", "image_domain", "frame_count", "discovered_at", "color_mode", "etag",
+                "last_modified", "frame_url"}
+        assert not gone & cols
+        assert "metadata_json" not in {r["name"] for r in db.query_all("PRAGMA table_info(runs)")}
+        assert "settings_json" not in {r["name"] for r in db.query_all("PRAGMA table_info(sites)")}
+        meta = {r["image_id"]: r["metadata_json"] for r in db.query_all("SELECT image_id, metadata_json FROM images")}
+        assert json.loads(meta[1]) == {"page": {"k": 1}, "color_mode": "RGB", "etag": '"e1"', "last_modified": "Mon",
+                                       "frame_url": "https://a/f"}
+        assert meta[2] is None  # нечего переносить — metadata_json не появляется
+        assert db.query_one("SELECT COUNT(*) AS n FROM runs")["n"] == 1
+        assert any(".pre-005." in n for n in os.listdir(tmp_path / "backups"))
+    finally:
+        db.close()
+
+
 # --- анализ 017 ---------------------------------------------------------------------------------
 
 

@@ -3,7 +3,7 @@
 В файле — домены, которые **спарсены или парсятся прямо сейчас**, по базе сбора:
 
 * есть разобранная страница этого домена (``links.status = 'parsed'``);
-* с его страниц сохранены картинки (``images.page_domain``) — так виден и сбор, прерванный
+* с его страниц сохранены картинки (``images.domain`` строк со страницей) — так виден и сбор, прерванный
   посреди страницы или прогона (kill, сбой питания): страница уже открывалась и разбиралась;
 * прогон по нему завершён (``runs.status = 'finished'``);
 * его страница в работе сейчас: ``links.status = 'parsing'`` с живой арендой или идущий прогон
@@ -61,7 +61,9 @@ def parsed_domains(db: Any) -> list[str]:
     for sql, params in (
             ("SELECT DISTINCT domain FROM links WHERE status = 'parsed'", ()),
             ("SELECT DISTINCT domain FROM links WHERE status = 'parsing' AND lease_expires_at > ?", (now,)),
-            ("SELECT DISTINCT page_domain FROM images WHERE page_domain IS NOT NULL AND page_domain != ''", ())):
+            # домен страницы картинки (без страницы domain — домен самой картинки, CDN: не сайт)
+            ("SELECT DISTINCT domain FROM images WHERE page_url IS NOT NULL AND domain IS NOT NULL "
+             "AND domain != ''", ())):
         for row in db.query_all(sql, params):
             d = _clean(row[0])
             if d:
