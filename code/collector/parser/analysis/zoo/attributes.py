@@ -345,14 +345,16 @@ class MediaPipeLandmarker:
             base_options=BaseOptions(model_asset_path=model_path),
             output_face_blendshapes=True,
             output_facial_transformation_matrixes=True,
-            num_faces=1,
+            num_faces=4,  # в кропе с запасом может быть и сосед: берётся лицо на месте рамки (D-063)
         )
         self._net = vision.FaceLandmarker.create_from_options(options)
 
     def predict(self, ctx: FaceContext) -> list[Prediction]:
         import mediapipe as mp
 
-        crop, _ = ctx.crop(margin=0.5, square=True)
+        from ..pose.backends.landmark_models import pick_landmarks
+
+        crop, (cx0, cy0) = ctx.crop(margin=0.5, square=True)
         if crop.size == 0 or min(crop.shape[:2]) < 24:
             return [Prediction(a, null_reason="face_too_small") for a in self.attributes]
         image = mp.Image(image_format=mp.ImageFormat.SRGB,
@@ -360,11 +362,15 @@ class MediaPipeLandmarker:
         result = self._net.detect(image)
         if not result.face_landmarks:
             return [Prediction(a, null_reason="landmarker_no_face") for a in self.attributes]
-        shapes = {c.category_name: float(c.score) for c in (result.face_blendshapes or [[]])[0]}
+        d = ctx.detection
+        i = pick_landmarks(result.face_landmarks, (d.x - cx0, d.y - cy0, d.w, d.h), crop.shape[1], crop.shape[0])
+        if i is None:  # MediaPipe нашёл в кропе только соседа: ответ был бы о чужом лице
+            return [Prediction(a, null_reason="other_face") for a in self.attributes]
+        shapes = {c.category_name: float(c.score) for c in (result.face_blendshapes or [[]] * (i + 1))[i]}
         out: list[Prediction] = []
         yaw = pitch = roll = None
         if result.facial_transformation_matrixes:
-            y, p, r = rotation_to_euler(np.asarray(result.facial_transformation_matrixes[0]))
+            y, p, r = rotation_to_euler(np.asarray(result.facial_transformation_matrixes[i]))
             # pitch без смены знака: замер на AFLW2000-3D (analysis/pose) — у −p знак был обратный
             yaw, pitch, roll = -y, p, -r
         out += _pose_predictions(yaw, pitch, roll, confidence=0.85)
@@ -383,8 +389,8 @@ class MediaPipeLandmarker:
         out.append(Prediction.categorical(
             "expression", {"smile": p_smile, "other": p_other,
                            "neutral": max(0.0, 1 - p_smile - p_other)}))
-        out.append(self._gaze(result.face_landmarks[0], yaw))
-        out.append(self._eye_color(ctx, crop, result.face_landmarks[0], blink, shapes))
+        out.append(self._gaze(result.face_landmarks[i], yaw))
+        out.append(self._eye_color(ctx, crop, result.face_landmarks[i], blink, shapes))
         return out
 
     @staticmethod

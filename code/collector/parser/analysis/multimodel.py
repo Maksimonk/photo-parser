@@ -453,14 +453,30 @@ def has_predictions(db: Database, face_id: int, model: str, version: str) -> boo
     return row is not None
 
 
-def images_missing_models(db: Database, versions: dict[str, str]) -> list[str]:
+def images_missing_models(db: Database, versions: dict[str, str], tags: Optional[dict[int, str]] = None) -> list[str]:
     """Картинки, у лиц которых нет ответа какой-то модели этой версии (модель новая/обновлена).
 
     Только картинки, где этап атрибутов уже прошёл: остальные и так в очереди. Только
     годные лица: у отбракованных атрибуты не считаются, а лицо, ставшее годным
     (человек вернул его, файл снова на месте), так попадёт в очередь само.
+
+    ``tags`` — приписка версии лица (``isolate.face_tags``): лицо с соседями ждёт ответ версии
+    «модель+iso» (посчитанный с закрытыми соседями, D-063), без соседей — просто «модель».
     """
     shas: set[str] = set()
+    if tags is not None and any(tags.values()):
+        for model, version in versions.items():
+            rows = db.query_all(
+                "SELECT f.face_id, f.sha256, (SELECT GROUP_CONCAT(p.model_version, char(10)) FROM "
+                "(SELECT DISTINCT model_version FROM face_attribute_predictions WHERE face_id = f.face_id "
+                "AND model_name = ?) p) AS versions FROM faces f "
+                "JOIN analysis_jobs j ON j.sha256 = f.sha256 AND j.stage = 'attributes' AND j.status = 'done' "
+                "WHERE f.reject_reason IS NULL", (model,))
+            for r in rows:
+                want = version + tags.get(int(r["face_id"]), "")
+                if want not in (r["versions"] or "").split("\n"):
+                    shas.add(r["sha256"])
+        return sorted(shas)
     for model, version in versions.items():
         rows = db.query_all(
             "SELECT DISTINCT f.sha256 FROM faces f "

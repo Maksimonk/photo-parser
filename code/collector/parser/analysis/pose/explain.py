@@ -25,7 +25,7 @@ from .cone import facing_vector
 
 _LOCK = threading.Lock()  # модели в процессе дашборда — по одному лицу за раз
 _FILTERS: dict[str, Any] = {}  # фильтр (с загруженными моделями) — один на версию
-CACHE_VERSION = 1
+CACHE_VERSION = 2  # 2: соседние лица закрыты (D-063), MediaPipe берёт лицо на месте рамки
 
 MODE_TEXT = {
     "median_cone": "итог — ответ участника со средним по величине конусом: для трёх участников это "
@@ -190,7 +190,9 @@ def explain(db: Any, face_id: int, cfg: Any, *, data_dir: str, cache_dir: str, l
     from .runtime import PoseFilter
 
     version = PoseFilter.from_config(cfg, override="all" if extra else None, log=lambda _m: None).decision_key()
-    key = hashlib.sha1(json.dumps([CACHE_VERSION, face_id, out["box"], out["landmarks5"], version, extra],
+    me = _with_neighbours(db, out["sha256"], face_id, cfg)
+    hidden = sorted(o["face_id"] for o in me["hits"]) if me else []
+    key = hashlib.sha1(json.dumps([CACHE_VERSION, face_id, out["box"], out["landmarks5"], version, extra, hidden],
                                   default=str).encode()).hexdigest()[:16]
     path = os.path.join(cache_dir, f"{face_id}-{key}.json")
     if os.path.isfile(path):
@@ -206,6 +208,11 @@ def explain(db: Any, face_id: int, cfg: Any, *, data_dir: str, cache_dir: str, l
     except Exception as exc:  # noqa: BLE001 — файла нет / битый: без живого разбора
         out["live_error"] = f"исходник не читается ({type(exc).__name__})"
         return out
+    if me and me["hits"]:  # как в анализе: соседние лица закрыты, модели смотрят только на это лицо
+        from ..isolate import isolate
+
+        bgr, _ = isolate(bgr, me, me["others"])
+        out["hidden_neighbours"] = hidden
     out["live"] = live(bgr, out, cfg, extra=extra)
     os.makedirs(cache_dir, exist_ok=True)
     tmp = f"{path}.tmp{os.getpid()}"
@@ -213,6 +220,19 @@ def explain(db: Any, face_id: int, cfg: Any, *, data_dir: str, cache_dir: str, l
         json.dump(out["live"], fh, ensure_ascii=False)
     os.replace(tmp, path)
     return out
+
+
+def _with_neighbours(db: Any, sha256: str, face_id: int, cfg: Any) -> Optional[dict[str, Any]]:
+    """Лицо с соседями для ``isolate`` (``hits`` — кого закрыть); выключено или лица нет — None."""
+    if not getattr(cfg, "face_isolate_models", True):
+        return None
+    from .. import isolate
+    from ..quality import NOT_REAL_FACES
+
+    me = isolate.image_faces(db.query_all, sha256, NOT_REAL_FACES).get(int(face_id))
+    if me is not None:
+        me["hits"] = isolate.neighbours(me, me["others"])
+    return me
 
 
 def _load_bgr(path: str) -> Any:

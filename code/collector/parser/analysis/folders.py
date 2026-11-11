@@ -18,8 +18,9 @@
   Кадр никогда не сдвигается: лицо всегда на своём месте, часть кадра за краем фото — чёрная.
   Измеренный наклон и поворот — ``face_level``.
   Запас ограничен: край кадра — не дальше ``face_crop_max_margin`` (30 % размера лица) от самого
-  лица, даже если один детектор обвёл его намного шире. Другие лица, попавшие в кадр, размыты
-  (``face_crop_blur_others``): модель, обучаемая на кропах, смотрит только на это лицо.
+  лица, даже если один детектор обвёл его намного шире. Другие лица, попавшие в кадр, не видны
+  (``face_crop_others``, D-063: trim — кадр подрезан со стороны соседа, cover — голова соседа
+  закрыта серым, blur — сильно размыта): модель, обучаемая на кропах, смотрит только на это лицо.
   ``tight`` — квадрат: голова целиком с полем ``face_crop_tight_margin``;
 * ``annotated/<домен>/<номер>_<подпись>.jpg`` — фото с лицами: рамка и номер каждого
   лица, уверенность детектора в процентах; зелёная — годное лицо, жёлтая — под вопросом,
@@ -57,7 +58,7 @@ from .quality import NOT_REAL_FACES
 
 FOLDERS = ("raw", "faces", "annotated")
 FALSE_FACES = NOT_REAL_FACES
-CROP_CODE_VERSION = 8  # 8: запас не дальше max_margin лица, соседние лица размыты; 7: общая рамка моделей +expand, 3:4, без сдвига, за краем — чёрное; 6: выпрямление голосованием (глаза + оценщики позы), кадр сдвигается/сужается у края; 5: выпрямление по линии глаз; 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
+CROP_CODE_VERSION = 9  # 9: соседние лица закрыты целиком (голова с волосами, cover/trim/blur, D-063); 8: запас не дальше max_margin лица, соседние лица размыты; 7: общая рамка моделей +expand, 3:4, без сдвига, за краем — чёрное; 6: выпрямление голосованием (глаза + оценщики позы), кадр сдвигается/сужается у края; 5: выпрямление по линии глаз; 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _SPACES = re.compile(r"\s+")
 
@@ -72,7 +73,12 @@ class CropSettings:
     margin: float = 0.15  # tight: поле вокруг головы (доля её размера) — немного окружения
     padding: str = "replicate"  # не используется: за краем фото — всегда чёрное
     level: bool = True  # выпрямить к 0° (pose/level.py)
-    blur_others: bool = True  # размыть другие лица, попавшие в кадр
+    others: str = "trim"  # соседние лица в кадре: trim — подрезать и закрыть, cover — закрыть, blur — размыть, off
+
+    @property
+    def blur_others(self) -> bool:
+        """Соседние лица в кадре как-то прячутся (любой режим, кроме off)."""
+        return self.others != "off"
 
     @classmethod
     def from_config(cls, cfg: AnalysisConfig) -> "CropSettings":
@@ -80,12 +86,25 @@ class CropSettings:
                    max_margin=getattr(cfg, "face_crop_max_margin", 0.3),
                    aspect=cfg.face_crop_aspect, margin=cfg.face_crop_tight_margin,
                    padding=cfg.face_crop_padding, level=getattr(cfg, "face_crop_level", True),
-                   blur_others=getattr(cfg, "face_crop_blur_others", True))
+                   others=crop_others(cfg))
 
     def key(self) -> str:
         # версия кода кропа в ключе: поменялась геометрия — лица пересобираются сами
         data = {**dataclasses.asdict(self), "code": CROP_CODE_VERSION}
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def crop_others(cfg: AnalysisConfig) -> str:
+    """Режим соседних лиц в кропе: ``face_crop_others``.
+
+    Прежнее ``face_crop_blur_others = false`` (D-055) — off, пока режим не выбран явно (не trim).
+    """
+    mode = str(getattr(cfg, "face_crop_others", "trim"))
+    if mode not in ("trim", "cover", "blur", "off"):
+        mode = "trim"
+    if mode == "trim" and not getattr(cfg, "face_crop_blur_others", True):
+        return "off"
+    return mode
 
 
 # рамка детектора — брови…подбородок; голова целиком (лоб, волосы, уши) — с запасом
@@ -143,7 +162,7 @@ def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings,
     """Кроп лица по кадру ``crop_frame``: лицо на своём месте, часть кадра за краем фото — чёрная.
 
     ``others`` — остальные лица снимка (по умолчанию ``face["others"]``, ``frame.attach_others``):
-    попавшие в кадр размываются (``s.blur_others``), сколько — ``face["blurred_others"]``.
+    попавшие в кадр, закрываются (``s.others``), сколько — ``face["blurred_others"]``.
     Второе значение — всегда None (раньше — доля лица, когда бралось фото целиком). Итог
     выравнивания (на сколько повёрнут, пояснение) — в ``face["level_done"]`` для ``face_level``.
     """
@@ -154,8 +173,8 @@ def face_crop(bgr: np.ndarray, face: dict[str, Any], s: CropSettings,
         note += "; часть кадра за краем фото — чёрная"
     face["level_done"] = (frame.angle, note)
     others = face.get("others") if others is None else others
-    src, cut, face["blurred_others"] = (fr.hide_others(bgr, frame, face, others) if s.blur_others and others
-                                        else (bgr, frame, 0))
+    src, cut, face["blurred_others"] = (fr.hide_others(bgr, frame, face, others, s.others)
+                                        if s.blur_others and others else (bgr, frame, 0))
     return cut.cut(src), None
 
 
@@ -432,7 +451,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         sigs = {i: f"{fm.x0},{fm.y0},{fm.x1},{fm.y1},{fm.angle:.1f}" for i, fm in frames.items()}
         if crop.blur_others:  # и кого размыли: сосед появился или ушёл — кроп пересоберётся
             for f in real:
-                hidden = fr.others_key(frames[f["face_id"]], f["others"])
+                hidden = fr.others_key(frames[f["face_id"]], f["others"], f)
                 sigs[f["face_id"]] += f";hide={hidden}" if hidden else ""
         sig_ann = json.dumps([(f["face_id"], sigs[f["face_id"]], f["reject_reason"], f["decision"]) for f in real]) + fill
         good = list(enumerate(real, 1))

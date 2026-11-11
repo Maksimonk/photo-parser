@@ -48,15 +48,23 @@ def store_outcome(db: Database, face_id: int, outcome, filter_version: str, now:
          fin.spread, fin.confidence, outcome.decision.decision, outcome.decision.reason, now))
 
 
-def images_missing_pose(db: Database, filter_version: str) -> list[str]:
+def images_missing_pose(db: Database, filter_version: str, tags: Optional[dict[int, str]] = None) -> list[str]:
     """Картинки с лицами (кроме ложных), где итога позы нет или он посчитан другим фильтром.
 
     Отбракованные картинки (стали дублем после детекции) не в счёт: этап позы их пропускает,
-    иначе они вставали бы в очередь при каждом запуске.
+    иначе они вставали бы в очередь при каждом запуске. ``tags`` — приписка версии лица
+    (``isolate.face_tags``): у лица с соседями итог ждётся с версией «фильтр+iso» (D-063).
     """
     from ..quality import NOT_REAL_FACES
 
     marks = ",".join("?" * len(NOT_REAL_FACES))
+    if tags is not None and any(tags.values()):
+        rows = db.query_all(
+            f"SELECT f.face_id, f.sha256, d.filter_version FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 "
+            f"LEFT JOIN face_pose_decision d ON d.face_id = f.face_id "
+            f"WHERE a.status != 'rejected' AND COALESCE(f.reject_reason, '') NOT IN ({marks})", tuple(sorted(NOT_REAL_FACES)))
+        return sorted({r["sha256"] for r in rows
+                       if r["filter_version"] != filter_version + tags.get(int(r["face_id"]), "")})
     rows = db.query_all(
         f"SELECT DISTINCT f.sha256 FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 "
         f"LEFT JOIN face_pose_decision d ON d.face_id = f.face_id "

@@ -41,7 +41,7 @@ from .decode import Decoded, DecodeError, MissingFileError, decode, dhash_image,
 from .dedup import NearDupIndex, decide
 from .detectors import Detection, FaceDetector, create_detector, detect_scaled, landmarks_from_list
 from .embedders import FaceEmbedder, create_embedder, from_blob, to_blob
-from . import identity, multimodel
+from . import identity, isolate, multimodel
 from .zoo.base import FaceContext
 from .jobs import (
     STAGE_VIDEO,
@@ -1048,10 +1048,14 @@ class Pipeline:
             results: list[tuple[int, str, str, list]] = []
             not_faces: list[int] = []
             accepted: list[int] = []  # годные лица (им — атрибуты и ответы зондов)
+            neighbours = self._neighbours(faces)
             for (face_id, ctx), face in zip(contexts, faces, strict=True):
                 if self._skip_attributes(face, ctx, bgr, gray):
                     continue  # отбракованное лицо: атрибуты и флаги ему не нужны
                 accepted.append(face_id)
+                # соседние лица закрыты: модели с запасом вокруг лица видят только его (D-063);
+                # снимок-копия — только на время этого лица
+                ctx, iso_tag = self._isolated(ctx, bgr, neighbours.get(face_id))
                 gate_done = False
                 for name, model in ordered:
                     is_gate = "visible_pct" in getattr(model, "attributes", ())
@@ -1061,14 +1065,15 @@ class Pipeline:
                             not_faces.append(face_id)
                             break
                     force = name in self.force_models or refill
-                    if not force and multimodel.has_predictions(self.db, face_id, name, model.version):
+                    version = model.version + iso_tag
+                    if not force and multimodel.has_predictions(self.db, face_id, name, version):
                         continue
                     try:
                         preds = model.predict(ctx)
                     except Exception as exc:  # noqa: BLE001 — одна модель не роняет лицо
                         self.log(f"[!] {name}: лицо {face_id}: {type(exc).__name__}: {exc}")
                         continue
-                    results.append((face_id, name, model.version, preds))
+                    results.append((face_id, name, version, preds))
                 else:
                     if not gate_done and self._not_face_after_gate(face, face_id, results):
                         not_faces.append(face_id)
@@ -1118,6 +1123,22 @@ class Pipeline:
         stats.done += 1
         stats.faces["predictions"] += computed
 
+    def _neighbours(self, faces: list[Any]) -> dict[int, dict[str, Any]]:
+        """Лица снимка (с рамками детекторов) и их соседи — для ``isolate`` (выключено — пусто)."""
+        if not getattr(self.cfg, "face_isolate_models", True) or len(faces) < 2:
+            return {}
+        return {f["face_id"]: f for f in isolate.with_others(self.db.query_all, faces, NOT_REAL_FACES)}
+
+    @staticmethod
+    def _isolated(ctx: FaceContext, bgr: np.ndarray, face: Optional[dict[str, Any]]) -> tuple[FaceContext, str]:
+        """Контекст лица на снимке с закрытыми соседями и приписка версии (``isolate.tag``)."""
+        if face is None:
+            return ctx, ""
+        image, covered = isolate.isolate(bgr, face, face["others"])
+        if not covered:
+            return ctx, ""
+        return FaceContext(image, ctx.detection, face_count=ctx.face_count), isolate.tag(covered)
+
     def _mark_refilled(self, sha256: str) -> None:
         """Модели картинки пересчитаны на текущей заливке прозрачности (внутри транзакции)."""
         self.db.execute("UPDATE analysis_images SET alpha_fill = ? WHERE sha256 = ?",
@@ -1155,15 +1176,18 @@ class Pipeline:
         flt = self._get_pose_filter()
         version = flt.version()
         results = []
+        neighbours = self._neighbours(self._faces(job.sha256))
         for face in faces:
             det = _detection_from_row(face)
-            out = flt.evaluate(PoseInput(bgr, (det.x, det.y, det.w, det.h), det.landmarks, det.score))
-            results.append((int(face["face_id"]), out))
+            # соседние лица закрыты: оценщики (MediaPipe ищет лицо в кропе сам) — по своему лицу (D-063)
+            ctx, iso_tag = self._isolated(FaceContext(bgr, det), bgr, neighbours.get(int(face["face_id"])))
+            out = flt.evaluate(PoseInput(ctx.bgr, (det.x, det.y, det.w, det.h), det.landmarks, det.score))
+            results.append((int(face["face_id"]), out, iso_tag))
             stats.faces[out.decision.reason or "pose_ok"] += 1
         now = self.now()
         with self.db.transaction():
-            for face_id, out in results:
-                pose_store.store_outcome(self.db, face_id, out, version, now)
+            for face_id, out, iso_tag in results:
+                pose_store.store_outcome(self.db, face_id, out, version + iso_tag, now)
             # решение применяет качество: если оно уже было — пересчитать
             if self.db.query_one("SELECT 1 AS x FROM analysis_jobs WHERE sha256 = ? AND stage = ?",
                                  (job.sha256, STAGE_QUALITY)):
@@ -1686,11 +1710,21 @@ def run_analysis(
                 if refill["faces"] or refill["redetect"]:
                     note(f"прозрачность на серой заливке: досчитать модели на {refill['faces']} картинках, "
                          f"детекцию — на {refill['redetect']}")
+            tags_cache: list[dict[int, str]] = []
+
+            def iso_tags() -> Optional[dict[int, str]]:
+                """Лицо → «+iso», если ему закрываются соседи (D-063): ответ старой версии пересчитать."""
+                if not getattr(cfg, "face_isolate_models", True):
+                    return None
+                if not tags_cache:
+                    tags_cache.append(isolate.face_tags(db.query_all, NOT_REAL_FACES))
+                return tags_cache[0]
+
             if STAGE_ATTRIBUTES in stage_list and attr_models and not reanalyze:
                 # в профиль добавили модель (или обновили её версию) — досчитать её на старых
                 # картинках; уже посчитанные модели пропускаются по версии
                 missing = multimodel.images_missing_models(
-                    db, {name: m.version for name, m in attr_models.items()})
+                    db, {name: m.version for name, m in attr_models.items()}, iso_tags())
                 if missing:
                     note(f"новые/обновлённые модели атрибутов: досчитать на {queue.requeue(missing, STAGE_ATTRIBUTES)} картинках")
             flt = pose_filter
@@ -1702,7 +1736,7 @@ def run_analysis(
                     flt = PoseFilter.from_config(cfg, override=pose_backend, log=log)
                     note(f"поза: {flt.source}")
                 # базы до этапа позы и смена выбора/порогов — досчитать позу по сохранённым лицам
-                missing = pose_store.images_missing_pose(db, flt.version())
+                missing = pose_store.images_missing_pose(db, flt.version(), iso_tags())
                 if missing:
                     note(f"поза головы: досчитать на {queue.requeue(missing, STAGE_POSE)} картинках")
                 # правила, решаемые по сохранённым ответам (единогласие оценщиков, D-062): без моделей
