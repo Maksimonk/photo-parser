@@ -223,8 +223,8 @@
       <label id="fReasonBox" hidden>Почему отклонено <select id="fReason"></select></label>
       <span class="fattrs" id="fAttrs"></span>
       <label title="Итоговый возраст (ваша метка, иначе модель MiVOLO), включительно; пусто — без границы">Возраст <input type="number" id="fAgeMin" min="0" max="110" placeholder="от" style="width:56px"> – <input type="number" id="fAgeMax" min="0" max="110" placeholder="до" style="width:56px"> лет</label>
-      <label>Сайт <select id="fDomain"><option value="">все</option></select></label>
-      <label>Порядок <select id="fSort"><option value="quality">сначала лучшее качество</option><option value="frontal">сначала самые прямые</option><option value="size">сначала крупные</option><option value="date">сначала новые</option><option value="age">сначала младшие</option><option value="age_desc">сначала старшие</option></select></label>
+      <label title="Выберите из списка или впишите часть адреса сайта; пусто — все сайты">Сайт <input id="fDomain" list="fDomainList" placeholder="все" autocomplete="off" style="width:170px"><datalist id="fDomainList"></datalist></label>
+      <label>Порядок <select id="fSort"><option value="date" selected>сначала новые</option><option value="quality">сначала лучшее качество</option><option value="frontal">сначала самые прямые</option><option value="size">сначала крупные</option><option value="age">сначала младшие</option><option value="age_desc">сначала старшие</option></select></label>
       <details id="fMoreBox"><summary>Ещё фильтры</summary><div>
         <span class="fattrs" id="fAttrsMore"></span>
         <label title="расстояние между центрами глаз на исходном фото">Лицо не мельче <select id="fEye"><option value="">любое</option><option value="30">30 px между глазами</option><option value="45">45 px</option><option value="60">60 px</option><option value="90">90 px</option></select></label>
@@ -373,8 +373,16 @@ function sourceLine(d) {
   if (!d) return "";
   if (d.source_kind === "video_frame") return `<span class="muted">кадр видео${d.frame_ms != null ? ` на ${(d.frame_ms / 1000).toFixed(1)} с` : ""}</span>`;
   if (!d.domain && !d.page_url) return '<span class="muted">источник неизвестен</span>';
-  const page = d.page_url ? ` · <a href="${esc(d.page_url)}" target="_blank" rel="noopener noreferrer" title="${esc(d.page_url)}">${esc(d.page_title || "страница")}</a>` : "";
-  return `сайт: <b>${esc(d.domain || "—")}</b>${page}`;
+  const a = (u, t) => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer" title="${esc(u)}">${esc(t)}</a>`;
+  const page = d.page_url ? ` · страница: ${a(d.page_url, d.page_title || "открыть")}` : "";
+  const photo = d.source_url ? ` · ${a(d.source_url, "само фото")}` : "";
+  // фото — ссылка (баннер новости и т.п.): куда она ведёт; та же страница — не показываем
+  const link = d.link_url && d.link_url !== d.page_url ? ` · ведёт на: ${a(d.link_url, shortUrl(d.link_url))}` : "";
+  return `сайт: <b>${esc(d.domain || "—")}</b>${page}${photo}${link}`;
+}
+function shortUrl(u) {
+  try { const x = new URL(u); const p = (x.pathname + x.search).replace(/\/$/, ""); return x.host + (p.length > 40 ? p.slice(0, 39) + "…" : p); }
+  catch (e) { return u.length > 50 ? u.slice(0, 49) + "…" : u; }
 }
 
 function toast(msg, bad) {
@@ -543,7 +551,7 @@ function foundParams() {
 function saveFoundState() {
   const p = foundParams();
   writeState({fStatus: p.status === "good" ? "" : p.status, fAngle: fval("#fAngle"), fReason: p.reason || "",
-              fSort: $("#fSort").value === "quality" ? "" : $("#fSort").value, fDomain: p.domain || "", fEye: p.min_eye || "",
+              fSort: $("#fSort").value === "date" ? "" : $("#fSort").value, fDomain: p.domain || "", fEye: p.min_eye || "",
               fQ: p.min_quality || "", fAge: p.age_min || p.age_max ? `${p.age_min || ""}-${p.age_max || ""}` : "",
               fIta: p.ita_min || p.ita_max ? `${p.ita_min || ""}/${p.ita_max || ""}` : "", fAttrs: F_ATTRS.filter((a) => p["a_" + a]).map((a) => a + ":" + p["a_" + a]).join(",")});
 }
@@ -575,10 +583,10 @@ function fillFoundControls(data) {
       `<option value="${esc(v)}">${esc(v === "unable_to_identify" ? "не определить" : vru(a, v))} (${counts[v] || 0})</option>`).join("");
     el.value = want; delete el.dataset.want;
   });
-  const dom = $("#fDomain"), dwant = dom.value || dom.dataset.want || "";
-  dom.innerHTML = '<option value="">все</option>' + Object.entries(data.domains).map(([d, n]) => `<option value="${esc(d)}">${esc(d)} (${n})</option>`).join("")
-    + (dwant && !(dwant in data.domains) ? `<option value="${esc(dwant)}">${esc(dwant)} (0)</option>` : "");
-  dom.value = dwant; delete dom.dataset.want;
+  // сайт: список для выбора + можно вписать часть адреса (поиск по вхождению)
+  const dom = $("#fDomain");
+  if (dom.dataset.want) { dom.value = dom.dataset.want; delete dom.dataset.want; }
+  $("#fDomainList").innerHTML = Object.entries(data.domains).map(([d, n]) => `<option value="${esc(d)}">${n} лиц</option>`).join("");
   const rs = $("#fReason"), rwant = rs.value || rs.dataset.want || "";
   rs.innerHTML = '<option value="">любая (кроме «не лицо»)</option>' + Object.entries(data.reasons).sort((a, b) => b[1] - a[1]).map(([r, n]) =>
     `<option value="${esc(r)}">${esc(F_REASON_RU[r] || r)} (${n})</option>`).join("");
@@ -1649,7 +1657,7 @@ function openBaseItem(it) {
   if (it.a_status != null && it.sha256) return openPhoto(it.sha256, {pose: $("#pPose").checked});
   const link = (u, t) => u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(t || u)}</a>` : "—";
   const rows = [["сайт", esc(it.page_domain || "—")], ["страница", link(it.page_url, it.page_title || it.page_url)],
-    ["адрес картинки", link(it.source_url)], ["alt", esc(it.alt_text || "—")], ["формат", esc(it.format || "—")],
+    ["адрес картинки", link(it.source_url)], ["фото ведёт на", it.link_url && it.link_url !== it.page_url ? link(it.link_url) : "—"], ["alt", esc(it.alt_text || "—")], ["формат", esc(it.format || "—")],
     ["размер", it.width && it.height ? `${it.width}×${it.height}` : "—"],
     ["файл", it.file_size ? `${Math.round(it.file_size / 1024)} КБ` : "—"], ["скачивание", esc(it.download || "—")],
     ["скачано", esc(it.downloaded_at || "—")], ["найдено", esc(it.created_at || "—")], ["анализ", esc(it.analysis || "—")]];

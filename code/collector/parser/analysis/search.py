@@ -289,9 +289,11 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
     if q.min_quality is not None:
         where.append("quality >= ?")
         params.append(float(q.min_quality))
-    if q.domain and joined:
-        where.append("domain = ?")
-        params.append(q.domain)
+    if q.domain and joined:  # точный сайт из списка или вписанная часть адреса
+        text = q.domain.strip().lower()
+        like = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where.append("(domain = ? OR domain LIKE ? ESCAPE '\\')")
+        params += [text, like]
     if q.person is not None:
         where.append("person_id = ?")
         params.append(int(q.person))

@@ -469,8 +469,8 @@ def list_face_queue(db: Database, *, min_severity: Optional[float] = None, inclu
         params += [float(after[0]), float(after[0]), int(after[1]), int(after[1]), int(after[2])]
     joined = _attach(db, collector_path)
     src_cols = ("ci.domain AS domain, ci.page_url AS page_url, ci.page_title AS page_title, "
-                "ci.source_url AS source_url," if joined else
-                "NULL AS domain, NULL AS page_url, NULL AS page_title, NULL AS source_url,")
+                f"ci.source_url AS source_url, {_link_sql(db, 'ci.')} AS link_url," if joined else
+                "NULL AS domain, NULL AS page_url, NULL AS page_title, NULL AS source_url, NULL AS link_url,")
     src_join = "LEFT JOIN col.images ci ON ci.image_id = f.image_id" if joined else ""
     rows = db.query_all(
         f"""{cte}
@@ -520,14 +520,24 @@ def queue_face(db: Database, face_id: int, *, min_severity: Optional[float] = No
     return item
 
 
+def _link_sql(db: Database, prefix: str = "") -> str:
+    """Куда ведёт ссылка на картинке (``metadata_json.page.link``); в старой базе сбора колонки нет — NULL."""
+    try:
+        cols = {r["name"] for r in db.query_all("PRAGMA col.table_info(images)")}
+    except Exception:  # noqa: BLE001
+        cols = set()
+    return f"json_extract({prefix}metadata_json, '$.page.link')" if "metadata_json" in cols else "NULL"
+
+
 def source_info(db: Database, image_id: Optional[int], collector_path: Optional[str]) -> dict[str, Any]:
-    """Откуда снимок: сайт, страница, адрес картинки (из базы сбора)."""
-    empty = {"domain": None, "page_url": None, "page_title": None, "source_url": None}
+    """Откуда снимок: сайт, страница, адрес картинки и куда ведёт ссылка на картинке (баннер новости —
+    на статью: ``metadata_json.page.link``), из базы сбора."""
+    empty = {"domain": None, "page_url": None, "page_title": None, "source_url": None, "link_url": None}
     if image_id is None or not _attach(db, collector_path):
         return empty
     try:
-        row = db.query_one("SELECT domain, page_url, page_title, source_url FROM col.images WHERE image_id = ?",
-                           (int(image_id),))
+        row = db.query_one(f"SELECT domain, page_url, page_title, source_url, {_link_sql(db)} AS link_url "
+                           "FROM col.images WHERE image_id = ?", (int(image_id),))
     except Exception:  # noqa: BLE001 — старая база сбора без колонок
         return empty
     return dict(row) if row else empty
