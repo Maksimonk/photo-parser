@@ -100,7 +100,7 @@ class Pnp5(PoseBackend):
 
     name = "pnp5"
     family = "landmark"
-    version = "pnp5-sqpnp-v1"
+    version = "pnp5-sqpnp-v2"  # v2: не сошлось — ещё попытки (другие методы и фокус)
     license = "код проекта"
     description = "solvePnP по 5 точкам детектора и средней 3D-модели лица"
 
@@ -111,7 +111,7 @@ class Pnp5(PoseBackend):
         x, y, w, h = inp.box
         width, height = inp.size
         solved = solve_pose(pts, width, height, (x + w / 2.0, y + h / 2.0))
-        if solved is None or not all(abs(v) <= 90.0 for v in solved):
+        if solved is None:
             raise PoseFailure("pnp_failed")
         yaw, pitch, roll = solved
         return yaw, pitch, roll, 0.5

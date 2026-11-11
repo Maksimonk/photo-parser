@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any, Optional
 
 import numpy as np
@@ -174,7 +173,7 @@ class Insight68Pnp(PoseBackend):
 
     name = "insight68_pnp"
     family = "landmark"
-    version = "1k3d68/pnp-iterative-meanshape"
+    version = "1k3d68/pnp-iterative-meanshape-v2"  # v2: не сошлось — ещё попытки
     license = "код MIT; веса InsightFace — только некоммерческие исследования"
     weights = ("landmark3d68",)
     description = "InsightFace 1k3d68: 68 точек + solvePnP против средней 3D-модели"
@@ -186,7 +185,7 @@ class Insight68Pnp(PoseBackend):
     def _predict(self, inp: PoseInput) -> Optional[tuple[float, float, float, float]]:
         import cv2
 
-        from ...quality import camera_matrix, euler_from_matrix
+        from ...quality import pnp_attempts
 
         pred, _ = _insight_points(self._net, inp)
         pts2d = np.ascontiguousarray(pred[:, :2], dtype=np.float64)
@@ -194,14 +193,12 @@ class Insight68Pnp(PoseBackend):
             raise PoseFailure("no_landmarks")
         x, y, w, h = inp.box
         width, height = inp.size
-        k = camera_matrix(width, height, (x + w / 2.0, y + h / 2.0))
-        ok, rvec, tvec = cv2.solvePnP(self._model, pts2d, k, None, flags=cv2.SOLVEPNP_ITERATIVE)
-        if not ok or float(np.asarray(tvec).reshape(-1)[2]) <= 0:
+        # не сошлось — ещё попытки другими методами и фокусом (pnp_attempts)
+        solved = pnp_attempts(self._model, pts2d, width, height, (x + w / 2.0, y + h / 2.0),
+                              cv2.SOLVEPNP_ITERATIVE, max_angle=180.0)
+        if solved is None:
             raise PoseFailure("pnp_failed")
-        r, _ = cv2.Rodrigues(rvec)
-        yaw, pitch, roll = euler_from_matrix(r)
-        if not all(math.isfinite(v) for v in (yaw, pitch, roll)):
-            raise PoseFailure("pnp_failed")
+        yaw, pitch, roll = solved
         return yaw, pitch, roll, 0.8
 
 

@@ -193,10 +193,10 @@ class AnalysisConfig:
     # за краем фото — чёрная, лицо остаётся на месте
     face_crop_level: bool = True
     # другие лица, попавшие в кадр (D-063, analysis/isolate.py): своё лицо не трогается никогда.
-    # trim — кадр подрезается со стороны соседа (чёрным, как часть кадра за краем фото), остаток
-    # его головы закрывается серым; cover — голова соседа с волосами закрывается серым;
-    # blur — голова соседа сильно размывается (черт не различить); off — не трогать
-    face_crop_others: str = "trim"
+    # blur (по умолчанию, D-070) — голова соседа размывается по Гауссу так, что детектор лиц её
+    # больше не находит, и ещё сильнее с запасом; trim — кадр подрезается со стороны соседа
+    # (чёрным), остаток головы закрывается серым; cover — голова закрывается серым; off — не трогать
+    face_crop_others: str = "blur"
     # прежний ключ (D-055): false — как face_crop_others = off
     face_crop_blur_others: bool = True
     # перед моделями (поворот головы, атрибуты, возраст/пол…) соседние лица закрываются серым:
@@ -369,7 +369,7 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
         if not isinstance(items, list):
             raise ValueError(f"{name}: ожидался список")
         return [str(item).strip() for item in items if str(item).strip()]
-    choices = {"face_crop_mode": ("id", "tight"), "face_crop_others": ("trim", "cover", "blur", "off"),
+    choices = {"face_crop_mode": ("id", "tight"), "face_crop_others": ("blur", "trim", "cover", "off"),
                "face_crop_padding": ("replicate", "white"),
                "pose_uncertain": ("reject", "ask")}
     if name in choices:

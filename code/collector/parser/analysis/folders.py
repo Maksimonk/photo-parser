@@ -58,7 +58,7 @@ from .quality import NOT_REAL_FACES
 
 FOLDERS = ("raw", "faces", "annotated")
 FALSE_FACES = NOT_REAL_FACES
-CROP_CODE_VERSION = 9  # 9: соседние лица закрыты целиком (голова с волосами, cover/trim/blur, D-063); 8: запас не дальше max_margin лица, соседние лица размыты; 7: общая рамка моделей +expand, 3:4, без сдвига, за краем — чёрное; 6: выпрямление голосованием (глаза + оценщики позы), кадр сдвигается/сужается у края; 5: выпрямление по линии глаз; 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
+CROP_CODE_VERSION = 10  # 10: соседи по умолчанию размыты по Гауссу до «детектор не видит лица» (D-070); 9: соседние лица закрыты целиком (голова с волосами, cover/trim/blur, D-063); 8: запас не дальше max_margin лица, соседние лица размыты; 7: общая рамка моделей +expand, 3:4, без сдвига, за краем — чёрное; 6: выпрямление голосованием (глаза + оценщики позы), кадр сдвигается/сужается у края; 5: выпрямление по линии глаз; 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _SPACES = re.compile(r"\s+")
 
@@ -73,7 +73,7 @@ class CropSettings:
     margin: float = 0.15  # tight: поле вокруг головы (доля её размера) — немного окружения
     padding: str = "replicate"  # не используется: за краем фото — всегда чёрное
     level: bool = True  # выпрямить к 0° (pose/level.py)
-    others: str = "trim"  # соседние лица в кадре: trim — подрезать и закрыть, cover — закрыть, blur — размыть, off
+    others: str = "blur"  # соседние лица в кадре: blur — размыть по Гауссу (по умолчанию), trim — подрезать и закрыть, cover — закрыть, off
 
     @property
     def blur_others(self) -> bool:
@@ -97,12 +97,12 @@ class CropSettings:
 def crop_others(cfg: AnalysisConfig) -> str:
     """Режим соседних лиц в кропе: ``face_crop_others``.
 
-    Прежнее ``face_crop_blur_others = false`` (D-055) — off, пока режим не выбран явно (не trim).
+    Прежнее ``face_crop_blur_others = false`` (D-055) — off, пока режим не выбран явно (не blur).
     """
-    mode = str(getattr(cfg, "face_crop_others", "trim"))
+    mode = str(getattr(cfg, "face_crop_others", "blur"))
     if mode not in ("trim", "cover", "blur", "off"):
-        mode = "trim"
-    if mode == "trim" and not getattr(cfg, "face_crop_blur_others", True):
+        mode = "blur"
+    if mode == "blur" and not getattr(cfg, "face_crop_blur_others", True):
         return "off"
     return mode
 

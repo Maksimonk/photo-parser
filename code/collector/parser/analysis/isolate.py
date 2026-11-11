@@ -15,9 +15,11 @@
   (повторная рамка), не сосед.
 * Для моделей сосед заливается нейтральным серым (``FILL``, как прозрачный фон): размытое лицо
   остаётся «лицом» для детектора MediaPipe, серое — нет. В кропе — по настройке
-  ``face_crop_others``: ``cover`` — серым, ``trim`` — кадр со стороны соседа подрезается
-  (чёрным, как часть кадра за краем фото) и остаток головы закрывается, ``blur`` — сильное
-  размытие всей головы с волосами, ``off`` — не трогать.
+  ``face_crop_others``: ``blur`` (по умолчанию, D-070) — размытие по Гауссу всей головы с
+  волосами; сила подбирается проверкой: детектор (YuNet, порог чувствительнее рабочего) смотрит
+  кроп, пока видит чужое лицо — размытие усиливается, затем ещё ×``BLUR_EXTRA`` с запасом;
+  ``cover`` — серым, ``trim`` — кадр со стороны соседа подрезается (чёрным) и остаток головы
+  закрывается; ``off`` — не трогать.
 
 Ответы моделей у лица, которому закрыли соседа, пишутся с версией ``модель + ISO_TAG``: старые
 ответы (посчитанные с соседом в кадре) не совпадают по версии и пересчитываются, а лица без
@@ -42,6 +44,12 @@ HEAD_BOTTOM = 0.3  # … + доля высоты снизу (подбородо�
 KEEP = 1.12  # своё лицо: эллипс рамки × KEEP — не закрывается никогда
 FILL = (128, 128, 128)  # нейтральный серый (как заливка прозрачного фона, decode.ALPHA_FILL)
 MODES = ("cover", "trim", "blur", "off")
+BLUR_START = 1 / 6  # начальная сигма размытия: доля размера головы соседа
+BLUR_GROW = 1.6  # детектор ещё видит чужое лицо — сигма × столько
+BLUR_STEPS = 8  # не больше стольких усилений
+BLUR_EXTRA = 1.5  # детектор перестал видеть лицо — ещё сильнее, с запасом (просьба владельца)
+BLUR_SCORE = 0.3  # порог проверочного детектора: чувствительнее рабочего (лицо «едва видно» — тоже лицо)
+_CHECKER: dict[str, Any] = {}
 
 Box = tuple[float, float, float, float]  # x0, y0, x1, y1 в осях фото
 
@@ -195,7 +203,6 @@ def paint(part: np.ndarray, face: dict[str, Any], hits: Sequence[dict[str, Any]]
     ``cover`` — серым, ``trim`` — чёрная полоса со стороны соседа + серым остаток головы,
     ``blur`` — сильное размытие головы (черт не различить). Своё лицо не меняется ни на пиксель.
     """
-    import cv2
 
     if mode == "off" or not hits:
         return
@@ -204,11 +211,19 @@ def paint(part: np.ndarray, face: dict[str, Any], hits: Sequence[dict[str, Any]]
     channels = 1 if part.ndim == 2 else 3
     mask = _feather(cover_mask(face, hits, region), size / 40) * (1.0 - keep)
     if mode == "blur":
-        color = part[:, :, :3] if part.ndim == 3 else part
-        sigma = max(4.0, size / 6.0)  # голова соседа — пятно без черт
-        blurred = cv2.GaussianBlur(np.ascontiguousarray(color), (0, 0), sigma)
-        blurred = cv2.GaussianBlur(blurred, (0, 0), sigma)
-        _blend(part, mask, blurred if blurred.ndim == 3 else blurred[:, :, None])
+        color = np.ascontiguousarray(part[:, :, :3] if part.ndim == 3 else part)
+        sigma = max(4.0, size * BLUR_START)
+        checker = _checker()
+        for _ in range(BLUR_STEPS):
+            if checker is None:
+                sigma = max(sigma, size / 3.0)  # проверить нечем — заведомо сильное размытие
+                break
+            trial = part.copy()
+            _blend(trial, mask, _strong_blur(color, sigma))
+            if not _foreign_faces(checker, trial, face, region):
+                break
+            sigma *= BLUR_GROW
+        _blend(part, mask, _strong_blur(color, sigma * BLUR_EXTRA))
         return
     gray = np.empty(part.shape[:2] + (channels,), np.uint8)
     gray[:] = FILL[:channels]
@@ -216,6 +231,57 @@ def paint(part: np.ndarray, face: dict[str, Any], hits: Sequence[dict[str, Any]]
     if mode == "trim":
         cut = trim_mask(face, hits, region) * (1.0 - keep)
         _blend(part, cut, np.zeros_like(gray))
+
+
+def _strong_blur(color: np.ndarray, sigma: float) -> np.ndarray:
+    """Размытие по Гауссу с сигмой ``sigma`` (BGR или серое → BGR/1 канал с осью каналов).
+
+    Большая сигма считается на уменьшенной копии (то же размытие, в разы быстрее).
+    """
+    import cv2
+
+    h, w = color.shape[:2]
+    f = max(1.0, sigma / 8.0)
+    if f > 1.0 and min(h, w) / f >= 4:
+        small = cv2.resize(color, (max(1, int(round(w / f))), max(1, int(round(h / f)))), interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (0, 0), sigma / f)
+        out = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        out = cv2.GaussianBlur(color, (0, 0), sigma)
+    return out if out.ndim == 3 else out[:, :, None]
+
+
+def _checker() -> Optional[Any]:
+    """Проверочный детектор (YuNet с порогом ``BLUR_SCORE``); весов нет — None."""
+    if "det" not in _CHECKER:
+        det = None
+        try:
+            from . import models
+            from .detectors import YuNetDetector
+
+            if models.is_available("yunet"):
+                det = YuNetDetector(models.model_path("yunet"), score_threshold=BLUR_SCORE)
+        except Exception:  # noqa: BLE001 — нет проверки: размытие берётся заведомо сильным
+            det = None
+        _CHECKER["det"] = det
+    return _CHECKER["det"]
+
+
+def _foreign_faces(checker: Any, part: np.ndarray, face: dict[str, Any], region: tuple[int, int, int, int]) -> bool:
+    """Видит ли детектор на куске ``part`` лицо, кроме своего (центр вне своего эллипса ×KEEP)."""
+    import cv2
+
+    img = part
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif img.shape[2] == 4:
+        img = np.ascontiguousarray(img[:, :, :3])
+    own = _ellipse(face_box(face), KEEP)
+    for d in checker.detect(np.ascontiguousarray(img)):
+        cx, cy = region[0] + d.x + d.w / 2.0, region[1] + d.y + d.h / 2.0
+        if float(_dist(np.float32(cx), np.float32(cy), own)) > 1.0:
+            return True
+    return False
 
 
 def isolate(bgr: np.ndarray, face: dict[str, Any], others: Optional[Iterable[dict[str, Any]]],

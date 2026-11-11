@@ -175,25 +175,51 @@ def project_model(
     return points.reshape(-1, 2).astype(np.float32)
 
 
+PNP_FOCAL_SCALES = (1.0, 0.7, 1.5)  # допущения о фокусе камеры: обычный, широкий угол, узкий
+
+
+def pnp_attempts(
+    model: np.ndarray, points: np.ndarray, image_w: int, image_h: int, center: tuple[float, float],
+    first: int, max_angle: float = 90.0,
+) -> Optional[tuple[float, float, float]]:
+    """solvePnP несколькими попытками: не сошлось — другие методы и другой фокус камеры.
+
+    Владелец: «пусть пытается несколько раз — может, разовая ошибка». На тех же данных один и
+    тот же метод даёт тот же отказ, поэтому повтор — с другими условиями: метод ``first``
+    (как раньше — первая попытка, ответ не меняется), затем ITERATIVE, EPnP с уточнением
+    ITERATIVE; каждый при фокусе из ``PNP_FOCAL_SCALES``. Первый правдоподобный ответ (лицо перед
+    камерой, углы конечны и не больше ``max_angle``) — итог; иначе None.
+    """
+    pts = np.ascontiguousarray(points, dtype=np.float64)
+    for scale in PNP_FOCAL_SCALES:
+        k = camera_matrix(image_w, image_h, center)
+        k[0, 0] *= scale
+        k[1, 1] *= scale
+        for flag in dict.fromkeys((first, cv2.SOLVEPNP_ITERATIVE, cv2.SOLVEPNP_EPNP)):
+            try:
+                ok, rvec, tvec = cv2.solvePnP(model, pts, k, None, flags=flag)
+                if ok and flag == cv2.SOLVEPNP_EPNP:
+                    ok, rvec, tvec = cv2.solvePnP(model, pts, k, None, rvec, tvec, True,
+                                                  flags=cv2.SOLVEPNP_ITERATIVE)
+            except cv2.error:
+                continue
+            if not ok or tvec is None or float(np.asarray(tvec).reshape(-1)[2]) <= 0:
+                continue
+            r, _ = cv2.Rodrigues(rvec)
+            angles = euler_from_matrix(r)
+            if all(math.isfinite(v) and abs(v) <= max_angle for v in angles):
+                return angles
+    return None
+
+
 def solve_pose(
     landmarks: np.ndarray, image_w: int, image_h: int, center: tuple[float, float]
 ) -> Optional[tuple[float, float, float]]:
-    """solvePnP (SQPnP, глобальный минимум для ≥3 точек). None — не сошлось."""
+    """solvePnP по 5 точкам (сначала SQPnP; не сошлось — ``pnp_attempts``). None — не сошлось."""
     points = np.asarray(landmarks, dtype=np.float64).reshape(-1, 2)
     if points.shape != (5, 2) or not np.all(np.isfinite(points)):
         return None
-    k = camera_matrix(image_w, image_h, center)
-    try:
-        ok, rvec, tvec = cv2.solvePnP(MODEL_POINTS, points, k, None, flags=cv2.SOLVEPNP_SQPNP)
-    except cv2.error:
-        return None
-    if not ok or tvec is None or float(np.asarray(tvec).reshape(-1)[2]) <= 0:
-        return None
-    r, _ = cv2.Rodrigues(rvec)
-    angles = euler_from_matrix(r)
-    if not all(math.isfinite(v) for v in angles):
-        return None
-    return angles
+    return pnp_attempts(MODEL_POINTS, points, image_w, image_h, center, cv2.SOLVEPNP_SQPNP)
 
 
 # Для геометрического приближения: глубина глаз и рта относительно носа (мм)
