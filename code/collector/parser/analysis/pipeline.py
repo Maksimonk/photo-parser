@@ -1318,14 +1318,13 @@ class Pipeline:
             self._complete(job)
             stats.done += 1
             return
-        faces = self._faces(job.sha256)
-        # основной вектор — только в face_embeddings (копии в faces нет, D-067)
-        done = clustering.with_primary_vector(self.db, [int(f["face_id"]) for f in faces], self.embedder.name)
-        todo = [
-            face
-            for face in faces
-            if int(face["face_id"]) not in done and clustering.is_cluster_eligible(face["reject_reason"])
-        ]
+        faces = [f for f in self._faces(job.sha256) if clustering.is_cluster_eligible(f["reject_reason"])]
+        ids = [int(f["face_id"]) for f in faces]
+        # основной вектор — только в face_embeddings (копии в faces нет, D-067); вектор каждой
+        # модели — один раз: новая модель профиля досчитывается на старых лицах (D-069)
+        done = {e.name: clustering.with_primary_vector(self.db, ids, e.name) for e in self.embedders}
+        todo = [(face, [e for e in self.embedders if int(face["face_id"]) not in done[e.name]]) for face in faces]
+        todo = [(face, wanted) for face, wanted in todo if wanted]
         vectors: list[tuple[int, np.ndarray]] = []
         extra: list[tuple[int, str, str, np.ndarray]] = []
         if todo:
@@ -1333,12 +1332,13 @@ class Pipeline:
             if image is None:
                 return
             bgr = to_bgr(image)
-            for face in todo:
+            for face, wanted in todo:
                 det = _detection_from_row(face)
-                vector = self.embedder.embed(bgr, det)
-                if vector is not None:
-                    vectors.append((int(face["face_id"]), vector))
-                for other in self.embedders[1:]:
+                if self.embedder in wanted:
+                    vector = self.embedder.embed(bgr, det)
+                    if vector is not None:
+                        vectors.append((int(face["face_id"]), vector))
+                for other in [e for e in wanted if e is not self.embedder]:
                     try:
                         more = other.embed(bgr, det)
                     except Exception as exc:  # noqa: BLE001 — второе мнение не роняет основное
@@ -1543,6 +1543,7 @@ def run_analysis(
     use_lock: bool = True,
     pose_backend: Optional[str] = None,
     pose_filter: Optional[Any] = None,
+    retry_failed_hours: Optional[float] = None,
 ) -> dict[str, Any]:
     """Прогнать этапы анализа и вернуть сводку (словарь, пригодный для JSON).
 
@@ -1551,7 +1552,11 @@ def run_analysis(
     ``limit`` — сколько заданий максимум взять на каждом этапе.
     Модели качаются только при ``download_models=True``.
     ``pose_backend`` — оценщик позы вместо выбранного (``--pose-backend``); ``pose_filter`` —
-    готовый фильтр (тесты).
+    готовый фильтр (тесты). ``retry_failed_hours`` — задания с кончившимися попытками, последняя
+    раньше стольких часов назад, — ещё одна попытка (проверка полноты, D-069).
+
+    В конце проход записывает в ``analysis_state``, какими моделями он шёл, а полный — ещё и
+    отпечаток кода, весов и настроек (``completeness``): по нему проверка полноты видит правки.
     """
     # копия: флаги CLI не должны менять объект настроек вызывающего
     cfg = dataclasses.replace(cfg) if cfg is not None else load_config(warn=log)
@@ -1574,7 +1579,15 @@ def run_analysis(
         summary["messages"].append(message)
         log(f"[*] {message}")
 
+    # полный проход: все этапы, без предела и «заново» — после него посчитано всё, что видит код
+    full_pass = stage_list == list(ALL_STAGES) and limit is None and not reanalyze
+
     def body() -> None:
+        from . import completeness
+
+        # отпечаток — до работы: правка во время прохода должна дать новую сверку
+        print_now = completeness.fingerprint(cfg) if full_pass else None
+        skipped_models: dict[str, dict[str, str]] = {"attributes": {}, "embed": {}}
         # модели — уже под замком: второй экземпляр не должен качать веса зря
         active_detector, active_embedder = detector, embedder
         detector_message = embedder_message = ""
@@ -1601,8 +1614,11 @@ def run_analysis(
                 loaded = zoo.load(wanted("embed"), log=log, reuse=reuse_models)
                 extra_embedders = sorted(loaded.instances.values(),
                                          key=lambda e: e.name != cfg.cluster_embedder)
+                skipped_models["embed"] = dict(loaded.skipped)
             if STAGE_ATTRIBUTES in stage_list:
-                attr_models = zoo.load(wanted("attributes"), log=log, reuse=reuse_models).instances
+                loaded = zoo.load(wanted("attributes"), log=log, reuse=reuse_models)
+                attr_models = loaded.instances
+                skipped_models["attributes"] = dict(loaded.skipped)
             note(f"профиль {prof}: детекторы {[d.name for d in extra_detectors] or '—'}, "
                  f"эмбеддеры {[e.name for e in extra_embedders] or '—'}, "
                  f"атрибуты {sorted(attr_models) or '—'}")
@@ -1635,6 +1651,10 @@ def run_analysis(
                 released = queue.release_orphaned_leases()
                 if released:
                     note(f"осиротевших заданий после прошлого запуска: {released}")
+            if retry_failed_hours:
+                retried = queue.retry_exhausted(now() - float(retry_failed_hours) * 3600.0)
+                if retried:
+                    note(f"задания, у которых кончились попытки: ещё одна попытка для {retried}")
             if STAGE_ATTRIBUTES in stage_list:
                 # базы, разобранные до фильтра ложных лиц: отсеять по сохранённым данным
                 refiltered = Pipeline(db, cfg, queue, data_dir=dataset_root, now=now,
@@ -1707,6 +1727,14 @@ def run_analysis(
                 if redecided:
                     note(f"поза головы: решение по сохранённым ответам сменилось на {len(redecided)} картинках "
                          f"(единогласие оценщиков: {'да' if cfg.pose_unanimous else 'нет'})")
+            stage_embedders = list(extra_embedders) or ([active_embedder] if active_embedder is not None else [])
+            if STAGE_EMBED in stage_list and stage_embedders and not reanalyze:
+                # в профиль добавили эмбеддер — досчитать его векторы на старых лицах (D-069);
+                # основной вектор и векторы, что уже есть, не пересчитываются
+                missing = multimodel.missing_embeddings(db, [e.name for e in stage_embedders])
+                shas = sorted({sha for faces in missing.values() for _, sha in faces})
+                if shas:
+                    note(f"векторы лиц новых моделей: досчитать на {queue.requeue(shas, STAGE_EMBED)} картинках")
             if reanalyze:
                 # пересчитать этап заново; ответы моделей — новой строкой (версия модели),
                 # ручные метки и решения не трогаются никогда
@@ -1815,6 +1843,20 @@ def run_analysis(
             summary["jobs"] = queue.counts()
             row = db.query_one("SELECT COUNT(*) AS n FROM persons WHERE n_faces > 0")
             summary["persons"] = int(row["n"]) if row else 0
+            # что посчитано и чем — для проверки полноты (completeness): версии моделей не узнать
+            # без их загрузки, поэтому их записывает проход, который их загрузил
+            record: dict[str, Any] = {"last_pass": {"at": now(), "stages": stage_list, "full": full_pass}}
+            if STAGE_ATTRIBUTES in stage_list:
+                record["attributes"] = {name: m.version for name, m in sorted(pipeline.attribute_models.items())}
+                record["attributes_skipped"] = skipped_models["attributes"]
+            if STAGE_EMBED in stage_list:
+                record["embedders"] = [e.name for e in pipeline.embedders]
+                record["embedders_skipped"] = skipped_models["embed"]
+            if print_now is not None:
+                record["fingerprint"] = print_now
+                record["verified_at"] = now()
+            with db.transaction():
+                completeness.write_manifest(db, record, now())
         finally:
             db.close()
 

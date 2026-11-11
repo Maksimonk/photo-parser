@@ -22,7 +22,7 @@ import importlib.util
 import os
 import subprocess
 import sys
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from . import config
 from .activity import log as activity_log
@@ -59,9 +59,12 @@ def configured_mode() -> str:
     return mode if mode in ("background", "manual") else "background"
 
 
-def start_background_analysis(*, mode: Optional[str] = None,
-                              log: Callable[[str], None] = print) -> Optional[int]:
-    """Запустить фоновый анализ, если нужно и можно. Вернуть pid или None."""
+def start_background_analysis(*, mode: Optional[str] = None, log: Callable[[str], None] = print,
+                              extra_args: Sequence[str] = ()) -> Optional[int]:
+    """Запустить фоновый анализ, если нужно и можно. Вернуть pid или None.
+
+    ``extra_args`` — к ``analyze --follow`` (проверка полноты: ``--only …``, ``--retry-failed-hours``).
+    """
     if os.environ.get("PHOTO_PARSER_BACKGROUND_ANALYSIS", "1") == "0":
         return None
     if (mode or configured_mode()) != "background":
@@ -84,7 +87,7 @@ def start_background_analysis(*, mode: Optional[str] = None,
         return None
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "scraper", "analyze", "--follow"],
+            [sys.executable, "-m", "scraper", "analyze", "--follow", *extra_args],
             cwd=_PROJECT_ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
             start_new_session=True,  # Ctrl+C в окне сбора анализ не прерывает
         )

@@ -664,11 +664,12 @@ def _manual_choices(db: Database) -> tuple[set[int], dict[int, int]]:
     return excluded, manual
 
 
-def update_best_shots(db: Database, now: float) -> dict[str, int]:
-    """Пересчитать лучший кадр всех персон (идемпотентно, одной транзакцией).
+def plan_best_shots(db: Database) -> tuple[list[tuple[int, int, int, int]], list[tuple[int, Optional[int], int, int]],
+                                            dict[str, int]]:
+    """Что поменял бы пересчёт лучших кадров, без записи (общий для ``update_best_shots`` и проверки полноты).
 
-    Ручной выбор (``manual_best_face``) побеждает; лица, убранные решениями по
-    дублям (``excluded_faces``), лучшими не становятся; убраны все — лучшего нет.
+    Вернуть (лица: person_id, face_id, is_best, duplicate_of_person), (персоны: person_id, best_face_id,
+    best_fallback, n_faces) — только строки, которые отличаются от записанных, и счётчики.
     """
     excluded, manual = _manual_choices(db)
     rows = db.query_all(
@@ -702,38 +703,58 @@ def update_best_shots(db: Database, now: float) -> dict[str, int]:
         int(r["person_id"]): r
         for r in db.query_all("SELECT person_id, best_face_id, best_fallback, n_faces FROM persons")
     }
-    changed = fallback = 0
+    face_rows: list[tuple[int, int, int, int]] = []
+    person_rows: list[tuple[int, Optional[int], int, int]] = []
+    fallback = 0
+    for person_id, items in grouped.items():
+        members = [m for m, _, _ in items]
+        kept = [m for m in members if m.face_id not in excluded]
+        chosen = manual.get(person_id)
+        if chosen is not None and any(m.face_id == chosen for m in members):
+            best_id, is_fallback = chosen, False
+        elif kept:
+            best_id, is_fallback = select_best(kept)
+        else:
+            best_id, is_fallback = None, False
+        fallback += int(is_fallback)
+        for member, is_best, dup in items:
+            want_best = int(member.face_id == best_id)
+            want_dup = 1 - want_best
+            if is_best != want_best or dup != want_dup:
+                face_rows.append((person_id, member.face_id, want_best, want_dup))
+        current = persons.get(person_id)
+        if current is None or (
+            current["best_face_id"] != best_id
+            or int(current["best_fallback"]) != int(is_fallback)
+            or int(current["n_faces"]) != len(items)
+        ):
+            person_rows.append((person_id, best_id, int(is_fallback), len(items)))
+    return face_rows, person_rows, {"persons": len(grouped), "fallback": fallback}
+
+
+def update_best_shots(db: Database, now: float) -> dict[str, int]:
+    """Пересчитать лучший кадр всех персон (идемпотентно, одной транзакцией).
+
+    Ручной выбор (``manual_best_face``) побеждает; лица, убранные решениями по
+    дублям (``excluded_faces``), лучшими не становятся; убраны все — лучшего нет.
+    """
+    face_rows, person_rows, stats = plan_best_shots(db)
     with db.transaction():
-        for person_id, items in grouped.items():
-            members = [m for m, _, _ in items]
-            kept = [m for m in members if m.face_id not in excluded]
-            chosen = manual.get(person_id)
-            if chosen is not None and any(m.face_id == chosen for m in members):
-                best_id, is_fallback = chosen, False
-            elif kept:
-                best_id, is_fallback = select_best(kept)
-            else:
-                best_id, is_fallback = None, False
-            fallback += int(is_fallback)
-            for member, is_best, dup in items:
-                want_best = int(member.face_id == best_id)
-                want_dup = 1 - want_best
-                if is_best != want_best or dup != want_dup:
-                    db.execute(
-                        "UPDATE face_person SET is_best = ?, duplicate_of_person = ? "
-                        "WHERE face_id = ?",
-                        (want_best, want_dup, member.face_id),
-                    )
-            current = persons.get(person_id)
-            if current is None or (
-                current["best_face_id"] != best_id
-                or int(current["best_fallback"]) != int(is_fallback)
-                or int(current["n_faces"]) != len(items)
-            ):
-                db.execute(
-                    "UPDATE persons SET best_face_id = ?, best_fallback = ?, n_faces = ?, "
-                    "updated_at = ? WHERE person_id = ?",
-                    (best_id, int(is_fallback), len(items), now, person_id),
-                )
-                changed += 1
-    return {"persons": len(grouped), "changed": changed, "fallback": fallback}
+        for _person, face_id, want_best, want_dup in face_rows:
+            db.execute(
+                "UPDATE face_person SET is_best = ?, duplicate_of_person = ? WHERE face_id = ?",
+                (want_best, want_dup, face_id),
+            )
+        for person_id, best_id, is_fallback, n_faces in person_rows:
+            db.execute(
+                "UPDATE persons SET best_face_id = ?, best_fallback = ?, n_faces = ?, "
+                "updated_at = ? WHERE person_id = ?",
+                (best_id, is_fallback, n_faces, now, person_id),
+            )
+    return {"persons": stats["persons"], "changed": len(person_rows), "fallback": stats["fallback"]}
+
+
+def best_shots_stale(db: Database) -> int:
+    """Сколько персон, у которых записанный лучший кадр не тот, что выбрал бы этап best."""
+    face_rows, person_rows, _ = plan_best_shots(db)
+    return len({p for p, *_ in person_rows} | {p for p, *_ in face_rows})

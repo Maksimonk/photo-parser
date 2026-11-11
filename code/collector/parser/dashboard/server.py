@@ -119,6 +119,7 @@ def start_dashboard(
         _write_lock(pid=os.getpid(), port=bound, db_path=db_path)
         _start_autocalibrate(analysis_path)
         _start_domains_checker(db_path)
+        _start_completeness()
         handle = DashboardHandle(
             url=f"http://{_url_host()}:{bound}/",
             port=bound,
@@ -156,6 +157,22 @@ def _start_autocalibrate(analysis_path: str) -> None:
     except ImportError:  # анализ не установлен — сайт работает и без него
         return
     _autocal = AutoCalibrator(analysis_path).start()
+
+
+_completeness = None
+
+
+def _start_completeness() -> None:
+    """Проверка полноты расчёта при запуске и по расписанию (analysis/completeness_schedule.py, D-069)."""
+    global _completeness
+    if _completeness is not None or os.environ.get("PHOTO_PARSER_COMPLETENESS", "1") == "0":
+        return
+    try:
+        from ..analysis.completeness_schedule import Watcher
+    except ImportError:  # анализ не установлен — сайт работает и без него
+        return
+    delay = float(os.environ.get("PHOTO_PARSER_COMPLETENESS_DELAY", "20") or 20)
+    _completeness = Watcher(first_delay=delay).start()
 
 
 def stop_dashboard(handle: Optional[DashboardHandle] = None) -> None:

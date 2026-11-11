@@ -1009,6 +1009,20 @@ def _021_current_manual_unique(db: Database) -> None:
             db.execute(f"CREATE UNIQUE INDEX {name} ON {table}({key}) WHERE superseded_by IS NULL")
 
 
+# --- 022: что посчитал последний проход анализа (D-069, analysis/completeness.py) -------------
+# Ключ → JSON: версии моделей, которыми шёл проход (их не узнать без загрузки моделей), отпечаток
+# кода, весов и настроек полного прохода. Пишет только процесс анализа; проверка полноты читает.
+_STATE_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS analysis_state (
+        key        TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+)
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. Сводка по картинке для дашборда — v_image_summary (020).
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -1047,6 +1061,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(19, "019_drop_face_embedding_copy", run=_019_drop_face_embedding_copy),
     Migration(20, "020_image_summary_view", run=_020_image_summary_view),
     Migration(21, "021_current_manual_unique", run=_021_current_manual_unique),
+    Migration(22, "022_analysis_state", _STATE_SCHEMA),
 )
 
 

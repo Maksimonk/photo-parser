@@ -888,6 +888,33 @@ def stop_background_analysis() -> dict[str, Any]:
     return {"ok": True, "pid": pid}
 
 
+# --- полнота расчёта (D-069) ----------------------------------------------------------------
+
+
+def completeness_view() -> dict[str, Any]:
+    """Последняя проверка полноты: пункты, отложенное, запуск, расписание (без новой проверки)."""
+    try:
+        from ..analysis.completeness_schedule import view
+    except ImportError as exc:
+        raise ApiError(409, f"анализ не установлен: {exc}") from None
+    return view()
+
+
+def completeness_check(body: dict[str, Any]) -> dict[str, Any]:
+    """«Проверить сейчас» (и запустить досчёт по правилам); ``force`` — «Досчитать сейчас»."""
+    try:
+        from ..analysis.completeness_schedule import check, view
+    except ImportError as exc:
+        raise ApiError(409, f"анализ не установлен: {exc}") from None
+    force = bool(body.get("force"))
+    check(launch=True, force=force)
+    from ..activity import log as activity_log
+
+    activity_log("completeness_check", "dashboard", "force" if force else "check", level="info")
+    _status_cache.clear()
+    return view()
+
+
 # --- сводка «что идёт» ---------------------------------------------------------------------
 
 
@@ -1189,6 +1216,16 @@ ANALYSIS_FIELDS: tuple[SettingField, ...] = (
     _A("export_jpeg_quality", "Выгрузка", "int", "Качество JPEG в выгрузке", minimum=50, maximum=100),
     _A("cutout_min_share", "Выгрузка", "float", "«Фон удалён»: доля прозрачного от", minimum=0, maximum=1,
        step=0.01),
+    _A("completeness_check_minutes", "Полнота расчёта", "int", "Проверять полноту раз в, мин",
+       "При запуске и затем раз в столько минут программа сверяет, что у каждого фото посчитаны все "
+       "параметры текущей версией моделей, кода и настроек. Недосчитанное (новые фото, сменилась модель, "
+       "порог, кроп) — сама запускает фоновый анализ только по нему, если анализ и сбор сейчас не идут. "
+       "0 — не проверять. В режиме анализа manual — только показывает (блок «Полнота расчёта» на «Сейчас»).",
+       minimum=0, maximum=1440),
+    _A("completeness_retry_hours", "Полнота расчёта", "float", "Не удалось досчитать — снова через, ч",
+       "Если после прохода пункт не ушёл в ноль (модель недоступна, фото битое), он показывается как "
+       "«не удаётся посчитать» с причиной и не запускает анализ снова раньше этого срока.",
+       minimum=0.5, maximum=720, step=0.5),
     _A("batch_size", "Очередь анализа", "int", "Заданий за раз", minimum=1, maximum=1024),
     _A("max_attempts", "Очередь анализа", "int", "Попыток на задание", minimum=1, maximum=100),
 )
@@ -1485,6 +1522,8 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, settings_view()
         if route == "exports":
             return 200, exports()
+        if route == "completeness":
+            return 200, completeness_view()
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}
@@ -1510,6 +1549,8 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
             return 200, save_analysis_settings(body)
         if route == "settings/collector":
             return 200, save_collector_settings(body)
+        if route == "completeness/check":
+            return 200, completeness_check(body)
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}
