@@ -664,6 +664,12 @@ _ANALYSIS: dict[str, dict[str, Any]] = {
         "note": _c("Пояснение: выпрямлено / почему не повёрнут"),
         "computed_at": _c("Посчитано", E),
     },
+    "analysis_state": {
+        "_": "Что посчитал последний проход анализа: версии моделей, отпечаток кода и настроек (проверка полноты, D-069).",
+        "key": _c("Ключ (manifest)"),
+        "value_json": _c("Версии моделей и эмбеддеров прохода, незагрузившиеся модели, отпечаток полного прохода", J),
+        "updated_at": _c("Записано", E),
+    },
     "face_dup_face_decisions": {
         "_": "Решения по лицам внутри групп дублей (keep / drop / undone).",
         "id": _c("Номер решения"),
@@ -821,7 +827,7 @@ TIME_COLUMNS: dict[str, dict[str, str]] = {
         "image_dup_clusters": "computed_at", "dup_scan_state": "updated_at",
         "face_clip_embeddings": "created_at", "probe_models": "trained_at", "probe_runs": "started_at",
         "face_pose": "computed_at", "face_pose_decision": "computed_at", "face_level": "computed_at",
-        "schema_migrations": "applied_at",
+        "analysis_state": "updated_at", "schema_migrations": "applied_at",
     },
 }
 
