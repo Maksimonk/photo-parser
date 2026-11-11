@@ -15,6 +15,7 @@ from .activity import log as activity_log
 from .captcha import bind_session, handle_if_captcha, page_captcha_verdict, unbind_session
 from .errors import report
 from .filters import is_image
+from .hostenv import sandbox_for
 from .outcomes import BrowserCrashed, CaptchaBlocked, HttpErrorPage, parse_retry_after
 from .humanize import Humanize, click_locator, from_flag, human_scroll_down
 from .humanize.input_guard import INPUT_SHIELD_JS, mark_shielded, own_input, user_control
@@ -135,9 +136,19 @@ def resolve_launch_profile(
         return "", ch
     if raw.upper() in ("", "AUTO"):
         if ch == "chromium":
-            ch = "chrome"
+            ch = _auto_chrome_channel()
         return parser_profile_dir(), ch
     return os.path.expanduser(raw), ch
+
+
+def _auto_chrome_channel() -> str:
+    """Профиль парсера — в Google Chrome, если он есть; иначе (сервер Linux) — Chromium Playwright."""
+    from .hostenv import google_chrome_installed
+
+    if google_chrome_installed():
+        return "chrome"
+    print("[*] Google Chrome не установлен — профиль парсера открываю во встроенном Chromium Playwright")
+    return "chromium"
 
 
 _CHROME_PROCESS_PATTERNS = {
@@ -2818,6 +2829,9 @@ def browser_session(
     """Один браузер на весь обход: следующая ссылка — новая вкладка, старая закрывается."""
     from playwright.sync_api import sync_playwright
 
+    from .hostenv import effective_headed
+
+    headed = effective_headed(headed)  # сервер без экрана — сам headless (D-068)
     recover_after_interrupted_playwright()
     try:
         with _playwright_session(sync_playwright) as p:
@@ -2925,7 +2939,7 @@ def _browser_session_body(
                     **common,
                     "headless": not headed,
                     "args": launch_args,
-                    "chromium_sandbox": True,
+                    "chromium_sandbox": sandbox_for(channel or "chromium"),
                     "ignore_default_args": ["--enable-automation"],
                 }
                 if channel and channel != "chromium":
@@ -2955,7 +2969,7 @@ def _browser_session_body(
                 launch_kwargs["args"] = ["--disable-blink-features=AutomationControlled"]
             if channel and channel != "chromium":
                 launch_kwargs["channel"] = channel
-                launch_kwargs["chromium_sandbox"] = True
+                launch_kwargs["chromium_sandbox"] = sandbox_for(channel)
                 launch_kwargs["ignore_default_args"] = ["--enable-automation"]
             browser = p.chromium.launch(**launch_kwargs)
             close_browser = True

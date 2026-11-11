@@ -101,6 +101,11 @@ def _open_headed_solver(page, *, timeout_seconds: Optional[int]) -> None:
         print("[!] Нет Playwright-сессии — жду Enter в терминале")
         wait_for_captcha_clear(page, timeout_seconds=timeout_seconds)
         return
+    from ..hostenv import has_display
+
+    if not has_display():
+        print("[!] Капча, а экрана нет (сервер без DISPLAY) — окно открыть негде; страница отложится")
+        return
     print("[!] Headless: открываю отдельное окно Chrome, чтобы пройти капчу вручную")
     launch_kwargs: dict[str, Any] = {
         "headless": False,
