@@ -153,8 +153,12 @@ def register(subparsers: Any) -> None:
     photos.add_argument("--max-margin", type=float, default=None, metavar="0.3",
                         help="id: край кадра (до 3:4) — не дальше этой доли размера лица от самого лица, "
                              "даже если один детектор обвёл его намного шире (0.3 = 30 %%; 0 — без предела)")
+    photos.add_argument("--others", choices=("trim", "cover", "blur", "off"), default=None,
+                        help="другие лица, попавшие в кадр: trim — подрезать кадр со стороны соседа и закрыть "
+                             "(по умолчанию), cover — закрыть серым, blur — сильно размыть, off — не трогать")
+    # прежний параметр: --no-blur-others = --others off
     photos.add_argument("--blur-others", action=argparse.BooleanOptionalAction, default=None,
-                        help="размывать другие лица, попавшие в кадр (по умолчанию — да)")
+                        help=argparse.SUPPRESS)
     photos.add_argument("--face-height", type=float, default=None, help=argparse.SUPPRESS)  # прежний параметр
     photos.add_argument("--aspect", type=float, default=None, metavar="0.75",
                         help="id: ширина/высота кадра (0.75 = 3:4, 1 = квадрат)")
@@ -473,7 +477,8 @@ def cmd_photos(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
     overrides = {k: v for k, v in {
         "face_crop_mode": args.mode, "face_crop_expand": args.expand, "face_crop_max_margin": args.max_margin,
         "face_crop_aspect": args.aspect, "face_crop_tight_margin": args.margin,
-        "face_crop_blur_others": args.blur_others}.items() if v is not None}
+        "face_crop_blur_others": args.blur_others,
+        "face_crop_others": getattr(args, "others", None)}.items() if v is not None}
     if args.face_height is not None:
         out("[*] --face-height больше не используется: кадр — общая рамка детекторов + --expand (0.4 = +40 %)")
     if args.expand is not None and not 0.0 <= args.expand <= 3.0:

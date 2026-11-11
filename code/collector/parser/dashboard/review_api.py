@@ -450,9 +450,9 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
         db.close()
 
 
-# версия миниатюр в пути кэша: v4 — кадр как в папке лиц (общая рамка детекторов с пределом запаса,
-# 3:4, наклон), соседние лица размыты
-THUMBS_DIR = os.path.join("thumbs", "v4")
+# версия миниатюр в пути кэша: v5 — кадр как в папке лиц (общая рамка детекторов с пределом запаса,
+# 3:4, наклон), соседние лица закрыты целиком (D-063: face_crop_others — режим в имени файла)
+THUMBS_DIR = os.path.join("thumbs", "v5")
 
 
 def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
@@ -476,7 +476,7 @@ def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
 
             lv.attach(db.query_all, [face])  # наклон: линия глаз + оценщики позы (медиана)
             fr.attach_boxes(db.query_all, [face])  # общая рамка детекторов
-            if crop.blur_others:  # соседние лица в кадре размываются
+            if crop.blur_others:  # соседние лица в кадре закрываются (face_crop_others)
                 fr.attach_others(db.query_all, [face], skip=NOT_REAL_FACES)
     finally:
         db.close()
@@ -485,8 +485,8 @@ def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
     frame = crop_frame(face, crop)[0]
     cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), THUMBS_DIR)
     # кадр (рамки, наклон, параметры) и размытые соседи в имени: сменились — новое превью
-    hidden = fr.others_key(frame, face.get("others") or [])
-    tag = "-h" + hashlib.sha1(hidden.encode()).hexdigest()[:8] if hidden else ""
+    hidden = fr.others_key(frame, face.get("others") or [], face)
+    tag = "-h" + hashlib.sha1(f"{crop.others}:{hidden}".encode()).hexdigest()[:8] if hidden else ""
     cached = os.path.join(cache_dir, f"{face_id}-{frame.x0}_{frame.y0}_{frame.x1}_{frame.y1}_{frame.angle:+.1f}{tag}.jpg")
     if os.path.isfile(cached):
         with open(cached, "rb") as fh:

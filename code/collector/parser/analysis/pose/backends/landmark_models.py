@@ -37,6 +37,34 @@ def face_context(inp: PoseInput):
     return inp.cache["zoo_ctx"]
 
 
+MP_FACES = 4  # MediaPipe ищет в кропе до стольких лиц; берётся то, что на месте целевой рамки (D-063)
+
+
+def pick_landmarks(faces: Any, box: tuple[float, float, float, float], width: int, height: int) -> Optional[int]:
+    """Какое из найденных MediaPipe лиц — целевое: номер в ``faces`` или None.
+
+    ``box`` — рамка целевого лица (x, y, w, h) в пикселях кропа, точки MediaPipe — доли кропа.
+    Берётся лицо с наибольшим IoU рамки его точек с целевой; центр его точек должен лежать
+    внутри целевой рамки — иначе MediaPipe нашёл только соседа (None: «рядом другое лицо»).
+    """
+    from ...frame import _iou
+
+    x, y, w, h = box
+    best, best_iou = None, 0.0
+    for i, pts in enumerate(faces or []):
+        xs = [p.x * width for p in pts]
+        ys = [p.y * height for p in pts]
+        if not xs:
+            continue
+        cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
+        if not (x <= cx <= x + w and y <= cy <= y + h):
+            continue
+        iou = _iou((min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)), box)
+        if best is None or iou > best_iou:
+            best, best_iou = i, iou
+    return best
+
+
 class MediaPipeMesh(PoseBackend):
     """MediaPipe Face Landmarker: 478 точек и матрица поворота головы (Face Mesh + геометрия)."""
 
@@ -56,7 +84,7 @@ class MediaPipeMesh(PoseBackend):
         def build():
             options = vision.FaceLandmarkerOptions(
                 base_options=BaseOptions(model_asset_path=path),
-                output_facial_transformation_matrixes=True, num_faces=1)
+                output_facial_transformation_matrixes=True, num_faces=MP_FACES)
             return vision.FaceLandmarker.create_from_options(options)
 
         self._net = build()  # у MediaPipe свой граф на экземпляр: не делим между потоками
@@ -75,12 +103,16 @@ class MediaPipeMesh(PoseBackend):
         image = mp.Image(image_format=mp.ImageFormat.SRGB,
                          data=np.ascontiguousarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
         result = self._net.detect(image)
-        if not result.facial_transformation_matrixes:
+        if not result.facial_transformation_matrixes or not result.face_landmarks:
             raise PoseFailure("landmarker_no_face")
-        if result.face_landmarks:
-            inp.note(points=[[round(cx0 + p.x * cw, 1), round(cy0 + p.y * ch, 1)] for p in result.face_landmarks[0]],
-                     points_text="478 точек сетки лица MediaPipe (овал до ушей, глаза, рот); по ним подгоняется 3D-модель")
-        y, p, r = rotation_to_euler(np.asarray(result.facial_transformation_matrixes[0]))
+        # в кропе с запасом может быть и сосед: берётся лицо на месте целевой рамки (D-063)
+        bx, by, bw, bh = inp.box
+        i = pick_landmarks(result.face_landmarks, (bx - cx0, by - cy0, bw, bh), cw, ch)
+        if i is None:
+            raise PoseFailure("other_face")
+        inp.note(points=[[round(cx0 + p.x * cw, 1), round(cy0 + p.y * ch, 1)] for p in result.face_landmarks[i]],
+                 points_text="478 точек сетки лица MediaPipe (овал до ушей, глаза, рот); по ним подгоняется 3D-модель")
+        y, p, r = rotation_to_euler(np.asarray(result.facial_transformation_matrixes[i]))
         # знаки yaw/roll — как в зоопарке; pitch — без смены знака (замер на AFLW2000: у -p знак обратный)
         return -y, p, -r, 0.85
 

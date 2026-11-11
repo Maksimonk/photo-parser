@@ -177,9 +177,17 @@ class AnalysisConfig:
     # выпрямить кроп к 0° (наклон — голосование линии глаз и оценщиков позы); часть кадра
     # за краем фото — чёрная, лицо остаётся на месте
     face_crop_level: bool = True
-    # размыть другие лица, попавшие в кадр (своё не трогается): модель, обучаемая на кропах,
-    # смотрит только на это лицо
+    # другие лица, попавшие в кадр (D-063, analysis/isolate.py): своё лицо не трогается никогда.
+    # trim — кадр подрезается со стороны соседа (чёрным, как часть кадра за краем фото), остаток
+    # его головы закрывается серым; cover — голова соседа с волосами закрывается серым;
+    # blur — голова соседа сильно размывается (черт не различить); off — не трогать
+    face_crop_others: str = "trim"
+    # прежний ключ (D-055): false — как face_crop_others = off
     face_crop_blur_others: bool = True
+    # перед моделями (поворот головы, атрибуты, возраст/пол…) соседние лица закрываются серым:
+    # модель с запасом вокруг лица анализирует только своё лицо (D-063); ответы таких лиц
+    # пишутся с версией «+iso» и пересчитываются сами
+    face_isolate_models: bool = True
     # не используются (прежние кропы: доля лица в кадре, дорисовка краёв); оставлены, чтобы
     # старые analysis_settings.json не давали предупреждений
     face_crop_face_height: float = 0.6
@@ -324,7 +332,8 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
         if not isinstance(items, list):
             raise ValueError(f"{name}: ожидался список")
         return [str(item).strip() for item in items if str(item).strip()]
-    choices = {"face_crop_mode": ("id", "tight"), "face_crop_padding": ("replicate", "white"),
+    choices = {"face_crop_mode": ("id", "tight"), "face_crop_others": ("trim", "cover", "blur", "off"),
+               "face_crop_padding": ("replicate", "white"),
                "pose_uncertain": ("reject", "ask")}
     if name in choices:
         if str(value) not in choices[name]:

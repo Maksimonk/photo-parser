@@ -58,33 +58,66 @@ def test_margin_does_not_follow_one_much_wider_detector():
     assert CropSettings().key() != CropSettings(max_margin=0.5).key()
 
 
-def test_other_faces_in_the_frame_are_blurred_own_face_untouched():
+@pytest.mark.parametrize("mode", ["trim", "cover", "blur"])
+def test_other_faces_in_the_frame_are_hidden_own_face_untouched(mode):
     from parser.analysis import frame as fr
     from parser.analysis.folders import face_crop
 
     rng = np.random.default_rng(7)
-    img = rng.integers(0, 256, (400, 400, 3), dtype=np.uint8)  # шум: размытие видно по разбросу
+    img = rng.integers(0, 256, (400, 400, 3), dtype=np.uint8)  # шум: закрытое видно по разбросу
     me = {"face_id": 1, "x": 150, "y": 150, "w": 100, "h": 120}
     child = {"face_id": 2, "x": 230, "y": 250, "w": 40, "h": 48}  # маленькое лицо у плеча — в кадре
     far = {"face_id": 3, "x": 20, "y": 20, "w": 40, "h": 48}  # далеко — не в кадре
-    s = CropSettings()
-    plain, _ = face_crop(img, dict(me), CropSettings(blur_others=False), others=[child, far])
+    s = CropSettings(others=mode)
+    plain, _ = face_crop(img, dict(me), CropSettings(others="off"), others=[child, far])
     face = dict(me)
     hidden, _ = face_crop(img, face, s, others=[child, far])
     assert face["blurred_others"] == 1 and hidden.shape == plain.shape
     frame = folders.crop_frame(me, s)[0]
     cx0, cy0, cx1, cy1 = (int(v) for v in fr.frames_overlap(frame, (250 - 4, 274 - 4, 250 + 4, 274 + 4)))
-    assert hidden[cy0:cy1, cx0:cx1].std() < plain[cy0:cy1, cx0:cx1].std() / 3  # черты соседа не различить
+    seen = hidden[cy0:cy1, cx0:cx1]
+    if mode == "blur":
+        assert seen.std() < plain[cy0:cy1, cx0:cx1].std() / 3  # черты соседа не различить
+    else:  # закрыто сплошь: только серый (cover) и чёрный (подрезано)
+        assert set(map(tuple, seen.reshape(-1, 3))) <= {(128, 128, 128), (0, 0, 0)}
     mx, my = 200 - frame.x0, 210 - frame.y0
     assert (hidden[my - 30:my + 30, mx - 30:mx + 30] == plain[my - 30:my + 30, mx - 30:mx + 30]).all()  # своё — как было
-    # соседей нет или размытие выключено — кроп как раньше
+    # соседей нет или режим off — кроп как раньше
     alone, _ = face_crop(img, dict(me), s, others=[far])
     assert (alone == plain).all()
-    # прозрачный снимок (BGRA): размывается цвет, прозрачность — нет
+    # прозрачный снимок (BGRA): закрывается цвет, прозрачность — нет
     rgba = np.dstack([img, np.where(rng.random((400, 400)) > 0.5, 255, 0).astype(np.uint8)])
-    a, _ = face_crop(rgba, dict(me), CropSettings(blur_others=False), others=[child])
+    a, _ = face_crop(rgba, dict(me), CropSettings(others="off"), others=[child])
     b, _ = face_crop(rgba, dict(me), s, others=[child])
     assert (a[:, :, 3] == b[:, :, 3]).all() and not (a[:, :, :3] == b[:, :, :3]).all()
+    # режим — в ключе кропа: сменили — лица пересоберутся
+    assert s.key() != CropSettings(others="off").key()
+
+
+def test_cheek_to_cheek_neighbour_not_visible_in_crop():
+    """Пара щека к щеке (как №626/№627): в кропе нет ни пикселя лица соседа, своё лицо цело."""
+    from parser.analysis import frame as fr
+    from parser.analysis.folders import face_crop
+
+    img = np.full((400, 600, 3), 90, np.uint8)
+    me = {"face_id": 1, "x": 180, "y": 120, "w": 130, "h": 170}
+    other = {"face_id": 2, "x": 300, "y": 130, "w": 120, "h": 160}  # рамки чуть заходят друг на друга
+    # лица — своим цветом (своё — синее, соседа — красное), волосы соседа — жёлтые над лицом
+    cv2.ellipse(img, (245, 205), (65, 85), 0, 0, 360, (255, 0, 0), -1)
+    cv2.ellipse(img, (360, 210), (60, 80), 0, 0, 360, (0, 0, 255), -1)
+    cv2.ellipse(img, (375, 120), (55, 40), 0, 0, 360, (0, 255, 255), -1)
+    cv2.ellipse(img, (245, 205), (65, 85), 0, 0, 360, (255, 0, 0), -1)  # своё лицо — поверх
+    for mode in ("trim", "cover", "blur"):
+        out, _ = face_crop(img, dict(me), CropSettings(others=mode), others=[other])
+        red = (out[:, :, 2] > 200) & (out[:, :, 0] < 60) & (out[:, :, 1] < 60)
+        yellow = (out[:, :, 2] > 200) & (out[:, :, 1] > 200) & (out[:, :, 0] < 60)
+        # от соседа — разве что отдельные пиксели на сглаженной границе, волос нет совсем
+        assert red.sum() < 0.002 * red.size and not yellow.any(), (mode, int(red.sum()))
+        blue = (out[:, :, 0] > 200) & (out[:, :, 2] < 60)
+        own = int(np.pi * 65 * 85 * 0.97)
+        assert blue.sum() >= own, mode  # своё лицо целиком
+    # сосед вне кадра — ничего не закрывается
+    assert fr.neighbours(folders.crop_frame(me, CropSettings())[0], [dict(other, x=560, y=360, w=20, h=20)], me) == []
 
 
 def test_frame_is_never_shifted_outside_is_black():

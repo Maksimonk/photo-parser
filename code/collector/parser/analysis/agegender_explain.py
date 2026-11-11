@@ -34,7 +34,7 @@ TITLES = {
     "clip_b32": "CLIP ViT-B/32 (без обучения, по подсказкам) — квадрат 2 рамки",
 }
 ATTRS = ("gender", "age_estimate", "age_group")
-CACHE_VERSION = 1
+CACHE_VERSION = 2  # 2: соседние лица закрыты, как в анализе (D-063)
 _LOCK = threading.Lock()  # модели в процессе дашборда — по одному лицу за раз
 
 
@@ -365,8 +365,13 @@ def explain(db: Any, face_id: int, *, data_dir: str, cache_dir: str, live_run: b
     if out is None or not live_run:
         return out
     versions = sorted(f"{m['name']}={m['version']}" for m in out["models"])
+    from .config import load_config
+    from .pose.explain import _with_neighbours
+
+    me = _with_neighbours(db, out["sha256"], face_id, load_config())
+    hidden = sorted(o["face_id"] for o in me["hits"]) if me else []
     key = hashlib.sha1(json.dumps([CACHE_VERSION, face_id, out["box"], out["landmarks5"], versions,
-                                   agegender.tag(), models is None], default=str).encode()).hexdigest()[:16]
+                                   agegender.tag(), models is None, hidden], default=str).encode()).hexdigest()[:16]
     path = os.path.join(cache_dir, f"{face_id}-{key}.json")
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as fh:
@@ -381,6 +386,11 @@ def explain(db: Any, face_id: int, *, data_dir: str, cache_dir: str, live_run: b
     except Exception as exc:  # noqa: BLE001 — файла нет / битый: без живого разбора
         out["live_error"] = f"исходник не читается ({type(exc).__name__})"
         return out
+    if me and me["hits"]:  # как в анализе: соседние лица закрыты (D-063)
+        from .isolate import isolate
+
+        bgr, _ = isolate(bgr, me, me["others"])
+        out["hidden_neighbours"] = hidden
     out["live"] = live(bgr, out, models=models)
     os.makedirs(cache_dir, exist_ok=True)
     tmp = f"{path}.tmp{os.getpid()}"
