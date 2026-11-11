@@ -31,7 +31,9 @@ from .quality import (NOT_REAL_FACES, REASON_BLURRY, REASON_DUPLICATE, REASON_EX
 from .taxonomy import UNABLE
 
 # признаки для фильтров: только наблюдаемые (чувствительные — тон кожи, этничность — нет)
-FILTER_ATTRS = ("gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes")
+# тон кожи, цвет глаз, этническая группа — оценка моделей по внешности; отбор и по ним (D-071)
+FILTER_ATTRS = ("gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes",
+                "skin_tone", "skin_group", "eye_color", "ethnic_group", "ethnicity")
 STATUSES = ("good", "rejected", "all")
 # варианты в интерфейсе: (значение, подпись); «» — порог анализа (15°)
 ANGLES = (("8", "до 8°"), ("", "до {max}°"), ("any", "все"),
@@ -82,6 +84,8 @@ class Query:
     person: Optional[int] = None
     age_min: Optional[float] = None  # итоговый возраст, лет (включительно)
     age_max: Optional[float] = None
+    ita_min: Optional[float] = None  # тон кожи ITA° (ваша метка, иначе оценка по фото), включительно
+    ita_max: Optional[float] = None
 
     @classmethod
     def from_params(cls, params: dict[str, Any]) -> "Query":
@@ -107,7 +111,7 @@ class Query:
                    min_eye=num("min_eye"), min_size=num("min_size"), review=_review(params.get("review")),
                    min_quality=num("min_quality"), domain=params.get("domain") or None,
                    person=int(person) if person not in (None, "") else None,
-                   age_min=num("age_min"), age_max=num("age_max"))
+                   age_min=num("age_min"), age_max=num("age_max"), ita_min=num("ita_min"), ita_max=num("ita_max"))
 
 
 REVIEWS = ("unreviewed", "accept", "reject")
@@ -266,6 +270,11 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
     if q.age_max is not None:
         where.append("age IS NOT NULL AND age < ?")  # «до 30» — включая 30 лет и 11 месяцев
         params.append(float(q.age_max) + 1.0)
+    for bound, op in ((q.ita_min, ">="), (q.ita_max, "<=")):
+        if bound is not None:
+            where.append("EXISTS (SELECT 1 FROM effective_attributes ea WHERE ea.face_id = b.face_id AND "
+                         f"ea.attribute = 'skin_ita' AND CAST(COALESCE(ea.value, ea.value_num) AS REAL) {op} ?)")
+            params.append(float(bound))
     if q.min_eye is not None:
         where.append("inter_eye_px >= ?")
         params.append(float(q.min_eye))

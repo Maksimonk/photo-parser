@@ -228,6 +228,7 @@
       <details id="fMoreBox"><summary>Ещё фильтры</summary><div>
         <span class="fattrs" id="fAttrsMore"></span>
         <label title="расстояние между центрами глаз на исходном фото">Лицо не мельче <select id="fEye"><option value="">любое</option><option value="30">30 px между глазами</option><option value="45">45 px</option><option value="60">60 px</option><option value="90">90 px</option></select></label>
+        <label title="Тон кожи, ITA° (ваша метка, иначе оценка по фото): больше — светлее; пусто — без границы">Тон кожи, ITA° <input type="number" id="fItaMin" min="-90" max="90" placeholder="от" style="width:56px"> – <input type="number" id="fItaMax" min="-90" max="90" placeholder="до" style="width:56px"></label>
         <label>Качество <select id="fQuality"><option value="">любое</option><option value="0.4">среднее и выше</option><option value="0.6">высокое</option></select></label>
       </div></details>
     </div>
@@ -513,7 +514,9 @@ function drawBox(wrap, img, b, color, label, extra = "") {
 // ============================ «Найдено»: годные лица, поиск и выгрузка ===========================================
 const F = {status: "good", items: [], next: null, loaded: false, data: null, seq: 0, view: "grid"};
 const F_STATUS = {good: "Годные", rejected: "Отклонённые", all: "Все"};
-const F_ATTRS = ["gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes"];
+// тон кожи, цвет глаз, этническая группа — оценка моделей по внешности (D-071: отбор и по ним)
+const F_ATTRS = ["gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes",
+  "skin_tone", "skin_group", "eye_color", "ethnic_group", "ethnicity"];
 const F_MAIN = new Set(["gender", "age_group", "glasses"]);  // на виду; остальные — в «Ещё фильтры»
 const F_REASON_RU = {pose_not_frontal: "поворот головы", pose_uncertain: "поворот неясен (оценщики не согласны)", pose_tilted: "голова наклонена набок",
   too_small: "мелкое лицо", blurry: "размыто", low_quality: "низкое качество (маска, перекрытие…)", extreme_pose: "сильный поворот (по точкам)", duplicate: "повтор картинки",
@@ -532,6 +535,8 @@ function foundParams() {
   if ($("#fQuality").value) p.min_quality = $("#fQuality").value;
   if ($("#fAgeMin").value !== "") p.age_min = $("#fAgeMin").value;
   if ($("#fAgeMax").value !== "") p.age_max = $("#fAgeMax").value;
+  if ($("#fItaMin").value !== "") p.ita_min = $("#fItaMin").value;
+  if ($("#fItaMax").value !== "") p.ita_max = $("#fItaMax").value;
   if (window.strictParams) Object.assign(p, strictParams());  // строгий отбор: размер, проверено вами (strict.js)
   return p;
 }
@@ -539,7 +544,8 @@ function saveFoundState() {
   const p = foundParams();
   writeState({fStatus: p.status === "good" ? "" : p.status, fAngle: fval("#fAngle"), fReason: p.reason || "",
               fSort: $("#fSort").value === "quality" ? "" : $("#fSort").value, fDomain: p.domain || "", fEye: p.min_eye || "",
-              fQ: p.min_quality || "", fAge: p.age_min || p.age_max ? `${p.age_min || ""}-${p.age_max || ""}` : "", fAttrs: F_ATTRS.filter((a) => p["a_" + a]).map((a) => a + ":" + p["a_" + a]).join(",")});
+              fQ: p.min_quality || "", fAge: p.age_min || p.age_max ? `${p.age_min || ""}-${p.age_max || ""}` : "",
+              fIta: p.ita_min || p.ita_max ? `${p.ita_min || ""}/${p.ita_max || ""}` : "", fAttrs: F_ATTRS.filter((a) => p["a_" + a]).map((a) => a + ":" + p["a_" + a]).join(",")});
 }
 function fillFoundControls(data) {
   const st = data.settings;
@@ -682,7 +688,7 @@ $("#fGrid").addEventListener("click", async (e) => {
   }
   if (e.target.tagName === "IMG") openFace(id, F.items.map((x) => x.face_id));
 });
-["#fAngle", "#fReason", "#fDomain", "#fSort", "#fEye", "#fQuality", "#fAgeMin", "#fAgeMax"].forEach((sel) => $(sel).addEventListener("change", () => loadFound(true)));
+["#fAngle", "#fReason", "#fDomain", "#fSort", "#fEye", "#fQuality", "#fAgeMin", "#fAgeMax", "#fItaMin", "#fItaMax"].forEach((sel) => $(sel).addEventListener("change", () => loadFound(true)));
 $("#fNext").addEventListener("click", () => loadFound(false));
 $("#fExport").addEventListener("click", async () => {
   const total = F.data ? F.data.total : 0;
@@ -708,6 +714,7 @@ function restoreFoundState(st) {
   if (st.fSort) $("#fSort").value = st.fSort;
   if (st.fEye) { $("#fEye").value = st.fEye; $("#fMoreBox").open = true; }
   if (st.fQ) { $("#fQuality").value = st.fQ; $("#fMoreBox").open = true; }
+  if (st.fIta) { const [lo, hi] = st.fIta.split("/"); $("#fItaMin").value = lo || ""; $("#fItaMax").value = hi || ""; $("#fMoreBox").open = true; }
   if (st.fAge) { const [lo, hi] = st.fAge.split("-"); $("#fAgeMin").value = lo || ""; $("#fAgeMax").value = hi || ""; }
   F.wantAttrs = Object.fromEntries((st.fAttrs || "").split(",").filter((x) => x.includes(":")).map((x) => x.split(":", 2)));
 }
@@ -1011,7 +1018,7 @@ function queueKey(e, k) {
 window.addEventListener("resize", () => { if (activeTab === "label" && Q.redraw) Q.redraw(); });
 function fillCheckSelect() {
   const sel = $("#qCheck");
-  const opts = SUMMARY.attributes.filter((a) => a.kind !== "per_model" && !a.sensitive).map((a) => [a.name, a.label || a.name])
+  const opts = SUMMARY.attributes.filter((a) => a.kind !== "per_model").map((a) => [a.name, a.label || a.name])
     .concat(Object.entries(CHECK_RU));
   sel.innerHTML = '<option value="">любой</option>' + opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
 }
@@ -1022,8 +1029,8 @@ const CONF_RANGES = {low: ["", "0.6"], mid: ["0.6", "0.8"], high: ["0.8", ""]};
 function fillAttrSelect() {
   const sel = $("#vAttr"); const keep = sel.value; sel.innerHTML = "";
   // числа — только те, что имеет смысл вводить руками (возраст, качество): у них задан диапазон
-  // чувствительные признаки (оценка моделей) — только в карточке лица, не в быстрых проходах
-  SUMMARY.attributes.filter((a) => !a.sensitive && (a.kind === "categorical" || (a.kind === "numeric" && a.value_range))).forEach((a) => {
+  // тон кожи, цвет глаз, этническая группа (оценка моделей) — тоже (D-071)
+  SUMMARY.attributes.filter((a) => (a.kind === "categorical" || (a.kind === "numeric" && a.value_range))).forEach((a) => {
     const p = a.progress ? ` (проверено ${a.progress.verified} из ${a.progress.total})` : "";
     const num = a.kind === "numeric" ? " · число" : "";
     sel.insertAdjacentHTML("beforeend", `<option value="${esc(a.name)}">${esc(a.label || a.name)}${num}${p}</option>`);
@@ -1370,6 +1377,7 @@ async function openFace(faceId, ids) {
       <label class="hint"><input type="checkbox" id="showModels" ${showDev() ? "checked" : ""}> Подробнее (модели)</label>
       <button class="btn" id="closeModal">Закрыть (Esc)</button></span></div>
     <div>${sourceLine(d)}</div>
+    <div class="hint" id="cardFacesLine"></div>
     <div class="posebar"><button class="btn" id="openPhoto">Всё фото / добавить лицо</button>
       <button class="btn ${FACE_POSE ? "primary" : ""}" id="facePose" title="${FACE_POSE ? "Вернуть признаки лица" : "Как оценщики посчитали поворот головы: стрелки, их кадры и точки лица, итог фильтра «анфас»"}">${FACE_POSE ? "Признаки" : "Разбор поворота"}</button>${agButton()}${agBar()}
       ${FACE_POSE ? `<label title="Тонкая сплошная — ответ по исходному лицу, тонкая пунктирная — по зеркальному отражению"><input type="checkbox" id="posePair" ${POSE.pair ? "checked" : ""}> прямой и зеркальный ответы</label>
@@ -1400,7 +1408,25 @@ async function openFace(faceId, ids) {
     if (FACE_AG) { cardZoom(img, wrap, $("#zoomview"), d); drawAgeGender(img, wrap); return; }
     drawBox(wrap, img, headBox(d, img), "#facc15", "лицо");
     boxes.forEach((b) => drawBox(wrap, img, b, b.color, b.model_name, "devcol"));
+    // другие лица того же снимка: пунктирной рамкой, клик — их карточка
+    const k = img.clientWidth / (img.naturalWidth || 1);
+    (d._others || []).forEach((o) => {
+      const color = o.reject_reason ? "#9ca3af" : "#38bdf8";
+      wrap.insertAdjacentHTML("beforeend", `<div class="box-overlay clickable draft other-face" data-face="${o.face_id}" title="Лицо №${o.face_id} — открыть карточку" style="${boxStyle(o, k)}border-color:${color}"><span style="background:${color}">№${o.face_id}</span></div>`);
+    });
   };
+  wrap.addEventListener("click", (e) => { const o = e.target.closest(".other-face"); if (o) openFace(Number(o.dataset.face)); });
+  // лица того же снимка подгружаются отдельно — карточка открывается сразу
+  getJSON("/api/review/image/" + d.sha256).then((r) => {
+    if ($("#modalBox").dataset.face !== String(faceId)) return;
+    d._others = (r.faces || []).filter((f) => f.face_id !== d.face_id && f.w > 0 && f.h > 0);
+    const kept = d._others.filter((f) => !f.reject_reason).length, rej = d._others.length - kept;
+    const line = $("#cardFacesLine");
+    if (line) line.textContent = d._others.length
+      ? `Лиц на снимке: ${d._others.length + 1}. Жёлтая рамка — это лицо; остальные (пунктир, клик — карточка): годных ${kept}${rej ? `, отбраковано ${rej}` : ""}.`
+      : "Других лиц на снимке нет.";
+    if (!FACE_POSE && !FACE_AG) draw();
+  }).catch(() => {});
   // ширина колонки меняется (окно, таблица разбора) — приближение и рисунок пересчитываются
   if (FACE_POSE || FACE_AG) new ResizeObserver(() => draw()).observe($("#zoomview"));
   img.addEventListener("load", draw);

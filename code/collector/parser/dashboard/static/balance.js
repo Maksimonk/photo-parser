@@ -79,7 +79,7 @@
         <td class="num">${v.in_target && v.missing ? "+" + v.missing : ""}</td></tr>`;
     }).join("");
     return `<div class="bal-card"><h3>${esc(d.label)}</h3>
-      <div class="sub">определено ${d.known}, не определено ${d.unknown} · не хватает до равномерного: <b>${d.missing_total}</b> ${unitWord()} · пунктир — среднее по группам цели</div>
+      <div class="sub">определено ${d.known}, не определено ${d.unknown} · не хватает до равномерного: <b>${d.missing_total}</b> ${unitWord()}</div>
       <table class="bal"><tr><th>в цели</th><th>группа</th><th></th><th class="num">${unitWord()}</th><th class="num">доля</th><th class="num" title="сколько добавить, чтобы группа сравнялась с самой большой">не хватает</th></tr>${rows}</table></div>`;
   }
 
