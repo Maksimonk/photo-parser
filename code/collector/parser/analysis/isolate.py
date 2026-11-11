@@ -280,6 +280,8 @@ def face_tags(query_all: Callable[..., Sequence[Any]], skip: Iterable[str] = ())
     for r in rows:
         count[str(r["sha256"])] = count.get(str(r["sha256"]), 0) + 1
     out = {int(r["face_id"]): "" for r in rows}
+    skip = set(skip)
     for f in with_others(query_all, [r for r in rows if count[str(r["sha256"])] > 1], skip):
-        out[f["face_id"]] = tag(len(neighbours(f, f["others"])))
+        if (f["reject_reason"] or "") not in skip:  # ложному лицу модели не считаются
+            out[f["face_id"]] = tag(len(neighbours(f, f["others"])))
     return out
