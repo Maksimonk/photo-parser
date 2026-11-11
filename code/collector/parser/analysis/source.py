@@ -74,6 +74,13 @@ def iter_work_units(conn: sqlite3.Connection) -> Iterator[WorkUnit]:
         yield _unit(row)
 
 
+def work_unit_shas(conn: sqlite3.Connection) -> set[str]:
+    """sha256 всех единиц работы (те же условия, что ``WORK_UNITS_SQL``) — для проверки полноты."""
+    return {str(row[0]) for row in conn.execute(
+        "SELECT DISTINCT sha256 FROM images WHERE download_status IN ('downloaded', 'duplicate') "
+        "AND path IS NOT NULL AND sha256 IS NOT NULL")}
+
+
 def _unit(row: Any) -> WorkUnit:
     return WorkUnit(
         sha256=str(row["sha256"]),

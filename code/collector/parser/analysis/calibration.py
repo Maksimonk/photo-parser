@@ -315,6 +315,15 @@ def calibrate(db: Database, *, min_labels: int = MIN_LABELS, now: Optional[float
             "faces_recomputed": recomputed, "source": source}
 
 
+def stale_ensemble_faces(db: Database, version: str, limit: Optional[int] = None) -> list[int]:
+    """Лица, чей ансамбль посчитан не по этой версии правил (общий выбор пересчёта и проверки полноты)."""
+    sql = "SELECT DISTINCT face_id FROM face_attribute_ensemble WHERE rule_version != ?"
+    params: tuple = (version,)
+    if limit is not None:
+        sql, params = sql + " LIMIT ?", (version, int(limit))
+    return [int(r["face_id"]) for r in db.query_all(sql, params)]
+
+
 def finish_recompute(db: Database, *, rules: Optional[EnsembleRules] = None,
                      now: Optional[float] = None) -> int:
     """Пересчитать ансамбль лиц, посчитанных не по последней версии правил.
@@ -332,9 +341,7 @@ def finish_recompute(db: Database, *, rules: Optional[EnsembleRules] = None,
         multimodel.close_rejected_flags(db, now)
     total = 0
     while True:
-        faces = [int(r["face_id"]) for r in db.query_all(
-            "SELECT DISTINCT face_id FROM face_attribute_ensemble WHERE rule_version != ? LIMIT ?",
-            (rules.version, RECOMPUTE_BATCH))]
+        faces = stale_ensemble_faces(db, rules.version, RECOMPUTE_BATCH)
         if not faces:
             return total
         shas = {r["sha256"] for r in db.query_all(

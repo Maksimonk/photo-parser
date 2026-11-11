@@ -158,6 +158,35 @@ def update_pairs(db: Database, settings: Optional[PairSettings] = None, *, now: 
     return {"faces": len(faces), "new_faces": len(new_pos), "pairs": created, "auto_removed": auto}
 
 
+def pair_search_backlog(db: Database, primary: str = "sface") -> int:
+    """Сколько лиц ``update_pairs`` взял бы как новые (проверка полноты, без загрузки векторов).
+
+    Те же правила: лица персон с вектором модели личности, сравниваются векторы одной (самой
+    частой) размерности, меньше двух таких лиц — сравнивать не с кем.
+    """
+    from .cluster import PRIMARY_VECTOR_JOIN, primary_model
+
+    primary = primary_model(db, primary)
+    rows = db.query_all(
+        f"""
+        SELECT pe.dim AS dim, (f.face_id IN (SELECT face_id FROM face_pair_progress)) AS done, COUNT(*) AS n
+          FROM faces f
+          {PRIMARY_VECTOR_JOIN}
+          JOIN face_person fp ON fp.face_id = f.face_id
+         WHERE pe.vector IS NOT NULL AND length(pe.vector) > 0
+         GROUP BY pe.dim, done
+        """,
+        (primary,),
+    )
+    by_dim: dict[int, dict[int, int]] = {}
+    for r in rows:
+        by_dim.setdefault(int(r["dim"]), {})[int(r["done"])] = int(r["n"])
+    if not by_dim or sum(sum(v.values()) for v in by_dim.values()) < 2:
+        return 0
+    common = max(by_dim, key=lambda d: sum(by_dim[d].values()))
+    return by_dim[common].get(0, 0)
+
+
 def _clip_vectors(db: Database, shas: set[str]) -> dict[tuple[str, str], np.ndarray]:
     out: dict[tuple[str, str], np.ndarray] = {}
     shas_list = sorted(shas)

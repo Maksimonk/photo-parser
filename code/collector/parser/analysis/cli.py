@@ -83,7 +83,11 @@ def register(subparsers: Any) -> None:
                               "sixdrepnet360_lp…) или all (все рядом — для сравнения)")
     analyze.add_argument("--follow", action="store_true",
                          help="следить за сбором: проходить по новым фото, пока он идёт, затем "
-                              "последний проход и выход (так сбор запускает фоновый анализ)")
+                              "последний проход и выход (так сбор запускает фоновый анализ); "
+                              "--only/--skip — только для первого прохода")
+    analyze.add_argument("--retry-failed-hours", type=float, default=None, metavar="Ч",
+                         help="задания, у которых кончились попытки, — ещё одна попытка, если последняя "
+                              "была раньше стольких часов назад (так запускает проверка полноты)")
     analyze.set_defaults(func=cmd_analyze, reanalyze=False, model=None)
 
     reanalyze = subparsers.add_parser(
@@ -277,6 +281,64 @@ def register(subparsers: Any) -> None:
     qual.add_argument("--limit", type=int, default=600, metavar="N", help="лиц на часть набора (по умолчанию 600)")
     qual.set_defaults(func=cmd_quality)
 
+    check = subparsers.add_parser(
+        "analysis",
+        help="полнота расчёта: у каждого фото посчитаны все параметры текущей версией (check)",
+        description="Проверка полноты расчёта (D-069): по каждому этапу и параметру — сколько фото/лиц "
+                    "не посчитаны или посчитаны прежней версией кода, модели или настроек. Только чтение "
+                    "базы; код выхода 0 — всё посчитано, 1 — есть недосчитанное. --start — как "
+                    "регламентная проверка дашборда: недосчитанное — фоновым проходом анализа.",
+    )
+    check.add_argument("action", choices=("check",))
+    check.add_argument("--json", action="store_true", help="итог — JSON в stdout")
+    check.add_argument("--start", action="store_true",
+                       help="недосчитанное — запустить фоновый проход (если анализ и сбор не идут; "
+                            "в режиме manual — только с --force)")
+    check.add_argument("--force", action="store_true",
+                       help="с --start: запустить и в режиме manual, и по отложенным пунктам")
+    check.set_defaults(func=cmd_check)
+
+
+def cmd_check(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    """``python -m scraper analysis check``: таблица полноты; 0 — всё посчитано, 1 — нет."""
+    try:
+        from . import completeness as cm
+        from .completeness_schedule import check as scheduled_check
+    except ImportError as exc:
+        out(f"{_MISSING_DEPS} ({exc})")
+        return 1
+    from .config import load_config, photos_dir
+
+    collector_db, analysis_db = db_paths(args)
+    if args.start:
+        if collector_db:
+            out("[!] --start работает с базами по умолчанию (без --db)")
+            return 2
+        state = scheduled_check(launch=True, force=bool(args.force), log=lambda m: print(m, file=sys.stderr))
+        report = cm.Report.from_dict(state["report"]) if state.get("report") else None
+        action = state.get("action")
+    else:
+        db = cm.open_readonly(analysis_db or base_config.analysis_db_path())
+        if db is None:
+            out("[!] базы анализа ещё нет — проверять нечего")
+            return 1
+        try:
+            report = cm.audit(db, load_config(warn=lambda m: print(m, file=sys.stderr)),
+                              collector_path=collector_db or base_config.db_path(), photos_dir=photos_dir())
+        finally:
+            db.close()
+        action = None
+    if report is None:
+        out(f"[!] {action}")
+        return 1
+    if args.json:
+        _print_json({**report.as_dict(), "action": action})
+    else:
+        cm.render(report, out=out)
+        if action:
+            out(f"Действие: {action}")
+    return 0 if report.complete else 1
+
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
@@ -314,13 +376,14 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
         human(f"{_MISSING_DEPS} ({exc})")
         return 1
     collector_db, analysis_db = db_paths(args)
-    if getattr(args, "follow", False):
-        return _follow(args, run_analysis, AnalysisLockedError, collector_db, analysis_db, human)
     try:
         stages, cfg_override = analysis_stages(args)
     except ValueError as exc:
         human(f"[!] {exc}")
         return 2
+    if getattr(args, "follow", False):
+        return _follow(args, run_analysis, AnalysisLockedError, collector_db, analysis_db, human,
+                       first=(stages, cfg_override))
     try:
         summary = run_analysis(
             cfg=cfg_override,
@@ -338,6 +401,7 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
             collector_db=collector_db,
             analysis_db=analysis_db,
             log=human,
+            retry_failed_hours=getattr(args, "retry_failed_hours", None),
         )
     except AnalysisLockedError as exc:
         human(f"[!] {exc}")
@@ -402,8 +466,13 @@ def _background_priority() -> None:
 
 
 def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_error: type,
-            collector_db: Optional[str], analysis_db: Optional[str], out: Callable[[str], None]) -> int:
-    """Проходы по новым фото, пока идёт сбор; после его конца — последний проход."""
+            collector_db: Optional[str], analysis_db: Optional[str], out: Callable[[str], None],
+            first: Optional[tuple[tuple[str, ...], Any]] = None) -> int:
+    """Проходы по новым фото, пока идёт сбор; после его конца — последний проход.
+
+    ``first`` — этапы и настройки первого прохода (``--only``/``--skip``: проверка полноты
+    досчитывает только недосчитанное); следующие проходы (сбор начался) — всегда все этапы.
+    """
     import time
 
     from .. import config as base_config
@@ -420,12 +489,17 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
     stamp = lambda: time.strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
     try:
         out(f"[*] {stamp()} фоновый анализ: старт (pid {os.getpid()})")
+        stages, cfg_override = first or (("all",), None)
+        retry_hours = getattr(args, "retry_failed_hours", None)
+        if stages != ("all",):
+            out(f"[*] {stamp()} первый проход — этапы {', '.join(stages)}")
         while True:
             collector_running = is_locked(collector_lock)
             try:
-                summary = run_analysis(stages=("all",), profile=getattr(args, "profile", None),
+                summary = run_analysis(cfg=cfg_override, stages=stages, profile=getattr(args, "profile", None),
                                        collector_db=collector_db, analysis_db=analysis_db,
-                                       reuse_models=True, log=out)
+                                       reuse_models=True, log=out, retry_failed_hours=retry_hours)
+                stages, cfg_override, retry_hours = ("all",), None, None
                 out(f"[+] {stamp()} проход: персон {summary.get('persons', 0)}, задания {summary.get('jobs', {})}")
                 _probes_when_idle(summary, analysis_db, out)
             except locked_error:

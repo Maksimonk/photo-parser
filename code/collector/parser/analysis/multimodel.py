@@ -453,8 +453,12 @@ def has_predictions(db: Database, face_id: int, model: str, version: str) -> boo
     return row is not None
 
 
-def images_missing_models(db: Database, versions: dict[str, str], tags: Optional[dict[int, str]] = None) -> list[str]:
-    """Картинки, у лиц которых нет ответа какой-то модели этой версии (модель новая/обновлена).
+def missing_model_answers(db: Database, versions: dict[str, str],
+                          tags: Optional[dict[int, str]] = None) -> dict[str, list[tuple[int, str]]]:
+    """По каждой модели — лица (face_id, sha256), у которых нет её ответа этой версии.
+
+    Общий выбор для этапа атрибутов (``images_missing_models``) и проверки полноты
+    (``completeness``): одна выборка на все модели, без загрузки моделей.
 
     Только картинки, где этап атрибутов уже прошёл: остальные и так в очереди. Только
     годные лица: у отбракованных атрибуты не считаются, а лицо, ставшее годным
@@ -463,29 +467,67 @@ def images_missing_models(db: Database, versions: dict[str, str], tags: Optional
     ``tags`` — приписка версии лица (``isolate.face_tags``): лицо с соседями ждёт ответ версии
     «модель+iso» (посчитанный с закрытыми соседями, D-063), без соседей — просто «модель».
     """
-    shas: set[str] = set()
-    if tags is not None and any(tags.values()):
+    out: dict[str, list[tuple[int, str]]] = {model: [] for model in versions}
+    if not versions:
+        return out
+    marks = ",".join("?" * len(versions))
+    rows = db.query_all(
+        "SELECT f.face_id, f.sha256, (SELECT GROUP_CONCAT(x, char(10)) FROM (SELECT DISTINCT "
+        "p.model_name || char(9) || p.model_version AS x FROM face_attribute_predictions p "
+        f"WHERE p.face_id = f.face_id AND p.model_name IN ({marks}))) AS answered FROM faces f "
+        "JOIN analysis_jobs j ON j.sha256 = f.sha256 AND j.stage = 'attributes' AND j.status = 'done' "
+        "WHERE f.reject_reason IS NULL", tuple(versions))
+    tags = tags or {}
+    for r in rows:
+        face_id = int(r["face_id"])
+        have = set((r["answered"] or "").split("\n"))
+        tag = tags.get(face_id, "")
         for model, version in versions.items():
-            rows = db.query_all(
-                "SELECT f.face_id, f.sha256, (SELECT GROUP_CONCAT(p.model_version, char(10)) FROM "
-                "(SELECT DISTINCT model_version FROM face_attribute_predictions WHERE face_id = f.face_id "
-                "AND model_name = ?) p) AS versions FROM faces f "
-                "JOIN analysis_jobs j ON j.sha256 = f.sha256 AND j.stage = 'attributes' AND j.status = 'done' "
-                "WHERE f.reject_reason IS NULL", (model,))
-            for r in rows:
-                want = version + tags.get(int(r["face_id"]), "")
-                if want not in (r["versions"] or "").split("\n"):
-                    shas.add(r["sha256"])
-        return sorted(shas)
-    for model, version in versions.items():
-        rows = db.query_all(
-            "SELECT DISTINCT f.sha256 FROM faces f "
-            "JOIN analysis_jobs j ON j.sha256 = f.sha256 AND j.stage = 'attributes' AND j.status = 'done' "
-            "WHERE f.reject_reason IS NULL "
-            "AND NOT EXISTS (SELECT 1 FROM face_attribute_predictions p WHERE p.face_id = f.face_id "
-            "AND p.model_name = ? AND p.model_version = ?)", (model, version))
-        shas.update(r["sha256"] for r in rows)
-    return sorted(shas)
+            if f"{model}\t{version}{tag}" not in have:
+                out[model].append((face_id, str(r["sha256"])))
+    return out
+
+
+def images_missing_models(db: Database, versions: dict[str, str], tags: Optional[dict[int, str]] = None) -> list[str]:
+    """Картинки, у лиц которых нет ответа какой-то модели этой версии (модель новая/обновлена)."""
+    return sorted({sha for faces in missing_model_answers(db, versions, tags).values() for _, sha in faces})
+
+
+def embedding_eligible_sql() -> str:
+    """Лица, которым этап embed считает векторы: годные для персон, картинка не в отказе."""
+    from .cluster import CLUSTER_EXCLUDED
+
+    reasons = ",".join(f"'{r}'" for r in sorted(CLUSTER_EXCLUDED))
+    return (f"(f.reject_reason IS NULL OR f.reject_reason NOT IN ({reasons})) "
+            "AND a.status != 'rejected'")
+
+
+def missing_embeddings(db: Database, models: Iterable[str]) -> dict[str, list[tuple[int, str]]]:
+    """По каждому эмбеддеру — лица (face_id, sha256) без его вектора (любой версии).
+
+    Только картинки, где этап embed уже прошёл (остальные и так в очереди), и лица с точками
+    (без пяти точек эмбеддеры не считают — иначе такое лицо вставало бы в очередь каждый проход). Общий выбор
+    для досчёта векторов новой модели профиля (``run_analysis``) и проверки полноты.
+    Версия не сравнивается: смена версии эмбеддера (например, OpenCV у SFace) не повод
+    пересчитывать векторы — шкала та же, а персоны строятся по одной модели.
+    """
+    names = list(dict.fromkeys(models))
+    out: dict[str, list[tuple[int, str]]] = {m: [] for m in names}
+    if not names:
+        return out
+    marks = ",".join("?" * len(names))
+    rows = db.query_all(
+        "SELECT f.face_id, f.sha256, (SELECT GROUP_CONCAT(DISTINCT e.model_name) FROM face_embeddings e "
+        f"WHERE e.face_id = f.face_id AND e.model_name IN ({marks})) AS have FROM faces f "
+        "JOIN analysis_images a ON a.sha256 = f.sha256 "
+        "JOIN analysis_jobs j ON j.sha256 = f.sha256 AND j.stage = 'embed' AND j.status = 'done' "
+        f"WHERE {embedding_eligible_sql()} AND f.landmarks_json IS NOT NULL", tuple(names))
+    for r in rows:
+        have = set((r["have"] or "").split(","))
+        for model in names:
+            if model not in have:
+                out[model].append((int(r["face_id"]), str(r["sha256"])))
+    return out
 
 
 def store_predictions(db: Database, face_id: int, model: str, version: str,

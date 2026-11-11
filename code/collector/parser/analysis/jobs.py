@@ -327,6 +327,20 @@ class JobQueue:
             (sha256, stage, now, now))
         return (cursor.rowcount or 0) > 0
 
+    def retry_exhausted(self, older_than: float) -> int:
+        """Задания, у которых кончились попытки, — ещё ОДНА попытка, если последняя была раньше ``older_than``.
+
+        Для проверки полноты (D-069): фото могло стать читаемым, модель — появиться. Попытка одна
+        (attempts = max − 1), чтобы «бомба», роняющая процесс, не получила снова весь запас; не
+        вышло — ``updated_at`` новый, и следующая попытка не раньше, чем через тот же срок.
+        """
+        now = self.now()
+        cursor = self.db.execute(
+            "UPDATE analysis_jobs SET next_retry_at = ?, attempts = ?, updated_at = ? "
+            "WHERE status = 'failed' AND next_retry_at IS NULL AND updated_at < ?",
+            (now, self.max_attempts - 1, now, float(older_than)))
+        return cursor.rowcount or 0
+
     def requeue_skipped(self, stage: str, prefix: str = SKIP_NO_MODEL) -> int:
         """Пропущенные из-за отсутствия модели — снова в pending (модель появилась).
 
