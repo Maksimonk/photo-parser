@@ -268,8 +268,9 @@ _SUPERSEDED = _c("Заменена записью (id), NULL — текущая"
 _ANALYSIS: dict[str, dict[str, Any]] = {
     "schema_migrations": _COLLECTOR["schema_migrations"],
     "meta_columns": _COLLECTOR["meta_columns"],
-    "image_analysis": {
-        "_": "Сводка по картинке коллектора (по image_id) для дашборда.",
+    "image_analysis_legacy": {
+        "_": "Прежняя таблица-сводка по картинке (до D-067): код её не пишет и не читает, "
+             "удалится миграцией через релиз. Сводка теперь — представление v_image_summary.",
         "image_id": _c("Картинка (database.sqlite: images.image_id)"),
         "reject_reason": _c("Почему картинка отброшена"),
         "has_person": _c("Есть годное лицо", B),
@@ -759,6 +760,20 @@ _ANALYSIS: dict[str, dict[str, Any]] = {
         "is_manual_face": _c("Лицо добавлено вручную", B),
         "manual_labels": _c("Сколько текущих ручных меток"),
     },
+    "v_image_summary": {
+        "_": "Представление: сводка по разобранной картинке (лица, люди, качество) — считается при "
+             "чтении из analysis_images, faces и face_quality (D-067).",
+        "image_id": _c("Картинка коллектора (database.sqlite: images.image_id)"),
+        "sha256": _c("Картинка анализа (analysis_images.sha256)"),
+        "face_count": _c("Сколько лиц найдено"),
+        "has_face": _c("Есть настоящее лицо (не ложное, не мелкое, не дубль)", B),
+        "has_person": _c("Есть годное лицо", B),
+        "person_count": _c("Сколько годных лиц"),
+        "quality_score": _c("Лучшее качество годного лица (нет годных — лучшее из всех)", "0..1"),
+        "blur_score": _c("Наибольшая резкость лица"),
+        "detector": _c("Детектор, разобравший картинку"),
+        "analyzed_at": _c("Разобрано", E),
+    },
     "v_face_pairs": {
         "_": "Представление: пары-кандидаты с текущими персонами лиц (face_person при чтении, D-067).",
         "pair_id": _c("Номер пары"),
@@ -802,7 +817,7 @@ TIME_COLUMNS: dict[str, dict[str, str]] = {
         "schema_migrations": "applied_at",
     },
     ANALYSIS: {
-        "image_analysis": "updated_at", "analysis_images": "analyzed_at", "faces": "created_at",
+        "image_analysis_legacy": "updated_at", "analysis_images": "analyzed_at", "faces": "created_at",
         "face_quality": "computed_at", "persons": "updated_at", "face_person": "assigned_at",
         "analysis_jobs": "updated_at", "face_detections": "computed_at",
         "face_embeddings": "computed_at", "image_embeddings": "computed_at",

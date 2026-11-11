@@ -10,19 +10,15 @@ from parser.analysis_db import (
     initialize_analysis_database,
 )
 from parser.db import ImageRecord
-from parser.db.models import utcnow
 from parser.errors import dump_to_terminal, read_entries, report
 
 
 def _insert_analysis(image_id: int) -> None:
     db = initialize_analysis_database()
     try:
-        now = utcnow()
         db.execute(
-            "INSERT INTO image_analysis "
-            "(image_id, has_face, created_at, updated_at) "
-            "VALUES (?, 1, ?, ?)",
-            (image_id, now, now),
+            "INSERT INTO analysis_images (sha256, image_id, status, detector) VALUES (?, ?, 'done', 'fake')",
+            (f"sha{image_id}", image_id),
         )
     finally:
         db.close()
@@ -61,11 +57,11 @@ def test_orphan_analysis_id_warns_and_logs(dataset, images, capsys):
     assert orphans == [99]
     out = capsys.readouterr().out
     assert "базы не совпадают" in out
-    assert "image_analysis.image_id=99" in out
+    assert "analysis_images.image_id=99" in out
     assert "images.image_id=99" in out
     text = open(config.errors_log_path(), encoding="utf-8").read()
     assert "analysis_orphan" in text
-    assert "image_analysis.image_id=99" in text
+    assert "analysis_images.image_id=99" in text
     assert "нет database.sqlite:images.image_id=99" in text
 
 

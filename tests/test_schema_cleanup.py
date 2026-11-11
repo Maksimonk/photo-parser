@@ -298,3 +298,32 @@ def test_analysis_019_stops_when_a_vector_would_be_lost(tmp_path):
         assert db.query_one("SELECT MAX(version) AS v FROM schema_migrations")["v"] == 18
     finally:
         db.close()
+
+
+# --- анализ 020: сводка по картинке — представление -------------------------------------------------
+
+
+def test_analysis_020_summary_view_replaces_the_table(tmp_path):
+    db = Database(str(tmp_path / "analysis.sqlite"))
+    try:
+        apply_migrations(db, upto=19, migrations=ANALYSIS_MIGRATIONS)
+        db.execute("INSERT INTO analysis_images (sha256, image_id, status, face_count, detector) VALUES "
+                   "('s1', 1, 'done', 2, 'yunet'), ('s2', 2, 'rejected', 0, 'yunet'), ('s3', 3, 'pending', NULL, NULL)")
+        db.execute("INSERT INTO faces (face_id, sha256, reject_reason, created_at) VALUES "
+                   "(1, 's1', NULL, 0), (2, 's1', 'low_confidence', 0)")
+        db.execute("INSERT INTO face_quality (face_id, total, sharpness) VALUES (1, 0.7, 30), (2, 0.9, 50)")
+        db.execute("INSERT INTO image_analysis (image_id, person_count, face_count, created_at, updated_at) "
+                   "VALUES (1, 5, 2, 'x', 'x')")  # устаревший person_count
+        assert apply_migrations(db, upto=20, migrations=ANALYSIS_MIGRATIONS) == ["020_image_summary_view"]
+        tables = _objects(db, "table")
+        assert "image_analysis_legacy" in tables and "image_analysis" not in tables
+        assert db.query_one("SELECT person_count FROM image_analysis_legacy")["person_count"] == 5  # данные целы
+        assert "analysis_touch_updated_at" not in _objects(db, "trigger")
+        rows = {r["image_id"]: dict(r) for r in db.query_all("SELECT * FROM v_image_summary")}
+        assert sorted(rows) == [1, 2]  # не разобранная детектором — не в сводке
+        one = rows[1]
+        assert (one["face_count"], one["person_count"], one["has_person"], one["has_face"]) == (2, 1, 1, 1)
+        assert one["quality_score"] == 0.7 and one["blur_score"] == 50  # качество — годного лица
+        assert (rows[2]["has_face"], rows[2]["quality_score"]) == (0, None)
+    finally:
+        db.close()

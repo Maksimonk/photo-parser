@@ -26,7 +26,6 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 import cv2
 import numpy as np
 
-from .. import clock
 from .. import config as base_config
 from ..activity import log as activity_log
 from ..analysis_db import initialize_analysis_database
@@ -520,21 +519,6 @@ class Pipeline:
         decoded = self._decode(job, row, stats)
         return decoded.rgb if decoded is not None else None
 
-    def _upsert_legacy(self, image_id: Optional[int], **fields: Any) -> None:
-        """Сводка по картинке (image_analysis): дашборд считает её строки."""
-        if image_id is None:
-            return
-        stamp = clock.stamp()
-        columns = list(fields)
-        placeholders = ", ".join("?" for _ in columns)
-        updates = ", ".join(f"{c} = excluded.{c}" for c in columns)
-        self.db.execute(
-            f"INSERT INTO image_analysis (image_id, {', '.join(columns)}, created_at, updated_at) "
-            f"VALUES (?, {placeholders}, ?, ?) "
-            f"ON CONFLICT(image_id) DO UPDATE SET {updates}, updated_at = excluded.updated_at",
-            [image_id, *fields.values(), stamp, stamp],
-        )
-
     # --- prefilter ------------------------------------------------------------------
 
     def _load_dup_index(self) -> NearDupIndex:
@@ -707,7 +691,6 @@ class Pipeline:
             det_name, det_version = self.detector.name, self.detector.version
             faces = [(det, self._relevance_reason(det, bgr)) for det in detections]
         now = self.now()
-        relevant = sum(1 for _, reason in faces if reason is None)
         face_ids: list[int] = []
         with self.db.transaction():
             for det, reason in faces:
@@ -758,23 +741,6 @@ class Pipeline:
                     None if faces else REASON_NO_FACE,
                     now,
                     job.sha256,
-                ),
-            )
-            # без лиц людей нет; с лицами — посчитает этап качества (годные лица)
-            people = {} if faces else {"has_person": 0, "person_count": 0}
-            self._upsert_legacy(
-                row["image_id"],
-                has_face=1 if relevant else 0,
-                face_count=len(faces),
-                **people,
-                metadata_json=json.dumps(
-                    {
-                        "sha256": job.sha256,
-                        "detector": f"{det_name} {det_version}",
-                        "faces_total": len(faces),
-                        "faces_relevant": relevant,
-                    },
-                    ensure_ascii=False,
                 ),
             )
             if faces:
@@ -1274,8 +1240,6 @@ class Pipeline:
             results.append((face, quality, reason))
         now = self.now()
         weights = weights_json(self.cfg)
-        clean = [q.total for _, q, reason in results if reason is None]
-        image_score = max(clean) if clean else max(q.total for _, q, _ in results)
         eligible = any(clustering.is_cluster_eligible(reason) for _, _, reason in results)
         with self.db.transaction():
             for face, quality, reason in results:
@@ -1332,21 +1296,7 @@ class Pipeline:
                 flags = [FlagSpec("pose_uncertain", 0.7, pose_store.flag_text(uncertain))] if uncertain else []
                 multimodel.sync_flags(self.db, face_id=face_id, check=pose_store.POSE_CHECK, flags=flags,
                                       details=uncertain or {}, now=now, reasons=("pose_uncertain",))
-            if row["image_id"] is not None:
-                # люди на снимке — годные лица (ложные срабатывания, мелкие и т. п. не в счёт)
-                people = sum(1 for _, _, reason in results if reason is None)
-                self.db.execute(
-                    "UPDATE image_analysis SET quality_score = ?, blur_score = ?, has_person = ?, "
-                    "person_count = ?, updated_at = ? WHERE image_id = ?",
-                    (
-                        image_score,
-                        max(q.sharpness for _, q, _ in results),
-                        1 if people else 0,
-                        people,
-                        clock.stamp(),
-                        row["image_id"],
-                    ),
-                )
+            # сводка по картинке (люди, качество) — представление v_image_summary, не таблица (D-067)
             if eligible:
                 self.queue.enqueue(job.sha256, STAGE_EMBED)
             self.queue.complete(job)

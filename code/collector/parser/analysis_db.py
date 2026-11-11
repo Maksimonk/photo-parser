@@ -1,7 +1,7 @@
 """Отдельная БД анализа содержимого фото. Коллектор только создаёт пустую схему.
 
 Связь с коллектором — тот же ``image_id``. JOIN: ``ATTACH DATABASE``.
-В ``image_analysis`` допустимы только id из ``database.sqlite:images``.
+В ``analysis_images.image_id`` допустимы только id из ``database.sqlite:images``.
 
 Миграция 002 добавляет таблицы конвейера лиц (``parser/analysis``):
 ``analysis_images`` / ``faces`` / ``face_quality`` / ``persons`` /
@@ -937,8 +937,48 @@ def _019_drop_face_embedding_copy(db: Database) -> None:
                 db.execute(f"ALTER TABLE faces DROP COLUMN {column}")
 
 
+# --- 020: сводка по картинке — представление, а не таблица (D-067) --------------------------------
+# image_analysis целиком выводилась из других таблиц (face_count = analysis_images.face_count,
+# quality_score = max(face_quality.total) — совпало на 431 из 431 строк копии) и устаревала
+# (person_count — у 2 строк): после правок лиц её никто не пересчитывал. Теперь v_image_summary
+# считает то же при чтении. Таблица переименована в image_analysis_legacy (данные целы, код её не
+# пишет и не читает); удалить — отдельной миграцией через релиз.
+V_IMAGE_SUMMARY = """
+    CREATE VIEW IF NOT EXISTS v_image_summary AS
+    SELECT a.image_id, a.sha256, a.face_count,
+           EXISTS (SELECT 1 FROM faces f WHERE f.sha256 = a.sha256 AND (f.reject_reason IS NULL
+                   OR f.reject_reason NOT IN ('duplicate', 'not_photo', 'not_face', 'low_confidence', 'too_small',
+                                              'source_deleted', 'manual_removed', 'not_live'))) AS has_face,
+           EXISTS (SELECT 1 FROM faces f WHERE f.sha256 = a.sha256 AND f.reject_reason IS NULL) AS has_person,
+           (SELECT COUNT(*) FROM faces f WHERE f.sha256 = a.sha256 AND f.reject_reason IS NULL) AS person_count,
+           COALESCE((SELECT MAX(q.total) FROM faces f JOIN face_quality q ON q.face_id = f.face_id
+                      WHERE f.sha256 = a.sha256 AND f.reject_reason IS NULL),
+                    (SELECT MAX(q.total) FROM faces f JOIN face_quality q ON q.face_id = f.face_id
+                      WHERE f.sha256 = a.sha256)) AS quality_score,
+           (SELECT MAX(q.sharpness) FROM faces f JOIN face_quality q ON q.face_id = f.face_id
+             WHERE f.sha256 = a.sha256) AS blur_score,
+           a.detector, a.analyzed_at
+      FROM analysis_images a
+     WHERE a.image_id IS NOT NULL AND a.detector IS NOT NULL
+"""
+
+
+def _020_image_summary_view(db: Database) -> None:
+    from .db.migrations import pre_migration_backup
+
+    pre_migration_backup(db, "pre-020")
+    with db.transaction():
+        db.execute(V_IMAGE_SUMMARY)
+        tables = {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "image_analysis" in tables and "image_analysis_legacy" not in tables:
+            db.execute("DROP TRIGGER IF EXISTS analysis_touch_updated_at")  # таблицу больше никто не пишет
+            db.execute("DROP INDEX IF EXISTS idx_analysis_needs_person")
+            db.execute("DROP INDEX IF EXISTS idx_analysis_needs_face")
+            db.execute("ALTER TABLE image_analysis RENAME TO image_analysis_legacy")
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
-# миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
+# миграциями в конце, не правкой 001. Сводка по картинке для дашборда — v_image_summary (020).
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         1,
@@ -973,6 +1013,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(17, "017_indexes_time_fix", run=_017_indexes_time_fix),
     Migration(18, "018_face_pairs_live_persons", run=_018_face_pairs_live_persons),
     Migration(19, "019_drop_face_embedding_copy", run=_019_drop_face_embedding_copy),
+    Migration(20, "020_image_summary_view", run=_020_image_summary_view),
 )
 
 
@@ -1011,8 +1052,8 @@ _MAX_TERMINAL_ORPHANS = 10
 def orphan_analysis_image_ids(
     collector_path: str, analysis_path: str
 ) -> list[int]:
-    """id из analysis.image_analysis, которых нет в collector.images."""
-    db = Database(collector_path)
+    """id из analysis.analysis_images, которых нет в collector.images (только чтение)."""
+    db = Database(collector_path, read_only=True)
     try:
         db.execute(
             "ATTACH DATABASE ? AS analysis_src",
@@ -1022,9 +1063,9 @@ def orphan_analysis_image_ids(
             rows = db.query_all(
                 """
                 SELECT a.image_id AS image_id
-                  FROM analysis_src.image_analysis AS a
+                  FROM analysis_src.analysis_images AS a
                   LEFT JOIN images AS i ON i.image_id = a.image_id
-                 WHERE i.image_id IS NULL
+                 WHERE a.image_id IS NOT NULL AND i.image_id IS NULL
                  ORDER BY a.image_id
                 """
             )
@@ -1036,10 +1077,10 @@ def orphan_analysis_image_ids(
 
 
 def _analysis_image_ids(path: str) -> list[int]:
-    db = Database(path)
+    db = Database(path, read_only=True)
     try:
         rows = db.query_all(
-            "SELECT image_id FROM image_analysis ORDER BY image_id"
+            "SELECT image_id FROM analysis_images WHERE image_id IS NOT NULL ORDER BY image_id"
         )
         return [int(row["image_id"]) for row in rows]
     finally:
@@ -1054,16 +1095,16 @@ def _report_orphans(
     collector_name = os.path.basename(collector_path)
     analysis_name = os.path.basename(analysis_path)
     print(
-        f"[!] базы не совпадают: {analysis_name}:image_analysis содержит "
+        f"[!] базы не совпадают: {analysis_name}:analysis_images содержит "
         f"image_id, которых нет в {collector_name}:images ({len(orphans)})"
     )
     for image_id in orphans:
-        where = f"{analysis_name}:image_analysis.image_id={image_id}"
+        where = f"{analysis_name}:analysis_images.image_id={image_id}"
         error = f"нет {collector_name}:images.image_id={image_id}"
         report("analysis_orphan", where, error, quiet=True)
     for image_id in orphans[:_MAX_TERMINAL_ORPHANS]:
         print(
-            f"[!] analysis_orphan: {analysis_name}:image_analysis.image_id="
+            f"[!] analysis_orphan: {analysis_name}:analysis_images.image_id="
             f"{image_id}: нет {collector_name}:images.image_id={image_id}"
         )
     rest = len(orphans) - _MAX_TERMINAL_ORPHANS
@@ -1120,7 +1161,8 @@ def count_rows(path: Optional[str] = None) -> int:
     except Exception:  # noqa: BLE001
         return 0
     try:
-        row = db.query_one("SELECT COUNT(*) AS n FROM image_analysis")
+        # разобранные анализом картинки (сводка — представление, D-067)
+        row = db.query_one("SELECT COUNT(*) AS n FROM v_image_summary")
         return int(row["n"]) if row else 0
     except Exception:  # noqa: BLE001 — дашборд не должен падать из-за пустого файла
         return 0
