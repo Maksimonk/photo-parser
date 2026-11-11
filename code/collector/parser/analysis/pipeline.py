@@ -33,6 +33,7 @@ from ..analysis_db import initialize_analysis_database
 from ..db.connection import Database
 from ..errors import report
 from . import cluster as clustering
+from . import video_tracks
 from . import models
 from .config import AnalysisConfig, load_config, lock_path
 from . import alpha
@@ -778,8 +779,10 @@ class Pipeline:
     # --- video: кадры с лицами → картинки анализа ---------------------------------------------
 
     def _video(self, job: Job, stats: StageStats) -> None:
-        """Прочитать видео, проверить кадр каждые ``video_frame_interval`` с; кадры с
-        лицом — JPEG в ``analysis/video_frames`` и в очередь как обычные картинки."""
+        """Прочитать видео: детектор на каждом кадре (``video_frame_interval`` = 0) или раз в столько
+        секунд; лица связываются в следы (один след — один человек, людей в кадре может быть
+        несколько); у каждого следа — лучшие ``video_frames_per_track`` кадров: JPEG в
+        ``analysis/video_frames`` и в очередь как обычные картинки (D-066)."""
         row = self.db.query_one("SELECT * FROM analysis_videos WHERE sha256 = ?", (job.sha256,))
         now = self.now()
         if row is None or not row["path"] or not os.path.isfile(os.path.join(self.data_dir, row["path"])):
@@ -801,49 +804,85 @@ class Pipeline:
             return
         fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
         total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        step = max(1, int(round(fps * max(0.04, self.cfg.video_frame_interval))))
+        step = video_tracks.interval_step(fps, self.cfg.video_frame_interval)
         frames_dir = os.path.join(FRAMES_DIRNAME, job.sha256[:2], job.sha256)
-        kept: list[tuple[str, str, int, int, int]] = []
+        tracker = video_tracks.Tracker()
         seen = index = 0
         last_hash: Optional[str] = None
+        # 1) детектор на каждом кадре (или раз в interval): лица связываются в следы — по человеку
         try:
-            while len(kept) < self.cfg.video_max_frames:
-                if total and index >= total:
+            while True:
+                ok = capture.grab()
+                if not ok:
                     break
-                capture.set(cv2.CAP_PROP_POS_FRAMES, index)
-                ok, frame = capture.read()
+                current, index = index, index + 1
+                if current % step:
+                    continue
+                ok, frame = capture.retrieve()
                 if not ok or frame is None:
                     break
                 seen += 1
-                ms = int(round(index * 1000.0 / fps))
-                index += step
-                found = detect_scaled(self.detector, frame, self.cfg.detect_max_side)
-                if not any(d.score >= self.cfg.video_min_face_score for d in found):
+                found = [d for d in detect_scaled(self.detector, frame, self.cfg.detect_max_side)
+                         if d.score >= self.cfg.video_min_face_score]
+                if not found:
                     continue
                 from PIL import Image as _Image
 
-                rgb = _Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                frame_hash = dhash_image(rgb)
+                frame_hash = dhash_image(_Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
                 if last_hash and frame_hash and _hamming(frame_hash, last_hash) <= 2:
-                    continue  # практически неподвижный кадр — повтор предыдущего
+                    continue  # практически неподвижный кадр — повтор предыдущего, в следы не идёт
                 last_hash = frame_hash
-                ok, encoded = cv2.imencode(".jpg", frame,
-                                           [int(cv2.IMWRITE_JPEG_QUALITY), self.cfg.video_jpeg_quality])
-                if not ok:
-                    continue
-                body = encoded.tobytes()
-                sha = hashlib.sha256(body).hexdigest()
-                rel = os.path.join(frames_dir, f"{ms:09d}.jpg")
-                target = os.path.join(self.data_dir, rel)
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                tmp = f"{target}.tmp-{os.getpid()}"
-                with open(tmp, "wb") as fh:
-                    fh.write(body)
-                os.replace(tmp, target)
-                kept.append((sha, rel, frame.shape[1], frame.shape[0], ms))
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                ms = int(round(current * 1000.0 / fps))
+                tracker.update(ms, [video_tracks.Sighting(ms, (d.x, d.y, d.w, d.h), video_tracks.frame_score(gray, d),
+                                                          float(d.score)) for d in found])
         finally:
             capture.release()
+        # 2) у каждого следа — лучшие кадры (разнесённые по времени); кадр с несколькими людьми — один раз
+        chosen = video_tracks.pick_frames(tracker.tracks, self.cfg.video_frames_per_track)
+        wanted = sorted(chosen, key=lambda ms: -max(
+            s.score for t in tracker.tracks if t.track_id in chosen[ms] for s in t.sightings if s.frame_ms == ms))
+        wanted = set(wanted[:self.cfg.video_max_frames])
+        kept: list[tuple[str, str, int, int, int]] = []
+        frame_sha: dict[int, str] = {}
+        if wanted:
+            capture = cv2.VideoCapture(os.path.join(self.data_dir, row["path"]))
+            index = 0
+            try:
+                last = max(wanted)
+                while True:
+                    ok = capture.grab()
+                    if not ok:
+                        break
+                    current, index = index, index + 1
+                    ms = int(round(current * 1000.0 / fps))
+                    if ms > last:
+                        break
+                    if ms not in wanted:
+                        continue
+                    ok, frame = capture.retrieve()
+                    if not ok or frame is None:
+                        continue
+                    ok, encoded = cv2.imencode(".jpg", frame,
+                                               [int(cv2.IMWRITE_JPEG_QUALITY), self.cfg.video_jpeg_quality])
+                    if not ok:
+                        continue
+                    body = encoded.tobytes()
+                    sha = hashlib.sha256(body).hexdigest()
+                    rel = os.path.join(frames_dir, f"{ms:09d}.jpg")
+                    target = os.path.join(self.data_dir, rel)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    tmp = f"{target}.tmp-{os.getpid()}"
+                    with open(tmp, "wb") as fh:
+                        fh.write(body)
+                    os.replace(tmp, target)
+                    kept.append((sha, rel, frame.shape[1], frame.shape[0], ms))
+                    frame_sha[ms] = sha
+            finally:
+                capture.release()
         with self.db.transaction():
+            # следы на сохранённых кадрах: после кластеризации лица одного следа сведутся в одну персону
+            video_tracks.store(self.db, job.sha256, tracker.tracks, frame_sha)
             for sha, rel, width, height, ms in kept:
                 self.db.execute(
                     "INSERT INTO analysis_images (sha256, path, width, height, status, source_kind, "
@@ -1707,19 +1746,27 @@ def run_analysis(
                 summary["sync"] = pipeline.sync(collector_path)
                 if "error" in summary["sync"]:
                     note(f"sync пропущен: {summary['sync']['error']}")
+            do_recluster = recluster
+            if STAGE_CLUSTER in stage_list and not do_recluster:
+                # сменился эмбеддер личности (D-064: SFace → ArcFace): основной вектор — из уже
+                # посчитанных, персоны — пересобрать в новой шкале (сети заново не гоняются)
+                switched = clustering.sync_primary_embedding(db, cfg.cluster_embedder)
+                if switched:
+                    note(f"личность: эмбеддер {cfg.cluster_embedder} у {switched} лиц — персоны пересобираются")
+                    do_recluster = True
             for stage in stage_list:
                 if stage == STAGE_BEST:
                     continue
-                if stage == STAGE_CLUSTER and recluster:
+                if stage == STAGE_CLUSTER and do_recluster:
                     summary["recluster"] = pipeline.recluster()
                     log(f"[+] recluster: {summary['recluster']}")
                 stats = pipeline.run_stage(stage, limit)
                 summary["stages"][stage] = stats.as_dict()
                 log(f"[+] {stage}: {stats.as_dict()}")
-            if recluster and STAGE_CLUSTER not in stage_list:
+            if do_recluster and STAGE_CLUSTER not in stage_list:
                 summary["recluster"] = pipeline.recluster()
                 log(f"[+] recluster: {summary['recluster']}")
-            if STAGE_CLUSTER in stage_list or recluster:
+            if STAGE_CLUSTER in stage_list or do_recluster:
                 from .face_dups import PairSettings, update_pairs
 
                 summary["face_pairs"] = update_pairs(
@@ -1729,12 +1776,20 @@ def run_analysis(
                                  near_identical_clip=cfg.face_dup_clip,
                                  auto_remove=cfg.face_dup_auto_remove),
                     now=now(), primary=cfg.cluster_embedder, log=log)
-                from .face_groups import rebuild as rebuild_groups
-
-                summary["face_groups"] = rebuild_groups(db, now=now(), auto_remove=cfg.face_dup_auto_remove)
-            if STAGE_BEST in stage_list or recluster:
+            if STAGE_CLUSTER in stage_list or do_recluster:
+                # лица одного следа в видео — один человек (D-066): свести в одну персону до выбора лучшего
+                tracks = video_tracks.merge_tracks(db, now())
+                if tracks["tracks"]:
+                    summary["video_tracks"] = tracks
+            if STAGE_BEST in stage_list or do_recluster:
                 summary["best"] = pipeline.best()
                 log(f"[+] best: {summary['best']}")
+            if STAGE_CLUSTER in stage_list or STAGE_BEST in stage_list or do_recluster:
+                # группы дублей — после выбора лучшего кадра: «один человек — одно лицо» оставляет его
+                from .face_groups import rebuild as rebuild_groups
+
+                summary["face_groups"] = rebuild_groups(db, now=now(), auto_remove=cfg.face_dup_auto_remove,
+                                                        one_per_person=cfg.person_one_face)
             if STAGE_ATTRIBUTES in stage_list:
                 from .autocal import run_if_due
 

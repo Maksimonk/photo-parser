@@ -813,6 +813,24 @@ _LEVEL_SCHEMA = (
     """,
 )
 
+# --- 016: следы лиц в видео — один след = один человек (D-066) ---------------------------------
+_VIDEO_TRACKS_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS video_face_tracks (
+        video_sha256 TEXT    NOT NULL,
+        track_id     INTEGER NOT NULL,
+        frame_sha256 TEXT    NOT NULL,
+        frame_ms     INTEGER NOT NULL,
+        x            REAL    NOT NULL,
+        y            REAL    NOT NULL,
+        w            REAL    NOT NULL,
+        h            REAL    NOT NULL,
+        PRIMARY KEY (video_sha256, track_id, frame_sha256)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_vft_frame ON video_face_tracks(frame_sha256)",
+)
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -845,6 +863,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(13, "013_head_pose", _POSE_SCHEMA),
     Migration(14, "014_alpha_cutouts", _ALPHA_SCHEMA),
     Migration(15, "015_face_level", _LEVEL_SCHEMA),
+    Migration(16, "016_video_face_tracks", _VIDEO_TRACKS_SCHEMA),
 )
 
 

@@ -66,3 +66,42 @@ def test_one_photo_by_number_and_no_excel_copy(tmp_path, monkeypatch):
     assert "file" not in out and not hasattr(photo_base, "write_file") and not hasattr(review_api, "photos_xlsx")
     assert not (tmp_path / "Excel").exists()
     adb.close()
+
+
+def test_delete_no_face_moves_files_to_quarantine(tmp_path, monkeypatch):
+    """«Лиц нет» → «Удалить выбранные»: файл — в карантин collector/deleted/, строка — deleted."""
+    import json
+    import os
+    import sqlite3
+    from types import SimpleNamespace
+
+    from parser.dashboard import review_api
+
+    adb, cdb_path = _world(tmp_path)
+    data = tmp_path / "data"
+    monkeypatch.setenv("PHOTO_PARSER_DATA_DIR", str(data))
+    files = {i: f"collector/raw_all/x/{i}.jpg" for i in (1, 2)}
+    con = sqlite3.connect(cdb_path)
+    for i, rel in files.items():
+        (data / rel).parent.mkdir(parents=True, exist_ok=True)
+        (data / rel).write_bytes(b"img")
+        con.execute("UPDATE images SET path = ? WHERE image_id = ?", (rel, i))
+    con.commit()
+    con.close()
+    ctx = SimpleNamespace(analysis_path=adb.path, db_path=cdb_path, data_dir=str(data))
+    headers = {"X-Photo-Parser": "1"}
+    # №1 — с лицами: не трогается; №2 — «лиц нет»: уходит
+    status, out = review_api.handle_post("/api/review/photos/delete", {"image_ids": [1, 2]}, headers, ctx)
+    assert status == 200 and out["deleted"] == 1 and out["files"] == 1 and out["skipped"] == 1
+    assert (data / files[1]).exists() and not (data / files[2]).exists()
+    moved = os.path.join(out["quarantine"], files[2])
+    assert os.path.isfile(moved)
+    manifest = json.load(open(os.path.join(out["quarantine"], "manifest.json"), encoding="utf-8"))
+    assert manifest["files"][0]["images"][0]["image_id"] == 2
+    con = sqlite3.connect(cdb_path)
+    assert con.execute("SELECT download_status FROM images WHERE image_id = 2").fetchone()[0] == "deleted"
+    assert con.execute("SELECT download_status FROM images WHERE image_id = 1").fetchone()[0] == "downloaded"
+    con.close()
+    # без заголовка записи — отказ
+    assert review_api.handle_post("/api/review/photos/delete", {"image_ids": [2]}, {}, ctx)[0] == 403
+    adb.close()

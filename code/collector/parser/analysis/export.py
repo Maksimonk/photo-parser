@@ -98,7 +98,9 @@ _CANDIDATES_SQL = """
       LEFT JOIN face_quality AS q ON q.face_id = f.face_id
      WHERE p.n_faces > 0
        -- лица, убранные решениями по дублям, не выгружаются (и запасным выбором тоже)
-       AND f.face_id NOT IN (SELECT face_id FROM excluded_faces)
+       AND f.face_id NOT IN (SELECT x.face_id FROM excluded_faces x
+                              LEFT JOIN face_dup_face_decisions dd ON dd.id = x.decision_id AND x.decision = 'drop'
+                             WHERE COALESCE(dd.reviewer, '') != 'auto:person')
      ORDER BY p.person_id,
               (f.face_id = p.best_face_id) DESC,
               (f.reject_reason IS NULL) DESC,

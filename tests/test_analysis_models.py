@@ -37,7 +37,7 @@ def png(image: Image.Image) -> bytes:
 
 @pytest.fixture
 def real_models():
-    missing = [name for name in ("yunet", "sface") if not models.is_available(name)]
+    missing = [name for name in ("yunet", "sface", "arcface") if not models.is_available(name)]
     if missing:
         pytest.skip(
             f"нет весов {', '.join(missing)} в {models.models_dir()}: "
@@ -81,7 +81,7 @@ def test_real_models_one_person_best_is_undegraded(variants):
     by_sha = {stored.sha256: name for name, stored in variants.items()}
     # почти-дубликаты выключены: нужно сравнить качество всех вариантов
     summary = run_analysis(AnalysisConfig(phash_threshold=-1), log=lambda _m: None)
-    assert summary["detector"] == "yunet" and summary["embedder"] == "sface"
+    assert summary["detector"] == "yunet" and summary["embedder"] == "arcface"
     faces = rows(
         "SELECT f.sha256, f.reject_reason, f.embedding_dim, fp.person_id, fp.is_best, "
         "q.total, q.exposure_score, q.sharpness FROM faces f "
@@ -96,7 +96,7 @@ def test_real_models_one_person_best_is_undegraded(variants):
 
     assert summary["persons"] == 1
     assert {f["person_id"] for f in faces} == {faces[0]["person_id"]}
-    assert all(f["embedding_dim"] == 128 for f in faces)
+    assert all(f["embedding_dim"] == 512 for f in faces)
     best = [name for name, f in face.items() if f["is_best"]]
     assert best in (["orig"], ["flip"]), {n: f["total"] for n, f in face.items()}
 

@@ -53,6 +53,10 @@ ELIGIBLE_FACES_SQL = f"""
 """
 
 
+# решения «один человек — одно лицо» (face_groups, D-064) пишутся с этим reviewer
+PERSON_RULE = "auto:person"
+
+
 def is_cluster_eligible(reject_reason: Optional[str]) -> bool:
     return reject_reason is None or reject_reason not in CLUSTER_EXCLUDED
 
@@ -406,6 +410,26 @@ def eligible_faces(db: Database) -> list[tuple[int, str, np.ndarray]]:
     return result
 
 
+def sync_primary_embedding(db: Database, model: str) -> int:
+    """Основной эмбеддинг лиц (``faces.embedding``) — от модели ``model``, если её вектор уже есть.
+
+    Смена эмбеддера личности (D-064: SFace → ArcFace) без пересчёта сетей: вектор берётся из
+    ``face_embeddings`` (там ответы всех эмбеддеров профиля). Вернуть, у скольких лиц сменился —
+    тогда персоны нужно пересобрать (``recluster_all``): старые центроиды в шкале прежней модели.
+    """
+    rows = db.query_all(
+        "SELECT f.face_id, e.model_version, e.vector, e.dim FROM faces f "
+        "JOIN face_embeddings e ON e.face_id = f.face_id AND e.model_name = ? "
+        "WHERE f.embedder IS NULL OR f.embedder != ?", (model, model))
+    if not rows:
+        return 0
+    with db.transaction():
+        for r in rows:
+            db.execute("UPDATE faces SET embedding = ?, embedder = ?, embedder_version = ?, embedding_dim = ? "
+                       "WHERE face_id = ?", (r["vector"], model, r["model_version"], int(r["dim"]), int(r["face_id"])))
+    return len(rows)
+
+
 def refresh_persons(db: Database, person_ids: Iterable[int], now: float) -> None:
     """Пересчитать центроид и n_faces персон по текущим участникам (внутри транзакции)."""
     for person_id in sorted({int(p) for p in person_ids}):
@@ -542,32 +566,54 @@ class Member:
     total: Optional[float]
     reject_reason: Optional[str]
     inter_eye_px: Optional[float]
+    face_quality: Optional[float] = None  # обученная оценка качества лица 0–100 (CR-FIQA/MagFace, ансамбль)
+    cone: Optional[float] = None  # поворот головы по фильтру «анфас», градусы
+    roll: Optional[float] = None  # наклон набок, градусы
+
+
+# Лучший кадр человека (D-064): качество снимка и поворот головы вместе. Доли — от «на документ»:
+# качество лица (обученная оценка — она же видит размытие, свет, перекрытие) весит больше всего,
+# поворот почти столько же (анфас — главное требование), размер и наклон добирают остальное.
+BEST_WEIGHTS = {"quality": 0.45, "pose": 0.35, "size": 0.10, "roll": 0.10}
+BEST_CONE_SPAN = 20.0  # поворот 0° — полный балл, 20° и больше — ноль
+BEST_ROLL_SPAN = 15.0  # наклон набок: 0° — полный балл, 15° — ноль (кроп выпрямляется, но хуже)
+BEST_IOD_FULL = 120.0  # px между глазами — полный балл за размер (норма ISO 19794-5 — от 90/120)
+
+
+def best_score(m: Member) -> tuple[float, dict[str, float]]:
+    """Балл лица для выбора лучшего кадра (0–1) и его части — для объяснения «почему этот»."""
+    if m.face_quality is not None:
+        quality = min(max(float(m.face_quality) / 100.0, 0.0), 1.0)
+    else:
+        quality = min(max(float(m.total or 0.0), 0.0), 1.0)  # базы без обученной оценки
+    pose = 0.5 if m.cone is None else max(0.0, 1.0 - float(m.cone) / BEST_CONE_SPAN)
+    size = 0.0 if m.inter_eye_px is None else min(float(m.inter_eye_px) / BEST_IOD_FULL, 1.0)
+    roll = 1.0 if m.roll is None else max(0.0, 1.0 - abs(float(m.roll)) / BEST_ROLL_SPAN)
+    parts = {"quality": quality, "pose": pose, "size": size, "roll": roll}
+    return sum(BEST_WEIGHTS[k] * v for k, v in parts.items()), parts
 
 
 def select_best(members: Sequence[Member]) -> tuple[Optional[int], bool]:
     """(лучшее лицо, это запасной выбор?). Сначала только лица без reject_reason.
 
-    Порядок: total ↓, затем межзрачковое расстояние ↓, затем меньший face_id
-    (стабильность при равенстве).
+    Порядок: балл ``best_score`` ↓ (качество + поворот + размер + наклон), затем меньший
+    face_id (стабильность при равенстве).
     """
     if not members:
         return None, False
     clean = [m for m in members if m.reject_reason is None]
     pool = clean or list(members)
-
-    def key(m: Member) -> tuple[float, float, int]:
-        total = m.total if m.total is not None else -1.0
-        iod = m.inter_eye_px if m.inter_eye_px is not None else 0.0
-        return (total, iod, -m.face_id)
-
-    best = max(pool, key=key)
+    best = max(pool, key=lambda m: (round(best_score(m)[0], 6), -m.face_id))
     return best.face_id, not clean
 
 
 def _manual_choices(db: Database) -> tuple[set[int], dict[int, int]]:
     """Лица, убранные решениями по дублям, и ручной выбор лучшего кадра персон."""
     try:
-        excluded = {int(r["face_id"]) for r in db.query_all("SELECT face_id FROM excluded_faces")}
+        # «один человек — одно лицо» (D-064) скрывает лица по итогу этого выбора — в выборе их не учитывать
+        excluded = {int(r["face_id"]) for r in db.query_all(
+            "SELECT x.face_id FROM excluded_faces x LEFT JOIN face_dup_face_decisions d ON d.id = x.decision_id "
+            f"AND x.decision = 'drop' WHERE COALESCE(d.reviewer, '') != '{PERSON_RULE}'")}
         manual = {int(r["person_id"]): int(r["face_id"]) for r in db.query_all(
             "SELECT person_id, face_id FROM manual_best_face WHERE superseded_by IS NULL")}
     except Exception:  # noqa: BLE001 — база до миграции 003
@@ -587,10 +633,13 @@ def update_best_shots(db: Database, now: float) -> dict[str, int]:
         SELECT fp.person_id AS person_id, fp.face_id AS face_id,
                fp.is_best AS is_best, fp.duplicate_of_person AS dup,
                f.reject_reason AS reject_reason,
-               q.total AS total, q.inter_eye_px AS inter_eye_px
+               q.total AS total, q.inter_eye_px AS inter_eye_px,
+               fq.value_num AS face_quality, d.cone AS cone, d.roll AS roll
           FROM face_person AS fp
           JOIN faces AS f ON f.face_id = fp.face_id
           LEFT JOIN face_quality AS q ON q.face_id = fp.face_id
+          LEFT JOIN face_attribute_ensemble AS fq ON fq.face_id = fp.face_id AND fq.attribute = 'face_quality'
+          LEFT JOIN face_pose_decision AS d ON d.face_id = fp.face_id
          ORDER BY fp.person_id, fp.face_id
         """
     )
@@ -601,6 +650,9 @@ def update_best_shots(db: Database, now: float) -> dict[str, int]:
             total=row["total"],
             reject_reason=row["reject_reason"],
             inter_eye_px=row["inter_eye_px"],
+            face_quality=row["face_quality"],
+            cone=row["cone"],
+            roll=row["roll"],
         )
         grouped[int(row["person_id"])].append((member, int(row["is_best"]), int(row["dup"])))
     persons = {

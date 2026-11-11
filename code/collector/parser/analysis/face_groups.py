@@ -18,6 +18,7 @@ import json
 from typing import Any, Iterable, Optional
 
 from ..db.connection import Database
+from .cluster import PERSON_RULE
 
 SECTIONS = ("manual", "confident", "auto", "decided")
 MERGE_SECTION = "merge"  # «возможно один человек» — пары персон, не группы
@@ -40,8 +41,15 @@ class _DSU:
             self.parent[max(ra, rb)] = min(ra, rb)
 
 
-def rebuild(db: Database, *, now: float, auto_remove: bool = False) -> dict[str, int]:
-    """Пересобрать группы из персон. Решения по лицам не трогаются."""
+def rebuild(db: Database, *, now: float, auto_remove: bool = False, one_per_person: bool = False) -> dict[str, int]:
+    """Пересобрать группы из персон. Ручные решения по лицам не трогаются.
+
+    ``one_per_person`` (D-064): у каждого человека в наборе остаётся одно лицо — лучший кадр
+    (``persons.best_face_id``), остальные его снимки (другие сайты, ракурсы) скрываются сами
+    (решение ``drop``, source auto, reviewer ``auto:person``; откат — как у любого автоматического).
+    Группу, где человек уже решал сам, правило не трогает, кроме новых лиц без решения: они
+    скрываются, если оставленное человеком лицо уже есть.
+    """
     members: dict[int, list[tuple[int, Optional[float]]]] = {}
     for r in db.query_all(
         "SELECT fp.person_id, fp.face_id, q.total FROM face_person fp "
@@ -52,7 +60,9 @@ def rebuild(db: Database, *, now: float, auto_remove: bool = False) -> dict[str,
     domains = _face_domains(db)
     for r in db.query_all("SELECT * FROM face_pairs WHERE kind != 'maybe_same' AND person_a = person_b"):
         pairs.setdefault(int(r["person_a"]), []).append(r)
-    auto = groups = 0
+    auto = groups = person_hidden = 0
+    best = {int(r["person_id"]): int(r["best_face_id"]) for r in db.query_all(
+        "SELECT person_id, best_face_id FROM persons WHERE best_face_id IS NOT NULL")}
     with db.transaction():
         db.execute("DELETE FROM face_dup_groups")
         for person, items in members.items():
@@ -78,7 +88,43 @@ def rebuild(db: Database, *, now: float, auto_remove: bool = False) -> dict[str,
             if auto_remove and confident and not _has_decisions(db, faces):
                 _write(db, key, keep=[faces[0]], drop=faces[1:], source="auto", reviewer="pipeline", now=now)
                 auto += 1
-    return {"groups": groups, "auto_removed_groups": auto}
+            elif one_per_person:
+                person_hidden += _one_per_person(db, key, faces, best.get(person), now)
+        # лица, ушедшие из групп (перекластеризация, удалённые): их решение «один человек» снять
+        current = {f for items in members.values() if len(items) >= 2 for f, _ in items}
+        for r in db.query_all(
+                "SELECT id, face_id FROM face_dup_face_decisions WHERE superseded_by IS NULL AND decision = 'drop' "
+                "AND reviewer = ?", (PERSON_RULE,)):
+            if int(r["face_id"]) not in current:
+                _write(db, None, keep=[], drop=[], undone=[int(r["face_id"])], source="auto", reviewer=PERSON_RULE,
+                       now=now)
+    return {"groups": groups, "auto_removed_groups": auto, "person_hidden": person_hidden}
+
+
+def _one_per_person(db: Database, key: int, faces: list[int], best: Optional[int], now: float) -> int:
+    """Оставить лучшее лицо человека, остальные скрыть (только то, что ещё не так). → сколько скрыто заново."""
+    current = {int(r["face_id"]): r for r in db.query_all(
+        f"SELECT face_id, decision, source, reviewer FROM face_dup_face_decisions WHERE superseded_by IS NULL "
+        f"AND face_id IN ({','.join('?' * len(faces))})", faces)}
+    manual = {f: r["decision"] for f, r in current.items() if r["source"] == "manual" and r["decision"] != "undone"}
+    if manual:
+        # человек решал сам: его решения неприкосновенны; новые лица без решения — скрыть, если
+        # оставленное человеком лицо есть (иначе тот же человек появился бы снова)
+        if "keep" not in manual.values():
+            return 0
+        fresh = [f for f in faces if f not in current]
+        if fresh:
+            _write(db, key, keep=[], drop=fresh, source="auto", reviewer=PERSON_RULE, now=now)
+        return len(fresh)
+    if best is None or best not in faces:
+        return 0
+    drop = [f for f in faces if f != best and (current.get(f) is None or current[f]["decision"] != "drop")]
+    keep = [] if current.get(best) is not None and current[best]["decision"] == "keep" else [best]
+    if current.get(best) is None:
+        keep = []  # лучшее лицо без решения — и так видно
+    if drop or keep:
+        _write(db, key, keep=keep, drop=drop, source="auto", reviewer=PERSON_RULE, now=now)
+    return len(drop)
 
 
 def _face_domains(db: Database) -> dict[int, list[str]]:

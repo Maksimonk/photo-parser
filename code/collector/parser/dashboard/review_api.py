@@ -345,6 +345,14 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
         if route == "label":
             return 200, review.set_label(db, int(body["face_id"]), body["attribute"], body.get("value"),
                                          reviewer=who, now=now, note=body.get("note"))
+        if route == "photos/delete":  # «База фото» → «лиц нет»: выбранные — в карантин (photo_base)
+            from ..analysis import photo_base
+
+            try:
+                return 200, photo_base.delete_no_face(db, ctx.db_path, [int(x) for x in body["image_ids"]],
+                                                      data_dir=ctx.data_dir, now=now)
+            except RuntimeError as exc:
+                return 409, {"error": str(exc)}
         if route == "selection":  # строгий отбор: «всё же годное» / «подтвердить отказ» (strict_api)
             from . import strict_api
 

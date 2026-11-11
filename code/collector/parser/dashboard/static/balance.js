@@ -10,7 +10,6 @@
   // категориальные цвета — в постоянном порядке значений признака (не по рангу)
   const SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"];
   const UNKNOWN_COLOR = "#c8c8c8";
-  const LEVEL = {low: "мало", warn: "маловато"};
   const S = {scope: "good", unit: "faces", exclude: {}, siteDim: "ethnic_group", siteSort: "total", doc: null, loading: false};
 
   function readHash() { return Object.fromEntries(new URLSearchParams(location.hash.slice(1))); }
@@ -37,13 +36,13 @@
     <div class="progress" id="balTotal" style="margin:6px 0 10px"></div>
     <div class="bal-dims" id="balDims"></div>
     <h3 style="margin:14px 0 6px">Перекрёстные таблицы</h3>
-    <div class="hint" style="margin-bottom:6px">Клетка — сколько лиц с обоими признаками. Цель — все клетки вровень с самой большой; красная — меньше половины средней клетки, жёлтая — меньше 80 %.</div>
+    <div class="hint" style="margin-bottom:6px">Клетка — сколько лиц с обоими признаками.</div>
     <div class="bal-cross" id="balCross"></div>
     <h3 style="margin:14px 0 6px">По сайтам — куда направить сбор</h3>
     <div class="bar">
       <label>Показать <select id="balSiteDim"></select></label>
       <label>Порядок <select id="balSiteSort"><option value="total">больше всего лиц</option><option value="helps">больше всего лиц недопредставленных групп</option></select></label>
-      <span class="hint">«В недостающие» — сколько лиц сайта попадает в группы, которых мало (по выбранному признаку).</span>
+      <span class="hint">«В недостающие» — сколько лиц сайта попадает в группы, где лиц меньше средней (по выбранному признаку).</span>
     </div>
     <div class="bal-card bal-sites" id="balSites"></div>
     <div class="bal-tip" id="balTip"></div>`;
@@ -59,7 +58,8 @@
   });
   root.addEventListener("mouseleave", () => { tip.style.display = "none"; });
 
-  function levelBadge(level) { return level ? `<span class="lvl ${level}">${LEVEL[level]}</span>` : ""; }
+  // пометки «мало / маловато» владелец убрал (2026-11-11): что добирать, он решает по своим задачам
+  function levelBadge() { return ""; }
   function unitWord() { return S.unit === "persons" ? "людей" : "лиц"; }
 
   function renderDim(d) {
@@ -87,8 +87,8 @@
     const head = c.col_values.map((v) => `<th class="num">${esc(v.label)}</th>`).join("");
     const rows = c.table.map((r) => `<tr><td>${esc(r.label)}</td>${r.cells.map((cell) => {
       const t = `${r.label} × ${c.col_values.find((v) => v.value === cell.value).label}: ${cell.count} ${unitWord()}; не хватает ${cell.missing}` +
-        (cell.level ? ` (${LEVEL[cell.level]})` : "");
-      return `<td class="num ${cell.level ? "c-" + cell.level : ""}" data-tip="${esc(t)}">${cell.count}</td>`;
+        "";
+      return `<td class="num" data-tip="${esc(t)}">${cell.count}</td>`;
     }).join("")}<td class="num">${r.cells.reduce((s, x) => s + x.missing, 0) || ""}</td></tr>`).join("");
     return `<div class="bal-card"><h3>${esc(c.row_label)} × ${esc(c.col_label)}</h3>
       <div class="sub">в таблице ${c.total} ${unitWord()}; не хватает до равномерного: <b>${c.missing_total}</b></div>
@@ -115,7 +115,7 @@
         <td class="num">${counts.unknown || ""}</td><td class="num"><b>${s.helps[dim.name] || ""}</b></td></tr>`;
     }).join("");
     $("#balSites").innerHTML = `<div class="legend" style="margin-bottom:6px">${legend}</div>
-      <table class="bal"><tr><th>сайт</th><th class="num">${unitWord()}</th><th>состав</th>${head}<th class="num">не опр.</th><th class="num" title="лиц сайта в группах, которых мало">в недостающие</th></tr>${rows || `<tr><td colspan="9" class="hint">нет лиц</td></tr>`}</table>`;
+      <table class="bal"><tr><th>сайт</th><th class="num">${unitWord()}</th><th>состав</th>${head}<th class="num">не опр.</th><th class="num" title="лиц сайта в группах, где лиц меньше средней">в недостающие</th></tr>${rows || `<tr><td colspan="9" class="hint">нет лиц</td></tr>`}</table>`;
   }
 
   function render() {

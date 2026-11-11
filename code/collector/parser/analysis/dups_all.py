@@ -82,12 +82,14 @@ class DupSettings:
     faiss_min: int = 200_000  # с такой базы — FAISS в дочернем процессе
     faiss_batch: int = 250_000  # FAISS: запросов на один запуск дочернего процесса
     auto_remove: bool = False
+    one_per_person: bool = False  # один человек — одно лицо (D-064)
 
     @classmethod
     def from_config(cls, cfg: Any, **overrides: Any) -> "DupSettings":
         base = cls(k=cfg.face_dup_k, min_similarity=cfg.face_dup_min_similarity,
                    phash=cfg.face_dup_phash, clip=cfg.face_dup_clip,
-                   auto_remove=cfg.face_dup_auto_remove)
+                   auto_remove=cfg.face_dup_auto_remove,
+                   one_per_person=getattr(cfg, "person_one_face", False))
         return replace(base, **{k: v for k, v in overrides.items() if v is not None})
 
     def image_params(self, model: str, version: str) -> str:
@@ -957,7 +959,7 @@ def run(db: Database, s: Optional[DupSettings] = None, *, scope: str = "new", re
         shutil.rmtree(tmpdir, ignore_errors=True)
     from .face_groups import rebuild as rebuild_groups
 
-    groups = rebuild_groups(db, now=now(), auto_remove=s.auto_remove)
+    groups = rebuild_groups(db, now=now(), auto_remove=s.auto_remove, one_per_person=s.one_per_person)
     totals = pair_totals(db)
     summary = {"images": images, "faces": faces, "groups": groups, "pairs": totals,
                "seconds": round(time.monotonic() - started, 2), "settings": asdict(s)}

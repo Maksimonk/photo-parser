@@ -213,13 +213,12 @@ def table_csv(doc: dict[str, Any]) -> Iterator[bytes]:
                 f"всего {doc['total']}"])
     w.writerow([doc["note"]])
     w.writerow([])
-    w.writerow(["признак", "значение", unit, "доля", "в цели", "не хватает до равномерного", "оценка"])
+    w.writerow(["признак", "значение", unit, "доля", "в цели", "не хватает до равномерного"])
     for d in doc["dims"]:
         for v in d["values"]:
             w.writerow([d["label"], v["label"], v["count"], f"{v['share']:.3f}".replace(".", ","),
-                        "да" if v["in_target"] else "нет", v["missing"],
-                        {"low": "мало", "warn": "маловато"}.get(v["level"], "")])
-        w.writerow([d["label"], "не определено", d["unknown"], "", "нет", "", ""])
+                        "да" if v["in_target"] else "нет", v["missing"]])
+        w.writerow([d["label"], "не определено", d["unknown"], "", "нет", ""])
     yield buf.getvalue().encode("utf-8")
     buf.seek(0)
     buf.truncate()

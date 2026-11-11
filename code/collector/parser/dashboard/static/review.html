@@ -89,6 +89,10 @@
     .btiles .bt-miss { display: grid; place-items: center; height: 100%; color: var(--muted); font-size: 11px; padding: 6px; text-align: center; }
     .btiles .bt-badge { position: absolute; left: 4px; bottom: 4px; background: rgba(0,0,0,.65); color: #fff; font-size: 11px; padding: 1px 5px; }
     .btiles .bt-badge.ok { background: rgba(22,128,60,.85); }
+    .btiles .bt-pick { position: absolute; top: 4px; right: 4px; background: rgba(255,255,255,.85); padding: 2px 3px; line-height: 0; }
+    .btiles .bt-pick input { width: 18px; height: 18px; margin: 0; cursor: pointer; }
+    .btiles a.picked { outline: 3px solid var(--bad); outline-offset: -3px; }
+    #bDelete:not(:disabled) { background: var(--bad); color: #fff; border-color: var(--bad); }
     .photogrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(760px, 1.25fr); gap: 14px; align-items: start; }
     .photogrid:has(> #posePanel:empty) { grid-template-columns: minmax(0, 1fr); }
     .photogrid > #posePanel .posecard { margin-top: 8px; overflow-x: auto; }
@@ -309,6 +313,11 @@
     <div class="bar"><span class="groups" id="bView" style="margin:0"><button class="btn" data-v="tiles" title="Крупные снимки, как «Последние фото» на главной">Плитки</button><button class="btn" data-v="table" title="Таблица: сайт, страница, размер, что показал анализ">Таблица</button></span>
       <a class="btn" id="bCsv" href="/api/review/photos.csv" style="text-decoration:none;color:inherit" title="Выбранный вид — таблица CSV (UTF-8, «;»)">Таблица CSV</a></div>
     <div class="groups" id="bKinds"></div>
+    <div class="bar" id="bSelBar" hidden><b>Выбор:</b> <span id="bSelN">0</span>
+      <button class="btn" id="bSelAll" title="Отметить все снимки, показанные на странице">выбрать все на странице</button>
+      <button class="btn" id="bSelNone">снять выбор</button>
+      <button class="btn bad" id="bDelete" disabled title="Файлы — в карантин data/collector/deleted/ (не стираются), записи — «удалено»">Удалить выбранные</button>
+      <span class="hint">Только снимки, где анализ не нашёл лиц. Файлы переносятся в карантин <code>data/collector/deleted/</code> — их можно вернуть.</span></div>
     <div id="bTable"></div>
     <div class="actions"><button class="btn" id="bMore">Ещё →</button></div>
   </section>
@@ -1452,10 +1461,11 @@ async function openPerson(personId) {
       <div style="display:flex;justify-content:space-between"><b>Человек ${personId}</b> <span class="muted">лиц: ${d.faces.length}; Shift+клик — выбрать; клик — карточка</span> <button class="btn" id="closeModal">Закрыть</button></div>
       ${(() => { const best = d.faces.find((f) => f.face_id === d.manual_best) || d.faces.find((f) => f.is_best) || d.faces[0];
         return best ? `<div class="phead"><img src="/face/${best.face_id}.jpg" alt="">
-          <div><div class="muted">${d.manual_best ? "лучший кадр — выбран вами" : "лучший кадр — по качеству"}; ниже — где он на исходном фото:</div>
+          <div><div class="muted">${d.manual_best ? "лучший кадр — выбран вами" : "лучший кадр — сам: качество снимка и поворот головы (балл под каждым лицом); остальные снимки человека в набор не идут"}; ниже — где он на исходном фото:</div>
           <div class="imgwrap" id="pBestWrap" style="max-width:560px"><img id="pBestImg" src="/orig/${best.sha256}"></div></div></div>` : ""; })()}
       <div class="grid" style="margin:10px 0">${d.faces.map((f) => `<div class="tile ${chosen.has(f.face_id) ? "marked" : ""} ${f.is_best ? "focus" : ""}" data-id="${f.face_id}">
-        <img src="/face/${f.face_id}.jpg"><div class="val"><span>${f.is_best ? "★ лучший" : (f.excluded ? "не выгружать" : "")}</span><span title="качество">${esc(qualityWord(f.quality) || "")}</span></div></div>`).join("")}</div>
+        <img src="/face/${f.face_id}.jpg"><div class="val"><span>${f.is_best ? "★ лучший" : (f.excluded ? "скрыт" : "")}</span><span title="балл выбора лучшего кадра: качество 45 % · поворот 35 % · размер 10 % · наклон 10 %">${f.best_score != null ? "балл " + f.best_score.toFixed(2) : ""}</span></div>
+        <div class="hint" style="font-size:11px;padding:2px 4px">${f.best_parts ? `кач. ${f.best_parts.quality} · поворот ${f.cone != null ? Math.round(f.cone) + "°" : "?"} · разм. ${f.best_parts.size}` : ""}${f.reject_reason ? ` · <span class="bad">${esc(rejectRu(f.reject_reason))}</span>` : ""}</div></div>`).join("")}</div>
       <div class="actions">
         <button class="btn" id="pBest">Сделать выбранное лучшим</button>
         <button class="btn" id="pSplit">Выделить выбранные в нового человека</button>
@@ -1539,7 +1549,7 @@ async function loadBase(reset) {
   B.items = reset ? data.items : B.items.concat(data.items); B.next = data.next;
   $("#bKinds").innerHTML = Object.entries(data.kinds).map(([k, t]) =>
     `<button class="btn ${B.kind === k ? "active" : ""}" data-k="${k}">${esc(t)} (${data.counts[k] ?? 0})</button>`).join("");
-  $("#bKinds").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { B.kind = b.dataset.k; writeState({bKind: B.kind === "all" ? "" : B.kind}); loadBase(true); }));
+  $("#bKinds").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { B.kind = b.dataset.k; B.sel.clear(); writeState({bKind: B.kind === "all" ? "" : B.kind}); loadBase(true); }));
   $("#bCsv").href = "/api/review/photos.csv?" + new URLSearchParams({kind: B.kind});
   renderBase();
   $("#bMore").hidden = !B.next;
@@ -1547,30 +1557,67 @@ async function loadBase(reset) {
 $("#bMore").addEventListener("click", () => loadBase(false));
 // вид «Базы фото»: плитки (крупные снимки, как «Последние фото» на главной) или таблица; выбор запоминается
 B.view = lsGet("baseView") === "table" ? "table" : "tiles";
+// выбор снимков «лиц нет» для удаления
+B.sel = new Set();
+const baseSelectable = () => B.kind === "no_face";
+function baseSelBar() {
+  $("#bSelBar").hidden = !baseSelectable();
+  $("#bSelN").textContent = B.sel.size;
+  $("#bDelete").disabled = !B.sel.size;
+  $("#bDelete").textContent = B.sel.size ? `Удалить выбранные (${B.sel.size})` : "Удалить выбранные";
+}
 function baseTiles(items) {
+  const pick = baseSelectable();
   return `<div class="btiles">${items.map((it, i) => {
     const file = ["downloaded", "duplicate"].includes(it.download_status);
     const tip = esc(`№${it.image_id} · ${it.page_domain || ""} · ${it.analysis || ""}`);
     const badge = it.good ? `<span class="bt-badge ok">годных ${it.good}</span>` : it.faces ? `<span class="bt-badge">лиц ${it.faces}</span>` : "";
-    return `<a href="#" data-i="${i}" title="${tip}">${file ? `<img loading="lazy" src="/photo/${it.image_id}" alt="">` : `<div class="bt-miss">${esc(it.download || "нет файла")}</div>`}${badge}</a>`;
+    const box = pick ? `<label class="bt-pick" title="выбрать"><input type="checkbox" data-pick="${it.image_id}" ${B.sel.has(it.image_id) ? "checked" : ""}></label>` : "";
+    return `<a href="#" data-i="${i}" title="${tip}" class="${B.sel.has(it.image_id) ? "picked" : ""}">${file ? `<img loading="lazy" src="/photo/${it.image_id}" alt="">` : `<div class="bt-miss">${esc(it.download || "нет файла")}</div>`}${badge}${box}</a>`;
   }).join("")}</div>`;
 }
 function renderBase() {
   $("#bView").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.v === B.view));
   const box = $("#bTable");
   if (!B.items.length) { box.innerHTML = '<div class="empty">Здесь пусто.</div>'; return; }
+  baseSelBar();
   if (B.view === "tiles") {
     box.innerHTML = baseTiles(B.items);
-    box.querySelectorAll(".btiles a").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); openBaseItem(B.items[+a.dataset.i]); }));
-    return;
+    box.querySelectorAll(".btiles a").forEach((a) => a.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (e.target.closest(".bt-pick")) return;
+      openBaseItem(B.items[+a.dataset.i]);
+    }));
+  } else {
+    box.innerHTML = photoTable(B.items);
+    if (baseSelectable()) box.querySelectorAll("tr[data-src]").forEach((tr, i) => {
+      const id = B.items[i].image_id;
+      tr.firstElementChild.insertAdjacentHTML("afterbegin", `<input type="checkbox" data-pick="${id}" ${B.sel.has(id) ? "checked" : ""}> `);
+    });
+    box.querySelectorAll("tr[data-src]").forEach((tr, i) => tr.addEventListener("click", (e) => {
+      if (e.target.closest("a") || e.target.closest("input[data-pick]")) return;
+      openBaseItem(B.items[i]);
+    }));
   }
-  box.innerHTML = photoTable(B.items);
-  box.querySelectorAll("tr[data-src]").forEach((tr, i) => tr.addEventListener("click", (e) => {
-    if (e.target.closest("a")) return;
-    openBaseItem(B.items[i]);
+  box.querySelectorAll("input[data-pick]").forEach((cb) => cb.addEventListener("change", () => {
+    const id = +cb.dataset.pick;
+    if (cb.checked) B.sel.add(id); else B.sel.delete(id);
+    const tile = cb.closest("a"); if (tile) tile.classList.toggle("picked", cb.checked);
+    baseSelBar();
   }));
 }
 $("#bView").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { B.view = b.dataset.v; lsSet("baseView", B.view); renderBase(); }));
+$("#bSelAll").addEventListener("click", () => { B.items.forEach((it) => B.sel.add(it.image_id)); renderBase(); });
+$("#bSelNone").addEventListener("click", () => { B.sel.clear(); renderBase(); });
+$("#bDelete").addEventListener("click", async () => {
+  const n = B.sel.size;
+  if (!n || !confirm(`Удалить ${n} снимк${n % 10 === 1 && n % 100 !== 11 ? "" : "ов"} без лиц?\n\nФайлы перенесутся в карантин data/collector/deleted/ (их можно вернуть вручную), записи в базе станут «удалено».`)) return;
+  try {
+    const r = await post("photos/delete", {image_ids: [...B.sel]});
+    toast(`Удалено записей: ${r.deleted}, файлов в карантин: ${r.files}` + (r.skipped ? `; пропущено (уже не «лиц нет»): ${r.skipped}` : ""));
+    B.sel.clear(); loadBase(true);
+  } catch (e) { toast(e.message, true); }
+});
 // окно фото: разобранное анализом — с рамками лиц и разбором поворота; ещё нет — снимок и всё, что о нём известно
 function openBaseItem(it) {
   if (it.a_status != null && it.sha256) return openPhoto(it.sha256, {pose: $("#pPose").checked});

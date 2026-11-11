@@ -877,13 +877,23 @@ def _pending(db: Database, face_id: int) -> bool:
 
 
 def person_detail(db: Database, person_id: int) -> dict[str, Any]:
+    from .cluster import Member, best_score
+
     faces = [dict(r) for r in db.query_all(
         "SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.reject_reason, fp.is_best, "
-        "fp.similarity, q.total AS quality, "
+        "fp.similarity, q.total AS quality, q.inter_eye_px, fq.value_num AS face_quality, d.cone, d.roll, "
         "(f.face_id IN (SELECT face_id FROM excluded_faces)) AS excluded "
         "FROM face_person fp JOIN faces f ON f.face_id = fp.face_id "
-        "LEFT JOIN face_quality q ON q.face_id = f.face_id WHERE fp.person_id = ? "
-        "ORDER BY COALESCE(q.total, -1) DESC, f.face_id", (person_id,))]
+        "LEFT JOIN face_quality q ON q.face_id = f.face_id "
+        "LEFT JOIN face_attribute_ensemble fq ON fq.face_id = f.face_id AND fq.attribute = 'face_quality' "
+        "LEFT JOIN face_pose_decision d ON d.face_id = f.face_id WHERE fp.person_id = ? "
+        "ORDER BY f.face_id", (person_id,))]
+    # балл выбора лучшего кадра (D-064) — чтобы было видно, почему выбран этот
+    for f in faces:
+        score, parts = best_score(Member(int(f["face_id"]), f["quality"], f["reject_reason"], f["inter_eye_px"],
+                                         f["face_quality"], f["cone"], f["roll"]))
+        f["best_score"], f["best_parts"] = round(score, 3), {k: round(v, 2) for k, v in parts.items()}
+    faces.sort(key=lambda f: (f["reject_reason"] is not None, -f["best_score"], f["face_id"]))
     person = db.query_one("SELECT * FROM persons WHERE person_id = ?", (person_id,))
     manual_best = db.query_one("SELECT face_id FROM manual_best_face WHERE person_id = ? "
                                "AND superseded_by IS NULL", (person_id,))
