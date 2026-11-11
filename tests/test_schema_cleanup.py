@@ -2,46 +2,105 @@
 
 from __future__ import annotations
 
+import os
+import re
 from types import SimpleNamespace
 
 import pytest
 
-np = pytest.importorskip("numpy")
-pytest.importorskip("cv2")
+from parser.analysis_db import ANALYSIS_MIGRATIONS
+from parser.db import Database, apply_migrations
+from parser.db.migrations import MIGRATIONS
 
-from analysis_fakes import (  # noqa: E402
-    FakeClock,
-    FakeDetector,
-    FakeEmbedder,
-    FakeFace,
-    FakeWorld,
-    photo_like,
-    png_bytes,
-    store_image,
-)
-from parser.analysis import detectors as detectors_module  # noqa: E402
-from parser.analysis.config import AnalysisConfig  # noqa: E402
-from parser.analysis.pipeline import run_analysis  # noqa: E402
-from parser.analysis.zoo.base import Prediction  # noqa: E402
-from parser.analysis_db import initialize_analysis_database  # noqa: E402
-from parser.db import ImageRepository, initialize_database  # noqa: E402
+STAMP_RE = re.compile(r"^\d\d\.\d\d\.\d{4} \d\d:\d\d:\d\d UTC$")
+
+
+def _objects(db: Database, kind: str) -> set[str]:
+    return {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type = ?", (kind,))}
+
+
+def _version_of(chain, name: str) -> int:
+    return next(m.version for m in chain if m.name == name)
+
+
+# --- сбор 004 -----------------------------------------------------------------------------------
+
+
+def test_collector_004_indexes_trigger_and_iso_times(tmp_path):
+    path = str(tmp_path / "database.sqlite")
+    db = Database(path)
+    try:
+        apply_migrations(db, upto=3)
+        db.execute("INSERT INTO images (image_id, source_url, source_url_key, discovered_at, created_at, "
+                   "updated_at) VALUES (1, 'https://a/1.jpg', 'a/1.jpg', 'x', 'x', '2026-10-11T21:12:24Z')")
+        db.execute("INSERT INTO images (image_id, source_url, source_url_key, discovered_at, created_at, "
+                   "updated_at) VALUES (2, 'https://a/2.jpg', 'a/2.jpg', 'x', 'x', '11.10.2026 21:12:24 UTC')")
+        db.execute("INSERT INTO sites (domain, delay_s, updated_at) VALUES ('?', 1.0, 1), ('a', 1.0, 1)")
+        applied = apply_migrations(db)
+        assert applied[0] == "004_indexes_time_fix"
+        times = {r["image_id"]: r["updated_at"] for r in db.query_all("SELECT image_id, updated_at FROM images")}
+        assert times == {1: "11.10.2026 21:12:24 UTC", 2: "11.10.2026 21:12:24 UTC"}
+        assert [r["domain"] for r in db.query_all("SELECT domain FROM sites")] == ["a"]
+        assert {"idx_links_order", "idx_images_path"} <= _objects(db, "index")
+        # триггер: обновление без updated_at — метка в формате кода, не ISO
+        db.execute("UPDATE images SET http_status = 200 WHERE image_id = 2")
+        stamp = db.query_one("SELECT updated_at FROM images WHERE image_id = 2")["updated_at"]
+        assert STAMP_RE.match(stamp) and stamp != "11.10.2026 21:12:24 UTC"
+        plan = " ".join(r[3] for r in db.query_all("EXPLAIN QUERY PLAN UPDATE images SET error = 'x' WHERE path = ?",
+                                                   ("p",)))
+        assert "idx_images_path" in plan
+    finally:
+        db.close()
+
+
+# --- анализ 017 ---------------------------------------------------------------------------------
+
+
+def test_analysis_017_indexes_and_trigger(tmp_path):
+    path = str(tmp_path / "analysis.sqlite")
+    db = Database(path)
+    try:
+        apply_migrations(db, upto=16, migrations=ANALYSIS_MIGRATIONS)
+        db.execute("INSERT INTO analysis_images (sha256, status) VALUES ('s', 'done')")
+        db.execute("INSERT INTO faces (face_id, sha256, created_at) VALUES (1, 's', 0)")
+        db.execute("INSERT INTO image_analysis (image_id, created_at, updated_at) VALUES (1, 'x', '2026-10-11T21:12:24Z')")
+        applied = apply_migrations(db, upto=_version_of(ANALYSIS_MIGRATIONS, "017_indexes_time_fix"),
+                                   migrations=ANALYSIS_MIGRATIONS)
+        assert applied == ["017_indexes_time_fix"]
+        indexes = _objects(db, "index")
+        assert {"idx_faces_good", "idx_fap_model_attr"} <= indexes
+        assert not {"idx_fap_attr", "idx_fap_model"} & indexes
+        assert db.query_one("SELECT updated_at FROM image_analysis")["updated_at"] == "11.10.2026 21:12:24 UTC"
+        db.execute("UPDATE image_analysis SET face_count = 1")
+        assert STAMP_RE.match(db.query_one("SELECT updated_at FROM image_analysis")["updated_at"])
+        # план «годные лица → idx_faces_good» проверен EXPLAIN на копии настоящей базы: на одной
+        # строке после ANALYZE планировщику проход дешевле индекса
+        assert any(".pre-017." in n for n in os.listdir(tmp_path / "backups"))
+    finally:
+        db.close()
+
+
+def test_chains_end_where_the_code_says():
+    """Номера миграций D-067: сбор 004+, анализ 017+ (хвосты цепочек)."""
+    assert [m.version for m in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1))
+    versions = [m.version for m in ANALYSIS_MIGRATIONS]
+    assert versions == sorted(set(versions)) and 17 in versions
+
+
+# --- автоархив устаревших ответов моделей -------------------------------------------------------
+
 
 GOOD_BOX = (0.35, 0.25, 0.30, 0.40)
 
 
-class Gender:
-    name = "gender-fake"
-    attributes = ("gender",)
-
-    def __init__(self, version: str):
-        self.version = version
-
-    def predict(self, ctx):
-        return [Prediction.categorical("gender", {"male": .9, "female": .1})]
-
-
 @pytest.fixture
 def env(dataset, tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from analysis_fakes import FakeClock, FakeDetector, FakeEmbedder, FakeWorld
+    from parser.analysis import detectors as detectors_module
+    from parser.db import ImageRepository, initialize_database
+
     monkeypatch.setenv("PHOTO_PARSER_MODELS_DIR", str(tmp_path / "no-models"))
     monkeypatch.setenv("PHOTO_PARSER_ANALYSIS_SETTINGS", str(tmp_path / "no-settings.json"))
     monkeypatch.setattr(detectors_module.HaarDetector, "available", classmethod(lambda cls: False))
@@ -52,12 +111,30 @@ def env(dataset, tmp_path, monkeypatch):
     db.close()
 
 
-def run(env, models):
+class Gender:
+    name = "gender-fake"
+    attributes = ("gender",)
+
+    def __init__(self, version: str):
+        self.version = version
+
+    def predict(self, ctx):
+        from parser.analysis.zoo.base import Prediction
+
+        return [Prediction.categorical("gender", {"male": .9, "female": .1})]
+
+
+def _run(env, models):
+    from parser.analysis.config import AnalysisConfig
+    from parser.analysis.pipeline import run_analysis
+
     return run_analysis(AnalysisConfig(), detector=env.detector, embedder=env.embedder, now=env.clock,
                         log=lambda _m: None, attribute_models=models)
 
 
-def rows(sql, params=()):
+def _rows(sql, params=()):
+    from parser.analysis_db import initialize_analysis_database
+
     adb = initialize_analysis_database()
     try:
         return [dict(r) for r in adb.query_all(sql, params)]
@@ -67,14 +144,16 @@ def rows(sql, params=()):
 
 def test_superseded_predictions_are_archived_after_each_pass(env):
     """Новая версия модели посчитана — старый ответ уходит в prediction_archive сам (не вручную)."""
+    from analysis_fakes import FakeFace, photo_like, png_bytes, store_image
+
     env.world.add((320, 240), [FakeFace(GOOD_BOX, 0, score=0.95)])
     store_image(env.repo, "one", png_bytes(photo_like(320, 240, 1)))
-    run(env, {"gender-fake": Gender("1")})
-    assert {r["model_version"] for r in rows("SELECT model_version FROM face_attribute_predictions")} == {"1"}
+    _run(env, {"gender-fake": Gender("1")})
+    assert {r["model_version"] for r in _rows("SELECT model_version FROM face_attribute_predictions")} == {"1"}
     env.clock.advance(10)
-    summary = run(env, {"gender-fake": Gender("2")})
+    summary = _run(env, {"gender-fake": Gender("2")})
     assert summary.get("archived_predictions") == 1
-    assert {r["model_version"] for r in rows("SELECT model_version FROM face_attribute_predictions")} == {"2"}
-    archived = rows("SELECT model_version FROM prediction_archive")
+    assert {r["model_version"] for r in _rows("SELECT model_version FROM face_attribute_predictions")} == {"2"}
+    archived = _rows("SELECT model_version FROM prediction_archive")
     assert [r["model_version"] for r in archived] == ["1"]
-    assert "archived_predictions" not in run(env, {"gender-fake": Gender("2")})  # повтор — нечего переносить
+    assert "archived_predictions" not in _run(env, {"gender-fake": Gender("2")})  # повтор — нечего переносить

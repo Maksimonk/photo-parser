@@ -358,11 +358,60 @@ def _003_dictionary_views(db: Database) -> None:
     analyze(db)
 
 
+# --- 004: индексы очереди и путей, время updated_at в формате кода (D-067) -----------------
+# Триггер ставил updated_at в ISO (``2026-10-11T21:12:24Z``), код — ``clock.stamp()``
+# (``11.10.2026 21:12:24 UTC``): в одной колонке жили два формата. Теперь и триггер пишет
+# формат кода, а старые ISO-строки пересчитаны. UPDATE пересчёта триггер не запускает:
+# его условие — updated_at не изменился, а здесь он меняется.
+STAMP_SQL = "'%d.%m.%Y %H:%M:%S UTC'"  # = clock.DISPLAY_FORMAT для strftime SQLite
+
+_IMAGES_TOUCH_STAMP = f"""
+CREATE TRIGGER images_touch_updated_at
+AFTER UPDATE ON images FOR EACH ROW
+WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE images
+       SET updated_at = strftime({STAMP_SQL}, 'now')
+     WHERE image_id = NEW.image_id;
+END
+"""
+
+
+def iso_to_stamp_sql(table: str, column: str) -> str:
+    """UPDATE: ISO-метки колонки → формат ``clock.stamp`` (неразборчивое остаётся как было)."""
+    return (f"UPDATE {table} SET {column} = COALESCE(strftime({STAMP_SQL}, {column}), {column}) "
+            f"WHERE {column} LIKE '____-__-__T%'")
+
+
+_004_STATEMENTS = (
+    # очередь страниц «чужие домены» (_next_unparsed_row, domain != ?): порядок depth, link_id
+    # без временного B-дерева. Частичный индекс WHERE status IS NULL планировщик не берёт:
+    # условие очереди — OR из трёх статусов (проверено EXPLAIN на копии, D-067)
+    "CREATE INDEX IF NOT EXISTS idx_links_order ON links(depth, link_id)",
+    # photo_base.mark_files_deleted: UPDATE images … WHERE path = ? (D-065) — без полного прохода
+    "CREATE INDEX IF NOT EXISTS idx_images_path ON images(path) WHERE path IS NOT NULL",
+    "DROP TRIGGER IF EXISTS images_touch_updated_at",
+    _IMAGES_TOUCH_STAMP,
+    iso_to_stamp_sql("images", "updated_at"),
+    # мусорная строка темпа «домена» адреса без хоста (throttle.NO_DOMAIN): её больше не пишут
+    "DELETE FROM sites WHERE domain = '?' AND base_url IS NULL AND robots_txt IS NULL",
+)
+
+
+def _004_indexes_time_fix(db: Database) -> None:
+    pre_migration_backup(db, "pre-004")
+    with db.transaction():
+        for statement in _004_STATEMENTS:
+            db.execute(statement)
+    analyze(db)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
     Migration(2, "002_videos", _002_VIDEOS),
     Migration(3, "003_dictionary_views", run=_003_dictionary_views),
+    Migration(4, "004_indexes_time_fix", run=_004_indexes_time_fix),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

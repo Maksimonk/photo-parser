@@ -831,6 +831,42 @@ _VIDEO_TRACKS_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_vft_frame ON video_face_tracks(frame_sha256)",
 )
 
+# --- 017: индексы и время updated_at в формате кода (D-067) -------------------------------------
+# idx_faces_good — годные лица (reject_reason IS NULL): поиск, разметка, сводка, фото — их
+# единицы процентов, без индекса каждый такой запрос шёл полным проходом faces.
+# idx_fap_attr (attribute, value) ни один запрос не использовал; idx_fap_model (model_name,
+# model_version) заменён на (model_name, attribute) — так ищут зонды (probes: ответы своей модели
+# по атрибуту). Триггер image_analysis — как у сбора (миграция 004): формат clock.stamp, не ISO.
+def _touch_stamp_sql() -> str:
+    from .db.migrations import STAMP_SQL
+
+    return f"""
+    CREATE TRIGGER IF NOT EXISTS analysis_touch_updated_at
+    AFTER UPDATE ON image_analysis FOR EACH ROW
+    WHEN NEW.updated_at = OLD.updated_at
+    BEGIN
+        UPDATE image_analysis
+           SET updated_at = strftime({STAMP_SQL}, 'now')
+         WHERE image_id = NEW.image_id;
+    END
+"""
+
+
+def _017_indexes_time_fix(db: Database) -> None:
+    from .db.migrations import analyze, iso_to_stamp_sql, pre_migration_backup
+
+    pre_migration_backup(db, "pre-017")
+    with db.transaction():
+        db.execute("CREATE INDEX IF NOT EXISTS idx_faces_good ON faces(face_id) WHERE reject_reason IS NULL")
+        db.execute("DROP INDEX IF EXISTS idx_fap_attr")
+        db.execute("DROP INDEX IF EXISTS idx_fap_model")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_fap_model_attr ON face_attribute_predictions(model_name, attribute)")
+        db.execute("DROP TRIGGER IF EXISTS analysis_touch_updated_at")
+        db.execute(_touch_stamp_sql())
+        db.execute(iso_to_stamp_sql("image_analysis", "updated_at"))
+    analyze(db)
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. image_analysis — сводка по картинке для дашборда.
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -864,6 +900,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(14, "014_alpha_cutouts", _ALPHA_SCHEMA),
     Migration(15, "015_face_level", _LEVEL_SCHEMA),
     Migration(16, "016_video_face_tracks", _VIDEO_TRACKS_SCHEMA),
+    Migration(17, "017_indexes_time_fix", run=_017_indexes_time_fix),
 )
 
 

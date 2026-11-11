@@ -12,7 +12,7 @@ import pytest
 from parser import config, data_dictionary as dd
 from parser.analysis_db import ANALYSIS_MIGRATIONS, initialize_analysis_database
 from parser.db import Database, apply_migrations, initialize_database
-from parser.db.migrations import LATEST_VERSION
+from parser.db.migrations import LATEST_VERSION, MIGRATIONS
 from parser.db_maintenance import (
     archive_superseded_predictions,
     backup_daily,
@@ -73,7 +73,7 @@ def test_user_version_mirrors_schema_version(dataset):
     collector = initialize_database()
     analysis = initialize_analysis_database()
     try:
-        assert collector.user_version == LATEST_VERSION == 3
+        assert collector.user_version == LATEST_VERSION == MIGRATIONS[-1].version
         assert analysis.user_version == ANALYSIS_MIGRATIONS[-1].version
     finally:
         collector.close()
