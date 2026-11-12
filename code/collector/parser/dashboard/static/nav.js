@@ -90,7 +90,7 @@
     }
     if (a.faces_kept != null) {
       box.appendChild(chip("годных лиц", Number(a.faces_kept).toLocaleString("ru-RU"), "", "/review#tab=found",
-        "Годные лица в анфас — «Найдено»"));
+        "Годные лица в анфас — «Лица»"));
     }
     if (a.review_open_faces) {
       box.appendChild(chip("ждут разметки", String(a.review_open_faces), "pp-warn", "/review#tab=label"));

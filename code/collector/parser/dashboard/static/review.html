@@ -156,7 +156,7 @@
     .help .box { max-width: 860px; margin-top: 4vh; max-height: 90vh; overflow: auto; }
     .help table { width: 100%; font-family: inherit; margin-bottom: 10px; }
     .hide-dev .devcol { display: none; }
-    /* «Найдено» */
+    /* «Лица» */
     .ftile { cursor: default; }
     .ftile img { cursor: pointer; }
     .ftile .angle { position: absolute; top: 3px; left: 3px; background: rgba(0,0,0,.72); color: #fff; font-size: 11px; padding: 0 5px; }
@@ -208,7 +208,7 @@
   </div>
 </header>
 <nav>
-  <button class="active" data-tab="found" title="Годные лица в анфас: поиск по признакам, строгость поворота, выгрузка">Найдено</button>
+  <button class="active" data-tab="found" title="Годные лица в анфас: поиск по признакам, строгость поворота, выгрузка">Лица</button>
   <button data-tab="label">Разметить<span class="badge" id="labelBadge"></span></button>
   <button data-tab="facedups" title="Один человек — одно лицо: склеено автоматически, лучший кадр выбран сам (D-076)">Дубли лиц</button>
   <button data-tab="dups" hidden>Дубли: ручной разбор<span class="badge" id="dupsBadge"></span></button>
@@ -579,7 +579,7 @@ function drawBox(wrap, img, b, color, label, extra = "") {
   wrap.insertAdjacentHTML("beforeend", `<div class="box-overlay ${extra}" style="${boxStyle(b, k)}border-color:${color}"><span style="background:${color}">${esc(label)}</span></div>`);
 }
 
-// ============================ «Найдено»: годные лица, поиск и выгрузка ===========================================
+// ============================ «Лица»: годные лица, поиск и выгрузка ===========================================
 const F = {status: "good", items: [], next: null, loaded: false, data: null, seq: 0, view: "grid"};
 const F_STATUS = {good: "Годные", rejected: "Отклонённые", all: "Все"};
 // тон кожи, цвет глаз, этническая группа — оценка моделей по внешности (D-071: отбор и по ним)
@@ -2222,7 +2222,7 @@ async function openPhoto(sha, opts = {}) {
 }
 // ============================ справка «?» ==========================================================
 const HELP = `<div style="display:flex;justify-content:space-between"><h3>Как размечать</h3><button class="btn" id="helpClose">Закрыть (Esc)</button></div>
-  <p><b>Найдено</b> — результат: годные лица в анфас. Фильтры — пол, возраст, очки, сайт; <b>поворот головы</b>: «до 8°», «до 15°» (порог анализа),
+  <p><b>Лица</b> — результат: годные лица в анфас. Фильтры — пол, возраст, очки, сайт; <b>поворот головы</b>: «до 8°», «до 15°» (порог анализа),
   «все», «больше 8°», «больше 15°» — у годных последние три добавляют отклонённые только поворотом (что отсёк фильтр). Под отклонёнными —
   почему, с числами. «Не анфас» / «Это анфас» поправляет фильтр сразу; <kbd>Z</kbd> — отменить. «Выгрузить найденное» — zip с кропами и таблицами.</p>
   <p><b>Как проверить поворот лица.</b> На плитке в углу — угол от камеры (0° — смотрит прямо в объектив). «Таблица» — по осям:

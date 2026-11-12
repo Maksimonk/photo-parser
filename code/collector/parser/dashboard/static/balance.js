@@ -109,7 +109,7 @@
         .filter(([, n]) => n > 0)
         .map(([label, n, col]) => `<span style="flex:${n};background:${col}" data-tip="${esc(`${s.domain}: ${label} — ${n} из ${s.total}`)}"></span>`).join("");
       const link = s.domain && s.domain !== "(неизвестно)"
-        ? `<a href="/review#tab=found&fDomain=${encodeURIComponent(s.domain)}" target="_blank" title="лица этого сайта во вкладке «Найдено»">${esc(s.domain)}</a>` : esc(s.domain);
+        ? `<a href="/review#tab=found&fDomain=${encodeURIComponent(s.domain)}" target="_blank" title="лица этого сайта во вкладке «Лица»">${esc(s.domain)}</a>` : esc(s.domain);
       return `<tr><td>${link}</td><td class="num">${s.total}</td><td><div class="mini">${segs}</div></td>
         ${dim.values.map((v) => `<td class="num">${counts[v.value] || ""}</td>`).join("")}
         <td class="num">${counts.unknown || ""}</td><td class="num"><b>${s.helps[dim.name] || ""}</b></td></tr>`;

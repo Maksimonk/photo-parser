@@ -7,7 +7,7 @@
   const SEL_RU = {accept: "вы вернули в годные", reject: "вы подтвердили отказ"};
   const minSize = () => (F && F.data && F.data.settings && F.data.settings.min_face_height_px) || 0;
 
-  // --- фильтры «Найдено»: высота лица и ручная проверка ---------------------------------------
+  // --- фильтры «Лица»: высота лица и ручная проверка ---------------------------------------
   const bar = document.querySelector("#found .bar");
   if (bar) {
     bar.insertAdjacentHTML("beforeend",

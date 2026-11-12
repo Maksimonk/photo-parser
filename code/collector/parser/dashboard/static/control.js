@@ -128,15 +128,15 @@
     }
     const bg = a.background || {}, fg = a.foreground || {};
     if (bg.running || fg.running) {
-      out.push([`Анализ лиц идёт${bg.running ? " в фоне" : ""}${jp.pending ? `: ждут ${fmt(jp.pending)} заданий` : ""}. Новые лица появляются в «Найдено» по ходу.`,
+      out.push([`Анализ лиц идёт${bg.running ? " в фоне" : ""}${jp.pending ? `: ждут ${fmt(jp.pending)} заданий` : ""}. Новые лица появляются в «Лица» по ходу.`,
         `<button class="link" data-ext="analysis">Журнал анализа</button>`, "сейчас"]);
     } else if (jp.pending) {
       out.push([`Ждут анализа ${fmt(jp.pending)} заданий.`, open("analyze", "Анализ лиц — разово"), "анализ"]);
     }
     if (jp.failed) out.push([`Заданий анализа с ошибкой: ${fmt(jp.failed)} — подробности в «Обзор сбора» → «Ошибки».`, `<a href="/#tab=errors">Ошибки</a>`, "внимание"]);
     if (a.faces_kept) {
-      out.push([`Готово годных лиц: ${fmt(a.faces_kept)}. Посмотреть и отобрать — «Найдено»; выгрузить — zip.`,
-        `<a href="/review#tab=found">Найдено</a> · ${open("export_zip", "Выгрузить zip")}`, "результат"]);
+      out.push([`Готово годных лиц: ${fmt(a.faces_kept)}. Посмотреть и отобрать — «Лица»; выгрузить — zip.`,
+        `<a href="/review#tab=found">Лица</a> · ${open("export_zip", "Выгрузить zip")}`, "результат"]);
     }
     if (a.review_open_faces) {
       out.push([`Модели спорят по ${fmt(a.review_open_faces)} лицам — ответы улучшат ансамбль.`, `<a href="/review#tab=label">Разметить</a>`, "разметка"]);
@@ -408,7 +408,7 @@
       box.innerHTML = `<h2>Готовые архивы</h2>`
         + (items.length ? `<ul class="archives" style="margin:0;padding-left:18px">${items.slice(0, 12).map((x) => `<li><a href="${esc(x.download)}">${esc(x.name)}</a>`
           + ` <span class="muted small">${(x.bytes / 1048576).toFixed(1)} МБ · ${esc(x.at)}</span></li>`).join("")}</ul>`
-          : `<div class="empty">Архивов пока нет. Выгрузить: задача выше или «Выгрузить найденное» в <a href="/review#tab=found">«Найдено»</a> — архивы обоих способов появятся здесь.</div>`)
+          : `<div class="empty">Архивов пока нет. Выгрузить: задача выше или «Выгрузить найденное» в <a href="/review#tab=found">«Лица»</a> — архивы обоих способов появятся здесь.</div>`)
         + `<p class="small muted" style="margin:8px 0 0">Каталог: <code>${esc(ex.dir || "—")}</code>${ex.best_dir ? ` · лучшие кадры: <code>${esc(ex.best_dir)}</code>` : ""}<br>`
         + `Учёт доменов: ${d.exists ? `<a href="/api/control/domains.xlsx">Excel/domains.xlsx</a> — доменов ${fmt(d.count)}` : "Excel/domains.xlsx ещё нет (появится после первого сбора)"}</p>`;
     } catch (e) { box.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
@@ -505,7 +505,7 @@
       }
       act.push(`<button class="btn danger" data-stop="kill" title="SIGKILL всем процессам задачи — только если «Остановить» не помогает">Прервать</button>`);
     } else if (t.status === "done" && (t.kind === "analyze" || t.kind === "follow")) {
-      act.push(`<a class="btn" href="/review#tab=found">Смотреть «Найдено»</a>`);
+      act.push(`<a class="btn" href="/review#tab=found">Смотреть «Лица»</a>`);
     } else if (t.status === "done" && t.kind === "export_zip") {
       act.push(`<button class="btn" data-open="export_zip">Готовые архивы</button>`);
     } else if (t.kind === "upgrade" && (t.status === "done" || t.status === "warn")) {
