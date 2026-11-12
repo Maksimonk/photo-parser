@@ -1775,7 +1775,8 @@ def run_analysis(
                 summary["sync"] = pipeline.sync(collector_path)
                 if "error" in summary["sync"]:
                     note(f"sync пропущен: {summary['sync']['error']}")
-                summary["photo_dups_revived"] = _photo_dups_recheck(db, queue, dataset_root, now, log)
+                if cfg.phash_threshold >= 0:  # --skip dedup / порог < 0 — поиск дублей выключен
+                    summary["photo_dups_revived"] = _photo_dups_recheck(db, queue, dataset_root, now, log)
             do_recluster = recluster
             if STAGE_CLUSTER in stage_list and not do_recluster:
                 # сменился эмбеддер личности (D-064: SFace → ArcFace): основной вектор — из уже
@@ -1797,7 +1798,7 @@ def run_analysis(
             if do_recluster and STAGE_CLUSTER not in stage_list:
                 summary["recluster"] = pipeline.recluster()
                 log(f"[+] recluster: {summary['recluster']}")
-            if STAGE_PREFILTER in stage_list and cfg.photo_dups_auto and limit is None:
+            if STAGE_PREFILTER in stage_list and cfg.photo_dups_auto and cfg.phash_threshold >= 0 and limit is None:
                 # полные дубли фото (D-076): после этапов — у лучшей копии уже найдены лица, ручное
                 # с худшей переносится на них; идёт сбор — в следующий проход
                 summary["photo_dups"] = _photo_dups_merge(db, queue, collector_path, dataset_root, now, log)

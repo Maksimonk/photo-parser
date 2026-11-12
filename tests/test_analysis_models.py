@@ -121,10 +121,13 @@ def test_real_variants_dedup_keeps_original(variants):
     summary = run_analysis(AnalysisConfig(), log=lambda _m: None)
     images = {r["sha256"]: r for r in rows("SELECT * FROM analysis_images")}
     orig = variants["orig"].sha256
-    for name in ("blur", "down", "bright"):
+    for name in ("blur", "down"):
         state = images[variants[name].sha256]
-        assert state["reject_reason"] == "duplicate" and state["near_dup_of"] == orig, name
-    for name in ("orig", "rot", "flip"):
+        # копия того же снимка склеена с исходником после прохода (D-076): файл — в карантине
+        assert state["reject_reason"] == "merged" and state["near_dup_of"] == orig, name
+    # пересвеченная в 1.6 раза копия — уже правка снимка, а не полный дубль (пиксели не сходятся):
+    # остаётся фото, а человек на нём — тот же, «один человек — одно лицо» оставит лучшее лицо
+    for name in ("orig", "rot", "flip", "bright"):
         assert images[variants[name].sha256]["status"] == "done", name
     assert summary["persons"] == 1
 
