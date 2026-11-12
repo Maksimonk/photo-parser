@@ -259,3 +259,82 @@ def test_cover_keeps_only_spots_entering_from_outside():
     r = vis.measure_zone(grid, "mouth", ZONES["mouth"])
     assert r.visible < 20 and r.main_occluder == "object"
     assert vis.measure_zone(grid, "right_eye", ZONES["right_eye"]).visible >= 95
+
+
+# --- «Найдено»: фильтр «Видимость лица не ниже … %» и колонка таблицы -----------------------------------
+
+def test_found_filter_and_column_by_zone_visibility(tmp_path):
+    import time
+
+    from parser.analysis import multimodel as mm
+    from parser.analysis import search
+    from parser.analysis.config import AnalysisConfig
+    from parser.analysis.taxonomy import EnsembleRules
+    from parser.analysis.zoo.base import Prediction
+    from parser.analysis_db import initialize_analysis_database
+
+    db = initialize_analysis_database(str(tmp_path / "analysis.sqlite"))
+    now = time.time()
+    # лицо 1 — чистое, 2 — микрофон у рта, 3 — ещё не посчитано
+    zones = {1: {"total": 99.0, "key_min": 97.0, "mouth": 100.0}, 2: {"total": 85.0, "key_min": 23.0, "mouth": 23.0}}
+    with db.transaction():
+        db.execute("INSERT INTO analysis_images (sha256, status) VALUES ('s', 'done')")
+        for fid in (1, 2, 3):
+            db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, det_score, created_at) "
+                       "VALUES (?, 's', 0, 0, 90, 90, 0.9, ?)", (fid, float(fid)))
+            db.execute("INSERT INTO face_pose_decision (face_id, filter_version, used, fallback, yaw, pitch, roll, "
+                       "cone, spread, confidence, decision, reason, computed_at) "
+                       "VALUES (?, 'v', 'ens', 0, 1, 1, 1, 3, 1, 0.9, 'keep', NULL, ?)", (fid, now))
+    for fid, z in zones.items():
+        with db.transaction():
+            preds = [Prediction.numeric(f"vis_{k}", v, 0.7) for k, v in z.items()]
+            mm.store_predictions(db, fid, "face_zones", "v", preds, now)
+            mm.recompute_ensemble(db, fid, EnsembleRules(), now)
+
+    def found(**params):
+        res = search.search(db, search.Query.from_params({k: str(v) for k, v in params.items()}), AnalysisConfig(),
+                            limit=100)
+        return {i["face_id"]: i for i in res["items"]}
+
+    assert sorted(found()) == [1, 2, 3]
+    assert sorted(found(vis_min=90)) == [1]  # итог
+    assert sorted(found(vis_min=80)) == [1, 2]
+    assert sorted(found(vis_min=50, vis_zone="key_min")) == [1]
+    assert sorted(found(vis_min=50, vis_zone="mouth")) == [1]
+    row = found()[2]
+    assert row["vis_total"] == 85.0 and row["vis_key_min"] == 23.0 and row["vis_worst"] == "mouth"
+    assert found()[3]["vis_total"] is None
+    with pytest.raises(ValueError):
+        search.Query.from_params({"vis_min": "50", "vis_zone": "nose"})
+    db.close()
+
+
+def test_card_live_zones_endpoint_draws_and_caches(zone_model, tmp_path):
+    """«Показать зоны» в карточке: посчитано сейчас, картинка и зоны; повтор — из кэша на диске."""
+    import json
+    import shutil
+    import time
+    from types import SimpleNamespace
+
+    from parser.analysis_db import initialize_analysis_database
+    from parser.dashboard import review_api
+
+    os.makedirs(tmp_path / "raw")
+    shutil.copy(FIXTURE, tmp_path / "raw" / "a.jpg")
+    det = _face(cv2.imread(FIXTURE)).detection
+    path = str(tmp_path / "analysis.sqlite")
+    db = initialize_analysis_database(path)
+    with db.transaction():
+        db.execute("INSERT INTO analysis_images (sha256, status, path) VALUES ('s', 'done', 'raw/a.jpg')")
+        db.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, det_score, landmarks_json, created_at) "
+                   "VALUES (1, 's', ?, ?, ?, ?, 0.9, ?, ?)",
+                   (det.x, det.y, det.w, det.h, json.dumps([list(map(float, p)) for p in det.landmarks]), time.time()))
+    db.close()
+    ctx = SimpleNamespace(analysis_path=path, db_path=str(tmp_path / "none.sqlite"), data_dir=str(tmp_path))
+    status, out = review_api.handle_get("/api/review/zones/1", {}, ctx)
+    assert status == 200, out
+    assert out["image"].startswith("data:image/jpeg;base64,") and out["key_min"] >= 85
+    assert set(out["zones"]) == set(vis.ZONES)
+    assert os.listdir(tmp_path / "zones_explain")
+    assert review_api.handle_get("/api/review/zones/1", {}, ctx)[1] == out
+    assert review_api.handle_get("/api/review/zones/9", {}, ctx)[0] == 404
