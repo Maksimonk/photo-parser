@@ -479,9 +479,10 @@ def _main() -> int:
             return True
         return config.dashboard_enabled()
 
-    def start_live_dashboard() -> None:
+    def start_live_dashboard():
         if want_dashboard():
-            launch_dashboard(db_path=args.db or None, port=args.dashboard_port)
+            return launch_dashboard(db_path=args.db or None, port=args.dashboard_port)
+        return None
 
     has_action = bool(
         args.url
@@ -515,8 +516,17 @@ def _main() -> int:
         and not args.enrich_page_title
         and not args.link_duplicates
     )
+    from parser import upkeep
+
     if dashboard_only:
-        start_live_dashboard()
+        handle = start_live_dashboard()
+        # окружение под код; новый код — перезапуск, когда сбор и анализ не идут (D-077)
+        if handle is not None:
+            from parser.dashboard.server import current_handle, restart_in_place
+
+            upkeep.start(restart=lambda reason: restart_in_place(current_handle() or handle, reason))
+        else:
+            upkeep.ensure_environment()
         wait_until_interrupt()
         return 0
     if args.menu or not has_action:
@@ -528,6 +538,8 @@ def _main() -> int:
                   "    python -m scraper service install   — служба systemd (Linux)", file=sys.stderr)
             return 2
         start_live_dashboard()
+        # меню держит в процессе и сбор: на новый код — только сообщение в меню (D-077)
+        upkeep.start(restart=None, notify=lambda _text: None, label="меню")
         return run_menu(
             db_path=args.db or None,
             print_db_stats=print_db_stats,
@@ -535,6 +547,8 @@ def _main() -> int:
             make_capture_args=lambda **kw: _capture_args_from(args, **kw),
         )
 
+    if args.url or args.parse_queue:
+        upkeep.ensure_environment()  # отстало от кода — докачка в фоне, сбор не ждёт (D-077)
     if args.set_clean_password:
         return 0 if run_set_clean_password() else 1
     if args.clean_all:

@@ -1,8 +1,9 @@
 """Точка входа ``python -m scraper <команда>`` — список команд: ``python -m scraper --help``.
 
-``upgrade``, ``doctor``, ``browser`` и ``service`` запускаются до проверки зависимостей:
+``upgrade``, ``doctor``, ``browser``, ``service`` и ``env`` запускаются до проверки зависимостей:
 первая их ставит, вторая объясняет, чего не хватает, ``browser`` ставит Chromium (CI,
-сервер), ``service`` управляет службой systemd — всё только на стандартной библиотеке.
+сервер), ``service`` управляет службой systemd, ``env`` докачивает нужное коду (D-077) — всё
+только на стандартной библиотеке.
 """
 
 from __future__ import annotations
@@ -30,6 +31,11 @@ if __name__ == "__main__" and sys.argv[1:2] == ["service"]:
     from parser.service import main as _service  # noqa: E402
 
     sys.exit(_service(sys.argv[2:]))
+if __name__ == "__main__" and sys.argv[1:2] == ["env"]:
+    # окружение под код (D-077): ставит библиотеки — значит, до проверки зависимостей
+    from parser.envsync import main as _env  # noqa: E402
+
+    sys.exit(_env(sys.argv[2:]))
 from depcheck import ensure_dependencies  # noqa: E402
 
 ensure_dependencies(os.path.dirname(os.path.dirname(os.path.abspath(scraper.__file__))))

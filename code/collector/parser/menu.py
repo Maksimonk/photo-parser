@@ -333,6 +333,16 @@ def run_upgrade_from_menu(session: "MenuSession") -> bool:
     return False
 
 
+def _upkeep_notice() -> None:
+    """Новая версия кода или библиотек на диске — сказать над меню (один раз на причину), D-077."""
+    from .upkeep import current
+
+    keeper = current()
+    text = keeper.notice() if keeper is not None else None
+    if text:
+        print(text + "\n")
+
+
 def run_menu(
     *,
     db_path: Optional[str] = None,
@@ -372,6 +382,7 @@ def run_menu(
 
     try:
         while True:
+            _upkeep_notice()
             print(
                 "photo-parser\n"
                 "  1) Статистика БД\n"

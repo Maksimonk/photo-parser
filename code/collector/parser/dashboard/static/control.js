@@ -251,6 +251,57 @@
     });
   }
 
+  // --- окружение и новая версия кода (D-077) ---------------------------------------------------
+  function renderEnv(v) {
+    const line = $("envLine");
+    let html, cls = "";
+    if (v.state === "running") {
+      html = `Окружение: <b>обновляется</b>${v.step ? ` — ${esc(v.step)}` : ""}${v.stale.length ? ` (${esc(v.stale.join(", "))})` : ""}`
+        + (v.started_at ? `, с ${when(v.started_at)}` : "") + " — работа не ждёт";
+      cls = "";
+    } else if (v.state === "ok") {
+      html = `Окружение: <b class="okc">в порядке</b>` + (v.last_ok_at ? ` (синхронизировано ${when(v.last_ok_at)})` : "")
+        + (v.status === "warn" && v.message ? ` · <span class="err">${esc(v.message)}</span>` : "");
+    } else if (v.state === "error") {
+      html = `Окружение: <b class="err">ошибка</b>: ${esc(v.error || v.reason)}` + (v.retry_at ? ` · сам повторю после ${when(v.retry_at)}` : "");
+      cls = "err";
+    } else if (v.state === "needed") {
+      html = `Окружение: отстало от кода (${esc(v.stale.join(", "))}) — запустится само в ближайшую проверку`;
+    } else {
+      html = `Окружение: синхронизация ${esc(v.reason || "выключена")}`;
+      cls = "muted";
+    }
+    line.innerHTML = html;
+    line.className = cls;
+    $("envRetry").hidden = !(v.state === "error" || v.state === "needed");
+    const r = v.restart, box = $("envRestart");
+    if (r && r.pending) {
+      box.hidden = false;
+      box.innerHTML = r.mode === "auto"
+        ? (r.waiting
+          ? `<span class="warnc">Доступна ${esc(r.pending)}: перезапуск после того, как закончится — ${esc(String(r.waiting).replace(/^идёт /, ""))}. Сбор и анализ не прерываются.</span>`
+          : `<span class="warnc">Доступна ${esc(r.pending)}: перезапускаю дашборд (страница обновится сама через несколько секунд)…</span>`)
+        : `<span class="warnc">Доступна ${esc(r.pending)}: ${esc(r.process)} держит старую версию — перезапустите его, когда удобно.</span>`;
+    } else {
+      box.hidden = true;
+    }
+    // процесс дашборда стартовал заново (exec — тот же pid, но новое время старта) — страница новым кодом
+    const born = r ? `${r.pid}:${r.started_at}` : null;
+    if (born && envBorn && envBorn !== born) location.reload();
+    if (born) envBorn = born;
+  }
+  let envTimer = null, envBorn = null;
+  async function refreshEnv() {
+    clearTimeout(envTimer);
+    try { renderEnv(await api("/api/control/env")); } catch (_e) { /* дашборд перезапускается — следующий раз */ }
+    envTimer = setTimeout(refreshEnv, document.hidden ? 60000 : 10000);
+  }
+  $("envRetry").addEventListener("click", async () => {
+    $("envRetry").disabled = true;
+    try { renderEnv(await api("/api/control/env/sync", {})); } catch (e) { alert(e.message); }
+    finally { $("envRetry").disabled = false; }
+  });
+
   // --- задачи ------------------------------------------------------------------------------
   function fieldHtml(kind, p) {
     const id = `f-${kind.id}-${p.name}`;
@@ -578,12 +629,15 @@
 
   function showExternal(which) {
     if (state.tab === "asettings" || state.tab === "csettings") setTab("now");
-    resetLog(which === "analysis" ? "Анализ лиц в фоне — analysis.log" : "Терминал сбора — console.log");
+    resetLog(which === "analysis" ? "Анализ лиц в фоне — analysis.log"
+      : which === "env" ? "Синхронизация окружения — env_sync.log" : "Терминал сбора — console.log");
     logView.kind = "ext";
     logView.which = which;
     $("logCmd").textContent = which === "analysis"
       ? "Этот анализ запускает сам сбор (python -m scraper analyze --follow); последние 64 КБ журнала и дальше по ходу."
-      : "Вывод сбора и команд, запущенных из меню или терминала (последние 64 КБ).";
+      : which === "env"
+        ? "Библиотеки профиля, Chromium и веса моделей под текущий код (python -m scraper env sync) — само при запуске и после git pull."
+        : "Вывод сбора и команд, запущенных из меню или терминала (последние 64 КБ).";
     renderLogSources();
     pollExternal();
   }
@@ -811,6 +865,7 @@
     setTab(h.tab || "now", h.open ? { open: h.open } : undefined);
     refreshStatus(true);
     refreshCompleteness();
+    refreshEnv();
     try { renderCatalog(await api("/api/control/catalog")); } catch (e) { $("taskGroups").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
     await loadTasks();
     const pick = h.task && state.tasks.find((t) => t.id === h.task) || state.tasks.find((t) => t.running);

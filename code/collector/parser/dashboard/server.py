@@ -45,6 +45,15 @@ _STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 _start_lock = threading.Lock()
 _handle: Optional["DashboardHandle"] = None
+_restarting = threading.Event()  # идёт перезапуск новым кодом: цикл serve не должен выйти раньше exec
+
+
+def current_handle() -> Optional["DashboardHandle"]:
+    return _handle
+
+
+def restart_pending() -> bool:
+    return _restarting.is_set()
 
 
 @dataclass
@@ -192,6 +201,52 @@ def stop_dashboard(handle: Optional[DashboardHandle] = None) -> None:
     _remove_our_lock(target.port)
     if _handle is target:
         _handle = None
+
+
+def restart_in_place(handle: DashboardHandle, reason: str, *, execv: Any = None, exit_: Any = None) -> bool:
+    """Перезапустить процесс дашборда новым кодом (D-077): тот же процесс, те же аргументы, тот же порт.
+
+    Вызывает ``upkeep``, когда сбор и анализ не идут. Служба systemd выходит с кодом 75 — её
+    ``Restart=`` поднимает новый код (так systemd видит перезапуск и пишет его в журнал). Задачи
+    «Управления» — отдельные процессы с итогом в файлах: перезапуск дашборда их не трогает.
+    Вернуть False, если перезапуститься не вышло (дашборд тогда снова поднят старым кодом).
+    """
+    import sys
+
+    from .. import service
+    from ..upkeep import SERVICE_RESTART_CODE
+
+    execv = execv or os.execv
+    exit_ = exit_ or os._exit
+    port = handle.port
+    activity_journal.log("dashboard_restart", f"port={port}", reason, level="info")
+    print(f"[*] {reason}: перезапускаю дашборд на том же порту {port} (несколько секунд)", flush=True)
+    _restarting.set()
+    stop_dashboard(handle)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+    if service.inside_service():
+        exit_(SERVICE_RESTART_CODE)
+        return True
+    # тот же порт: явный --port в аргументах сильнее, иначе — через переменную окружения
+    os.environ["PHOTO_PARSER_DASHBOARD_PORT"] = str(port)
+    argv = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
+    try:
+        execv(sys.executable, [sys.executable, *argv[1:]])
+        return True
+    except OSError as exc:
+        print(f"[!] перезапуск не удался ({exc}) — дашборд снова поднят старым кодом; перезапустите его сами",
+              flush=True)
+        try:
+            start_dashboard(db_path=handle.db_path, data_dir=handle.data_dir, port=port)
+        except Exception as again:  # noqa: BLE001
+            print(f"[!] дашборд не поднялся: {again}", flush=True)
+        finally:
+            _restarting.clear()
+        return False
 
 
 # --- lock / leftover port ----------------------------------------------------

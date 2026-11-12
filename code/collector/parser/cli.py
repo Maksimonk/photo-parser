@@ -18,6 +18,7 @@
     serve [--port N]  дашборд и раздел «Разметка» в браузере (127.0.0.1; с сервера — SSH-туннелем)
     service install|status|restart|logs|uninstall   служба systemd пользователя (Linux)
     browser install [--with-deps]|path|deps          Chromium для Playwright
+    env status|check|sync [--force]                  окружение под код (обычно само при запуске, D-077)
     verify [--hash]   согласованность БД и файлов (только чтение)
     sweep [--apply]   сироты: *.tmp, файлы без строк (в карантин), строки без файлов
     migrate           перевести старую БД на новую схему (--dry-run — на копии)
@@ -54,6 +55,8 @@ EXIT_PROBLEMS = 1
 ANALYSIS_COMMANDS = ("analyze", "reanalyze", "export", "photos", "compare-models", "calibrate",
                      "models", "datasets", "identity", "attributes", "quality", "dups", "train", "pose", "samples",
                      "analysis", "dedup")
+# при запуске сверяют окружение с кодом (D-077); долгоживущие serve и watch — потоком upkeep
+SHORT_SYNC_COMMANDS = ("run", "resume", "analyze", "reanalyze")
 
 
 def _bootstrap() -> None:
@@ -439,6 +442,10 @@ def cmd_watch(ns: argparse.Namespace) -> int:
     print(f"[*] Автосбор: слежу за {config.queue_file_path()} и очередью; "
           f"интервал {ns.interval} с" + (f", до {ns.until}" if ns.until else ""))
     activity_log("watch_start", config.queue_file_path(), f"interval={ns.interval}", level="ok")
+    # окружение под код (фоновая докачка); новая версия кода — только сообщение: автосбор не прерываем (D-077)
+    from . import upkeep
+
+    upkeep.start(restart=None, label="автосбор")
     mode = ns.analysis_mode or None
     if (mode or _configured_analysis_mode()) == "background":
         from .analysis_background import start_background_analysis
@@ -607,15 +614,28 @@ def cmd_serve(ns: argparse.Namespace) -> int:
         from .analysis_background import start_background_analysis
 
         start_background_analysis(log=lambda text: print(text, flush=True))
+    # окружение под код и перезапуск на новый код, когда сбор и анализ не идут (D-077)
+    from . import upkeep
+    from .dashboard.server import current_handle, restart_in_place, restart_pending
+
+    upkeep.start(restart=lambda reason: restart_in_place(current_handle() or handle, reason),
+                 label="службу" if _inside_service() else "дашборд")
     print("[*] Ctrl+C — остановить", flush=True)
     try:
-        while handle.alive:
+        while handle.alive or restart_pending():
             _time.sleep(1)
+            handle = current_handle() or handle
     except KeyboardInterrupt:
         print()
     finally:
         handle.stop()
     return EXIT_OK
+
+
+def _inside_service() -> bool:
+    from .service import inside_service
+
+    return inside_service()
 
 
 def cmd_service(ns: argparse.Namespace) -> int:
@@ -628,6 +648,12 @@ def cmd_browser(ns: argparse.Namespace) -> int:
     from .browsers import main as browsers_main
 
     return browsers_main([ns.browser_action, *(getattr(ns, "extra", None) or [])])
+
+
+def cmd_env(ns: argparse.Namespace) -> int:
+    from .envsync import main as env_main
+
+    return env_main([ns.env_action, *(getattr(ns, "extra", None) or [])])
 
 
 def cmd_status(ns: argparse.Namespace) -> int:
@@ -1050,6 +1076,11 @@ def build_parser() -> argparse.ArgumentParser:
     brw.add_argument("browser_action", nargs="?", default="--help", metavar="действие")
     brw.set_defaults(func=cmd_browser, accepts_extra=True)
 
+    env = sub.add_parser("env", help="окружение под код: status | check | sync [--force] (обычно — само, D-077)",
+                         add_help=False)
+    env.add_argument("env_action", nargs="?", default="--help", metavar="действие")
+    env.set_defaults(func=cmd_env, accepts_extra=True)
+
     st = sub.add_parser("status", help="очередь, прогоны, паузы доменов; --all — всё сразу")
     st.add_argument("--all", action="store_true",
                     help="и автосбор, queue.txt, фоновый анализ, задания анализа, разметка, модели, диск")
@@ -1127,6 +1158,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ns.extra = extra  # upgrade и заглушки анализа: флаги передаются дальше как есть
     from .db import SchemaHistoryMismatch, SchemaTooNew
 
+    if getattr(ns, "command", "") in SHORT_SYNC_COMMANDS:
+        # окружение отстало от кода — докачка в фоне, команда не ждёт (D-077); serve и watch — свой поток
+        from .upkeep import ensure_environment
+
+        ensure_environment()
     try:
         return int(ns.func(ns) or 0)
     except SchemaTooNew as exc:

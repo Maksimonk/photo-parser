@@ -629,8 +629,12 @@ def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str =
 
     # служба systemd держит фоновый анализ (его база не мигрирует на ходу) — на время обновления стоп
     stopped = service.pause_for_upgrade(report.line)
+    from .envsync import hold as hold_env_sync
+
     try:
-        code = _stage_one(args, report, root)
+        # фоновая синхронизация окружения (D-077) и обновление не ставят библиотеки одновременно
+        with hold_env_sync(log=report.line):
+            code = _stage_one(args, report, root)
     finally:
         if stopped:
             service.resume_after_upgrade(report.line)
@@ -723,6 +727,19 @@ def _stage_one(args: argparse.Namespace, report: Report, root: str) -> int:
     return subprocess.call(cmd, cwd=root)
 
 
+_ENV_STEPS = ("4. Библиотеки", "5. Браузер", "7. Модели анализа")
+
+
+def _record_env_sync(report: Report) -> None:
+    """Библиотеки, браузер и модели прошли без ошибок и пропусков — окружение совпадает с кодом:
+    записать отпечаток, чтобы следующий запуск не повторял ту же работу в фоне (D-077)."""
+    done = {s.name: s.status for s in report.steps}
+    if all(done.get(name) in ("ok", "warn") for name in _ENV_STEPS):
+        from .envsync import mark_synced
+
+        mark_synced(PROJECT_ROOT)
+
+
 def finish(args: argparse.Namespace, report: Report) -> int:
     for raw in getattr(args, "upgrade_step", None) or []:
         status, seconds, name, detail = raw.split("|", 3)
@@ -741,6 +758,7 @@ def finish(args: argparse.Namespace, report: Report) -> int:
     else:
         report.run("8. Самопроверка", lambda: run_doctor(report))
     code = report.summary()
+    _record_env_sync(report)
     if args.upgrade_backup:
         report.line(f"\nКопия до обновления: {args.upgrade_backup}")
     if code != EXIT_OK:
