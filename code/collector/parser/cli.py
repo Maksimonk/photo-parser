@@ -526,6 +526,49 @@ def _as_run_ns(ns: argparse.Namespace) -> argparse.Namespace:
     return argparse.Namespace(**fields)
 
 
+def cmd_monitor(ns: argparse.Namespace) -> int:
+    """Бесконечный парсинг сайтов (parser/monitor.py, D-080)."""
+    from . import monitor
+
+    action = ns.monitor_action
+    if action == "run":
+        return monitor.run(ns)
+    _bootstrap()
+    sites = monitor.load_sites()
+    if action == "list":
+        print(monitor.format_lines(sites) or "(список пуст)")
+        return EXIT_OK
+    if action == "set":
+        if ns.lines is not None:
+            text = ns.lines
+        elif ns.file:
+            with open(ns.file, encoding="utf-8") as fh:
+                text = fh.read()
+        else:
+            text = sys.stdin.read()
+        new, bad = monitor.parse_lines(text)
+        for line in bad:
+            print(f"[!] не понял строку: {line}")
+        monitor.save_sites(new)
+        print(f"[+] сайтов в списке: {len(new)} ({monitor.config_path()})")
+        return EXIT_OK if not bad else 3
+    if not ns.target:
+        print("[!] нужен адрес головной страницы")
+        return 2
+    line = ns.target + (f" {ns.interval:g}" if ns.interval else f" {monitor.DEFAULT_INTERVAL_MIN:g}") + (
+        f" {ns.revisit:g}" if ns.revisit else "")
+    parsed, bad = monitor.parse_lines(line)
+    if bad or not parsed:
+        print(f"[!] не понял адрес: {ns.target}")
+        return 2
+    site = parsed[0]
+    rest = [s for s in sites if s.domain != site.domain]
+    monitor.save_sites(rest + [site] if action == "add" else rest)
+    print(f"[+] {'добавлен' if action == 'add' else 'убран'}: {site.domain}; сайтов в списке: "
+          f"{len(rest) + (1 if action == 'add' else 0)}")
+    return EXIT_OK
+
+
 def cmd_stop(ns: argparse.Namespace) -> int:
     """Мягко остановить сбор, кто бы его ни держал (run, watch, воркеры)."""
     import signal
@@ -1020,6 +1063,21 @@ def build_parser() -> argparse.ArgumentParser:
     crawl_limits(watch)
     browser_mode(watch, pause=False)
     watch.set_defaults(func=cmd_watch)
+
+    monitor = sub.add_parser("monitor", help="бесконечный парсинг: опрашивать головные страницы сайтов по расписанию")
+    monitor.add_argument("monitor_action", nargs="?", default="run", choices=("run", "set", "add", "remove", "list"),
+                         help="run — до остановки; set — заменить список (из --file или stdin); add / remove — "
+                              "один сайт; list — показать список")
+    monitor.add_argument("target", nargs="?", default=None, help="адрес головной страницы (add / remove)")
+    monitor.add_argument("--file", default=None, help="set: файл со строками «адрес [минут] [старые_минут]»")
+    monitor.add_argument("--lines", default=None, help="set: сами строки списка (из «Управления»)")
+    monitor.add_argument("--interval", type=float, default=None, metavar="MIN", help="add: опрос раз в … минут (15)")
+    monitor.add_argument("--revisit", type=float, default=None, metavar="MIN",
+                         help="add: старые страницы — раз в … минут (60)")
+    monitor.add_argument("--headed", dest="headed", action="store_true", default=None, help="с окном (по умолчанию)")
+    monitor.add_argument("--headless", dest="headed", action="store_false", help="без окна")
+    monitor.add_argument("--fast", action="store_true", help="без фиксированных пауз (ждём по факту сети)")
+    monitor.set_defaults(func=cmd_monitor)
 
     stop = sub.add_parser("stop", help="мягко остановить идущий сбор / автосбор")
     stop.add_argument("--now", action="store_true",

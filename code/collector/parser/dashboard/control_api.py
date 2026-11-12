@@ -88,6 +88,8 @@ class Param:
     required: bool = False
     env: str = ""  # flag: не аргумент, а переменная окружения задачи (=1)
     flag_off: str = ""  # flag: флаг CLI, когда галка СНЯТА (галка по умолчанию стоит)
+    locked: bool = False  # flag: всегда как default, галка показана некликабельной
+    default_from: str = ""  # lines: текущее значение по умолчанию (monitor_sites — список монитора)
 
 
 @dataclass(frozen=True)
@@ -158,6 +160,11 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
     return tuple(out)
 
 
+def _monitor_steps(values: dict[str, Any]) -> list[list[str]]:
+    """Бесконечный парсинг: сохранить список сайтов, затем опрашивать до остановки."""
+    return [["monitor", "set", "--lines", values.get("sites") or ""], ["monitor", "run"]]
+
+
 def _collect_steps(values: dict[str, Any]) -> list[list[str]]:
     """«Собрать по ссылкам»: до 300 ссылок — ``run … -- URL…``; больше — файл: ``import`` и ``run``,
     а без прежней очереди — ``run --only-given --urls-file`` (ссылки той же пачки)."""
@@ -209,6 +216,28 @@ KIND_LIST: tuple[Kind, ...] = (
                    "стартовые страницы старше — разобрать снова", flag="--recrawl-days", minimum=0.1, maximum=365),
              *[p for p in _crawl_params(workers=False, force=False)]),
          conflict="collector", soft_stop="collector", long=True),
+    Kind("monitor", "collect", "Бесконечный парсинг сайтов",
+         "Головные страницы опрашиваются по расписанию в отдельном браузере (сверх «Браузеров параллельно»), "
+         "по вкладке на сайт: закрытую вкладку откроет снова, лишние закроет, убранный из списка сайт — закроет. "
+         "Новые страницы этого домена разбираются (весь сайт), ссылки на другие сайты копятся в очереди. "
+         "Раз в «старые» минут проходит и по уже разобранным страницам домена: те же фото не качает, новые "
+         "скачивает, ищет новые ссылки. Список можно менять на ходу — задача ниже.",
+         ("monitor", "run"), params=(
+             Param("sites", "lines", "Головные страницы сайтов",
+                   "по одной на строку: адрес [раз в … минут опрос, 15] [раз в … минут старые страницы, 60] — "
+                   "например «https://site.ru 10 60»; домен берётся из адреса", default_from="monitor_sites",
+                   required=True),
+             Param("whole_site", "flag", "Парсить весь сайт", "для бесконечного парсинга всегда включено",
+                   default=True, locked=True)),
+         conflict="monitor", build=_monitor_steps, long=True),
+    Kind("monitor_sites", "collect", "Бесконечный парсинг: изменить список сайтов",
+         "Сохранить список, не останавливая идущий парсинг: вкладки откроются и закроются сами в течение "
+         "нескольких секунд.",
+         ("monitor", "set"), params=(
+             Param("sites", "lines", "Головные страницы сайтов",
+                   "по одной на строку: адрес [минут] [старые_минут]; пусто — список очистится",
+                   default_from="monitor_sites"),),
+         build=lambda v: [["monitor", "set", "--lines", v.get("sites") or ""]]),
     Kind("stop_collector", "collect", "Остановить сбор",
          "Мягко — после текущей страницы (как python -m scraper stop), кто бы его ни запустил: эта страница, "
          "меню или терминал. «Сразу» — текущая страница вернётся в очередь.",
@@ -382,6 +411,14 @@ def _choices(param: Param) -> tuple[tuple[str, str], ...]:
     return _registry_choices(param.choices_from) if param.choices_from else param.choices
 
 
+def _param_default(p: Param) -> Any:
+    if p.default_from == "monitor_sites":
+        from .. import monitor
+
+        return monitor.format_lines(monitor.load_sites())
+    return p.default
+
+
 def catalog() -> dict[str, Any]:
     """Описание задач для формы на странице (поля, подсказки, пределы)."""
     kinds = []
@@ -392,7 +429,8 @@ def catalog() -> dict[str, Any]:
             "stoppable": kind.stoppable, "confirm": kind.confirm, "long": kind.long,
             "soft_stop": bool(kind.soft_stop),
             "params": [{"name": p.name, "kind": p.kind, "label": p.label, "help": p.help,
-                        "min": p.minimum, "max": p.maximum, "default": p.default, "placeholder": p.placeholder,
+                        "min": p.minimum, "max": p.maximum, "default": _param_default(p),
+                        "placeholder": p.placeholder, "locked": p.locked,
                         "required": p.required, "pattern": p.pattern,
                         "choices": [list(c) for c in _choices(p)]} for p in kind.params],
         })
@@ -480,11 +518,21 @@ def validate(kind: Kind, raw: Any) -> dict[str, Any]:
     for p in kind.params:
         value = raw.get(p.name, p.default)
         if p.kind == "flag":
-            if value in (None, ""):
+            if value in (None, "") or p.locked:
                 value = bool(p.default)
             if not isinstance(value, bool):
                 raise ValueError(f"{p.label}: да или нет")
             values[p.name] = value
+        elif p.kind == "lines":  # бесконечный парсинг: «адрес [минут] [старые_минут]» по строкам
+            from .. import monitor
+
+            value = "" if value is None else value
+            if not isinstance(value, str) or len(value) > 50000:
+                raise ValueError(f"{p.label}: текст (до 50 000 знаков)")
+            sites, bad = monitor.parse_lines(value)
+            if bad:
+                raise ValueError(f"{p.label}: не понял строку «{bad[0][:80]}» — нужно «адрес [минут] [минут]»")
+            values[p.name] = monitor.format_lines(sites)
         elif p.kind in ("int", "float"):
             values[p.name] = _number(p, value, integer=p.kind == "int")
         elif p.kind == "choice":
@@ -533,7 +581,7 @@ def _flag_args(kind: Kind, values: dict[str, Any]) -> list[str]:
             if value is False:
                 out.append(p.flag_off)
             continue
-        if p.env or p.kind == "urls" or value in (None, False, "", []):
+        if p.env or p.kind in ("urls", "lines") or p.locked or value in (None, False, "", []):
             continue
         if p.kind == "flag":
             out.append(p.flag)

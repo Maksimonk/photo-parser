@@ -812,7 +812,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
     from parser.watch import stop_check
 
     run_started_at = float(getattr(args, "stop_since", None) or time.time())
-    check_stop_request = stop_check(run_started_at)
+    # бесконечный парсинг (parser/monitor.py) останавливается своей кнопкой, а не общим scraper stop
+    check_stop_request = getattr(args, "stop_override", None) or stop_check(run_started_at)
     crawl_depth = int(getattr(args, "crawl_depth", 0) or 0)
     max_pages = getattr(args, "max_pages", 200)
     time_limit = getattr(args, "time_limit_seconds", None)
@@ -954,7 +955,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
 
         set_popup_recorder(ctx, record_popup)
 
-    holder = _BrowserHolder(
+    # бесконечный парсинг: вкладка сайта живёт между опросами (parser/monitor.py: SharedTab)
+    holder = getattr(args, "shared_tab", None) or _BrowserHolder(
         lambda: browser_session(
             headed=args.headed,
             slow_mo=args.slow_mo,
@@ -966,6 +968,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
         ),
         on_open=install_popups,
     )
+    if getattr(args, "shared_tab", None) is not None:
+        holder.on_open = install_popups
     watchdog = PageWatchdog(_page_deadline(args))
     page_seconds: list[float] = []
     browser_memory_mb: list[float] = []

@@ -256,7 +256,7 @@
     const id = `f-${kind.id}-${p.name}`;
     const help = p.help ? `<small>${esc(p.help)}</small>` : "";
     if (p.kind === "flag") {
-      return `<label class="field check"><input type="checkbox" id="${id}" data-p="${p.name}" ${p.default ? "checked" : ""}>`
+      return `<label class="field check"><input type="checkbox" id="${id}" data-p="${p.name}" ${p.default ? "checked" : ""} ${p.locked ? "disabled" : ""}>`
         + `<div><span>${esc(p.label)}</span>${help}</div></label>`;
     }
     if (p.kind === "int" || p.kind === "float") {
@@ -275,6 +275,10 @@
     if (p.kind === "text") {
       return `<label class="field"><span>${esc(p.label)}</span><input type="text" id="${id}" data-p="${p.name}" placeholder="${esc(p.placeholder || "")}"`
         + ` autocomplete="off" spellcheck="false">${help}</label>`;
+    }
+    if (p.kind === "lines") {
+      return `<div class="field wide"><span>${esc(p.label)}</span>`
+        + `<textarea id="${id}" data-p="${p.name}" rows="6" spellcheck="false" placeholder="https://site.ru 15 60">${esc(p.default || "")}</textarea>${help}</div>`;
     }
     if (p.kind === "urls") {
       return `<div class="field wide"><span>${esc(p.label)}</span>`
