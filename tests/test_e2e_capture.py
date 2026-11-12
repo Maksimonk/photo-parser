@@ -173,6 +173,15 @@ def test_cookie_banner_dismissed(site, chromium, db):
     assert "/img/decoy-form-clicked.jpg" not in hits
 
 
+def test_delayed_funding_choices_banner_accepted(site, chromium, db):
+    """Окно согласия Funding Choices появляется через 1,5 с после загрузки (D-073): сбор его
+    дожидается и жмёт «Соглашаюсь» (а не «Настройки»), картинка за окном догружается."""
+    store, _, _, _ = _capture(site, db, "/consent/fc_delayed.html")
+    got = saved_paths(store)
+    assert "/img/fc-teaser.jpg" in got
+    assert "/img/fc-after-accept.jpg" in got
+
+
 def test_newsletter_popup_closed_not_subscribed(site, chromium, db):
     store, _, _, _ = _capture(site, db, "/newsletter.html")
     got = saved_paths(store)
