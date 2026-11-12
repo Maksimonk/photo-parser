@@ -142,13 +142,50 @@ def parse_retry_after(value: Optional[str]) -> Optional[float]:
         return None
 
 
+# Остановка по сигналу (D-079): первый SIGTERM/SIGHUP только ставит отметку — сбор останавливается
+# между страницами (``stop_pending``), браузер закрывается штатно. Исключение посреди вызова
+# Playwright ломает его сессию: закрытие браузера потом висит навсегда, окно Chrome остаётся.
+# Второй сигнал — сразу; не остановились за ``STOP_FALLBACK_SECONDS`` — свой браузер и драйвер
+# добиваются, процесс выходит (код 4 — «остановлено, можно продолжить»).
+STOP: dict[str, Optional[float]] = {"since": None}
+STOP_FALLBACK_SECONDS = 60.0
+STOP_EXIT_CODE = 4
+
+
+def stop_pending() -> bool:
+    return STOP["since"] is not None
+
+
+def _fallback_exit() -> None:
+    import os
+
+    try:
+        from .watchdog import kill_browser_processes, kill_own_driver
+
+        kill_browser_processes()
+        kill_own_driver()
+    finally:
+        print(f"[!] Не остановился за {STOP_FALLBACK_SECONDS:.0f} с после сигнала — браузер закрыт, выход",
+              flush=True)
+        os._exit(STOP_EXIT_CODE)
+
+
 @contextmanager
 def graceful_signals() -> Iterator[None]:
-    """SIGTERM/SIGHUP → StopRequested в главном потоке; по выходу — прежние обработчики."""
+    """SIGTERM/SIGHUP: первый — отметка (остановка между страницами), второй — ``StopRequested`` сразу."""
+    import threading
+    import time
+
     previous: dict[int, object] = {}
 
     def handler(signum, frame):  # noqa: ARG001
-        raise StopRequested(f"signal {signum}")
+        if STOP["since"] is not None:
+            raise StopRequested(f"signal {signum}")
+        STOP["since"] = time.time()
+        print(f"\n[*] Сигнал {signum}: остановка после текущей страницы", flush=True)
+        timer = threading.Timer(STOP_FALLBACK_SECONDS, _fallback_exit)
+        timer.daemon = True
+        timer.start()
 
     for name in ("SIGTERM", "SIGHUP"):
         sig = getattr(signal, name, None)

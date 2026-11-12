@@ -103,6 +103,23 @@ def kill_browser_processes(root_pid: Optional[int] = None) -> int:
     return killed
 
 
+def kill_own_driver() -> int:
+    """SIGKILL своим драйверам Playwright (node — прямые потомки этого процесса).
+
+    Для вкладки общего браузера (D-079): соединение рвётся, висящий вызов падает, браузер цел.
+    """
+    killed = 0
+    me = os.getpid()
+    for pid, ppid, comm in _process_table():
+        if ppid == me and os.path.basename(comm).lower().startswith("node"):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+            except (ProcessLookupError, PermissionError):
+                continue
+    return killed
+
+
 class PageWatchdog:
     """``arm(url)`` перед страницей, ``disarm()`` после; поток проверяет дедлайн раз в секунду."""
 

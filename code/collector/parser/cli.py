@@ -4,7 +4,9 @@
 
     run [URL ...]     собрать; без URL — разобрать очередь (queue.txt подхватывается сам);
                       --only-given — только эти ссылки и найденное от них (старая очередь ждёт);
-                      --workers N --per-site M — N браузеров, до M страниц одного сайта сразу
+                      --tabs N (= --workers N --mode tabs) — N вкладок одного браузера;
+                      --workers N --mode windows — N отдельных браузеров; --per-site M — до M
+                      страниц одного сайта сразу
     resume            то же, что run без URL
     add URL [URL …]   поставить ссылки в очередь, ничего не открывая
     watch             автосбор: следить за queue.txt и очередью, разбирать новое, спать без дела
@@ -280,7 +282,11 @@ def cmd_run(ns: argparse.Namespace) -> int:
             left = max(1, int(ns.until_ts - time.time()))
             current = getattr(args, "time_limit_seconds", None)
             args.time_limit_seconds = left if current is None else min(int(current), left)
+        if getattr(ns, "cdp_file", None):
+            args.cdp_file = ns.cdp_file  # воркер режима «вкладки»: вкладка в общем браузере
         workers = int(getattr(ns, "workers", 1) or 1)
+        if getattr(ns, "tabs", None):
+            workers = int(ns.tabs)
         if workers > 1 and slot is None:
             db.close()
             db = None
@@ -292,13 +298,27 @@ def cmd_run(ns: argparse.Namespace) -> int:
             db.close()
 
 
+def parallel_mode(ns: argparse.Namespace) -> str:
+    """«Вкладки» или «окна»: ``--tabs N`` / ``--mode`` → settings.json (parallel_mode) → вкладки (D-079)."""
+    from .shared_browser import normalize_mode
+
+    if getattr(ns, "tabs", None):
+        return "tabs"
+    if getattr(ns, "mode", None):
+        return normalize_mode(ns.mode)
+    from .settings import load_settings
+
+    return normalize_mode(load_settings().parallel_mode)
+
+
 def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int) -> int:
     """Родитель: держит главный lock сбора и запускает N процессов-воркеров.
 
-    Каждый воркер — свой Chromium (сторож убивает только своих потомков), свой
-    слот-lock, общая очередь в SQLite через аренды и эксклюзивный захват (одну ссылку
-    не откроют двое); на домене — до ``--per-site`` страниц сразу (по умолчанию одна),
-    начала загрузок домена — не чаще его паузы / crawl-delay на всех вместе.
+    Режим «вкладки» (по умолчанию, D-079): родитель сам открывает *один* браузер, каждый
+    воркер ведёт в нём свою вкладку (CDP). Режим «окна»: у каждого воркера свой Chromium.
+    Дальше одинаково: свой слот-lock, общая очередь в SQLite через аренды и эксклюзивный
+    захват (одну ссылку не откроют двое); на домене — до ``--per-site`` страниц сразу (по
+    умолчанию одна), начала загрузок домена — не чаще его паузы / crawl-delay на всех вместе.
     Настройки (глубина, лимиты, пачка --only-given) вычислены здесь один раз и переданы явно.
     SIGTERM/SIGINT пересылаются воркерам; код выхода — худший из воркеров.
     """
@@ -308,6 +328,8 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     import main as collector_main
 
     from .locks import LockBusy, ProcessLock
+
+    mode = parallel_mode(ns)
 
     try:
         lock = ProcessLock(config.collector_lock_path(), purpose=f"coordinator x{workers}").acquire()
@@ -320,11 +342,20 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         from .analysis_background import start_background_analysis
 
         start_background_analysis()
-    common = worker_flags(ns, args) + ["--since", repr(time.time())]
+    host = None
+    if mode == "tabs":
+        host = _open_shared_browser(args, workers)
+        if host is None:
+            lock.release()
+            return collector_main.EXIT_FAILED
+    common = worker_flags(ns, args, cdp_file=host.path if host is not None else None)
+    common += ["--since", repr(time.time())]
     procs: list[subprocess.Popen] = []
     previous = {}
+    stopping = {"flag": False}
 
     def forward(signum, frame):  # noqa: ARG001
+        stopping["flag"] = True
         for proc in procs:
             if proc.poll() is None:
                 try:
@@ -332,28 +363,36 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
                 except ProcessLookupError:
                     pass
 
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    # вкладки: Ctrl+C тоже пересылается, а не прерывает вызов Playwright у общего браузера
+    handled = [signal.SIGTERM, signal.SIGHUP] + ([signal.SIGINT] if host is not None else [])
+    for sig in handled:
         previous[sig] = signal.signal(sig, forward)
     per_site = clamp_per_site(getattr(args, "per_site", None))
-    print(f"[*] Запускаю браузеров: {workers} (страниц одного сайта сразу — не больше {per_site}; "
+    what = "вкладок в одном браузере" if host is not None else "браузеров (окон)"
+    print(f"[*] Запускаю {what}: {workers} (страниц одного сайта сразу — не больше {per_site}; "
           "одну ссылку двое не откроют)")
-    activity_log("scraper_workers", "run", f"workers={workers} per_site={per_site}", level="ok")
+    activity_log("scraper_workers", "run", f"workers={workers} mode={mode} per_site={per_site}", level="ok")
     try:
         for slot in range(workers):
             db_flag = ["--db", ns.db] if ns.db else []
             cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *common]
             procs.append(subprocess.Popen(cmd))
-        codes = []
-        for proc in procs:
-            while True:
-                try:
-                    codes.append(proc.wait())
-                    break
-                except KeyboardInterrupt:
-                    forward(signal.SIGTERM, None)
+        if host is not None:
+            codes = _supervise_tabs(procs, host, stopping, forward)
+        else:
+            codes = []
+            for proc in procs:
+                while True:
+                    try:
+                        codes.append(proc.wait())
+                        break
+                    except KeyboardInterrupt:
+                        forward(signal.SIGTERM, None)
     finally:
         for sig, old in previous.items():
             signal.signal(sig, old)
+        if host is not None:
+            host.close()
         lock.release()
     if any(code == collector_main.EXIT_INTERRUPTED for code in codes):
         return collector_main.EXIT_INTERRUPTED
@@ -361,7 +400,83 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     return max(bad) if bad else 0
 
 
-def worker_flags(ns: argparse.Namespace, args: argparse.Namespace) -> list[str]:
+def _open_shared_browser(args: argparse.Namespace, workers: int):
+    """Режим «вкладки»: один браузер на все вкладки.
+
+    Профиль — одноразовый, как у воркеров режима «окна» (Chromium Playwright): cookies и
+    пройденная капча общие на все вкладки прогона. Свой профиль — только если он явно задан
+    в настройках (``user_data_dir`` = путь или ``system_profile``): общий профиль парсера
+    ``~/.photo-parser/chrome-profile`` сам по себе не берётся — его может держать другой сбор.
+    """
+    from .browser import resolve_launch_profile
+    from .settings import load_settings
+    from .shared_browser import SharedBrowserHost
+
+    settings = load_settings()
+    explicit = bool(settings.system_profile) or str(settings.user_data_dir or "").strip().lower() not in (
+        "", "auto", "off", "ephemeral")
+    user_data_dir, channel = resolve_launch_profile(
+        user_data_dir=getattr(args, "user_data_dir", ""),
+        system_profile=bool(getattr(args, "system_profile", False)),
+        no_user_data_dir=bool(getattr(args, "no_user_data_dir", False)) or not explicit,
+        channel=args.channel,
+    )
+    host = SharedBrowserHost(
+        headed=bool(args.headed), channel=channel, user_data_dir=user_data_dir,
+        profile_directory=getattr(args, "profile_directory", "Default") or "Default",
+        slow_mo=int(getattr(args, "slow_mo", 0) or 0),
+        device_scale_factor=float(getattr(args, "device_scale_factor", 2.0) or 2.0), tabs=workers,
+    )
+    try:
+        host.open()
+    except Exception as exc:  # noqa: BLE001 — понятное сообщение вместо трассы
+        print(f"[!] Общий браузер для вкладок не запустился: {type(exc).__name__}: {exc}")
+        print("[!] Можно отдельными окнами: --mode windows (или «Окна» в дашборде)")
+        host.close()
+        return None
+    return host
+
+
+# столько секунд подряд без вкладок воркеров — браузер больше не нужен (воркеры докачивают)
+TABS_IDLE_CLOSE_SECONDS = 5.0
+
+
+def _supervise_tabs(procs, host, stopping: dict, forward) -> list[int]:
+    """Пока воркеры живы: держать общий браузер; упал — поднять заново (вкладки переподключатся).
+
+    Все вкладки закрыты (воркеры разобрали страницы и докачивают по HTTP) — браузер закрывается
+    сразу, не дожидаясь докачки.
+    """
+    import signal
+
+    seen_tabs = False
+    idle_since: Optional[float] = None
+    while any(proc.poll() is None for proc in procs):
+        if host.released:
+            time.sleep(0.5)
+            continue
+        if not host.pump(0.5):
+            if stopping["flag"]:
+                host.release()  # остановка: браузер не поднимаем, воркеры выходят
+            elif not host.restart("браузер закрылся"):
+                print("[!] Общий браузер не поднять — останавливаю вкладки")
+                host.release()
+                forward(signal.SIGTERM, None)
+            seen_tabs, idle_since = False, None
+            continue
+        if host.worker_tabs():
+            seen_tabs, idle_since = True, None
+        elif seen_tabs:
+            idle_since = idle_since or time.monotonic()
+            if time.monotonic() - idle_since >= TABS_IDLE_CLOSE_SECONDS:
+                print("[*] Вкладки разобрали свои страницы — закрываю общий браузер "
+                      "(загрузки докачиваются без него)")
+                host.release()
+    return [proc.wait() for proc in procs]
+
+
+def worker_flags(ns: argparse.Namespace, args: argparse.Namespace, *,
+                 cdp_file: Optional[str] = None) -> list[str]:
     """Флаги воркера: всё, что родитель уже вычислил (глубина, лимиты, режимы)."""
     common: list[str] = ["--depth", str(args.crawl_depth), "--max-pages", str(args.max_pages)]
     for flag, enabled in (("--fast", ns.fast), ("--whole-site", ns.whole_site)):
@@ -384,7 +499,10 @@ def worker_flags(ns: argparse.Namespace, args: argparse.Namespace) -> list[str]:
     if analysis:
         common += ["--analysis", analysis]
     # один профиль Chrome нельзя открыть двумя процессами — воркерам одноразовые
+    # (в режиме «вкладки» профиль у общего браузера родителя, воркер своего не открывает)
     common.append("--no-profile")
+    if cdp_file:
+        common += ["--cdp-file", cdp_file]
     return common
 
 
@@ -1046,8 +1164,16 @@ def build_parser() -> argparse.ArgumentParser:
     crawl_limits(run)
     browser_mode(run)
     run.add_argument("--force", action="store_true", help="разобрать стартовые URL заново")
-    run.add_argument("--workers", type=int, default=1,
-                     help="процессов-браузеров параллельно (окон Chromium)")
+    def parallel(p) -> None:
+        p.add_argument("--workers", type=int, default=1,
+                       help="страниц параллельно: вкладок одного браузера (по умолчанию) или окон, см. --mode")
+        p.add_argument("--tabs", type=int, default=None, metavar="N",
+                       help="то же, что --workers N --mode tabs: N вкладок в одном браузере")
+        p.add_argument("--mode", choices=("tabs", "windows"), default=None,
+                       help="tabs — один браузер, вкладки (общие cookies, меньше памяти; по умолчанию); "
+                            "windows — у каждого свой браузер в своём окне (parallel_mode в настройках)")
+
+    parallel(run)
     per_site(run)
     run.add_argument("--only-given", action="store_true",
                      help="только эти ссылки и найденное обходом от них в этом прогоне; "
@@ -1060,6 +1186,7 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--slot", type=int, required=True)
     worker.add_argument("--batch", type=int, default=None, help=argparse.SUPPRESS)
     worker.add_argument("--since", type=float, default=None, help=argparse.SUPPRESS)
+    worker.add_argument("--cdp-file", default=None, help=argparse.SUPPRESS)
     crawl_limits(worker)
     per_site(worker)
     browser_mode(worker, pause=False)
@@ -1068,7 +1195,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume = sub.add_parser("resume", help="разобрать очередь (= run без URL)")
     crawl_limits(resume)
     browser_mode(resume)
-    resume.add_argument("--workers", type=int, default=1)
+    parallel(resume)
     per_site(resume)
     resume.set_defaults(func=cmd_run, urls=[], force=False)
 

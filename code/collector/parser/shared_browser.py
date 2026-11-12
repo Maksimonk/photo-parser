@@ -1,0 +1,372 @@
+"""Режим «вкладки»: один браузер, N вкладок — каждую ведёт свой процесс-воркер (D-079).
+
+Устройство:
+
+* **координатор** (``python -m scraper run --workers N``, режим ``tabs``) держит главный
+  lock сбора и сам запускает *один* браузер (``SharedBrowserHost``) — тот же профиль и канал,
+  что у обычного ``run`` (или одноразовый при ``--no-profile``), с отладочным портом на
+  127.0.0.1 (порт выбирает Chromium, ``--remote-debugging-port=0``). Адрес — в файле
+  ``<collector.lock>.cdp.json`` (рядом с lock-файлом, только на время прогона);
+* **воркеры** — те же процессы, что в режиме «окна» (общая очередь в SQLite, аренды,
+  эксклюзивный захват ссылок, crawl-delay и ``--per-site`` на сайт, 429 → одна страница за
+  раз), только вместо своего Chromium подключаются к общему по CDP (``connect_over_cdp``) и
+  открывают в нём свою вкладку — *в фоне*, не выхватывая фокус у человека
+  (``Target.createTarget`` с ``background: true``);
+* одна вкладка — один процесс со своим Playwright: прокрутка, окна согласия, капча, загрузчик —
+  без изменений, синхронный код как был (sync API Playwright не потокобезопасен, поэтому
+  вкладки — не потоки одного процесса, а процессы над одним браузером);
+* браузер упал — падают все вкладки: координатор замечает и запускает новый (адрес в файле —
+  новое «поколение»), воркеры ловят ``BrowserCrashed``, переподключаются и повторяют свою
+  страницу (она осталась за ними в аренде), прочие ссылки ждут в очереди;
+* капча во вкладке: вкладка выходит на передний план и ждёт человека; остальные вкладки
+  работают дальше в фоне. Две капчи сразу — по очереди (``flock`` ``<collector.lock>.captcha``),
+  чтобы вкладки не перетягивали фокус друг у друга.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import time
+import urllib.request
+from typing import Any, Callable, Optional
+
+from . import config
+
+ENDPOINT_SUFFIX = ".cdp.json"
+CAPTCHA_FRONT_SUFFIX = ".captcha"
+MODES = ("tabs", "windows")
+DEFAULT_MODE = "tabs"
+
+# родитель-координатор, каким он был при первом подключении (после его смерти getppid() — уже init)
+_COORDINATOR: dict[str, Optional[int]] = {"pid": None}
+# targetId вкладок этого процесса: после обрыва соединения (сторож убил драйвер, браузер
+# переподключился) старые вкладки закрываются по id из новой сессии
+_OWN_TARGETS: set[str] = set()
+# targetId вкладки, которую процесс ведёт сейчас, — для сторожа страницы (его поток не может
+# звать Playwright, а HTTP-адрес браузера закрыть вкладку может)
+_current: dict[str, Optional[str]] = {"target": None, "endpoint": None}
+
+
+def endpoint_path() -> str:
+    return config.collector_lock_path() + ENDPOINT_SUFFIX
+
+
+def captcha_front_path() -> str:
+    return config.collector_lock_path() + CAPTCHA_FRONT_SUFFIX
+
+
+def normalize_mode(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in MODES else DEFAULT_MODE
+
+
+def write_endpoint(path: str, data: dict[str, Any]) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    try:
+        os.chmod(tmp, 0o600)  # адрес отладочного порта — только владельцу
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def read_endpoint(path: str) -> Optional[dict[str, Any]]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not str(data.get("endpoint") or "").startswith("http://127.0.0.1:"):
+        return None
+    return data
+
+
+def read_devtools_port(user_data_dir: str, *, timeout: float = 15.0) -> int:
+    """Порт, который выбрал Chromium (``--remote-debugging-port=0``): файл DevToolsActivePort профиля."""
+    path = os.path.join(user_data_dir, "DevToolsActivePort")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                first = fh.readline().strip()
+            if first.isdigit():
+                return int(first)
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"браузер не открыл отладочный порт ({path})")
+        time.sleep(0.1)
+
+
+# --- координатор: один браузер на всех -------------------------------------------------
+
+
+class SharedBrowserHost:
+    """Браузер режима «вкладки». ``open`` → адрес в файле; ``pump`` — пока жив; ``restart`` после падения."""
+
+    def __init__(self, *, headed: bool, channel: str, user_data_dir: str, profile_directory: str = "Default",
+                 slow_mo: int = 0, device_scale_factor: float = 2.0, tabs: int = 1,
+                 path: Optional[str] = None, max_restarts: int = 5):
+        self.headed = headed
+        self.channel = channel
+        self.profile_dir = user_data_dir
+        self.temp_dir = ""
+        self.profile_directory = profile_directory
+        self.slow_mo = slow_mo
+        self.device_scale_factor = device_scale_factor
+        self.tabs = tabs
+        self.path = path or endpoint_path()
+        self.max_restarts = max_restarts
+        self.restarts = 0
+        self.generation = 0
+        self.page = None
+        self._stack = None
+        self._closed = False
+        self.released = False  # браузер закрыт намеренно (вкладки закончили / остановка)
+
+    def open(self) -> str:
+        from contextlib import ExitStack
+
+        from .browser import browser_session
+
+        user_data_dir = self.profile_dir
+        if not user_data_dir:
+            # одноразовый профиль (--no-profile): свой каталог — из него читается порт
+            self.temp_dir = tempfile.mkdtemp(prefix="photo-parser-tabs-")
+            user_data_dir = self.temp_dir
+        stack = ExitStack()
+        try:
+            self.page = stack.enter_context(browser_session(
+                headed=self.headed, slow_mo=self.slow_mo, device_scale_factor=self.device_scale_factor,
+                channel=self.channel, user_data_dir=user_data_dir, profile_directory=self.profile_directory,
+                remote_debugging=True,
+            ))
+            port = read_devtools_port(user_data_dir)
+        except BaseException:
+            stack.close()
+            self._drop_temp()
+            raise
+        self._stack = stack
+        self._closed = False
+        try:
+            self.page.context.on("close", lambda *_: setattr(self, "_closed", True))
+        except Exception:  # noqa: BLE001
+            pass
+        self._show_home()
+        self.generation += 1
+        endpoint = f"http://127.0.0.1:{port}"
+        write_endpoint(self.path, {"endpoint": endpoint, "generation": self.generation, "pid": os.getpid(),
+                                   "started_at": time.time(), "headed": bool(self.headed)})
+        return endpoint
+
+    def _show_home(self) -> None:
+        """Первая вкладка — табличка: что происходит; вкладки воркеров открываются рядом, в фоне."""
+        html = (
+            "<!doctype html><meta charset='utf-8'><title>photo-parser</title>"
+            "<body style='font:16px/1.5 -apple-system,system-ui,sans-serif;margin:48px;color:#222'>"
+            f"<h2>photo-parser: вкладок параллельно — {int(self.tabs)}</h2>"
+            "<p>Каждая вкладка справа разбирает свою страницу из общей очереди. Вкладки открываются "
+            "в фоне и фокус не забирают.</p><p>Капча — её вкладка сама выйдет вперёд и подождёт вас; "
+            "остальные вкладки продолжают работу.</p><p>Остановить: дашборд → «Остановить сбор» или "
+            "<code>python -m scraper stop</code>. Это окно закроется само.</p></body>"
+        )
+        try:
+            self.page.set_content(html)
+        except Exception:  # noqa: BLE001 — табличка не обязательна
+            pass
+
+    def pump(self, seconds: float) -> bool:
+        """Подождать ``seconds``, давая Playwright разобрать события. False — браузер умер."""
+        if self.page is None or self._closed:
+            time.sleep(seconds)
+            return False
+        try:
+            self.page.wait_for_timeout(int(seconds * 1000))
+        except Exception:  # noqa: BLE001 — страница/браузер закрыты
+            return False
+        return not self._closed
+
+    def worker_tabs(self) -> int:
+        """Сколько вкладок воркеров открыто сейчас (кроме первой — таблички)."""
+        try:
+            return sum(1 for page in self.page.context.pages if page is not self.page)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def release(self) -> None:
+        """Закрыть браузер: вкладкам он больше не нужен (или остановка) — адрес убрать первым."""
+        self.released = True
+        self._drop_endpoint()
+        self._close_session()
+
+    def restart(self, reason: str = "") -> bool:
+        if self.restarts >= self.max_restarts:
+            return False
+        self.restarts += 1
+        print(f"[!] Общий браузер вкладок упал{f' ({reason})' if reason else ''} — перезапуск "
+              f"{self.restarts}/{self.max_restarts}; вкладки переподключатся и повторят свои страницы")
+        from .activity import log as activity_log
+
+        activity_log("shared_browser_restart", "tabs", f"n={self.restarts} {reason}"[:200], level="warn")
+        self._close_session()
+        try:
+            self.open()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[!] Общий браузер не запустился: {type(exc).__name__}: {exc}")
+            return False
+        return True
+
+    def _close_session(self) -> None:
+        stack, self._stack = self._stack, None
+        self.page = None
+        if stack is not None:
+            try:
+                stack.close()
+            except Exception:  # noqa: BLE001 — мёртвый браузер закрывается с ошибкой
+                pass
+        self._drop_temp()
+
+    def _drop_temp(self) -> None:
+        if self.temp_dir:
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
+            self.temp_dir = ""
+
+    def _drop_endpoint(self) -> None:
+        try:
+            if (read_endpoint(self.path) or {}).get("pid") == os.getpid():
+                os.remove(self.path)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self._drop_endpoint()
+        self._close_session()
+
+
+# --- воркер: своя вкладка в общем браузере ----------------------------------------------
+
+
+class CoordinatorGone(RuntimeError):
+    """Координатора вкладок (родителя воркера) больше нет — и общего браузера тоже."""
+
+
+def wait_endpoint(path: str, *, connect: Callable[[str], Any], timeout: float = 90.0,
+                  parent_pid: Optional[int] = None) -> Any:
+    """Подключиться к общему браузеру; браузер перезапускается — ждать нового адреса.
+
+    Адрес пишет координатор — родитель воркера (``pid`` в файле). Родитель сменился (его убили,
+    воркер усыновлён init) или адрес чужой — ждать нечего.
+    """
+    deadline = time.monotonic() + timeout
+    last_error: Optional[BaseException] = None
+    while True:
+        parent = os.getppid()
+        if parent_pid is not None and parent != parent_pid:
+            raise CoordinatorGone("координатор вкладок завершился — общего браузера больше нет")
+        data = read_endpoint(path)
+        if data is not None and int(data.get("pid") or 0) == parent:
+            try:
+                return connect(str(data["endpoint"]))
+            except Exception as exc:  # noqa: BLE001 — браузер ещё не поднялся
+                last_error = exc
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"общий браузер вкладок недоступен ({path}): {last_error}")
+        time.sleep(0.5)
+
+
+class SharedTabs:
+    """Вкладки одного процесса в общем контексте браузера (висит на ``context._parser_shared``)."""
+
+    def __init__(self, browser, context, endpoint: str):
+        self.browser = browser
+        self.context = context
+        self.endpoint = endpoint
+        self.cdp = browser.new_browser_cdp_session()
+        self.pages: list = []
+        self._serial = 0
+
+    def owns(self, page) -> bool:
+        return any(page is own for own in self.pages)
+
+    def opened_by_us(self, page) -> bool:
+        """Всплывающее окно одной из наших вкладок (чужие вкладки соседей — не трогаем)."""
+        try:
+            opener = page.opener()
+        except Exception:  # noqa: BLE001
+            return False
+        return opener is not None and self.owns(opener)
+
+    def close_stale(self) -> int:
+        """Вкладки этого процесса из оборванной сессии (сторож, переподключение) — закрыть."""
+        closed = 0
+        for target in list(_OWN_TARGETS):
+            try:
+                self.cdp.send("Target.closeTarget", {"targetId": target})
+                closed += 1
+            except Exception:  # noqa: BLE001 — уже закрыта / браузер новый
+                pass
+            _OWN_TARGETS.discard(target)
+        return closed
+
+    def new_tab(self):
+        """Своя вкладка в фоне: фокус остаётся у человека (и у вкладки с капчей)."""
+        self._serial += 1
+        marker = f"about:blank#photo-parser-{os.getpid()}-{self._serial}"
+        with self.context.expect_page(lambda pg: pg.url == marker, timeout=30000) as info:
+            try:
+                result = self.cdp.send("Target.createTarget", {"url": marker, "background": True})
+            except Exception:  # noqa: BLE001 — сборка без фоновых вкладок: обычная
+                result = self.cdp.send("Target.createTarget", {"url": marker})
+        page = info.value
+        target = str((result or {}).get("targetId") or "")
+        self.pages.append(page)
+        if target:
+            _OWN_TARGETS.add(target)
+            page._parser_target_id = target  # noqa: SLF001
+        _current.update(target=target or None, endpoint=self.endpoint)
+
+        def forget(closed_page, target=target) -> None:
+            self.pages[:] = [own for own in self.pages if own is not closed_page]
+            _OWN_TARGETS.discard(target)
+            if _current.get("target") == target:
+                _current["target"] = None
+
+        page.on("close", forget)
+        return page
+
+    def remember_current(self, page) -> None:
+        target = getattr(page, "_parser_target_id", None)
+        if target:
+            _current.update(target=target, endpoint=self.endpoint)
+
+    def close_all(self) -> None:
+        for page in list(self.pages):
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self.pages.clear()
+        try:
+            self.cdp.detach()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def close_current_tab_http(timeout: float = 5.0) -> bool:
+    """Для сторожа страницы (свой поток, Playwright звать нельзя): закрыть зависшую вкладку
+    через HTTP отладочного порта — висящий вызов Playwright тут же падает «Target closed»."""
+    target, endpoint = _current.get("target"), _current.get("endpoint")
+    if not target or not endpoint:
+        return False
+    try:
+        req = urllib.request.Request(f"{endpoint}/json/close/{target}", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 — только 127.0.0.1
+            return 200 <= resp.status < 300
+    except Exception:  # noqa: BLE001
+        return False

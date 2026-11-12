@@ -140,7 +140,7 @@ class HttpDownloader:
 
     def drain(self, timeout: Optional[float] = None, *, stall_seconds: float = 90.0,
               retry_within: float = 60.0, progress_every: float = 5.0,
-              progress: bool = False) -> bool:
+              progress: bool = False, should_stop: Optional[Callable[[], bool]] = None) -> bool:
         """Докачать очередь. True — работы не осталось; False — застой/лимит (остаток в БД).
 
         Общего лимита по умолчанию нет: ждём, пока есть движение. Каждое фото и так
@@ -151,6 +151,9 @@ class HttpDownloader:
 
         Свои ``in_progress`` при простаивающем пуле — осиротевшие аренды (захват
         прошёл, а до обработки дело не дошло): они возвращаются в очередь.
+
+        ``should_stop`` — просьба остановиться (``scraper stop``, «Остановить сбор» в дашборде):
+        докачка прерывается, остаток ждёт в очереди следующего прогона.
         """
         started = time.monotonic()
         deadline = started + timeout if timeout else None
@@ -186,6 +189,10 @@ class HttpDownloader:
                       "в очереди до следующего прогона", flush=True)
                 return False
             if deadline is not None and now >= deadline:
+                return False
+            if should_stop is not None and should_stop():
+                print(f"[*] Остановка: докачку прервал, остаток {left} — в очереди до следующего прогона",
+                      flush=True)
                 return False
             self.wake()
             time.sleep(0.2)

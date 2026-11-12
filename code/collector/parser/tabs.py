@@ -29,10 +29,17 @@ def install_popup_guard(context) -> None:
     context._parser_allow_pages = 0
 
     def on_page(page) -> None:
-        allowed = int(getattr(context, "_parser_allow_pages", 0) or 0)
-        if allowed > 0:
-            context._parser_allow_pages = allowed - 1
-            return
+        shared = getattr(context, "_parser_shared", None)
+        if shared is not None:
+            # общий браузер вкладок (D-079): в контексте и вкладки соседей-воркеров — их не трогаем;
+            # закрываем только всплывающие окна своих вкладок
+            if not shared.opened_by_us(page):
+                return
+        else:
+            allowed = int(getattr(context, "_parser_allow_pages", 0) or 0)
+            if allowed > 0:
+                context._parser_allow_pages = allowed - 1
+                return
         url = _popup_target_url(page)
         source = _opener_url(page)
         try:
@@ -81,6 +88,8 @@ def _page_url(page) -> str:
 def _opener_url(page) -> str:
     try:
         opener = page.opener
+        if callable(opener):  # sync API: метод
+            opener = opener()
         if opener is None:
             return ""
         return (opener.url or "").strip()
@@ -97,6 +106,9 @@ def allow_owned_page(context) -> None:
 
 
 def owned_new_page(context):
+    shared = getattr(context, "_parser_shared", None)
+    if shared is not None:
+        return shared.new_tab()  # вкладка в фоне общего браузера
     allow_owned_page(context)
     return context.new_page()
 

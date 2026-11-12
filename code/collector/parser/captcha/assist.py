@@ -20,14 +20,74 @@ class CaptchaSession:
     playwright: Any
     headed: bool
     channel: str = "chromium"
+    # режим «вкладки» (D-079): flock-файл «чья капча сейчас впереди» на весь общий браузер
+    front_lock: Optional[str] = None
 
 
 _session: Optional[CaptchaSession] = None
 
 
-def bind_session(*, playwright: Any, headed: bool, channel: str = "chromium") -> None:
+def bind_session(*, playwright: Any, headed: bool, channel: str = "chromium",
+                 front_lock: Optional[str] = None) -> None:
     global _session
-    _session = CaptchaSession(playwright=playwright, headed=headed, channel=channel or "chromium")
+    _session = CaptchaSession(playwright=playwright, headed=headed, channel=channel or "chromium",
+                              front_lock=front_lock)
+
+
+class FrontTurn:
+    """Очередь капч в общем браузере: впереди одна вкладка, остальные ждут, не отнимая фокус.
+
+    Без неё две вкладки с капчей перетягивали бы окно друг у друга (каждая — ``bring_to_front``),
+    а вкладка, ушедшая назад, ждала бы человека, которого не видно.
+    """
+
+    def __init__(self, path: Optional[str]):
+        self.path = path
+        self._fh = None
+        self._said = False
+
+    @property
+    def held(self) -> bool:
+        return self.path is None or self._fh is not None
+
+    def take(self, page) -> bool:
+        """True — вкладка впереди (взяли очередь сейчас или раньше)."""
+        if self.held:
+            return True
+        try:
+            import fcntl
+
+            fh = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115 — держим до release
+        except (ImportError, OSError):
+            self.path = None
+            _front(page)
+            return True
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            if not self._said:
+                self._said = True
+                print("[*] Капча и в другой вкладке — эта подождёт, пока вы пройдёте ту")
+            return False
+        self._fh = fh
+        _front(page)
+        return True
+
+    def release(self) -> None:
+        fh, self._fh = self._fh, None
+        if fh is not None:
+            try:
+                fh.close()  # закрытие снимает flock
+            except OSError:
+                pass
+
+
+def _front(page) -> None:
+    try:
+        page.bring_to_front()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def unbind_session() -> None:
@@ -54,17 +114,27 @@ def _consume_enter() -> None:
         pass
 
 
-def wait_for_captcha_clear(page, *, timeout_seconds: Optional[int]) -> str:
-    """Ждать, пока капча пропадёт, или Enter. Возвращает solved/enter/timeout."""
+def wait_for_captcha_clear(page, *, timeout_seconds: Optional[int],
+                           turn: Optional[FrontTurn] = None) -> str:
+    """Ждать, пока капча пропадёт, или Enter. Возвращает solved/enter/timeout.
+
+    ``turn`` — режим «вкладки»: время ожидания идёт, только пока вкладка впереди.
+    """
     deadline = None
-    if timeout_seconds is not None and timeout_seconds >= 0:
-        deadline = time.monotonic() + timeout_seconds
     print("[!] Похоже на капчу. Пройдите её в окне браузера.")
     print("[!] Enter в терминале — продолжить сразу; иначе жду, пока капча исчезнет.")
     while True:
         if not page_captcha_reason(page):
             print("[+] Капча, похоже, пройдена")
             return "solved"
+        if turn is not None and not turn.take(page):
+            try:
+                page.wait_for_timeout(1000)
+            except Exception:  # noqa: BLE001
+                time.sleep(1)
+            continue
+        if deadline is None and timeout_seconds is not None and timeout_seconds >= 0:
+            deadline = time.monotonic() + timeout_seconds
         if deadline is not None and time.monotonic() >= deadline:
             print("[!] Таймаут ожидания капчи — продолжаю")
             return "timeout"
@@ -122,6 +192,9 @@ def _open_headed_solver(page, *, timeout_seconds: Optional[int]) -> None:
         except Exception:  # noqa: BLE001
             state = None
         browser = session.playwright.chromium.launch(**launch_kwargs)
+        from ..browser_guard import ensure_guard
+
+        ensure_guard()
         ctx_kwargs: dict[str, Any] = {"locale": "ru-RU", "no_viewport": True}
         if state:
             ctx_kwargs["storage_state"] = state
@@ -177,10 +250,8 @@ def handle_if_captcha(
     except Exception:  # noqa: BLE001
         where = ""
     activity_log("captcha", where, reason, level="warn")
-    try:
-        page.bring_to_front()
-    except Exception:  # noqa: BLE001
-        pass
+    turn = FrontTurn(_session.front_lock if _session is not None else None)
+    turn.take(page)  # обычный режим — сразу вперёд; вкладки — вперёд, если капча в других не ждёт
     if headed is not None:
         is_headed = headed
     elif _session is not None:
@@ -195,11 +266,14 @@ def handle_if_captcha(
         wait_s = timeout_seconds
     from ..humanize.input_guard import user_control
 
-    with pause_keys(), user_control(page, "капча"):
-        if is_headed:
-            wait_for_captcha_clear(page, timeout_seconds=wait_s)
-        else:
-            _open_headed_solver(page, timeout_seconds=wait_s)
+    try:
+        with pause_keys(), user_control(page, "капча"):
+            if is_headed:
+                wait_for_captcha_clear(page, timeout_seconds=wait_s, turn=turn)
+            else:
+                _open_headed_solver(page, timeout_seconds=wait_s)
+    finally:
+        turn.release()
     still = page_captcha_reason(page)
     if still:
         print(f"[!] Капча всё ещё видна ({still}) — сбор идёт дальше")

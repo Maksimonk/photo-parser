@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
@@ -708,6 +709,32 @@ class _BrowserHolder:
         return True
 
 
+class CoordinatorGone(CrawlInterrupted):
+    """Воркер остался без координатора (его убили): страница дособрана, выход."""
+
+    stop_reason = "coordinator_gone"
+
+
+def _tab_watchdog_fire(label: str) -> None:
+    """Сторож страницы во вкладке общего браузера: закрыть свою зависшую вкладку.
+
+    Браузер общий (не наш потомок) — убивать его нельзя, соседние вкладки работают. Вкладка
+    закрывается через HTTP отладочного порта; висящий вызов Playwright падает «Target closed»,
+    обход переподключается и повторяет страницу. Не вышло — гасим свой драйвер Playwright
+    (тот же эффект для этого процесса, браузер цел).
+    """
+    from parser.shared_browser import close_current_tab_http
+
+    if close_current_tab_http():
+        how = "закрыл зависшую вкладку"
+    else:
+        from parser.watchdog import kill_own_driver
+
+        how = f"остановил свой драйвер Playwright ({kill_own_driver()})"
+    print(f"\n[!] Сторож: страница не уложилась в дедлайн — {how} ({label})")
+    activity_log("watchdog_fire", label, how, level="error")
+
+
 def _site_backoff_seconds(outcome, consecutive: int, captcha_hits: int) -> float:
     """Пауза домена: Retry-After, иначе экспонента (капча — дольше)."""
     if outcome.retry_after:
@@ -823,11 +850,19 @@ def _run_capture_locked(args, images, runs, links) -> int:
         channel=channel,
     )
 
-    from parser.watch import stop_check
+    from parser.watch import stop_check, stop_requested
 
     run_started_at = float(getattr(args, "stop_since", None) or time.time())
     # бесконечный парсинг (parser/monitor.py) останавливается своей кнопкой, а не общим scraper stop
-    check_stop_request = getattr(args, "stop_override", None) or stop_check(run_started_at)
+    _stop_file = getattr(args, "stop_override", None) or stop_check(run_started_at)
+
+    def check_stop_request() -> None:
+        from parser.outcomes import stop_pending
+        from parser.watch import StopFileRequested
+
+        if stop_pending():  # SIGTERM/SIGHUP: между страницами, браузер свободен (D-079)
+            raise StopFileRequested("остановка по сигналу")
+        _stop_file()
     crawl_depth = int(getattr(args, "crawl_depth", 0) or 0)
     max_pages = getattr(args, "max_pages", 200)
     time_limit = getattr(args, "time_limit_seconds", None)
@@ -979,12 +1014,25 @@ def _run_capture_locked(args, images, runs, links) -> int:
             user_data_dir=user_data_dir,
             profile_directory=args.profile_directory,
             cdp_url=args.cdp,
+            cdp_file=getattr(args, "cdp_file", "") or "",
         ),
         on_open=install_popups,
     )
     if getattr(args, "shared_tab", None) is not None:
         holder.on_open = install_popups
-    watchdog = PageWatchdog(_page_deadline(args))
+    shared_tabs = bool(getattr(args, "cdp_file", ""))
+    # вкладка общего браузера (D-079): браузер не наш потомок — сторож закрывает только свою вкладку
+    watchdog = PageWatchdog(_page_deadline(args), on_fire=_tab_watchdog_fire if shared_tabs else None)
+    # воркер: координатор умер (kill -9) — дособрать страницу и выйти, а не работать без хозяина
+    coordinator_pid = os.getppid() if worker_mode else None
+
+    def coordinator_gone() -> bool:
+        return coordinator_pid is not None and os.getppid() != coordinator_pid
+
+    def stop_or_orphan() -> None:
+        check_stop_request()  # scraper stop: StopFileRequested
+        if coordinator_gone():
+            raise CoordinatorGone("координатор воркеров завершился — дособрал страницу и выхожу")
     page_seconds: list[float] = []
     browser_memory_mb: list[float] = []
     crawl_stats = None
@@ -1149,7 +1197,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                         True if getattr(args, "log_known_links", False) else None
                     ),
                     stop=lambda: bool(
-                        check_stop_request()  # scraper stop: StopFileRequested
+                        stop_or_orphan()
                         or (args.max_images and len(store.saved) >= args.max_images)
                         or (
                             time_limit is not None
@@ -1168,6 +1216,10 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     solo_since=run_started_at,
                     batch_id=batch_id,
                 )
+        # страницы разобраны: браузер больше не нужен (загрузки идут по HTTP) — окно / вкладка
+        # закрываются сейчас, а не после докачки
+        watchdog.stop()
+        holder.close()
         if downloader is not None:
             cap = float(getattr(args, "download_drain_seconds", None) or 0) or None
             left = downloader.repo.remaining(retry_within=60.0,
@@ -1176,7 +1228,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 print(f"[*] Страницы разобраны, докачиваю фоновую очередь: {left} "
                       f"(до {int(downloader.per_item_seconds)} с на фото, "
                       f"{downloader.workers} потоков; ждём, пока есть движение)")
-            if downloader.drain(timeout=cap, progress=True):
+            if downloader.drain(timeout=cap, progress=True,
+                                should_stop=lambda: stop_requested(run_started_at) or coordinator_gone()):
                 if left:
                     print("[+] Фоновая очередь загрузок докачана")
         store.flush()

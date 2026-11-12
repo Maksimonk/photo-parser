@@ -2412,10 +2412,12 @@ def _capture_page(
         else:
             if attach:
                 capture.attach(page)
-            try:
-                page.bring_to_front()
-            except Exception:  # noqa: BLE001
-                pass
+            if getattr(page.context, "_parser_shared", None) is None:
+                # во вкладках общего браузера (D-079) фокус не выхватываем: он у человека / капчи
+                try:
+                    page.bring_to_front()
+                except Exception:  # noqa: BLE001
+                    pass
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as e:  # noqa: BLE001
         report(
@@ -2738,8 +2740,16 @@ def browser_session(
     user_data_dir: str = "",
     profile_directory: str = "Default",
     cdp_url: str = "",
+    cdp_file: str = "",
+    remote_debugging: bool = False,
 ) -> Iterator:
-    """Один браузер на весь обход: следующая ссылка — новая вкладка, старая закрывается."""
+    """Один браузер на весь обход: следующая ссылка — новая вкладка, старая закрывается.
+
+    ``cdp_file`` — режим «вкладки» (D-079): не свой браузер, а вкладка в общем браузере
+    координатора (адрес — в этом файле). ``remote_debugging`` — так запускает общий браузер
+    сам координатор: отладочный порт на 127.0.0.1, сигналы терминала драйвер не обрабатывает
+    (браузер закрывает координатор, когда вкладки дособерут свои страницы).
+    """
     from playwright.sync_api import sync_playwright
 
     from .hostenv import effective_headed
@@ -2748,15 +2758,82 @@ def browser_session(
     recover_after_interrupted_playwright()
     try:
         with _playwright_session(sync_playwright) as p:
+            if cdp_file:
+                yield from _shared_tab_body(p, cdp_file=cdp_file, headed=headed, channel=channel)
+                return
             yield from _browser_session_body(
                 p, headed=headed, slow_mo=slow_mo, device_scale_factor=device_scale_factor,
                 channel=channel, user_data_dir=user_data_dir,
                 profile_directory=profile_directory, cdp_url=cdp_url,
+                remote_debugging=remote_debugging,
             )
     finally:
         # прервали посреди запуска/закрытия (Ctrl+C) — следующий запуск в этом же
         # процессе (меню, перезапуск браузера) не должен об это споткнуться
         recover_after_interrupted_playwright()
+
+
+def _shared_tab_body(p, *, cdp_file: str, headed: bool, channel: str):
+    """Режим «вкладки»: своя вкладка в общем браузере координатора (D-079)."""
+    from .shared_browser import _COORDINATOR, SharedTabs, captcha_front_path, wait_endpoint
+
+    if _COORDINATOR["pid"] is None:
+        _COORDINATOR["pid"] = os.getppid()  # первое подключение: родитель — координатор
+    seen: dict[str, str] = {}
+
+    def connect(endpoint: str):
+        browser = p.chromium.connect_over_cdp(endpoint, timeout=15000)
+        seen["endpoint"] = endpoint
+        return browser
+
+    browser = wait_endpoint(cdp_file, connect=connect, parent_pid=_COORDINATOR["pid"])
+    shared = None
+    try:
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        shared = SharedTabs(browser, context, seen["endpoint"])
+        context._parser_shared = shared
+        install_popup_guard(context)
+        if headed:
+            _prepare_headed_context(context)
+        else:
+            _prepare_stealth_context(context)
+        if shared.close_stale():
+            print("[*] Закрыл свои вкладки прошлого подключения")
+        page = shared.new_tab()
+        if headed:
+            _show_parser_cursor(page)
+        bind_session(playwright=p, headed=headed, channel=channel, front_lock=captcha_front_path())
+        print(f"[*] Вкладка в общем браузере ({seen['endpoint']}), headed={headed}")
+        yield page
+    finally:
+        unbind_session()
+        if shared is not None:
+            shared.close_all()
+        try:
+            browser.close()  # подключение по CDP: только отключиться — браузер и вкладки соседей живут
+        except Exception:  # noqa: BLE001
+            pass
+
+
+CLOSE_DEADLINE = 10.0  # с: дольше закрытие браузера не ждём
+
+
+def _close_deadline(seconds: float = CLOSE_DEADLINE):
+    """Таймер на закрытие сессии: не успели — SIGKILL своим браузерам и драйверу Playwright."""
+    import threading
+
+    def force() -> None:
+        from .watchdog import kill_browser_processes, kill_own_driver
+
+        killed = kill_browser_processes() + kill_own_driver()
+        if killed:
+            print(f"[!] Браузер не закрылся за {seconds:.0f} с — процессы браузера завершены принудительно ({killed})",
+                  flush=True)
+
+    timer = threading.Timer(seconds, force)
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 @contextmanager
@@ -2792,7 +2869,10 @@ def _browser_session_body(
     user_data_dir: str,
     profile_directory: str,
     cdp_url: str,
+    remote_debugging: bool = False,
 ):
+    from .browser_guard import ensure_guard
+
     if True:
         browser = None
         context = None
@@ -2857,9 +2937,16 @@ def _browser_session_body(
                 }
                 if channel and channel != "chromium":
                     context_kwargs["channel"] = channel
+                if remote_debugging:
+                    # общий браузер вкладок: воркеры подключатся по CDP; порт выбирает Chromium
+                    launch_args.append("--remote-debugging-port=0")
+                    context_kwargs.update(handle_sigint=False, handle_sigterm=False, handle_sighup=False)
                 context = p.chromium.launch_persistent_context(user_data_dir, **context_kwargs)
                 close_context = True
-                install_popup_guard(context)
+                ensure_guard()  # убьёт браузер, если этот процесс умрёт, не закрыв его
+                if not remote_debugging:
+                    # общий браузер вкладок: вкладки открывают воркеры — их popup режут они сами
+                    install_popup_guard(context)
                 page = context.pages[0] if context.pages else owned_new_page(context)
                 if headed:
                     _prepare_headed_context(context, page)
@@ -2886,6 +2973,7 @@ def _browser_session_body(
                 launch_kwargs["ignore_default_args"] = ["--enable-automation"]
             browser = p.chromium.launch(**launch_kwargs)
             close_browser = True
+            ensure_guard()
             context_kwargs: dict = {
                 "locale": "ru-RU",
                 "user_agent": desktop_chrome_user_agent(),
@@ -2908,6 +2996,10 @@ def _browser_session_body(
             yield page
         finally:
             unbind_session()
+            # закрытие может зависнуть навсегда, если остановка (SIGTERM → StopRequested) прервала
+            # вызов Playwright посередине: через CLOSE_DEADLINE с — добить свой браузер и драйвер
+            # (D-079: иначе процесс висит, а окно Chrome for Testing остаётся открытым)
+            closer = _close_deadline()
             if close_page and page is not None:
                 try:
                     page.close()
@@ -2923,3 +3015,4 @@ def _browser_session_body(
                     browser.close()
                 except Exception:  # noqa: BLE001
                     pass
+            closer.cancel()

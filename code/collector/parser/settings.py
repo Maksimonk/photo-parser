@@ -169,6 +169,14 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         group="browser", default="ignore",
     ),
     SettingSpec(
+        "parallel_mode", "parallel_mode", "str",
+        "Несколько страниц параллельно (--workers N): tabs — один браузер, у каждой страницы своя "
+        "вкладка (общие cookies и вход на сайты, меньше памяти; по умолчанию); windows — у каждой "
+        "свой браузер в своём окне. Очередь, «одну ссылку двое не откроют» и вежливость к сайту — "
+        "одинаковые.",
+        group="browser", default="tabs",
+    ),
+    SettingSpec(
         "analysis_mode", "analysis_mode", "str",
         "Анализ лиц: background — отдельным фоновым процессом параллельно со сбором (по "
         "умолчанию): сам досчитывает новые фото, сбор не ждёт, журнал — "
@@ -375,6 +383,7 @@ class RunSettings:
     captcha_assist: Optional[bool] = None
     captcha_timeout: Optional[int] = None
     video_mode: Optional[str] = None
+    parallel_mode: Optional[str] = None
     analysis_mode: Optional[str] = None
     humanize: Optional[bool] = None
     consent_llm: Optional[bool] = None
@@ -452,6 +461,8 @@ class RunSettings:
             args.video_mode = self.video_mode
         if self.analysis_mode in ("background", "manual"):
             args.analysis_mode = self.analysis_mode
+        if self.parallel_mode in ("tabs", "windows"):
+            args.parallel_mode = self.parallel_mode
         if self.captcha_timeout is not None:
             args.captcha_timeout = self.captcha_timeout
         if self.humanize is not None:

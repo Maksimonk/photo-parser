@@ -148,8 +148,14 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
               "(входы на сайты не сохранятся)", flag="--no-profile"),
     ]
     if workers:
-        out.append(Param("workers", "int", "Браузеров параллельно", "сколько окон Chromium разбирают очередь "
-                         "вместе; одну ссылку два окна не откроют", flag="--workers", minimum=1, maximum=8))
+        out.append(Param("workers", "int", "Страниц параллельно", "сколько страниц разбирается сразу — вкладок "
+                         "одного браузера или отдельных окон (ниже); одну ссылку двое не откроют",
+                         flag="--workers", minimum=1, maximum=8))
+        out.append(Param("mode", "choice", "Параллельно — во вкладках или в окнах",
+                         "вкладки — один браузер (общие cookies и входы, меньше памяти), вкладки работают в "
+                         "фоне, капча сама выйдет вперёд; окна — у каждой страницы свой браузер",
+                         flag="--mode", choices=(("", "как в настройках (вкладки)"), ("tabs", "вкладки"),
+                                                 ("windows", "окна"))))
         out.append(Param("per_site", "int", "Страниц одного сайта одновременно",
                          "пусто — 1 (вежливо). Больше 1 — быстрее, но нагрузка на сайт выше; сайты с "
                          "crawl-delay всё равно ограничат скорость; после 429 / капчи на сайте — снова 1 "
@@ -667,8 +673,10 @@ def task_state(task_id: str) -> Optional[dict[str, Any]]:
         elif time.time() - float(state.get("started_at") or 0) < STARTING_GRACE and status == "starting":
             status = "starting"
         else:
-            # посредник умер без итога (kill -9, перезагрузка, «Прервать»)
+            # посредник умер без итога (kill -9, перезагрузка, «Прервать»): итог — в файл задачи,
+            # чтобы в журнале не оставался вечный running
             status = "killed" if stop and stop.get("mode") == "kill" else "interrupted"
+            state = _finalize_dead_task(task_id, state, status)
     out = {k: state.get(k) for k in _PUBLIC}
     out["status"] = status
     out["stop"] = stop
@@ -678,6 +686,23 @@ def task_state(task_id: str) -> Optional[dict[str, Any]]:
     except OSError:
         out["log_size"] = 0
     return out
+
+
+def _finalize_dead_task(task_id: str, state: dict[str, Any], status: str) -> dict[str, Any]:
+    """Посредник мёртв, итога нет: записать итог в ``<id>.json`` (один раз)."""
+    if _runner_alive(task_id):  # замок снова взят — значит, жив (гонка с запуском)
+        return state
+    finished = time.time()
+    state = dict(state)
+    state.update(status=status, finished_at=finished,
+                 exit_code=state.get("exit_code") if state.get("exit_code") is not None else -9,
+                 seconds=round(finished - float(state.get("running_at") or state.get("started_at") or finished), 1))
+    state.pop("child_pid", None)
+    try:
+        _write_json(_base(task_id) + ".json", state)
+    except OSError:
+        pass
+    return state
 
 
 def list_tasks(limit: int = 50) -> list[dict[str, Any]]:
@@ -885,10 +910,8 @@ def stop_task(task_id: str, mode: str) -> dict[str, Any]:
 
         request_stop(now=False)
     elif mode == "kill":
-        try:
-            os.killpg(runner, signal.SIGKILL)  # своя сессия посредника: сам, шаг и его браузеры
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        _kill_task_tree(runner)
+        _finalize_after_kill(task_id)
     else:
         try:
             os.kill(runner, signal.SIGTERM)  # посредник перешлёт текущему шагу
@@ -899,6 +922,37 @@ def stop_task(task_id: str, mode: str) -> dict[str, Any]:
     activity_log("control_stop", state.get("kind") or task_id, mode, level="warn")
     _status_cache.clear()
     return task_state(task_id) or state
+
+
+def _kill_task_tree(runner: int) -> None:
+    """«Прервать»: SIGKILL посреднику, шагу, воркерам — и их браузерам.
+
+    Браузер Playwright — лидер своей группы процессов, ``killpg`` группы посредника его не
+    достаёт (так оставались окна Chrome for Testing, D-079): дерево процессов обходится по
+    ``ps`` и каждая группа браузера убивается отдельно. Сторож браузеров каждого процесса сбора
+    (``parser.browser_guard``) — вторая линия: он убьёт браузер, даже если этот обход что-то
+    пропустил.
+    """
+    from ..browser_guard import kill_tree
+
+    try:
+        kill_tree(runner)
+    except Exception:  # noqa: BLE001 — ps недоступен: хотя бы группа посредника
+        pass
+    try:
+        os.killpg(runner, signal.SIGKILL)  # своя сессия посредника: сам, шаг, воркеры
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _finalize_after_kill(task_id: str, wait: float = 3.0) -> None:
+    """После «Прервать»: дождаться, пока ядро снимет замок посредника, и записать итог."""
+    deadline = time.monotonic() + wait
+    while _runner_alive(task_id) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    state = _read_json(_base(task_id) + ".json")
+    if state and not state.get("finished_at") and not _runner_alive(task_id):
+        _finalize_dead_task(task_id, state, "killed")
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
@@ -1346,7 +1400,8 @@ ANALYSIS_BY_KEY = {f.key: f for f in ANALYSIS_FIELDS}
 
 _COLLECTOR_GROUPS = {"volume": "Объём", "time": "Время", "browser": "Браузер", "captcha": "Капча",
                      "page": "Страница", "robust": "Надёжность", "blocklist": "Запреты"}
-_COLLECTOR_CHOICES = {"video_mode": ("ignore", "frames"), "analysis_mode": ("background", "manual")}
+_COLLECTOR_CHOICES = {"video_mode": ("ignore", "frames"), "analysis_mode": ("background", "manual"),
+                      "parallel_mode": ("tabs", "windows")}
 _COLLECTOR_TEXT = {"profile_directory": r"[\w .()-]{1,64}",
                    "cdp": r"https?://(127\.0\.0\.1|localhost|\[::1\]):[0-9]{2,5}/?",
                    "user_data_dir": r"[^\x00-\x1f]{1,500}"}

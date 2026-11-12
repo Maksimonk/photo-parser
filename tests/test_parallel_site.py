@@ -375,7 +375,7 @@ def test_dashboard_collect_queue_checkbox_and_per_site():
 
     kind = KINDS["collect"]
     names = [p.name for p in kind.params]
-    assert names.index("per_site") == names.index("workers") + 1
+    assert names.index("workers") < names.index("mode") < names.index("per_site")  # D-079: режим между ними
     shown = {p["name"]: p for k in catalog()["kinds"] if k["id"] == "collect" for p in k["params"]}
     assert shown["old_queue"]["default"] is True  # по умолчанию — как раньше
     assert "нагрузка на сайт выше" in shown["per_site"]["help"]
