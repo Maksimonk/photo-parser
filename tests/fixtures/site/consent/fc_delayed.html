@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Funding Choices (задержка 1,5 с)</title>
+<style>
+.fc-consent-root{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center}
+.fc-dialog-overlay{position:absolute;inset:0;background:rgba(0,0,0,.5)}
+.fc-dialog{position:relative;background:#fff;max-width:720px;padding:24px;font:14px sans-serif}
+.fc-footer-buttons{display:flex;gap:12px;justify-content:flex-end}
+.fc-button{border:1px solid #1a73e8;padding:8px 16px;background:#fff;cursor:pointer}
+.fc-primary-button{background:#1a73e8;color:#fff}
+.fc-button-background{position:absolute;inset:0;pointer-events:none}
+</style>
+<script>
+  // как настоящий фрагмент Funding Choices: заглушка googlefc и сигнальный iframe сразу,
+  // само окно — позже, когда асинхронный скрипт CMP догрузится
+  window.googlefc = window.googlefc || {}; window.googlefc.callbackQueue = [];
+  (function signalGooglefcPresent() {
+    if (!window.frames['googlefcPresent']) {
+      if (document.body) {
+        const f = document.createElement('iframe');
+        f.style.cssText = 'width:0;height:0;border:none;z-index:-1000;left:-1000px;top:-1000px;display:none';
+        f.name = 'googlefcPresent'; document.body.appendChild(f);
+      } else { setTimeout(signalGooglefcPresent, 0); }
+    }
+  })();
+</script></head>
+<body>
+<h1>Новости</h1>
+<img src="/img/fc-teaser.jpg" alt="teaser" width="320">
+<div id="later"></div>
+<script>
+setTimeout(() => {
+  document.body.insertAdjacentHTML('beforeend', `
+<div class="fc-consent-root" dir="ltr">
+ <div class="fc-dialog-container">
+  <div class="fc-dialog fc-choice-dialog" role="dialog" aria-modal="true" aria-label="Здравствуйте!">
+   <div class="fc-dialog-content">
+    <div class="fc-dialog-headline"><h1 class="fc-dialog-headline-text">Здравствуйте! Этот сайт запрашивает у вас согласие на использование ваших данных в следующих целях:</h1></div>
+    <div class="fc-stacks"><p>Хранение информации на устройстве и/или доступ к ней (файлы cookie)</p>
+     <p>Персонализированная реклама и контент, оценка эффективности рекламы и контента, аудиторные данные и разработка продуктов</p></div>
+    <p class="fc-dialog-body">Ваши персональные данные будут обрабатываться, а информация с вашего устройства может храниться,
+     использоваться и передаваться 143 партнерам из числа поставщиков, участвующих в TCF.</p>
+   </div>
+   <div class="fc-footer-buttons-container"><div class="fc-footer-buttons">
+    <button class="fc-button fc-cta-manage-options fc-secondary-button" role="button" aria-label="Настройки" tabindex="0">
+     <div class="fc-button-background"></div><p class="fc-button-label">Настройки</p></button>
+    <button class="fc-button fc-cta-consent fc-primary-button" role="button" aria-label="Соглашаюсь" tabindex="0">
+     <div class="fc-button-background"></div><p class="fc-button-label">Соглашаюсь</p></button>
+   </div></div>
+  </div>
+ </div>
+ <div class="fc-dialog-overlay"></div>
+</div>`);
+  document.querySelector('.fc-cta-consent').addEventListener('click', () => {
+    document.querySelector('.fc-consent-root').remove();
+    document.body.dataset.consent = 'accepted';
+    document.getElementById('later').innerHTML = '<img src="/img/fc-after-accept.jpg" alt="after" width="320">';
+  });
+  document.querySelector('.fc-cta-manage-options').addEventListener('click', () => {
+    document.body.dataset.consent = 'settings';
+  });
+}, 1500);
+</script>
+</body></html>

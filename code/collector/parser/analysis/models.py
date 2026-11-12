@@ -100,6 +100,49 @@ def _pose(name: str, url: str, sha: str, size: int, filename: str, description: 
                      torch_pickle=torch_pickle, archive_sha256=archive_sha256, member=member)
 
 
+# Маленькая языковая модель для окон согласия (cookie / «использование ваших данных», D-073):
+# Qwen3-0.6B (Apache-2.0) — самая маленькая instruct-модель линейки Qwen3, 119 языков. Сравнение с
+# Qwen2.5-0.5B-Instruct на одних и тех же окнах — в DECISIONS D-073 (0,5B выбирала кнопку
+# заметно хуже). Ревизия Hugging Face закреплена коммитом; sha256 весов и tokenizer.json — LFS-хэши
+# Hugging Face (совпали с загрузкой), мелких файлов — посчитаны по загрузке 2026-11-12.
+CONSENT_LLM_REPO = "Qwen/Qwen3-0.6B"
+CONSENT_LLM_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
+CONSENT_LLM_DIR = "consent-llm/qwen3-0.6b"
+_CONSENT_LLM_FILES = (
+    # (имя в реестре, файл, sha256, размер)
+    ("consent_llm", "model.safetensors",
+     "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b", 1_503_300_328),
+    ("consent_llm_config", "config.json",
+     "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd", 726),
+    ("consent_llm_generation", "generation_config.json",
+     "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2", 239),
+    ("consent_llm_tokenizer", "tokenizer.json",
+     "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4", 11_422_654),
+    ("consent_llm_tokenizer_config", "tokenizer_config.json",
+     "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101", 9_732),
+    ("consent_llm_vocab", "vocab.json",
+     "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910", 2_776_833),
+    ("consent_llm_merges", "merges.txt",
+     "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5", 1_671_853),
+    ("consent_llm_license", "LICENSE",
+     "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e", 11_343),
+)
+CONSENT_LLM_NAMES = tuple(name for name, *_rest in _CONSENT_LLM_FILES)
+
+
+def _consent_llm_specs() -> dict[str, "ModelSpec"]:
+    base = f"https://huggingface.co/{CONSENT_LLM_REPO}/resolve/{CONSENT_LLM_REVISION}"
+    out = {}
+    for name, filename, sha, size in _CONSENT_LLM_FILES:
+        what = "веса" if filename == "model.safetensors" else filename
+        out[name] = ModelSpec(
+            name=name, url=f"{base}/{filename}", sha256=sha, filename=f"{CONSENT_LLM_DIR}/{filename}",
+            size=size, task="consent", license="Apache-2.0 (Qwen3-0.6B)",
+            description=f"Qwen3-0.6B ({what}): выбор кнопки согласия в окне cookie (сбор, D-073)",
+        )
+    return out
+
+
 REGISTRY: dict[str, ModelSpec] = {
     "yunet": ModelSpec(
         name="yunet",
@@ -355,6 +398,7 @@ REGISTRY: dict[str, ModelSpec] = {
         "fsanet/fsanet-var-iter-688590.onnx", "FSA-Net (var): поза головы, лёгкая регрессия 64×64",
         f"MIT (код, переобучение на PyTorch); {_POSE_300WLP}"),
 }
+REGISTRY.update(_consent_llm_specs())
 
 
 class ModelError(RuntimeError):

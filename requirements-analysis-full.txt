@@ -1,4 +1,5 @@
 # Анализ лиц, группа analysis-full (тяжелее): CLIP zero-shot, FaceNet, FairFace, CR-FIQA, MiVOLO.
+# И маленькая LLM окон согласия при сборе (Qwen3-0.6B, D-073) — та же torch.
 # Сначала requirements-analysis.txt. Ставятся CPU-сборки.
 -r requirements-analysis.txt
 torch>=2.2
@@ -7,3 +8,5 @@ open_clip_torch>=2.24      # CLIP ViT-B/32 (OpenAI) и ViT-B/16 (LAION) для z
 facenet-pytorch>=2.5       # FaceNet InceptionResnetV1 VGGFace2 — третий эмбеддер
 timm>=1.0                  # MiVOLO v2 (VOLO-D1): возраст и пол; ставится и с open_clip
 safetensors>=0.4           # веса MiVOLO — без исполнения кода; ставится и с open_clip
+transformers==5.21.1       # Qwen3-0.6B: выбор кнопки согласия в окне cookie (сбор, D-073)
+tokenizers==0.23.3         # токенизатор Qwen3 (быстрый, Rust)
