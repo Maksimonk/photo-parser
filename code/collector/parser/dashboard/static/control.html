@@ -44,6 +44,7 @@
     .muted { color: var(--muted); }
     .small { font-size: 12px; }
     .err { color: var(--bad); }
+    .warnc { color: var(--warn); }
     .okc { color: var(--ok); }
     button.btn, a.btn { font: inherit; border: 1px solid var(--line); background: var(--paper); color: var(--ink);
                         padding: 4px 10px; cursor: pointer; text-decoration: none; display: inline-block; }
@@ -165,6 +166,14 @@
   <div class="layout" id="layout">
     <div>
       <section class="panel active" id="now">
+        <div class="card small" id="envCard" title="Библиотеки профиля, Chromium и веса моделей сверяются с тем, что нужно текущему коду: при запуске и раз в 30 мин (D-077)">
+          <div class="actions" style="justify-content: space-between">
+            <span id="envLine" class="muted">Окружение: проверяю…</span>
+            <span><button class="btn" id="envRetry" hidden>Повторить</button>
+              <button class="btn" data-ext="env">Журнал</button></span>
+          </div>
+          <div id="envRestart" hidden style="margin-top:4px"></div>
+        </div>
         <div class="stats" id="stats"></div>
         <div class="card">
           <h2>Что дальше</h2>

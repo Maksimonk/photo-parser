@@ -985,6 +985,32 @@ def completeness_check(body: dict[str, Any]) -> dict[str, Any]:
     return view()
 
 
+# --- окружение и новая версия кода (D-077) -------------------------------------------------
+
+
+def env_view() -> dict[str, Any]:
+    """Строка «Окружение: …» и «Новая версия: …» на «Сейчас» (без запуска синхронизации)."""
+    from .. import envsync, upkeep
+
+    data = envsync.view()
+    keeper = upkeep.current()
+    data["restart"] = keeper.status() if keeper is not None else None
+    return data
+
+
+def env_sync_now(body: dict[str, Any]) -> dict[str, Any]:
+    """«Повторить»: синхронизация сразу — и до срока повтора после ошибки."""
+    from .. import envsync
+    from ..activity import log as activity_log
+
+    on, why = envsync.enabled()
+    if not on:
+        raise ApiError(409, f"синхронизация окружения: {why}")
+    result = envsync.ensure(force=True)
+    activity_log("env_sync", "dashboard", result.get("state", ""), level="info")
+    return env_view()
+
+
 # --- сводка «что идёт» ---------------------------------------------------------------------
 
 
@@ -1079,9 +1105,11 @@ def external_log(which: str, offset: Optional[int]) -> dict[str, Any]:
     """Журналы процессов, которые запустили не мы: фоновый анализ и терминал сбора."""
     from ..analysis_background import analysis_log_path
 
-    paths = {"analysis": analysis_log_path(), "console": config.console_log_path()}
+    from ..envsync import log_path as env_log_path
+
+    paths = {"analysis": analysis_log_path(), "console": config.console_log_path(), "env": env_log_path()}
     if which not in paths:
-        raise ApiError(404, "журнал: analysis | console")
+        raise ApiError(404, "журнал: analysis | console | env")
     return read_log_file(paths[which], offset)
 
 
@@ -1598,6 +1626,8 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, exports()
         if route == "completeness":
             return 200, completeness_view()
+        if route == "env":
+            return 200, env_view()
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}
@@ -1625,6 +1655,8 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
             return 200, save_collector_settings(body)
         if route == "completeness/check":
             return 200, completeness_check(body)
+        if route == "env/sync":
+            return 200, env_sync_now(body)
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}

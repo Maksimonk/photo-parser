@@ -63,4 +63,19 @@ def ensure_dependencies(root: str) -> None:
     missing = missing_modules()
     if missing:
         print(hint(missing, root), file=sys.stderr)
+        _start_background_sync()
         raise SystemExit(1)
+
+
+def _start_background_sync() -> None:
+    """В окружении проекта — сразу запустить докачку в фоне (D-077): следующий запуск уже сработает."""
+    if not _in_venv():
+        return
+    try:
+        from parser.envfile import load_dotenv
+        from parser.upkeep import ensure_environment
+
+        load_dotenv()
+        ensure_environment(log=lambda text: print(text, file=sys.stderr))
+    except Exception:  # noqa: BLE001 — подсказка выше уже напечатана
+        pass

@@ -320,6 +320,15 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         minimum=0.0, group="robust", default="1.0",
     ),
     SettingSpec(
+        "auto_env_sync", "auto_env_sync", "bool",
+        "Окружение догоняет код само (D-077): при запуске и раз в 30 мин быстрая сверка (без сети) "
+        "библиотек профиля, Chromium и весов моделей с тем, что нужно текущему коду; отстало (после "
+        "git pull) — докачка в фоне, работа не ждёт. Дашборд и служба на новый код перезапускаются "
+        "сами, когда сбор и анализ не идут. false — только вручную: python main.py --upgrade. "
+        "None = включено.",
+        group="robust", default="true",
+    ),
+    SettingSpec(
         "log_known_links", "log_known_links", "bool",
         "Писать в терминал «ссылка уже в базе» на каждую известную ссылку. "
         "None и false — молчать (по умолчанию: таких сообщений слишком много). "
@@ -390,6 +399,7 @@ class RunSettings:
     page_deadline_seconds: Optional[int] = None
     respect_robots: Optional[bool] = None
     min_domain_delay: Optional[float] = None
+    auto_env_sync: Optional[bool] = None
 
     def resolve_crawl(self) -> dict[str, Any]:
         """Конкретные лимиты для crawl.

@@ -20,6 +20,10 @@ Environment=PHOTO_PARSER_UNATTENDED=1
 ExecStart=@PYTHON@ -m scraper serve @ARGS@
 Restart=on-failure
 RestartSec=10
+# код 75 — служба сама вышла, чтобы взять новый код (git pull, обновлённые библиотеки; D-077):
+# не ошибка, перезапуск обязателен
+SuccessExitStatus=75
+RestartForceExitStatus=75
 # сбор, запущенный из дашборда, по SIGTERM дособирает страницу и выходит
 TimeoutStopSec=90
 

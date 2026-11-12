@@ -47,6 +47,11 @@ def _isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_COMPLETENESS", "0")
     # фоновый анализ при сборе в тестах не запускается (проверяется в test_analysis_background)
     monkeypatch.setenv("PHOTO_PARSER_BACKGROUND_ANALYSIS", "0")
+    # окружение под код (pip, Chromium, веса) и перезапуск на новый код — не в тестах: настоящий pip
+    # и сеть не вызываются (свои тесты — test_envsync, с подменой шагов, D-077)
+    monkeypatch.setenv("PHOTO_PARSER_AUTO_ENV_SYNC", "0")
+    monkeypatch.setenv("PHOTO_PARSER_AUTO_RESTART", "0")
+    monkeypatch.setenv("PHOTO_PARSER_UPKEEP", "0")
     # сторож сети в тестах не стучится наружу (свои тесты — в test_netguard с подменой)
     monkeypatch.setenv("PHOTO_PARSER_NETGUARD", "0")
     # маленькая LLM окон согласия в тестах не грузится (свои тесты — test_consent, с подменой модели)
