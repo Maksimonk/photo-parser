@@ -89,6 +89,14 @@ def _icao():
     return IcaoMeasures()
 
 
+def _zones():
+    from .zones import FaceZones
+
+    # перекрытия OFIQ — по желанию: весов нет — зоны по одному разбору (версия ответа другая)
+    occlusion = _path("ofiq_occlusion") if models.is_available("ofiq_occlusion") else None
+    return FaceZones(_path("mp_landmarker"), _path("parsing_r18"), occlusion)
+
+
 def _sface():
     from ..embedders import SFaceEmbedder
 
@@ -162,6 +170,9 @@ ZOO: dict[str, ZooEntry] = {e.name: e for e in (
              _attr_path("FaceParsing", "parsing_r18", named=True)),
     ZooEntry("parsing_r34", "attributes", MAX, ("parsing_r34",),
              _attr_path("FaceParsing", "parsing_r34", named=True)),
+    # видимость по зонам (D-075): те же веса MediaPipe и BiSeNet, точки и маска — из кэша лица
+    ZooEntry("face_zones", "attributes", ALL, ("mp_landmarker", "parsing_r18"), _zones,
+             "видимость овала, глаз, рта, ноздрей и ушей: точки MediaPipe + разбор BiSeNet"),
     ZooEntry("fairface", "attributes", BAL, ("fairface",), _attr_path("FairFace", "fairface"),
              "нужен requirements-analysis-full; веса исследовательские"),
     # этническая группа по внешности: голова по ArcFace (D-058) — только если её выбрал замер
