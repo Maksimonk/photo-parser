@@ -546,6 +546,7 @@ function foundParams() {
   if ($("#fItaMin").value !== "") p.ita_min = $("#fItaMin").value;
   if ($("#fItaMax").value !== "") p.ita_max = $("#fItaMax").value;
   if (window.strictParams) Object.assign(p, strictParams());  // строгий отбор: размер, проверено вами (strict.js)
+  if (window.visParams) Object.assign(p, visParams());  // видимость лица по зонам (visibility.js)
   return p;
 }
 function saveFoundState() {
@@ -609,7 +610,7 @@ function turnWords(it) {
 function foundTable(items) {
   const STATUS = {good: "годно", near: "почти анфас", rejected: "не годно"};
   const head = ["", "№", "статус / почему", "поворот от камеры", "влево/вправо", "вверх/вниз", "наклон набок",
-    "px между глазами", "качество", "возраст, лет", ...F_ATTRS.filter((a) => attrSpec(a)).map((a) => aru(a)), "сайт", "человек"];
+    "px между глазами", "качество", "возраст, лет", ...(window.visHead ? visHead() : []), ...F_ATTRS.filter((a) => attrSpec(a)).map((a) => aru(a)), "сайт", "человек"];
   const rows = items.map((it) => {
     const a = it.attributes || {}, t = turnWords(it);
     return `<tr data-id="${it.face_id}"><td><img loading="lazy" src="/face/${it.face_id}.jpg" alt=""></td><td>${it.face_id}</td>
@@ -618,6 +619,7 @@ function foundTable(items) {
       <td class="num">${it.inter_eye_px != null ? Math.round(it.inter_eye_px) : "—"}</td>
       <td>${esc(qualityWord(it.quality) || "—")}${it.face_quality != null ? ` <span class="muted">${Math.round(it.face_quality)}/100</span>` : ""}</td>
       <td class="num">${it.age != null ? Math.round(it.age) + (it.age_source === "manual" ? " (вы)" : "") : "—"}</td>
+      ${window.visCell ? visCell(it) : ""}
       ${F_ATTRS.filter((x) => attrSpec(x)).map((x) => `<td>${a[x] ? esc(vru(x, a[x])) : '<span class="muted">—</span>'}</td>`).join("")}
       <td>${esc(it.domain || "—")}</td><td>${it.person_id ?? "—"}</td></tr>`;
   }).join("");
@@ -1371,7 +1373,7 @@ async function openFace(faceId, ids) {
     return `<tr class="${devOnly ? "devcol" : ""}"><td><b>${esc(aru(name))}</b></td><td class="devcol">${models}</td><td>${ens}</td><td>${control}${hist ? `<details class="more"><summary>история</summary><div class="muted">${hist}</div></details>` : ""}</td></tr>`;
   };
   const byName = (a, b) => aru(a[0]).localeCompare(aru(b[0]), "ru");
-  const entries = Object.entries(d.attributes).sort(byName);
+  const entries = Object.entries(d.attributes).filter(([n]) => !n.startsWith("vis_")).sort(byName);  // зоны — visibility.js
   const rows = entries.filter(([n]) => !sensitive(n)).map(rowOf).join("");
   const extra = entries.filter(([n]) => sensitive(n)).map(rowOf).join("");
   const boxes = (d.detections || []).map((b, k) => ({...b, color: colors[k % colors.length]}));
@@ -1400,6 +1402,7 @@ async function openFace(faceId, ids) {
       <div>${d.found && d.found.cone != null ? `поворот головы: <b>${Math.round(d.found.cone)}°</b>${d.found.direction ? ` (${esc(d.found.direction)})` : ""} при пороге ${d.found.max_cone}° · ` : ""}${d.level && d.level.measured != null ? `наклон набок ${d.level.measured > 0 ? "+" : ""}${d.level.measured.toFixed(1)}°${d.level.rotated ? " — кроп выпрямлен" : ""} · ` : ""}качество: <b>${esc(qualityWord(d.quality) || "ещё не посчитано")}</b> ·
         ${d.found && d.found.status !== "good" ? `<span class="bad">не в годных: ${esc(d.found.why || rej || "")}</span>` : rej ? `<span class="bad">отбраковано: ${esc(rej)}</span>` : "годное лицо"}</div>
       ${window.strictCard ? strictCard(d) : ""}
+      ${window.visCard ? visCard(d) : ""}
       ${d.flags.length ? `<div><b>Вопросы по лицу</b>${flagsTable(d.flags)}</div>` : ""}
       ${d.detector === "manual" && d.reject_reason !== "manual_removed" ? '<div class="actions"><button class="btn" id="removeManual">Убрать это лицо (добавлено вручную)</button></div>' : ""}</div>
     ${FACE_POSE ? '<div id="posePanel"></div>' : FACE_AG ? '<div id="agPanel"></div>' : `<div><table><tr><th>признак</th><th class="devcol">модели</th><th>предложение моделей</th><th>ваша метка</th></tr>${rows}</table>
@@ -1448,6 +1451,7 @@ async function openFace(faceId, ids) {
   if ($("#fNext")) $("#fNext").addEventListener("click", () => faceStep(1));
   $("#openPhoto").addEventListener("click", () => openPhoto(d.sha256, {face: d.face_id}));
   if (window.strictCardWire) strictCardWire(d, () => openFace(faceId));
+  if (window.visCardWire) visCardWire(d);  // видимость по зонам (static/visibility.js)
   if ($("#removeManual")) $("#removeManual").addEventListener("click", async () => {
     try { await post("face/remove", {face_id: d.face_id}); toast("Лицо убрано"); openPhoto(d.sha256); }
     catch (e) { toast(e.message, true); }
@@ -2165,6 +2169,7 @@ document.addEventListener("keydown", (e) => {
 </script>
 <script src="/static/agegender.js"></script>
 <script src="/static/strict.js"></script>
+<script src="/static/visibility.js"></script>
 <script src="/static/balance.js"></script>
 </body>
 </html>

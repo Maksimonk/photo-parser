@@ -86,6 +86,8 @@ class Query:
     age_max: Optional[float] = None
     ita_min: Optional[float] = None  # тон кожи ITA° (ваша метка, иначе оценка по фото), включительно
     ita_max: Optional[float] = None
+    vis_min: Optional[float] = None  # видимость лица по зонам (D-075), %: не ниже
+    vis_zone: str = "total"  # чья: total — итог, key_min — самая закрытая главная зона, иначе зона (face_oval…)
 
     @classmethod
     def from_params(cls, params: dict[str, Any]) -> "Query":
@@ -111,7 +113,8 @@ class Query:
                    min_eye=num("min_eye"), min_size=num("min_size"), review=_review(params.get("review")),
                    min_quality=num("min_quality"), domain=params.get("domain") or None,
                    person=int(person) if person not in (None, "") else None,
-                   age_min=num("age_min"), age_max=num("age_max"), ita_min=num("ita_min"), ita_max=num("ita_max"))
+                   age_min=num("age_min"), age_max=num("age_max"), ita_min=num("ita_min"), ita_max=num("ita_max"),
+                   **_visibility_params(params))
 
 
 REVIEWS = ("unreviewed", "accept", "reject")
@@ -275,6 +278,7 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
             where.append("EXISTS (SELECT 1 FROM effective_attributes ea WHERE ea.face_id = b.face_id AND "
                          f"ea.attribute = 'skin_ita' AND CAST(COALESCE(ea.value, ea.value_num) AS REAL) {op} ?)")
             params.append(float(bound))
+    _visibility_where(q, where, params)
     if q.min_eye is not None:
         where.append("inter_eye_px >= ?")
         params.append(float(q.min_eye))
@@ -328,6 +332,7 @@ def search(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality"
         + f" ORDER BY {order} LIMIT ?", (*params, *page_params, int(limit)))
     items = [dict(r) for r in rows]
     _attach_attributes(db, items)
+    _attach_visibility(db, items)
     for it in items:
         st = it.pop("st")
         # «почти анфас» — только в годных при смягчённом пороге; в отклонённых — обычная причина
@@ -410,6 +415,61 @@ def _attach_attributes(db: Database, items: list[dict[str, Any]]) -> None:
                 it["attributes"]["age_group"] = it["age_grp"]
             else:
                 it["attributes"].pop("age_group", None)
+
+
+# --- видимость лица по зонам (D-075) ---------------------------------------------------------------
+
+VIS_ZONES = ("total", "key_min", "face_oval", "left_eye", "right_eye", "mouth", "left_nostril", "right_nostril",
+             "left_ear", "right_ear")
+
+
+def _vis_attr(zone: str) -> str:
+    return "vis_total" if zone == "total" else "vis_key_min" if zone == "key_min" else f"vis_{zone}"
+
+
+def _visibility_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Параметры запроса ``vis_min`` (%) и ``vis_zone`` (итог / минимум главных / зона)."""
+    raw = params.get("vis_min")
+    zone = params.get("vis_zone") or "total"
+    if zone not in VIS_ZONES:
+        raise ValueError(f"vis_zone {zone!r}: есть {', '.join(VIS_ZONES)}")
+    return {"vis_min": float(raw) if raw not in (None, "") else None, "vis_zone": zone}
+
+
+def _visibility_where(q: Query, where: list[str], params: list[Any]) -> None:
+    """«Видимость не ниже N %»: по итоговому значению (ваша метка, иначе модель). Лицо без оценки
+    (ещё не посчитано, зона не видна по ракурсу) условию не отвечает."""
+    if q.vis_min is None:
+        return
+    where.append("EXISTS (SELECT 1 FROM effective_attributes ea WHERE ea.face_id = b.face_id AND ea.attribute = ? "
+                 "AND CAST(COALESCE(ea.value, ea.value_num) AS REAL) >= ?)")
+    params += [_vis_attr(q.vis_zone), float(q.vis_min)]
+
+
+def _attach_visibility(db: Database, items: list[dict[str, Any]]) -> None:
+    """Колонки таблицы «Найдено»: итог видимости и самая закрытая главная зона (%), какая именно."""
+    if not items:
+        return
+    by_id = {it["face_id"]: it for it in items}
+    ids = list(by_id)
+    attrs = [_vis_attr(z) for z in VIS_ZONES]
+    rows = db.query_all(
+        f"SELECT face_id, attribute, value, value_num FROM effective_attributes WHERE face_id IN "
+        f"({', '.join('?' * len(ids))}) AND attribute IN ({', '.join('?' * len(attrs))})", (*ids, *attrs))
+    zones: dict[int, dict[str, float]] = {}
+    for r in rows:
+        try:
+            value = float(r["value"] if r["value"] is not None else r["value_num"])
+        except (TypeError, ValueError):
+            continue
+        zones.setdefault(r["face_id"], {})[r["attribute"]] = value
+    for face_id, it in by_id.items():
+        got = zones.get(face_id, {})
+        it["vis_total"] = got.get("vis_total")
+        it["vis_key_min"] = got.get("vis_key_min")
+        worst = [(v, z) for z in VIS_ZONES[2:] if (v := got.get(_vis_attr(z))) is not None
+                 and not z.endswith("_ear")]
+        it["vis_worst"] = min(worst)[1] if worst else None
 
 
 def facets(db: Database, q: Query, cfg: AnalysisConfig, joined: bool) -> dict[str, dict[str, int]]:
