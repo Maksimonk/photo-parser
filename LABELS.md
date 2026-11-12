@@ -32,6 +32,8 @@
 | visible_pct | % (допуск 20) | — | разбор (R18+R34 — один голос), ofiq_occlusion; < 25 % — лицо `not_face` | |
 | occlusion | none, hand, mask, hair, glasses_sunglasses, other | 0.5 | разбор (волосы/очки/ткань), clip_b32, clip_b16 (в т. ч. рука), ofiq_occlusion (есть/нет) | |
 | occlusion_pct | % закрытого (допуск 20) | — | разбор, ofiq_occlusion | |
+| vis_face_oval, vis_left_eye, vis_right_eye, vis_mouth, vis_left_nostril, vis_right_nostril, vis_left_ear, vis_right_ear | % видно зоны (левый/правый — как у человека на фото); пусто с `pose_hidden` — не видна по ракурсу | — | face_zones (точки MediaPipe + разбор R18 + маска OFIQ), D-075 | |
+| vis_total / vis_key_min | итог по зонам (взвешенное среднее) / самая закрытая главная зона (овал, глаза, рот, ноздри) | — | face_zones; фильтр «Найдено» → «Видимость лица не ниже» | |
 | lighting | even, uneven, too_dark, overexposed | 0.5 | cv; clip_b16 — тай-брейк (вес 0.3), clip_b32 — 0 | |
 | background | plain, busy | 0.6 | cv, clip_b32, clip_b16 | |
 | image_type | photo, drawing, screenshot, render | 0.6 | cv (фото/рисунок), clip_b32, clip_b16 | ✓ |
