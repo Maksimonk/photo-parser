@@ -61,6 +61,9 @@ class Detection:
     h: float
     score: float
     landmarks: Optional[np.ndarray] = None  # 5×2 float32, NaN — неизвестная точка
+    # высота лица (D-078, analysis/face_height): от линии роста волос до низа подбородка, px;
+    # None — не измерена (тогда размер лица — рамка × поправка, ``face_height.from_box``)
+    face_height_px: Optional[float] = None
 
     def scaled(self, factor: float) -> "Detection":
         """Координаты, умноженные на ``factor`` (обратно к исходному размеру)."""
@@ -74,6 +77,7 @@ class Detection:
             h=self.h * factor,
             score=self.score,
             landmarks=points,
+            face_height_px=None if self.face_height_px is None else self.face_height_px * factor,
         )
 
     def has_full_landmarks(self) -> bool:

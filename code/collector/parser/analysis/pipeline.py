@@ -35,7 +35,7 @@ from . import cluster as clustering
 from . import video_tracks
 from . import models
 from .config import AnalysisConfig, load_config, lock_path
-from . import alpha
+from . import alpha, face_height
 from .decode import Decoded, DecodeError, MissingFileError, decode, dhash_image, read_bytes, to_bgr
 from .dedup import NearDupIndex, decide
 from .detectors import Detection, FaceDetector, create_detector, detect_scaled, landmarks_from_list
@@ -158,7 +158,17 @@ def _detection_from_row(row: Any) -> Detection:
         h=float(row["h"]),
         score=float(row["det_score"] if row["det_score"] is not None else 0.0),
         landmarks=landmarks,
+        face_height_px=_row_get(row, "face_height_px"),
     )
+
+
+def _row_get(row: Any, key: str) -> Any:
+    """Поле строки, если оно есть в выборке (старые запросы без новых колонок)."""
+    try:
+        value = row[key]
+    except (IndexError, KeyError):
+        return None
+    return None if value is None else float(value)
 
 
 
@@ -205,6 +215,7 @@ class Pipeline:
         rules: Optional[Any] = None,
         force_models: Optional[Iterable[str]] = None,
         pose_filter: Optional[Any] = None,
+        height_meter: Optional[Any] = None,
     ):
         self.db = db
         self.cfg = cfg
@@ -227,6 +238,8 @@ class Pipeline:
         self._person_index: Optional[clustering.PersonIndex] = None
         self._primary: Optional[str] = None
         self.pose_filter = pose_filter  # analysis/pose: None — создаётся по настройкам при первом лице
+        # высота лица (D-078, face_height.Meter): None — высота по рамке, измерит следующий проход с весами
+        self.height_meter = height_meter
 
     @property
     def primary(self) -> str:
@@ -646,6 +659,14 @@ class Pipeline:
 
     # --- detect ----------------------------------------------------------------------
 
+    def _measure_heights(self, bgr: np.ndarray, detections: list[Detection]
+                         ) -> list[tuple[Optional[float], Optional[str]]]:
+        """Высота лица (D-078) — до отбора по размеру: рамкам ставится ``face_height_px``."""
+        heights = face_height.measure_all(self.height_meter, bgr, [(d.x, d.y, d.w, d.h) for d in detections])
+        for det, (height, _src) in zip(detections, heights, strict=True):
+            det.face_height_px = height
+        return heights
+
     def _relevance_reason(self, det: Detection, bgr: np.ndarray,
                           members: Optional[dict[str, Detection]] = None,
                           detectors: int = 1) -> Optional[str]:
@@ -684,6 +705,7 @@ class Pipeline:
             consensus = multimodel.consensus({m: d for m, (_, d) in per_model.items()},
                                              image_size=(bgr.shape[1], bgr.shape[0]))
             detections = [c.detection for c in consensus]
+            heights = self._measure_heights(bgr, detections)
             det_name = "consensus"
             det_version = "+".join(per_model)
             faces = [(c.detection, self._relevance_reason(c.detection, bgr, c.members, len(per_model)))
@@ -695,17 +717,19 @@ class Pipeline:
             consensus = None
             detections = per_model[self.detector.name][1] if self.detector.name in per_model else []
             detections.sort(key=lambda d: (-d.score, d.x, d.y))
+            heights = self._measure_heights(bgr, detections)
             det_name, det_version = self.detector.name, self.detector.version
             faces = [(det, self._relevance_reason(det, bgr)) for det in detections]
         now = self.now()
         face_ids: list[int] = []
         with self.db.transaction():
-            for det, reason in faces:
+            for (det, reason), (height, height_src) in zip(faces, heights, strict=True):
                 cursor = self.db.execute(
                     """
                     INSERT INTO faces (sha256, image_id, x, y, w, h, landmarks_json, det_score,
-                                       detector, detector_version, reject_reason, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       detector, detector_version, reject_reason, created_at,
+                                       face_height_px, face_height_src)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         job.sha256,
@@ -720,6 +744,8 @@ class Pipeline:
                         det_version,
                         reason,
                         now,
+                        None if height is None else round(height, 1),
+                        height_src,
                     ),
                 )
                 face_ids.append(int(cursor.lastrowid))
@@ -1551,6 +1577,7 @@ def run_analysis(
     pose_backend: Optional[str] = None,
     pose_filter: Optional[Any] = None,
     retry_failed_hours: Optional[float] = None,
+    height_meter: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Прогнать этапы анализа и вернуть сводку (словарь, пригодный для JSON).
 
@@ -1560,7 +1587,8 @@ def run_analysis(
     Модели качаются только при ``download_models=True``.
     ``pose_backend`` — оценщик позы вместо выбранного (``--pose-backend``); ``pose_filter`` —
     готовый фильтр (тесты). ``retry_failed_hours`` — задания с кончившимися попытками, последняя
-    раньше стольких часов назад, — ещё одна попытка (проверка полноты, D-069).
+    раньше стольких часов назад, — ещё одна попытка (проверка полноты, D-069). ``height_meter`` —
+    измеритель высоты лица (D-078, тесты); не передан — MediaPipe, если модели не подставлены.
 
     В конце проход записывает в ``analysis_state``, какими моделями он шёл, а полный — ещё и
     отпечаток кода, весов и настроек (``completeness``): по нему проверка полноты видит правки.
@@ -1643,6 +1671,11 @@ def run_analysis(
             note(embedder_message)
         summary["detector"] = getattr(active_detector, "name", None)
         summary["embedder"] = getattr(active_embedder, "name", None)
+        # высота лица (D-078): MediaPipe — на этапе поиска лиц и для лиц, разобранных раньше
+        meter = height_meter
+        if meter is None and use_zoo and any(st in stage_list for st in (STAGE_DETECT, STAGE_VIDEO,
+                                                                          STAGE_ATTRIBUTES)):
+            meter = face_height.Meter.create(log=log)
         activity_log("analysis_start", analysis_path, ",".join(stage_list))
         db = initialize_analysis_database(analysis_path)
         try:
@@ -1672,6 +1705,11 @@ def run_analysis(
                                     log=log).refilter_low_quality()
                 if requeued:
                     note(f"порог качества лица: пересчитать годность на {requeued} картинках")
+                # лица, разобранные до D-078: высота от линии волос до подбородка — до пересчёта отбора
+                measured = face_height.backfill(db, dataset_root, meter, log=log)
+                if measured["faces"]:
+                    note(f"высота лица: измерено {measured['faces']} лиц (по точкам {measured['mesh']}, "
+                         f"по рамке {measured['box']})")
                 from . import strict
 
                 strict_changes = strict.refilter(db, cfg, queue, now())
@@ -1764,6 +1802,7 @@ def run_analysis(
                 attribute_models=attr_models,
                 force_models=force_models,
                 pose_filter=flt,
+                height_meter=meter,
             )
             if any(st in stage_list for st in (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
                                                  STAGE_EMBED)) and not os.path.isdir(dataset_root):
@@ -1802,6 +1841,9 @@ def run_analysis(
                 # полные дубли фото (D-076): после этапов — у лучшей копии уже найдены лица, ручное
                 # с худшей переносится на них; идёт сбор — в следующий проход
                 summary["photo_dups"] = _photo_dups_merge(db, queue, collector_path, dataset_root, now, log)
+            if cfg.auto_delete_no_face and limit is None and not reanalyze:
+                # фото без лиц (D-078): анализ закончен, лиц не нашёл — в карантин; идёт сбор — позже
+                summary["no_face_deleted"] = _auto_delete_no_face(db, collector_path, dataset_root, now, log)
             if STAGE_CLUSTER in stage_list or do_recluster:
                 from .face_dups import PairSettings, update_pairs
 
@@ -1867,6 +1909,8 @@ def run_analysis(
             # что посчитано и чем — для проверки полноты (completeness): версии моделей не узнать
             # без их загрузки, поэтому их записывает проход, который их загрузил
             record: dict[str, Any] = {"last_pass": {"at": now(), "stages": stage_list, "full": full_pass}}
+            if any(st in stage_list for st in (STAGE_DETECT, STAGE_VIDEO, STAGE_ATTRIBUTES)):
+                record["face_height_meter"] = meter is not None  # D-078: есть чем мерить высоту лица
             if STAGE_ATTRIBUTES in stage_list:
                 record["attributes"] = {name: m.version for name, m in sorted(pipeline.attribute_models.items())}
                 record["attributes_skipped"] = skipped_models["attributes"]
@@ -1908,6 +1952,18 @@ def _photo_dups_recheck(db: Database, queue: JobQueue, data_dir: str, now: Calla
     except Exception as exc:  # noqa: BLE001 — проверка дублей не роняет анализ
         log(f"[!] дубли фото: проверка прежних почти-дублей не удалась: {type(exc).__name__}: {exc}")
         return 0
+
+
+def _auto_delete_no_face(db: Database, collector_path: str, data_dir: str, now: Callable[[], float],
+                         log: Callable[[str], None]) -> dict[str, Any]:
+    """Фото без лиц — в карантин после прохода (D-078); сбой не роняет анализ."""
+    from . import photo_base
+
+    try:
+        return photo_base.auto_delete_no_face(db, collector_path, data_dir=data_dir, now=now(), log=log)
+    except Exception as exc:  # noqa: BLE001 — удаление не роняет анализ; повторится следующим проходом
+        log(f"[!] фото без лиц: удаление не удалось: {type(exc).__name__}: {exc}")
+        return {"error": f"{type(exc).__name__}: {exc}"}
 
 
 def _photo_dups_merge(db: Database, queue: JobQueue, collector_path: str, data_dir: str,

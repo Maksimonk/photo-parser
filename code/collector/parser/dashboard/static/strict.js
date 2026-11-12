@@ -11,7 +11,7 @@
   const bar = document.querySelector("#found .bar");
   if (bar) {
     bar.insertAdjacentHTML("beforeend",
-      `<label title="Высота лица на исходном фото — рамка моделей, без запаса кропа (как лицо видят модели)">Высота лица
+      `<label title="Высота лица на исходном фото: от линии роста волос до низа подбородка, вдоль лица (наклон головы учтён; по точкам лица MediaPipe, без точек — по рамке)">Высота лица
          <select id="fSize"><option value="">любая</option><option value="200">от 200 px</option><option value="300">от 300 px</option>
          <option value="400">от 400 px</option><option value="600">от 600 px</option><option value="800">от 800 px</option></select></label>
        <label id="fReviewBox" title="Отсеянные фильтрами можно вернуть вручную («всё же годное») или подтвердить отказ">Проверка
@@ -37,11 +37,12 @@
     return p;
   };
 
-  // текст (плитка экранирует его сама): высота лица по рамке моделей; мельче порога — с пометкой
+  // текст (плитка экранирует его сама): высота лица (линия волос — подбородок, D-078); мельче порога — с пометкой
   window.strictSize = (it) => {
-    if (it.h == null) return "";
-    const small = minSize() && it.h < minSize();
-    return `${Math.round(it.h)} px${small ? ` < ${minSize()}` : ""}`;
+    const h = it.size_px != null ? it.size_px : it.h;
+    if (h == null) return "";
+    const small = minSize() && h < minSize();
+    return `высота лица ${Math.round(h)} px${small ? ` < ${minSize()}` : ""}`;
   };
 
   window.strictButtons = (it) => {
@@ -76,8 +77,9 @@
     const parts = [];
     if (f.size_px != null) {
       const small = f.min_face_height_px && f.size_px < f.min_face_height_px;
-      parts.push(`размер лица: <b${small ? ' class="bad"' : ""}>${Math.round(f.size_px)} px</b> по высоте` +
-        (f.min_face_height_px ? ` <span class="muted">(нужно от ${f.min_face_height_px})</span>` : ""));
+      const how = f.size_src === "box" ? "по рамке лица: точки не нашлись" : "от линии волос до подбородка";
+      parts.push(`высота лица <b${small ? ' class="bad"' : ""}>${Math.round(f.size_px)} px</b> <span class="muted">(${how})</span>` +
+        (f.min_face_height_px ? ` <span class="muted">нужно от ${f.min_face_height_px}</span>` : ""));
     }
     const pp = f.passport;
     if (pp && pp.assessed) {

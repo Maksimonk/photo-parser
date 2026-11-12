@@ -1407,6 +1407,8 @@ function renderFaceDups() {
   list.innerHTML = FD.items.map((g, i) => `<div class="card" data-i="${i}" style="display:block">
       <div><span class="reason">${personChip(g.person_id)} кадров: ${g.size}</span>
         ${g.manual_best ? '<span class="ok">лучший выбран вручную</span>' : '<span class="muted">лучший выбран автоматически</span>'}
+        ${g.no_good ? '<span class="bad" title="Все кадры человека отбракованы (поворот, размытие…): в выгрузку он не попадёт">годных кадров нет — лучший из отбракованных</span>' : ""}
+        ${g.best_visible === false ? '<span class="hint">лучший кадр пересчитается при следующем анализе</span>' : ""}
         ${g.min_similarity != null ? `<span class="hint">наименьшее сходство с лучшим: ${fmt(g.min_similarity)}</span>` : ""}
         ${g.domains.length ? `<span class="hint">сайты: ${esc(g.domains.join(", "))}</span>` : ""}</div>
       <div class="grid" style="margin:8px 0">${g.faces.map((f) => `<div class="tile ${f.is_best ? "verified" : ""}" data-face="${f.face_id}" title="${esc(scoreLine(f.explain))}">

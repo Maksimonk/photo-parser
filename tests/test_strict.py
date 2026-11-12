@@ -33,20 +33,27 @@ def det(h: float, w: float | None = None, score: float = 0.95) -> Detection:
 # --- размер ------------------------------------------------------------------------------------
 
 
-def test_size_rule_is_off_by_default_and_400_when_set():
+def test_size_rule_is_on_by_default_400():
     import parser.analysis.config as config_module
 
     assert config_module.MIN_FACE_HEIGHT_PX == 0  # в тестах выключено conftest-ом
     assert dataclasses.replace(STRICT).min_face_height_px == 400
-    # по умолчанию правило выключено (владелец решит позже): высота только показывается
-    assert "MIN_FACE_HEIGHT_PX = 0" in open(config_module.__file__, encoding="utf-8").read()
+    # владелец (D-078): по умолчанию лицо от 400 px по высоте; 0 — выключить в настройках
+    assert "MIN_FACE_HEIGHT_PX = 400" in open(config_module.__file__, encoding="utf-8").read()
 
 
-def test_size_reason_uses_height_of_the_model_box():
-    assert size_reason(STRICT, det(399), 2000, 2000) == REASON_TOO_SMALL
-    assert size_reason(STRICT, det(400), 2000, 2000) is None
-    # шире, чем выше, — всё равно мерится высота рамки (как лицо видят модели)
-    assert size_reason(STRICT, det(390, w=500), 2000, 2000) == REASON_TOO_SMALL
+def test_size_reason_uses_measured_face_height():
+    from parser.analysis.face_height import BOX_FACTOR
+
+    # измерена (линия волос — подбородок, D-078): решает она, не рамка
+    assert size_reason(STRICT, dataclasses.replace(det(300), face_height_px=399.0), 2000, 2000) == REASON_TOO_SMALL
+    assert size_reason(STRICT, dataclasses.replace(det(380), face_height_px=400.0), 2000, 2000) is None
+    # не измерена — рамка × поправка (рамка идёт от подбородка почти до линии волос)
+    assert size_reason(STRICT, det(400 / BOX_FACTOR - 1), 2000, 2000) == REASON_TOO_SMALL
+    assert size_reason(STRICT, det(400 / BOX_FACTOR + 0.5), 2000, 2000) is None
+    # шире, чем выше, — всё равно мерится высота
+    assert size_reason(STRICT, dataclasses.replace(det(390, w=500), face_height_px=390.0), 2000, 2000) \
+        == REASON_TOO_SMALL
     assert size_reason(AnalysisConfig(min_face_height_px=0), det(120), 1000, 1000) is None
 
 
@@ -54,6 +61,7 @@ def test_relevance_reason_rejects_small_face_at_detection():
     bgr = np.random.default_rng(0).integers(0, 255, (1200, 1200, 3), dtype=np.uint8)  # «фото»: шум, не заливка
     assert relevance_reason(STRICT, det(300), bgr) == REASON_TOO_SMALL
     assert relevance_reason(STRICT, det(450), bgr) is None
+    assert relevance_reason(STRICT, dataclasses.replace(det(450), face_height_px=350.0), bgr) == REASON_TOO_SMALL
 
 
 # --- паспорт ----------------------------------------------------------------------------------------
@@ -217,13 +225,16 @@ def test_search_why_and_filters(env):  # noqa: F811
     try:
         res = search(adb, Query(status="rejected"), cfg)
         item = next(it for it in res["items"] if it["sha256"] == photo.sha256)
-        assert "165 px по высоте, нужно от 200" in item["why"]
+        # рамка 165 px, точек нет (синтетика) — высота по рамке × 1,05 = 173 px
+        assert "173 px по высоте, нужно от 200" in item["why"]
+        assert item["size_px"] == pytest.approx(165 * 1.05, abs=1)
         assert res["settings"]["min_face_height_px"] == 200
         assert search(adb, Query(status="rejected", review="unreviewed"), cfg)["total"] == res["total"]
         strict.set_selection(adb, int(item["face_id"]), strict.REJECT, reviewer="t", now=1.0)
         got = search(adb, Query(status="rejected", review="reject"), cfg)["items"]
         assert [it["face_id"] for it in got] == [item["face_id"]] and got[0]["why"].startswith("вы подтвердили отказ")
-        assert search(adb, Query(status="all", min_size=170), cfg)["total"] == 0
+        assert search(adb, Query(status="all", min_size=180), cfg)["total"] == 0
+        assert search(adb, Query(status="all", min_size=170), cfg)["total"] == 1
     finally:
         adb.close()
 

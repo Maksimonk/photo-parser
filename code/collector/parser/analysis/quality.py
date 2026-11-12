@@ -764,17 +764,18 @@ def false_face_reason(
 
 
 def face_size_px(det: Detection) -> float:
-    """Линейный размер лица (D-057): высота итоговой рамки лица — рамки детекторов, сведённой
-    консенсусом, как лицо видят модели (без запаса кропа). Рамки SCRFD/YuNet идут от
-    подбородка до лба и выше, чем шире (≈1.3), поэтому высота — больший размер лица; у
-    квадратной BlazeFace консенсус чуть ниже — это и есть «как видят модели»."""
-    return float(det.h)
+    """Линейный размер лица (D-057, D-078): высота лица от линии роста волос до низа подбородка
+    (``face_height``: по точкам MediaPipe с учётом наклона головы). Не измерена — высота рамки
+    детекторов × поправка ``face_height.BOX_FACTOR`` (рамка идёт от подбородка почти до линии волос)."""
+    from .face_height import size_of
+
+    return float(size_of(det.face_height_px, det.h))
 
 
 def size_reason(cfg: AnalysisConfig, det: Detection, image_w: Optional[float] = None,
                 image_h: Optional[float] = None) -> Optional[str]:
-    """``too_small``: лицо ниже ``min_face_height_px`` по высоте рамки, или меньшая сторона рамки
-    меньше ``min_face_px`` / доли ``min_face_fraction`` кадра (размер кадра неизвестен — без доли)."""
+    """``too_small``: лицо ниже ``min_face_height_px`` по высоте лица (``face_size_px``), или меньшая
+    сторона рамки меньше ``min_face_px`` / доли ``min_face_fraction`` кадра (размер кадра неизвестен — без доли)."""
     min_side = float(cfg.min_face_px)
     if image_w and image_h:
         min_side = max(min_side, cfg.min_face_fraction * min(float(image_w), float(image_h)))

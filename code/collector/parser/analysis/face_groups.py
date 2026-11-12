@@ -173,6 +173,51 @@ def groups_stale(db: Database, *, auto_remove: bool = False, one_per_person: boo
     return len(changed) + len(writes)
 
 
+def problems(db: Database, data_dir: Optional[str] = None) -> list[dict[str, Any]]:
+    """Группы «Дубли лиц», где не видно лучшего кадра (инвариант D-078): у каждой группы — один человек,
+    не меньше двух его кадров, лучший кадр — из группы, не скрыт, его снимок в анализе (не склеенная
+    копия, не удалён) и файл на месте (``data_dir``). Пусто — всё в порядке."""
+    import os
+
+    out: list[dict[str, Any]] = []
+    hidden = {int(r["face_id"]) for r in db.query_all("SELECT DISTINCT face_id FROM excluded_faces")}
+    for g in db.query_all("SELECT group_key, face_ids_json, persons_json FROM face_dup_groups"):
+        key, faces = int(g["group_key"]), [int(f) for f in json.loads(g["face_ids_json"])]
+        persons = json.loads(g["persons_json"] or "[]")
+
+        def bad(what: str, face: Optional[int] = None, key: int = key) -> None:
+            out.append({"group_key": key, "problem": what, "face_id": face})
+
+        if len(persons) != 1:
+            bad("в группе не один человек")
+            continue
+        members = {int(r["face_id"]) for r in db.query_all("SELECT face_id FROM face_person WHERE person_id = ?",
+                                                           (persons[0],))}
+        if len(faces) < 2:
+            bad("в группе меньше двух кадров")
+        gone = [f for f in faces if f not in members]
+        if gone:
+            bad("кадры ушли из человека", gone[0])
+        row = db.query_one("SELECT best_face_id FROM persons WHERE person_id = ?", (persons[0],))
+        best = int(row["best_face_id"]) if row is not None and row["best_face_id"] is not None else None
+        if best is None:
+            bad("у человека нет лучшего кадра")
+            continue
+        if best not in faces:
+            bad("лучший кадр не из группы", best)
+        if best in hidden:
+            bad("лучший кадр скрыт", best)
+        img = db.query_one("SELECT a.status, a.reject_reason, a.path FROM faces f JOIN analysis_images a "
+                           "ON a.sha256 = f.sha256 WHERE f.face_id = ?", (best,))
+        if img is None:
+            bad("лучшего кадра нет в базе", best)
+        elif img["status"] == "rejected":
+            bad(f"снимок лучшего кадра отбракован ({img['reject_reason']})", best)
+        elif data_dir and not os.path.isfile(os.path.join(data_dir, img["path"] or "")):
+            bad("файла снимка лучшего кадра нет", best)
+    return out
+
+
 def _one_per_person(db: Database, faces: list[int], best: Optional[int]) -> Optional[dict[str, Any]]:
     """Оставить лучшее лицо человека, остальные скрыть (только то, что ещё не так) → аргументы ``_write`` или None."""
     current = {int(r["face_id"]): r for r in db.query_all(
@@ -459,18 +504,26 @@ def people_counts(db: Database, since: Optional[float] = None) -> dict[str, Any]
 
 def _people_item(db: Database, row: Any) -> dict[str, Any]:
     from .cluster import Member, best_score, visibility_attrs
+    from .face_height import size_sql
     from .face_score import explain, visibility_value
 
     faces = json.loads(row["face_ids_json"])
-    marks = ",".join("?" * len(faces))
     person = json.loads(row["persons_json"] or "[]")
     pid = person[0] if person else None
+    if pid is not None:
+        # группа записана прошлым rebuild: лица, ушедшие с тех пор из человека (мелкие, удалённые,
+        # склеенные копии), не показываются — пересоберёт следующий проход (D-078)
+        current = {int(r["face_id"]) for r in db.query_all("SELECT face_id FROM face_person WHERE person_id = ?",
+                                                           (pid,))}
+        faces = [f for f in faces if f in current] or faces
+    marks = ",".join("?" * len(faces))
     best = db.query_one("SELECT best_face_id FROM persons WHERE person_id = ?", (pid,)) if pid is not None else None
     best_id = int(best["best_face_id"]) if best and best["best_face_id"] is not None else None
     manual_best = db.query_one("SELECT face_id FROM manual_best_face WHERE person_id = ? AND superseded_by IS NULL",
                                (pid,)) if pid is not None else None
     info = {int(r["face_id"]): dict(r) for r in db.query_all(
-        f"SELECT f.face_id, f.sha256, f.image_id, f.h, f.reject_reason, f.created_at, q.total, q.inter_eye_px, "
+        f"SELECT f.face_id, f.sha256, f.image_id, {size_sql('f')} AS h, f.face_height_src, f.reject_reason, "
+        f"f.created_at, q.total, q.inter_eye_px, "
         f"q.sharpness, q.occlusion_score, fq.value_num AS face_quality, d.cone, d.roll "
         f"FROM faces f LEFT JOIN face_quality q ON q.face_id = f.face_id "
         f"LEFT JOIN face_attribute_ensemble fq ON fq.face_id = f.face_id AND fq.attribute = 'face_quality' "
@@ -508,9 +561,14 @@ def _people_item(db: Database, row: Any) -> dict[str, Any]:
             "similarity": None if sim is None else round(sim, 3), "reason": why,
             "reject_reason": r.get("reject_reason"), "created_at": r.get("created_at")})
     out_faces.sort(key=lambda x: (not x["is_best"], -x["score"], x["face_id"]))
-    return {"group_key": int(row["group_key"]), "person_id": pid, "size": int(row["size"]), "best_face_id": best_id,
+    shown = next((f for f in out_faces if f["is_best"] and not f["hidden"]), None)
+    return {"group_key": int(row["group_key"]), "person_id": pid, "size": len(out_faces), "best_face_id": best_id,
             "manual_best": manual_best is not None, "min_similarity": row["min_similarity"],
-            "domains": json.loads(row["domains_json"] or "[]"), "faces": out_faces}
+            "domains": json.loads(row["domains_json"] or "[]"), "faces": out_faces,
+            # лучший кадр виден (не скрыт и есть в группе); нет — пересчитает следующий проход
+            "best_visible": shown is not None,
+            # годных кадров у человека нет: лучший — наименее плохой из отбракованных (cluster.select_best)
+            "no_good": all(f["reject_reason"] for f in out_faces)}
 
 
 def make_best(db: Database, group_key: int, face_id: int, *, reviewer: str, now: float, auto_remove: bool,

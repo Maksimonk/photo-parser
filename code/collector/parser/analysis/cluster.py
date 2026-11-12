@@ -41,6 +41,7 @@ import numpy as np
 
 from ..db.connection import Database
 from . import face_score
+from .face_height import size_sql
 from .embedders import from_blob, l2_normalize, to_blob
 from .quality import CLUSTER_EXCLUDED
 
@@ -613,7 +614,7 @@ class Member:
     face_quality: Optional[float] = None  # обученная оценка качества лица 0–100 (CR-FIQA/MagFace, ансамбль)
     cone: Optional[float] = None  # поворот головы по фильтру «анфас», градусы
     roll: Optional[float] = None  # наклон набок, градусы
-    face_h: Optional[float] = None  # высота рамки лица, px (D-076)
+    face_h: Optional[float] = None  # высота лица (линия волос — подбородок), px (D-076, D-078)
     sharpness: Optional[float] = None  # резкость кропа лица → размытость 0–100 (D-076)
     visibility: Optional[float] = None  # доля видимого лица 0–1 (face_score.visibility_value, D-076)
 
@@ -648,8 +649,9 @@ def select_best(members: Sequence[Member]) -> tuple[Optional[int], bool]:
     return best.face_id, not clean
 
 
-def _manual_choices(db: Database) -> tuple[set[int], dict[int, int]]:
-    """Лица, убранные решениями по дублям, и ручной выбор лучшего кадра персон."""
+def _manual_choices(db: Database) -> tuple[set[int], dict[int, int], set[int]]:
+    """Лица, убранные решениями по дублям, ручной выбор лучшего кадра персон и лица, оставленные
+    человеком в группе дублей (решение keep)."""
     try:
         # «один человек — одно лицо» (D-064) скрывает лица по итогу этого выбора — в выборе их не учитывать
         excluded = {int(r["face_id"]) for r in db.query_all(
@@ -657,9 +659,12 @@ def _manual_choices(db: Database) -> tuple[set[int], dict[int, int]]:
             f"AND x.decision = 'drop' WHERE COALESCE(d.reviewer, '') != '{PERSON_RULE}'")}
         manual = {int(r["person_id"]): int(r["face_id"]) for r in db.query_all(
             "SELECT person_id, face_id FROM manual_best_face WHERE superseded_by IS NULL")}
+        kept = {int(r["face_id"]) for r in db.query_all(
+            "SELECT face_id FROM face_dup_face_decisions WHERE superseded_by IS NULL AND decision = 'keep' "
+            "AND source = 'manual'")}
     except Exception:  # noqa: BLE001 — база до миграции 003
-        return set(), {}
-    return excluded, manual
+        return set(), {}, set()
+    return excluded, manual, kept
 
 
 def visibility_attrs(db: Database, face_ids: Optional[Iterable[int]] = None) -> dict[int, dict[str, float]]:
@@ -687,14 +692,14 @@ def plan_best_shots(db: Database) -> tuple[list[tuple[int, int, int, int]], list
     Вернуть (лица: person_id, face_id, is_best, duplicate_of_person), (персоны: person_id, best_face_id,
     best_fallback, n_faces) — только строки, которые отличаются от записанных, и счётчики.
     """
-    excluded, manual = _manual_choices(db)
+    excluded, manual, kept_by_human = _manual_choices(db)
     rows = db.query_all(
-        """
+        f"""
         SELECT fp.person_id AS person_id, fp.face_id AS face_id,
                fp.is_best AS is_best, fp.duplicate_of_person AS dup,
                f.reject_reason AS reject_reason,
                q.total AS total, q.inter_eye_px AS inter_eye_px, q.sharpness AS sharpness,
-               q.occlusion_score AS occlusion_score, f.h AS face_h,
+               q.occlusion_score AS occlusion_score, {size_sql('f')} AS face_h,
                fq.value_num AS face_quality, d.cone AS cone, d.roll AS roll
           FROM face_person AS fp
           JOIN faces AS f ON f.face_id = fp.face_id
@@ -732,9 +737,14 @@ def plan_best_shots(db: Database) -> tuple[list[tuple[int, int, int, int]], list
     for person_id, items in grouped.items():
         members = [m for m, _, _ in items]
         kept = [m for m in members if m.face_id not in excluded]
+        # человек сам оставил лицо в группе дублей: «одно лицо» (D-064) скрывает остальные, новые тоже
+        # (face_groups._one_per_person) — лучший кадр из оставленных им, иначе ★ стояла бы на скрытом (D-078)
+        by_human = [m for m in kept if m.face_id in kept_by_human]
         chosen = manual.get(person_id)
         if chosen is not None and any(m.face_id == chosen for m in members):
             best_id, is_fallback = chosen, False
+        elif by_human:
+            best_id, is_fallback = select_best(by_human)
         elif kept:
             best_id, is_fallback = select_best(kept)
         else:
