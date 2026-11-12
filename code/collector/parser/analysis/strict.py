@@ -2,8 +2,8 @@
 
 Правила поверх прежних фильтров (детекция, «анфас», размытие, качество):
 
-* **размер** — линейный размер лица, высота итоговой рамки детекторов (``quality.face_size_px``),
-  не меньше ``min_face_height_px`` (400 px): ``too_small``;
+* **размер** — высота лица от линии роста волос до низа подбородка (``quality.face_size_px``,
+  ``face_height``, D-078), не меньше ``min_face_height_px`` (400 px): ``too_small``;
 * **паспортное соответствие** — грубые нарушения ICAO / ISO/IEC 29794-5 (``analysis/passport``):
   ``passport``; мягкие — только предупреждения в карточке лица;
 * **живое лицо** — CLIP по кропу лица (``face_realness``): вероятность «рисунок, статуя, маска,
@@ -190,7 +190,7 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
 
     out = {"too_small": 0, "returned": 0, "requeued": 0}
     rows = db.query_all(
-        "SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, f.detector, "
+        "SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, f.detector, f.face_height_px, "
         "a.width, a.height, q.inter_eye_px FROM faces f "
         "JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected' "
         "LEFT JOIN face_quality q ON q.face_id = f.face_id ORDER BY f.face_id")
@@ -201,7 +201,8 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
         if face_id in manual or reason in NOT_REAL_FACES or reason in NOT_OVERRIDABLE:
             continue
         det = Detection(x=float(r["x"] or 0), y=float(r["y"] or 0), w=float(r["w"] or 0), h=float(r["h"] or 0),
-                        score=float(r["det_score"] or 0))
+                        score=float(r["det_score"] or 0),
+                        face_height_px=None if r["face_height_px"] is None else float(r["face_height_px"]))
         small = size_reason(cfg, det, r["width"], r["height"]) is not None or (
             r["inter_eye_px"] is not None and float(r["inter_eye_px"]) < cfg.min_inter_eye_px)
         if small and most_severe(reason, REASON_TOO_SMALL) == REASON_TOO_SMALL and reason != REASON_TOO_SMALL:
@@ -238,11 +239,16 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
     if out["too_small"]:
         with db.transaction():
             clustering.update_best_shots(db, now)
+        # лица ушли из персон — группы «Дубли лиц» сразу без них (D-078): иначе до конца прохода
+        # группа показывала бы ушедшие кадры и лучший кадр, которого у человека больше нет
+        from .face_groups import rebuild
+
+        rebuild(db, now=now, auto_remove=cfg.face_dup_auto_remove, one_per_person=cfg.person_one_face)
     return out
 
 
 def size_text(height: Optional[float], cfg: AnalysisConfig) -> str:
-    """«лицо 312 px, нужно от 400» — для «почему отклонено»."""
+    """«мелкое лицо: 312 px по высоте, нужно от 400 px» — для «почему отклонено» (высота — D-078)."""
     if height is None:
         return "мелкое лицо"
     return f"мелкое лицо: {height:.0f} px по высоте, нужно от {cfg.min_face_height_px} px"

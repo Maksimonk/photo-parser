@@ -11,7 +11,7 @@ from __future__ import annotations
 import csv
 import io
 import os
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from ..db.connection import Database
 from .quality import NOT_REAL_FACES
@@ -162,19 +162,49 @@ def table_csv(db: Database, collector_path: str, *, kind: str = "all") -> Iterat
 
 
 
-# --- удаление снимков без лиц (вкладка «База фото» → «лиц нет») -------------------------
+# --- удаление снимков без лиц (вкладка «База фото» → «лиц нет»; автоматически — D-078) -------------
 
 DELETED_DIRNAME = "deleted"  # карантин рядом с orphans/: файлы переносятся, а не стираются
+MANUAL_REASON = "лиц нет — удалено из «Базы фото»"
+AUTO_REASON = ("лиц нет — удалено автоматически после анализа "
+               "(настройка «Автоматически удалять фотографии без лиц»)")
+KEEP_KEY = "keep_no_face"  # metadata_json строки сбора: снимок возвращён из карантина — сам больше не удалять
+
+# автоудаление (D-078) — строже вкладки «лиц нет»: анализ закончен (не «ждёт анализа», заданий
+# этапов нет), файл скачан, не кадр видео, на снимке нет ручных лиц и ручных меток, снимок не
+# возвращали из карантина. Лица с причинами качества (мелкое, поворот…) — лица: такие снимки не «лиц нет»
+_AUTO_ONLY = f"""
+    p.download_status IN ('downloaded', 'duplicate')
+    AND (p.a_status = 'done' OR (p.a_status = 'rejected' AND p.a_reason = 'no_face'))
+    AND COALESCE((SELECT a.source_kind FROM analysis_images a WHERE a.sha256 = p.sha256), 'image') != 'video_frame'
+    AND NOT EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.sha256 = p.sha256
+                    AND j.status IN ('pending', 'in_progress'))
+    AND NOT EXISTS (SELECT 1 FROM manual_faces m WHERE m.sha256 = p.sha256)
+    AND NOT EXISTS (SELECT 1 FROM faces f WHERE f.sha256 = p.sha256 AND (f.detector = 'manual'
+                    OR EXISTS (SELECT 1 FROM manual_labels l WHERE l.face_id = f.face_id)))
+    AND NOT EXISTS (SELECT 1 FROM col.images o WHERE o.sha256 = p.sha256
+                    AND json_extract(o.metadata_json, '$.{KEEP_KEY}') IS NOT NULL)
+"""
+
+
+def auto_candidates(db: Database, collector_path: str) -> list[int]:
+    """Номера снимков, которые автоудаление (D-078) убрало бы сейчас."""
+    if not _attach(db, collector_path):
+        return []
+    rows = db.query_all(f"SELECT p.image_id FROM ({_BASE}) p WHERE {KINDS['no_face'][1]} AND {_AUTO_ONLY} "
+                        "ORDER BY p.image_id")
+    return [int(r["image_id"]) for r in rows]
 
 
 def delete_no_face(db: Database, collector_path: str, image_ids: list[int], *, data_dir: str,
-                   now: float) -> dict[str, Any]:
+                   now: float, auto: bool = False, quarantine_root: Optional[str] = None) -> dict[str, Any]:
     """Убрать выбранные снимки «лиц нет»: файлы — в карантин ``collector/deleted/<время>/``
     (со списком, что откуда), строки сбора — ``deleted`` (метаданные остаются; анализ при
     следующем проходе отметит их «удалено из сбора»).
 
     Берутся только снимки, которые и сейчас в виде «лиц нет» (анализ разобрал, лиц не нашёл);
-    остальные номера пропускаются. Пока идёт сбор — отказ (в базу сбора пишет он).
+    остальные номера пропускаются. ``auto`` — ещё и условия автоудаления (``_AUTO_ONLY``). Пока
+    идёт сбор — отказ (в базу сбора пишет он). Вернуть — ``restore_deleted`` (``scraper restore-deleted``).
     """
     import datetime as _dt
     import json
@@ -188,23 +218,31 @@ def delete_no_face(db: Database, collector_path: str, image_ids: list[int], *, d
         raise RuntimeError("идёт сбор — удалять можно, когда он закончится")
     ids = sorted({int(i) for i in image_ids})
     if not ids:
-        return {"deleted": 0, "skipped": 0, "files": 0}
+        return {"deleted": 0, "skipped": 0, "files": 0, "photos": 0}
     if not _attach(db, collector_path):
         raise RuntimeError("нет базы сбора")
-    marks = ", ".join("?" * len(ids))
-    rows = db.query_all(f"SELECT p.image_id, p.sha256 FROM ({_BASE}) p WHERE {KINDS['no_face'][1]} "
-                        f"AND p.image_id IN ({marks})", ids)
-    shas = {r["sha256"] for r in rows if r["sha256"]}
+    rows: list[Any] = []
+    for start in range(0, len(ids), 900):
+        chunk = ids[start:start + 900]
+        rows += db.query_all(f"SELECT p.image_id, p.sha256 FROM ({_BASE}) p WHERE {KINDS['no_face'][1]} "
+                             + (f"AND {_AUTO_ONLY} " if auto else "")
+                             + f"AND p.image_id IN ({', '.join('?' * len(chunk))})", chunk)
+    shas = sorted({r["sha256"] for r in rows if r["sha256"]})
     if not shas:
-        return {"deleted": 0, "skipped": len(ids), "files": 0}
+        return {"deleted": 0, "skipped": len(ids), "files": 0, "photos": 0}
     cdb = Database(collector_path)
     try:
         # файл один на содержимое: все строки с этим sha (повторы картинки) уходят вместе
-        files = cdb.query_all(
-            f"SELECT image_id, path, source_url, sha256 FROM images WHERE sha256 IN ({', '.join('?' * len(shas))}) "
-            "AND path IS NOT NULL AND download_status IN ('downloaded', 'duplicate')", sorted(shas))
+        files: list[Any] = []
+        for start in range(0, len(shas), 900):
+            chunk = shas[start:start + 900]
+            files += cdb.query_all(
+                f"SELECT image_id, path, source_url, sha256, download_status FROM images WHERE sha256 IN "
+                f"({', '.join('?' * len(chunk))}) AND path IS NOT NULL "
+                "AND download_status IN ('downloaded', 'duplicate')", chunk)
         stamp = _dt.datetime.fromtimestamp(now).strftime("%Y%m%d-%H%M%S")
-        quarantine = os.path.join(base_config.collector_dir(), DELETED_DIRNAME, stamp)
+        root = quarantine_root or os.path.join(base_config.collector_dir(), DELETED_DIRNAME)
+        quarantine = os.path.join(root, stamp + ("-no-face" if auto else ""))
         moved, manifest = 0, []
         for path in sorted({r["path"] for r in files}):
             src = os.path.join(data_dir, path)
@@ -213,15 +251,87 @@ def delete_no_face(db: Database, collector_path: str, image_ids: list[int], *, d
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 shutil.move(src, dest)
                 moved += 1
-            manifest.append({"path": path, "images": [{"image_id": int(r["image_id"]), "source_url": r["source_url"]}
+            manifest.append({"path": path, "images": [{"image_id": int(r["image_id"]), "source_url": r["source_url"],
+                                                       "sha256": r["sha256"], "status": r["download_status"]}
                                                       for r in files if r["path"] == path]})
         if manifest:
             os.makedirs(quarantine, exist_ok=True)
             with open(os.path.join(quarantine, "manifest.json"), "w", encoding="utf-8") as fh:
-                json.dump({"deleted_at": now, "reason": "лиц нет — удалено из «Базы фото»", "files": manifest},
+                json.dump({"deleted_at": now, "reason": AUTO_REASON if auto else MANUAL_REASON, "files": manifest},
                           fh, ensure_ascii=False, indent=1)
         touched = ImageRepository(cdb).mark_files_deleted({r["path"] for r in files})
     finally:
         cdb.close()
-    return {"deleted": touched, "skipped": len(ids) - len(rows), "files": moved,
+    return {"deleted": touched, "skipped": len(ids) - len(rows), "files": moved, "photos": len(shas),
             "quarantine": quarantine if manifest else None}
+
+
+def auto_delete_no_face(db: Database, collector_path: str, *, data_dir: str, now: float,
+                        quarantine_root: Optional[str] = None,
+                        log: Callable[[str], None] = lambda _m: None) -> dict[str, Any]:
+    """После прохода анализа (D-078): снимки без лиц — в карантин. Идёт сбор — отложить (не ошибка).
+
+    Журнал — строкой в журнал прохода (``analysis.log``) и в ``activity.log``."""
+    from .. import config as base_config
+    from ..activity import log as activity_log
+    from ..locks import is_locked
+
+    ids = auto_candidates(db, collector_path)
+    if not ids:
+        return {"deleted": 0, "photos": 0, "files": 0}
+    if is_locked(base_config.collector_lock_path()):
+        log(f"[*] фото без лиц: {len(ids)} ждут удаления — идёт сбор, удалю после него")
+        return {"deferred": len(ids), "deleted": 0, "photos": 0, "files": 0}
+    res = delete_no_face(db, collector_path, ids, data_dir=data_dir, now=now, auto=True,
+                         quarantine_root=quarantine_root)
+    if res.get("photos"):
+        where = res.get("quarantine") or ""
+        log(f"[+] фото без лиц: удалено автоматически {res['photos']} снимков (файлов {res['files']}, строк "
+            f"сбора {res['deleted']}) → карантин {where}; вернуть: python -m scraper restore-deleted \"{where}\"")
+        activity_log("photos_no_face_deleted", where,
+                     f"снимков {res['photos']}, файлов {res['files']}, строк сбора {res['deleted']}", level="warn")
+    return res
+
+
+def restore_deleted(quarantine: str, collector_path: str, *, data_dir: str) -> dict[str, Any]:
+    """Вернуть снимки из карантина «лиц нет» (``manifest.json`` с ``files``): файлы — на место, строки
+    сбора — снова скачанными, с пометкой ``keep_no_face`` (автоудаление их больше не трогает). Анализ
+    при следующем проходе увидит файлы и разберёт снимки заново. Пока идёт сбор — отказ."""
+    import json
+    import shutil
+
+    from .. import config as base_config
+    from ..locks import is_locked
+
+    if is_locked(base_config.collector_lock_path()):
+        raise RuntimeError("идёт сбор — возвращать можно, когда он закончится")
+    with open(os.path.join(quarantine, "manifest.json"), encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    if "files" not in manifest:
+        raise ValueError("это не карантин «лиц нет»: склеенные копии фото (D-076) так не возвращаются")
+    out = {"files": 0, "rows": 0, "missing": 0, "occupied": 0}
+    keep = f"$.{KEEP_KEY}"
+    cdb = Database(collector_path)
+    try:
+        for item in manifest["files"]:
+            rel = item["path"]
+            src, dest = os.path.join(quarantine, rel), os.path.join(data_dir, rel)
+            if os.path.exists(dest):
+                out["occupied"] += 1  # на месте уже другой файл — не затираем
+                continue
+            if not os.path.isfile(src):
+                out["missing"] += 1
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.move(src, dest)
+            out["files"] += 1
+            with cdb.transaction():
+                for im in item.get("images") or []:
+                    cur = cdb.execute(
+                        "UPDATE images SET download_status = ?, metadata_json = json_set(COALESCE(metadata_json, "
+                        "'{}'), ?, ?) WHERE image_id = ? AND path = ? AND download_status = 'deleted'",
+                        (im.get("status") or "downloaded", keep, manifest.get("deleted_at"), int(im["image_id"]), rel))
+                    out["rows"] += cur.rowcount or 0
+    finally:
+        cdb.close()
+    return out

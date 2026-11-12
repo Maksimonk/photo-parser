@@ -50,7 +50,8 @@ _SETTINGS_SKIP = frozenset({
     "completeness_check_minutes", "completeness_retry_hours", "batch_size", "max_attempts", "retry_base_seconds",
     "retry_max_seconds", "lease_seconds", "export_jpeg_quality", "cutout_min_share", "face_crop_margin",
     "auto_calibrate", "auto_calibrate_every", "probe_auto", "probe_auto_min_new_labels",
-    "probe_auto_min_interval_minutes", "probe_auto_time_budget_seconds", "pose_tolerance"})
+    "probe_auto_min_interval_minutes", "probe_auto_time_budget_seconds", "pose_tolerance",
+    "auto_delete_no_face"})
 # библиотеки, от которых зависят версии ответов (OpenCV — в версии SFace/YuNet, open_clip — CLIP…)
 _LIBS = ("opencv-python", "opencv-python-headless", "opencv-contrib-python", "onnxruntime", "numpy", "torch",
          "open_clip_torch", "mediapipe", "facenet-pytorch", "timm", "insightface")
@@ -439,15 +440,39 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
     def group_items() -> list[Item]:
         from .face_groups import groups_stale
 
+        from .face_groups import problems
+
+        bad = problems(db)
         return [Item("groups", "Группы дублей и «один человек — одно лицо» устарели",
                      groups_stale(db, auto_remove=cfg.face_dup_auto_remove, one_per_person=cfg.person_one_face),
-                     "best", unit="групп")]
+                     "best", unit="групп"),
+                Item("groups_best", "Группы дублей без видимого лучшего кадра", len({b["group_key"] for b in bad}),
+                     "best", unit="групп", detail="; ".join(f"группа {b['group_key']}: {b['problem']}"
+                                                            for b in bad[:3]))]
 
     def folder_items() -> list[Item]:
         if not cfg.photos_folders or not photos_dir:
             return []
         return [folders_stale(db, cfg, photos_dir)] if os.path.isfile(
             os.path.join(photos_dir, "faces", ".manifest.json")) else []
+
+    def height_items() -> list[Item]:
+        from .face_height import stale_count
+
+        # последний проход шёл без измерителя (подставленные модели, нет весов MediaPipe) — мерить нечем
+        if manifest.get("face_height_meter") is False:
+            return []
+        return [Item("face_height", "Высота лица (линия волос — подбородок) не измерена", stale_count(db),
+                     "attributes", unit="лиц")]
+
+    def no_face_items() -> list[Item]:
+        if not getattr(cfg, "auto_delete_no_face", False) or not collector_path or not os.path.isfile(collector_path):
+            return []
+        from .photo_base import auto_candidates
+
+        return [Item("no_face_delete", "Фото без лиц ждут автоудаления (в карантин)",
+                     len(auto_candidates(db, collector_path)), "best",
+                     detail="удаляются после прохода анализа; во время сбора — после него")]
 
     def changed_items() -> list[Item]:
         changes = fingerprint_changes(manifest.get("fingerprint"), fingerprint(cfg))
@@ -457,7 +482,7 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
     for name, fn in (("pose", pose_items), ("attributes", attribute_items), ("ensemble", ensemble_items),
                      ("alpha", alpha_items), ("embed", embed_items), ("persons", person_items),
                      ("pairs", pair_items), ("groups", group_items), ("folders", folder_items),
-                     ("changed", changed_items)):
+                     ("face_height", height_items), ("no_face", no_face_items), ("changed", changed_items)):
         step(name, fn)
     report.seconds = time.monotonic() - started
     return report

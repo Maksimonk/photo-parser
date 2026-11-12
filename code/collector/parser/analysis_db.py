@@ -1072,6 +1072,17 @@ def _025_photo_dups(db: Database) -> None:
             db.execute(sql)
 
 
+# --- 026: высота лица от линии роста волос до подбородка (D-078, analysis/face_height.py) ------------
+# NULL — не измерена (лица до D-078 мерит face_height.backfill в начале прохода анализа).
+def _026_face_height(db: Database) -> None:
+    with db.transaction():
+        have = _columns(db, "faces")
+        if "face_height_px" not in have:
+            db.execute("ALTER TABLE faces ADD COLUMN face_height_px REAL")
+        if "face_height_src" not in have:
+            db.execute("ALTER TABLE faces ADD COLUMN face_height_src TEXT")
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. Сводка по картинке для дашборда — v_image_summary (020).
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -1112,6 +1123,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(21, "021_current_manual_unique", run=_021_current_manual_unique),
     Migration(22, "022_analysis_state", _STATE_SCHEMA),
     Migration(25, "025_photo_dups", run=_025_photo_dups),
+    Migration(26, "026_face_height", run=_026_face_height),
 )
 
 

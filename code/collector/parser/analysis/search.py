@@ -28,6 +28,7 @@ from .quality import (NOT_REAL_FACES, REASON_BLURRY, REASON_DUPLICATE, REASON_EX
                       REASON_LOW_QUALITY, REASON_MANUAL_REJECTED, REASON_MANUAL_REMOVED, REASON_NOT_FACE,
                       REASON_NOT_LIVE, REASON_NOT_PHOTO, REASON_PASSPORT, REASON_POSE_NOT_FRONTAL, REASON_POSE_TILTED,
                       REASON_SOURCE_DELETED, REASON_TOO_SMALL, blur_degree, sharpness_for_blur)
+from .face_height import size_sql
 from .taxonomy import UNABLE
 
 # признаки для фильтров: только наблюдаемые (чувствительные — тон кожи, этничность — нет)
@@ -49,7 +50,7 @@ _MANUAL_NOT_FRONTAL = ("slight_turn", "strong_turn", "profile")
 SORTS = {
     "quality": ("COALESCE(quality, -1)", "desc"),
     "frontal": ("COALESCE(cone, 1e9)", "asc"),
-    "size": ("COALESCE(h, 0)", "desc"),  # линейный размер лица — высота рамки (D-057)
+    "size": ("COALESCE(size_px, 0)", "desc"),  # высота лица от линии волос до подбородка (D-057, D-078)
     "date": ("face_id", "desc"),
     "age": ("COALESCE(age, 1e9)", "asc"),  # сначала младшие; без возраста — в конце
     "age_desc": ("COALESCE(age, -1)", "desc"),  # сначала старшие
@@ -78,7 +79,7 @@ class Query:
     reason: Optional[str] = None  # причина отказа (для «отклонённых»), DUP_HIDDEN, POSE_UNCERTAIN
     attributes: dict[str, str] = field(default_factory=dict)
     min_eye: Optional[float] = None  # px между глазами
-    min_size: Optional[float] = None  # px: высота рамки лица (линейный размер, D-057)
+    min_size: Optional[float] = None  # px: высота лица от линии волос до подбородка (D-057, D-078)
     # ручное решение по отбору: unreviewed — ещё нет; accept — «всё же годное»; reject — отказ подтверждён
     review: Optional[str] = None
     min_quality: Optional[float] = None  # 0–1
@@ -166,7 +167,8 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
            f"ELSE CAST(mage.value AS REAL) END) ELSE eage.value_num END)")
     age_group = _AGE_GROUP_SQL.format(a=age)
     sql = f"""
-        SELECT f.face_id, f.sha256, f.image_id, f.w, f.h, f.det_score, f.reject_reason, f.detector,
+        SELECT f.face_id, f.sha256, f.image_id, f.w, f.h, {size_sql('f')} AS size_px, f.face_height_src AS size_src,
+               f.det_score, f.reject_reason, f.detector,
                q.total AS quality, q.sharpness, q.inter_eye_px, fq.value_num AS face_quality,
                d.cone, d.yaw, d.pitch, d.roll, d.spread, d.reason AS pose_reason, d.fallback AS pose_fallback,
                d.used AS pose_used,
@@ -307,7 +309,7 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
         where.append("inter_eye_px >= ?")
         params.append(float(q.min_eye))
     if q.min_size is not None:
-        where.append("h >= ?")
+        where.append("size_px >= ?")
         params.append(float(q.min_size))
     if q.review == "unreviewed":
         where.append("selection IS NULL")
@@ -401,11 +403,11 @@ def face_status(db: Database, face_id: int, cfg: AnalysisConfig) -> Optional[dic
     out["blur"] = blur_degree(out.get("sharpness"))
     out["direction"] = direction(out.get("yaw"), out.get("pitch"))
     out["max_cone"] = _default_cone(cfg)
-    out["size_px"] = out.get("h")
+    out["size_src"] = out.get("size_src")
     out["min_face_height_px"] = cfg.min_face_height_px
     return {k: out.get(k) for k in ("status", "why", "cone", "yaw", "pitch", "roll", "direction", "max_cone",
                                     "manual_pose", "pose_reason", "reject_reason", "selection", "size_px",
-                                    "min_face_height_px", "passport", "not_live")}
+                                    "size_src", "min_face_height_px", "passport", "not_live")}
 
 
 def _strict_details(db: Database, it: dict[str, Any], cfg: AnalysisConfig, *, warnings: bool = False) -> None:
@@ -622,9 +624,11 @@ def _reason_text(row: dict[str, Any], cfg: AnalysisConfig, reason: Optional[str]
         return (f"голова наклонена набок на {_deg(roll, cfg.pose_max_roll)}, допустимо до {cfg.pose_max_roll:.0f}°"
                 if roll is not None and cfg.pose_max_roll is not None else "голова наклонена набок")
     if reason == REASON_TOO_SMALL:
-        height = row.get("h")
+        height = row.get("size_px")
         if height is not None and cfg.min_face_height_px > 0 and height < cfg.min_face_height_px:
-            return f"мелкое лицо: {height:.0f} px по высоте, нужно от {cfg.min_face_height_px} px"
+            from .strict import size_text
+
+            return size_text(height, cfg)
         eye = row.get("inter_eye_px")
         if eye is not None and eye < cfg.min_inter_eye_px:
             return f"мелкое лицо: {eye:.0f} px между глазами, нужно от {cfg.min_inter_eye_px:.0f}"
@@ -744,7 +748,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
         attrs = it.get("attributes") or {}
         out.writerow([it["face_id"], status_ru.get(it["status"], it["status"]), it.get("why") or "",
                       num(it.get("cone")), num(it.get("yaw")), num(it.get("pitch")), num(it.get("roll")),
-                      num(it.get("h"), 0), num(it.get("inter_eye_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
+                      num(it.get("size_px"), 0), num(it.get("inter_eye_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
                       num(it.get("age"), 0),
                       *[labels[a].get(attrs[a], attrs[a]) if a in attrs else "" for a in FILTER_ATTRS],
                       it.get("domain") or "", it.get("person_id") or "", it.get("image_id") or ""])

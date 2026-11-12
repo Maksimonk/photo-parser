@@ -878,6 +878,44 @@ def _register_dedup(subparsers: Any) -> None:
     dedup.add_argument("--json", action="store_true", help="сводку — JSON в stdout")
     dedup.set_defaults(func=cmd_dedup)
 
+    restore = subparsers.add_parser(
+        "restore-deleted",
+        help="вернуть фото «лиц нет» из карантина collector/deleted/<время>/ (D-078)",
+        description=(
+            "Фото без лиц (удалённые кнопкой в «Базе фото» или автоматически после анализа) лежат в "
+            "карантине data/collector/deleted/<время>/ со списком manifest.json. Команда переносит файлы на "
+            "место, строки сбора снова «скачано» и помечает их: автоудаление их больше не трогает. Анализ "
+            "разберёт их при следующем проходе. Идёт сбор — отказ (код 2)."
+        ),
+    )
+    restore.add_argument("folder", help="папка карантина (data/collector/deleted/<время>)")
+    restore.set_defaults(func=cmd_restore_deleted)
+
+
+def cmd_restore_deleted(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    from ..activity import log as activity_log
+    from . import photo_base
+
+    collector_db, _analysis_db = db_paths(args)
+    folder = os.path.abspath(args.folder)
+    if not os.path.isfile(os.path.join(folder, "manifest.json")):
+        out(f"[!] restore-deleted: в {folder} нет manifest.json")
+        return 1
+    try:
+        res = photo_base.restore_deleted(folder, collector_db or base_config.db_path(), data_dir=base_config.data_dir())
+    except RuntimeError as exc:
+        out(f"[!] restore-deleted: {exc}")
+        return 2
+    except ValueError as exc:
+        out(f"[!] restore-deleted: {exc}")
+        return 1
+    activity_log("photos_restored", folder, json.dumps(res, ensure_ascii=False), level="ok")
+    out(f"[+] возвращено файлов {res['files']}, строк сбора {res['rows']}"
+        + (f"; нет в карантине {res['missing']}" if res["missing"] else "")
+        + (f"; на месте уже другой файл (не тронут) {res['occupied']}" if res["occupied"] else "")
+        + ". Анализ разберёт их при следующем проходе.")
+    return 0
+
 
 def cmd_dedup(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
     as_json = bool(getattr(args, "json", False))

@@ -300,7 +300,7 @@ def test_migration_025_from_022(tmp_path):
     assert current_version(db) == 22 and db.query_one(
         "SELECT 1 AS x FROM sqlite_master WHERE name = 'photo_merges'") is None
     apply_migrations(db, migrations=ANALYSIS_MIGRATIONS)
-    assert current_version(db) == 25
+    assert current_version(db) >= 25  # дальше — новые миграции (026: высота лица, D-078)
     assert {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type = 'table'")} >= {
         "photo_merges", "photo_pair_checks"}
     assert any(n.endswith(".bak") and "pre-025" in n for n in os.listdir(tmp_path / "backups"))

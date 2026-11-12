@@ -880,10 +880,12 @@ def _pending(db: Database, face_id: int) -> bool:
 
 def person_detail(db: Database, person_id: int) -> dict[str, Any]:
     from .cluster import Member, best_score, visibility_attrs
+    from .face_height import size_sql
     from .face_score import explain, visibility_value
 
     faces = [dict(r) for r in db.query_all(
-        "SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.reject_reason, fp.is_best, "
+        f"SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, {size_sql('f')} AS size_px, "
+        "f.face_height_src AS size_src, f.reject_reason, fp.is_best, "
         "fp.similarity, q.total AS quality, q.inter_eye_px, q.sharpness, q.occlusion_score, "
         "fq.value_num AS face_quality, d.cone, d.roll, "
         "(f.face_id IN (SELECT face_id FROM excluded_faces)) AS excluded "
@@ -897,7 +899,7 @@ def person_detail(db: Database, person_id: int) -> dict[str, Any]:
     for f in faces:
         visibility, _src = visibility_value(vis.get(int(f["face_id"]), {}), f["occlusion_score"])
         member = Member(int(f["face_id"]), f["quality"], f["reject_reason"], f["inter_eye_px"],
-                        f["face_quality"], f["cone"], f["roll"], face_h=f["h"], sharpness=f["sharpness"],
+                        f["face_quality"], f["cone"], f["roll"], face_h=f["size_px"], sharpness=f["sharpness"],
                         visibility=visibility)
         score, parts = best_score(member)
         f["best_score"], f["best_parts"] = round(score, 3), {k: round(v, 2) for k, v in parts.items()}
