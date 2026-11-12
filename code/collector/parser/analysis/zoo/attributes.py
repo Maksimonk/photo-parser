@@ -366,6 +366,10 @@ class MediaPipeLandmarker:
         i = pick_landmarks(result.face_landmarks, (d.x - cx0, d.y - cy0, d.w, d.h), crop.shape[1], crop.shape[0])
         if i is None:  # MediaPipe нашёл в кропе только соседа: ответ был бы о чужом лице
             return [Prediction(a, null_reason="other_face") for a in self.attributes]
+        from .zones import MESH_KEY, mesh_points
+
+        # точки — в кэш лица: видимость по зонам (face_zones) не гоняет MediaPipe второй раз
+        ctx._cache[MESH_KEY] = (mesh_points(result, i, crop.shape, (cx0, cy0)), None)
         shapes = {c.category_name: float(c.score) for c in (result.face_blendshapes or [[]] * (i + 1))[i]}
         out: list[Prediction] = []
         yaw = pitch = roll = None
@@ -488,6 +492,12 @@ class FaceParsing:
         self._input = self._session.get_inputs()[0].name
 
     def segment(self, ctx: FaceContext) -> tuple[np.ndarray, tuple[int, int], float]:
+        key = f"seg:{self.name}"  # маска — в кэш лица: её же берёт видимость по зонам (face_zones)
+        if key not in ctx._cache:
+            ctx._cache[key] = self._segment(ctx)
+        return ctx._cache[key]
+
+    def _segment(self, ctx: FaceContext) -> tuple[np.ndarray, tuple[int, int], float]:
         crop, offset = ctx.crop(margin=0.4, square=True)
         size = 512
         rgb = cv2.cvtColor(cv2.resize(crop, (size, size)), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0

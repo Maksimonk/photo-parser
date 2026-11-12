@@ -275,7 +275,8 @@ def _sync_items(db: Database, collector_path: Optional[str]) -> list[Item]:
     new = len(shas - known)
     # как Pipeline._sweep_deleted: в анализе есть, в сборе нет — лица выйдут из персон
     gone = sum(1 for r in db.query_all(
-        "SELECT sha256 FROM analysis_images WHERE (reject_reason IS NULL OR reject_reason != 'source_deleted') "
+        "SELECT sha256 FROM analysis_images WHERE (reject_reason IS NULL OR reject_reason NOT IN "
+        "('source_deleted', 'merged')) "  # merged: копия склеена с лучшей (D-076) — как в _sweep_deleted
         "AND source_kind != 'video_frame'") if str(r["sha256"]) not in shas)
     known_videos = {str(r["sha256"]) for r in db.query_all("SELECT sha256 FROM analysis_videos")}
     return [Item("sync", "Новые фото сбора ещё не в анализе", new + gone, "prefilter",
@@ -475,8 +476,10 @@ def folders_stale(db: Database, cfg: Any, photos_dir: str) -> Item:
 
     faces_man, ann_man = manifest("faces"), manifest("annotated")
     marks = ",".join("?" * len(FALSE_FACES))
-    real = db.query_all(f"SELECT face_id, sha256 FROM faces WHERE COALESCE(reject_reason, '') NOT IN ({marks})",
-                        tuple(sorted(FALSE_FACES)))
+    # как folders.run: лица склеенной худшей копии снимка (D-076) в папки не идут — файла нет
+    real = db.query_all(f"SELECT f.face_id, f.sha256 FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 "
+                        f"WHERE COALESCE(f.reject_reason, '') NOT IN ({marks}) "
+                        "AND COALESCE(a.reject_reason, '') != 'merged'", tuple(sorted(FALSE_FACES)))
     key = CropSettings.from_config(cfg).key()
     parts = []
     if faces_man.get("params") != key:

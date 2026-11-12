@@ -47,7 +47,9 @@ PART_LABELS = {"pose": "поворот", "pixels": "пиксели лица", "b
                "quality": "качество (модель)", "roll": "наклон"}
 
 # признаки ансамбля, из которых берётся видимость (запрос в cluster.plan_best_shots)
-VISIBILITY_ATTRS_SQL = ("attribute LIKE '%visib%' OR attribute LIKE '%occlu%' OR attribute LIKE '%zone%'")
+# vis_total — итог видимости по зонам (D-075, analysis/visibility.py)
+VISIBILITY_ATTRS_SQL = ("attribute LIKE '%visib%' OR attribute LIKE '%occlu%' OR attribute LIKE '%zone%' "
+                        "OR attribute = 'vis_total'")
 
 # шкала размытости — та же, что в «Найдено» (quality.blur_degree, D-074); пока ветка D-074 не
 # влита — та же формула здесь (резкость 150 и выше — 0, 5 и ниже — 100, логарифм)
@@ -85,11 +87,13 @@ def visibility_value(attrs: Mapping[str, Any], occlusion_score: Optional[float] 
                      ) -> tuple[Optional[float], Optional[str]]:
     """Доля видимого лица 0–1 и откуда она взята — лучшее из доступного.
 
-    1. Общая видимость по зонам (D-075): числовой признак ансамбля, в имени которого есть «zone» и
-       «visib»/«visible» (при нескольких — с «overall»/«total»/«all» в имени, иначе первый по имени).
-       Появится после слияния ветки видимости — подхватится сам, без правки этой функции.
+    1. Общая видимость по зонам (D-075): ``vis_total`` — взвешенное среднее зон (овал, глаза, рот,
+       ноздри, уши; не видные по ракурсу не в счёт); иначе числовой признак ансамбля, в имени которого
+       есть «zone» и «visib»/«visible» (при нескольких — с «overall»/«total»/«all» в имени).
     2. ``visible_pct`` ансамбля (0–100). 3. 1 − ``occlusion_pct``. 4. ``occlusion_score`` по точкам.
     """
+    if _share(attrs.get("vis_total")) is not None:
+        return _share(attrs["vis_total"]), "vis_total"
     zone = sorted(k for k, v in attrs.items()
                   if "zone" in k and ("visib" in k or "visible" in k) and _share(v) is not None)
     if zone:

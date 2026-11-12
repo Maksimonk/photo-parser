@@ -214,6 +214,12 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                 cache_dir=os.path.join(os.path.dirname(ctx.analysis_path), "pose_explain"),
                 live_run=_one(query, "live") == "1", extra=_one(query, "extra") == "1")
             return (200, data) if data else (404, {"error": "нет лица"})
+        if route.startswith("zones/"):  # видимость лица по зонам, посчитанная сейчас (D-075)
+            from ..analysis.zoo import zones
+
+            data = zones.explain(db, int(route[len("zones/"):]), _analysis_config(), data_dir=ctx.data_dir,
+                                 cache_dir=os.path.join(os.path.dirname(ctx.analysis_path), "zones_explain"))
+            return (200, data) if data else (404, {"error": "нет лица"})
         if route == "search":
             from ..analysis import search
 
