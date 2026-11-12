@@ -344,7 +344,7 @@ class Pipeline:
         rows = self.db.query_all(
             """
             SELECT sha256 FROM analysis_images
-             WHERE (reject_reason IS NULL OR reject_reason != ?)
+             WHERE (reject_reason IS NULL OR reject_reason NOT IN (?, 'merged'))  -- merged: склеен с лучшей (D-076)
                AND source_kind != 'video_frame'  -- кадров видео в коллекторе нет по построению
                AND sha256 NOT IN (SELECT sha256 FROM temp.sync_seen)
             """,
@@ -563,6 +563,13 @@ class Pipeline:
         is_frame = row["source_kind"] == SOURCE_VIDEO_FRAME
         index = None if is_frame else self._dup_index
         matches = index.query(phash, exclude=job.sha256) if index is not None and phash else []
+        if matches:
+            # dHash серый и грубый (разные флаги с одинаковой яркостью — расстояние 0): совпадение —
+            # только если и по пикселям тот же снимок (D-076, photo_dups.compare)
+            from . import photo_dups
+
+            matches = photo_dups.verified_matches(self.db, job.sha256, image, matches, data_dir=self.data_dir,
+                                                  area=area, now=self.now)
         decision = decide(job.sha256, area, matches)
         now = self.now()
         with self.db.transaction():
@@ -1768,6 +1775,8 @@ def run_analysis(
                 summary["sync"] = pipeline.sync(collector_path)
                 if "error" in summary["sync"]:
                     note(f"sync пропущен: {summary['sync']['error']}")
+                if cfg.phash_threshold >= 0:  # --skip dedup / порог < 0 — поиск дублей выключен
+                    summary["photo_dups_revived"] = _photo_dups_recheck(db, queue, dataset_root, now, log)
             do_recluster = recluster
             if STAGE_CLUSTER in stage_list and not do_recluster:
                 # сменился эмбеддер личности (D-064: SFace → ArcFace): основной вектор — из уже
@@ -1789,6 +1798,10 @@ def run_analysis(
             if do_recluster and STAGE_CLUSTER not in stage_list:
                 summary["recluster"] = pipeline.recluster()
                 log(f"[+] recluster: {summary['recluster']}")
+            if STAGE_PREFILTER in stage_list and cfg.photo_dups_auto and cfg.phash_threshold >= 0 and limit is None:
+                # полные дубли фото (D-076): после этапов — у лучшей копии уже найдены лица, ручное
+                # с худшей переносится на них; идёт сбор — в следующий проход
+                summary["photo_dups"] = _photo_dups_merge(db, queue, collector_path, dataset_root, now, log)
             if STAGE_CLUSTER in stage_list or do_recluster:
                 from .face_dups import PairSettings, update_pairs
 
@@ -1799,6 +1812,14 @@ def run_analysis(
                                  near_identical_clip=cfg.face_dup_clip,
                                  auto_remove=cfg.face_dup_auto_remove),
                     now=now(), primary=cfg.cluster_embedder, log=log)
+            if STAGE_CLUSTER in stage_list or do_recluster:
+                # персона с уверенно разным полом — разные люди (D-076, identity_guard)
+                from . import identity_guard
+
+                split = identity_guard.split_by_gender(db, now(), model=cfg.cluster_embedder)
+                if split["persons"]:
+                    summary["identity_split"] = split
+                    note(f"персоны с уверенно разным полом разделены: {split['persons']} (лиц {split['faces']})")
             if STAGE_CLUSTER in stage_list or do_recluster:
                 # лица одного следа в видео — один человек (D-066): свести в одну персону до выбора лучшего
                 tracks = video_tracks.merge_tracks(db, now(), model=cfg.cluster_embedder)
@@ -1875,3 +1896,27 @@ def run_analysis(
         level="ok",
     )
     return summary
+
+
+def _photo_dups_recheck(db: Database, queue: JobQueue, data_dir: str, now: Callable[[], float],
+                        log: Callable[[str], None]) -> int:
+    """Почти-дубли по одному dHash, которые по пикселям разные снимки, — снова в анализ (D-076)."""
+    from . import photo_dups
+
+    try:
+        return photo_dups.recheck_links(db, data_dir=data_dir, now=now, queue=queue, log=log)
+    except Exception as exc:  # noqa: BLE001 — проверка дублей не роняет анализ
+        log(f"[!] дубли фото: проверка прежних почти-дублей не удалась: {type(exc).__name__}: {exc}")
+        return 0
+
+
+def _photo_dups_merge(db: Database, queue: JobQueue, collector_path: str, data_dir: str,
+                      now: Callable[[], float], log: Callable[[str], None]) -> dict[str, Any]:
+    """Склейка полных дублей фото после этапов прохода (D-076)."""
+    from . import photo_dups
+
+    try:
+        return photo_dups.run(db, collector_path, data_dir=data_dir, now=now, queue=queue, log=log).as_dict()
+    except Exception as exc:  # noqa: BLE001 — склейка не роняет анализ; файлы и строки — по шагам с откатом
+        log(f"[!] дубли фото: склейка не удалась: {type(exc).__name__}: {exc}")
+        return {"error": f"{type(exc).__name__}: {exc}"}

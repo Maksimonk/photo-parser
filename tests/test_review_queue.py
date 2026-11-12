@@ -171,10 +171,9 @@ def test_identity_question_belongs_to_new_face_and_writes_constraint(adb):
     with adb.transaction():
         adb.execute("INSERT INTO persons (person_id, n_faces, best_face_id) VALUES (5, 2, 1)")
     fid = flag(adb, None, "identity", "identity_disagree", 0.7, pair=(1, 3), person_id=5)
-    data = review.list_face_queue(adb)
-    assert [i["face_id"] for i in data["items"]] == [3]  # лицо 1 — лучший кадр, вопрос у нового
-    q = data["items"][0]["questions"][0]
-    assert q["kind"] == "identity" and q["other_face"] == 1 and q["key"] == f"identity:{fid}"
+    # «тот же ли человек?» в очередь «Разметить» не попадает — решается сам (D-076, «Дубли лиц»)
+    assert review.list_face_queue(adb)["items"] == [] and review.queue_counts(adb)["faces"] == 0
+    # прежний ответ (карточка лица, старые ссылки) по-прежнему пишет ограничение
     now = time.time()
     out = review.answer_face(adb, 3, [{"check": "identity", "action": "no", "flag_id": fid}], reviewer="me", now=now)
     c = adb.query_one("SELECT * FROM manual_face_constraints")

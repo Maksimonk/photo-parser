@@ -429,6 +429,8 @@ def _queue_where(min_severity: float, include_rejected: bool, check: Optional[st
         WITH q AS (
             SELECT {_QFACE} AS face_id, rf.severity, {_QKEY} AS qkey, rf.attribute_or_check AS chk
               FROM review_flags rf WHERE rf.status = 'open' AND rf.severity >= ? AND {hide}
+               -- «тот же ли человек?» решается сам (D-076: один человек — одно лицо, «Дубли лиц»)
+               AND rf.attribute_or_check != '{IDENTITY_CHECK}'
         ), agg AS (
             SELECT face_id, MAX(severity) AS max_sev, COUNT(DISTINCT qkey) AS n_q
               FROM q WHERE face_id IS NOT NULL GROUP BY face_id
@@ -877,22 +879,29 @@ def _pending(db: Database, face_id: int) -> bool:
 
 
 def person_detail(db: Database, person_id: int) -> dict[str, Any]:
-    from .cluster import Member, best_score
+    from .cluster import Member, best_score, visibility_attrs
+    from .face_score import explain, visibility_value
 
     faces = [dict(r) for r in db.query_all(
         "SELECT f.face_id, f.sha256, f.image_id, f.x, f.y, f.w, f.h, f.reject_reason, fp.is_best, "
-        "fp.similarity, q.total AS quality, q.inter_eye_px, fq.value_num AS face_quality, d.cone, d.roll, "
+        "fp.similarity, q.total AS quality, q.inter_eye_px, q.sharpness, q.occlusion_score, "
+        "fq.value_num AS face_quality, d.cone, d.roll, "
         "(f.face_id IN (SELECT face_id FROM excluded_faces)) AS excluded "
         "FROM face_person fp JOIN faces f ON f.face_id = fp.face_id "
         "LEFT JOIN face_quality q ON q.face_id = f.face_id "
         "LEFT JOIN face_attribute_ensemble fq ON fq.face_id = f.face_id AND fq.attribute = 'face_quality' "
         "LEFT JOIN face_pose_decision d ON d.face_id = f.face_id WHERE fp.person_id = ? "
         "ORDER BY f.face_id", (person_id,))]
-    # балл выбора лучшего кадра (D-064) — чтобы было видно, почему выбран этот
+    # балл выбора лучшего кадра (D-076) — чтобы было видно, почему выбран этот
+    vis = visibility_attrs(db, [f["face_id"] for f in faces])
     for f in faces:
-        score, parts = best_score(Member(int(f["face_id"]), f["quality"], f["reject_reason"], f["inter_eye_px"],
-                                         f["face_quality"], f["cone"], f["roll"]))
+        visibility, _src = visibility_value(vis.get(int(f["face_id"]), {}), f["occlusion_score"])
+        member = Member(int(f["face_id"]), f["quality"], f["reject_reason"], f["inter_eye_px"],
+                        f["face_quality"], f["cone"], f["roll"], face_h=f["h"], sharpness=f["sharpness"],
+                        visibility=visibility)
+        score, parts = best_score(member)
         f["best_score"], f["best_parts"] = round(score, 3), {k: round(v, 2) for k, v in parts.items()}
+        f["best_explain"] = explain(member.shot())
     faces.sort(key=lambda f: (f["reject_reason"] is not None, -f["best_score"], f["face_id"]))
     person = db.query_one("SELECT * FROM persons WHERE person_id = ?", (person_id,))
     manual_best = db.query_one("SELECT face_id FROM manual_best_face WHERE person_id = ? "

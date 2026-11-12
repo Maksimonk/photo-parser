@@ -210,7 +210,8 @@
 <nav>
   <button class="active" data-tab="found" title="Годные лица в анфас: поиск по признакам, строгость поворота, выгрузка">Найдено</button>
   <button data-tab="label">Разметить<span class="badge" id="labelBadge"></span></button>
-  <button data-tab="dups">Дубли и люди<span class="badge" id="dupsBadge"></span></button>
+  <button data-tab="facedups" title="Один человек — одно лицо: склеено автоматически, лучший кадр выбран сам (D-076)">Дубли лиц</button>
+  <button data-tab="dups" hidden>Дубли: ручной разбор<span class="badge" id="dupsBadge"></span></button>
   <button data-tab="verify">Быстрая проверка по признаку</button>
   <button data-tab="photos">Фото</button>
   <button data-tab="base" title="Каждая собранная картинка: сайт и страница, размер, что показал анализ">База фото</button>
@@ -272,6 +273,18 @@
     </div>
     <div class="cards" id="dList"></div>
     <div class="actions"><button class="btn" id="dNext">Ещё →</button></div>
+  </section>
+
+  <section class="panel" id="facedups">
+    <div class="hint" id="fdSummary"></div>
+    <div class="bar">
+      <span class="groups" id="fdWhen"><button class="btn active" data-w="all">Все</button><button class="btn" data-w="today">Новые за сегодня</button></span>
+      <label>Порядок <select id="fdSort"><option value="doubt">сначала сомнительные (ближе к порогу)</option><option value="size">больше кадров</option><option value="new">новые сверху</option></select></label>
+      <span class="hint">Всё склеено и выбрано автоматически — делать ничего не нужно. Кнопки — только если хотите поправить.</span>
+      <button class="btn" id="fdOld" title="Прежний раздел: решения по группам вручную, «возможно один человек»">Ручной разбор (старый) →</button>
+    </div>
+    <div class="cards" id="fdList"></div>
+    <div class="actions"><button class="btn" id="fdMore">Ещё →</button></div>
   </section>
 
   <section class="panel" id="verify">
@@ -459,6 +472,7 @@ function showTab(name) {
   if (name === "found" && !F.loaded) loadFound(true);
   if (name === "label" && !Q.loaded) startQueue();
   if (name === "dups") loadPairs(true);
+  if (name === "facedups") loadFaceDups(true);
   if (name === "dev") loadModels();
   if (name === "photos") loadPhotos(true);
   if (name === "base") loadBase(true);
@@ -475,7 +489,8 @@ async function loadSummary() {
   const q = SUMMARY.queue || {faces: 0};
   $("#labelBadge").textContent = q.faces || "";
   const dups = (SUMMARY.groups.manual || 0) + (SUMMARY.groups.confident || 0) + (SUMMARY.groups.merge || 0);
-  $("#dupsBadge").textContent = dups || "";
+  $("#dupsBadge").textContent = "";  // дубли решаются сами (D-076) — значок-напоминание не нужен
+  void dups;
   $("#overall").innerHTML = `размечено сегодня <b>${SUMMARY.today ?? 0}</b> · осталось лиц <b>${q.faces}</b>`;
   return true;
 }
@@ -1228,7 +1243,7 @@ async function loadPairs(reset) {
 }
 function renderSections(c) {
   c = {...c, merge: SUMMARY && SUMMARY.groups ? SUMMARY.groups.merge : "…"};
-  $("#dupsBadge").textContent = ((c.manual || 0) + (c.confident || 0) + (+c.merge || 0)) || "";
+  $("#dupsBadge").textContent = "";
   $("#dSections").innerHTML = Object.entries(SECTION_NAMES).map(([k, n]) =>
     `<button class="btn ${D.section === k ? "active" : ""}" data-s="${k}">${n} (${c[k] ?? 0})</button>`).join("") +
     `<span class="hint">не выгружается лиц: ${c.excluded_faces || 0} (файлы остаются)</span>`;
@@ -1356,6 +1371,88 @@ $("#dAcceptPage").addEventListener("click", async () => {
 });
 $("#dMin").addEventListener("change", () => loadPairs(true));
 $("#dNext").addEventListener("click", () => D.next ? loadPairs(false) : toast("Больше нет"));
+
+// ============================ «Дубли лиц» (D-076) ===============================================
+// Люди, склеенные автоматически: лучший кадр (поворот, пиксели лица, резкость, видимость, качество) и
+// скрытые кадры того же человека — с баллом, его разбивкой и причиной. Человеку решать нечего.
+const FD = {items: [], next: null, when: "all", sort: "doubt", seq: 0};
+function scoreLine(ex) {
+  return (ex || []).map((p) => `${p.label}: ${p.raw ?? "нет замера"} → ${Math.round(p.points * 100)}`).join(" · ");
+}
+function scoreTable(faces) {
+  const parts = (faces[0] && faces[0].explain || []).map((p) => p);
+  return `<table class="flags"><tr><th>лицо</th><th>балл</th>${parts.map((p) => `<th title="вес ${Math.round(p.weight * 100)} %">${esc(p.label)}<br><span class="hint">вес ${Math.round(p.weight * 100)} %</span></th>`).join("")}</tr>` +
+    faces.map((f) => `<tr><td>№${f.face_id}${f.is_best ? " ★" : ""}</td><td><b>${Math.round(f.score * 100)}</b></td>${f.explain.map((p) => `<td>${esc(p.raw ?? "—")}<br><span class="hint">+${Math.round(p.points * 100)}</span></td>`).join("")}</tr>`).join("") + "</table>";
+}
+async function loadFaceDups(reset) {
+  const seq = ++FD.seq, q = new URLSearchParams({sort: FD.sort, limit: 12});
+  if (FD.when === "today") q.set("since", todayStart());
+  if (!reset && FD.next) q.set("after", JSON.stringify(FD.next));
+  const data = await getJSON("/api/review/face-dups?" + q);
+  if (seq !== FD.seq) return;
+  FD.items = reset ? data.items : FD.items.concat(data.items); FD.next = data.next;
+  const c = data.counts || {}, ph = c.photos || {};
+  $("#fdSummary").innerHTML = `Людей с несколькими кадрами: <b>${c.groups ?? 0}</b> (кадров ${c.faces ?? 0}), скрыто кадров тех же людей: <b>${c.hidden ?? 0}</b>` +
+    (c.hidden_today != null ? ` (за сегодня ${c.hidden_today})` : "") +
+    (ph ? ` · полные дубли фото: склеено копий <b>${ph.merged ?? 0}</b> в ${ph.kept ?? 0} снимках${ph.skipped ? `, не склеено (ручное не перенести) ${ph.skipped}` : ""} — файлы в карантине collector/deleted/` : "") +
+    ` · показано ${FD.items.length} из ${data.total}`;
+  renderFaceDups();
+  $("#fdMore").hidden = !FD.next;
+}
+function renderFaceDups() {
+  const list = $("#fdList");
+  if (!FD.items.length) { list.innerHTML = '<div class="empty">Здесь пусто.</div>'; return; }
+  list.innerHTML = FD.items.map((g, i) => `<div class="card" data-i="${i}" style="display:block">
+      <div><span class="reason">${personChip(g.person_id)} кадров: ${g.size}</span>
+        ${g.manual_best ? '<span class="ok">лучший выбран вручную</span>' : '<span class="muted">лучший выбран автоматически</span>'}
+        ${g.min_similarity != null ? `<span class="hint">наименьшее сходство с лучшим: ${fmt(g.min_similarity)}</span>` : ""}
+        ${g.domains.length ? `<span class="hint">сайты: ${esc(g.domains.join(", "))}</span>` : ""}</div>
+      <div class="grid" style="margin:8px 0">${g.faces.map((f) => `<div class="tile ${f.is_best ? "verified" : ""}" data-face="${f.face_id}" title="${esc(scoreLine(f.explain))}">
+        <img src="/face/${f.face_id}.jpg" loading="lazy" alt="">
+        <div class="val"><span>${f.is_best ? "★ лучший" : f.hidden ? (f.auto ? "скрыт автоматически" : "скрыт вручную") : "виден"}</span><span>балл ${Math.round(f.score * 100)}</span></div>
+        <div class="hint" style="font-size:11px;padding:2px 4px">${esc(f.reason)}${f.reject_reason ? ` · <span class="bad">${esc(rejectRu(f.reject_reason))}</span>` : ""}</div>
+        <div class="actions" style="padding:2px 4px">${f.is_best ? "" : `<button class="btn" data-a="best" data-f="${f.face_id}">Сделать лучшим</button>`}
+          <button class="btn" data-a="other" data-f="${f.face_id}">Это другой человек</button></div></div>`).join("")}</div>
+      <details class="more"><summary>Разбивка балла</summary>${scoreTable(g.faces)}</details></div>`).join("");
+  list.querySelectorAll(".card").forEach((card) => {
+    const g = FD.items[+card.dataset.i];
+    card.querySelectorAll(".tile img").forEach((img) => img.addEventListener("click", () =>
+      openFace(+img.closest(".tile").dataset.face, g.faces.map((f) => f.face_id))));
+    card.querySelectorAll("button[data-a]").forEach((b) => b.addEventListener("click", async () => {
+      const face = +b.dataset.f;
+      try {
+        if (b.dataset.a === "best") { await post("face-dups/best", {group_key: g.group_key, face_id: face}); toast("Лучший кадр выбран вами"); }
+        else { await post("face-dups/other", {group_key: g.group_key, face_ids: [face]}); toast("Отделено: это другой человек"); }
+        loadFaceDups(true);
+      } catch (e) { toast(e.message, true); }
+    }));
+  });
+}
+$("#fdWhen").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+  FD.when = b.dataset.w; $("#fdWhen").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b)); loadFaceDups(true);
+}));
+$("#fdSort").addEventListener("change", (e) => { FD.sort = e.target.value; loadFaceDups(true); });
+$("#fdMore").addEventListener("click", () => FD.next ? loadFaceDups(false) : toast("Больше нет"));
+$("#fdOld").addEventListener("click", () => showTab("dups"));
+
+// окно фото: повторы того же файла и склеенные копии снимка (D-074, D-076)
+async function fillCopies(sha, box) {
+  if (!sha || !box) return;
+  let d;
+  try { d = await getJSON("/api/review/photo-copies/" + sha); } catch (e) { return; }
+  const link = (u) => u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>` : "—";
+  const same = (d.copies || []).filter((c) => c.download_status !== "deleted");
+  const parts = [];
+  if (same.length > 1) parts.push(`<div><b>Тот же файл найден ${same.length} раз</b> (повторные проходы, другие адреса):<ul>${same.map((c) => `<li>№${c.image_id} · ${link(c.source_url)} · страница ${link(c.page_url)}</li>`).join("")}</ul></div>`);
+  if ((d.merges || []).length) {
+    parts.push(`<div><b>Склеено копий этого снимка: ${d.merges.length}</b> — остался этот (лучшее качество), остальные файлы — в карантине:<ul>${d.merges.map((m) => {
+      const imgs = (m.images || []).map((im) => `<li>№${im.image_id} · ${im.width || "?"}×${im.height || "?"} ${esc(im.format || "")} · ${link(im.source_url)} · страница ${link(im.page_url)}</li>`).join("");
+      const files = (m.files || []).filter((f) => f.moved).map((f) => esc(f.path)).join(", ");
+      return `<li>${esc(m.kind_ru)} · ${esc(m.note || "")}${files ? ` · файл → ${esc(m.quarantine || "")}/${files}` : ""}<ul>${imgs}</ul></li>`;
+    }).join("")}</ul></div>`);
+  }
+  box.innerHTML = parts.join("");
+}
 
 // ============================ «Для разработчика»: модели ==========================================
 async function loadModels() {
@@ -1561,8 +1658,8 @@ async function openPerson(personId) {
           <div><div class="muted">${d.manual_best ? "лучший кадр — выбран вами" : "лучший кадр — сам: качество снимка и поворот головы (балл под каждым лицом); остальные снимки человека в набор не идут"}; ниже — где он на исходном фото:</div>
           <div class="imgwrap" id="pBestWrap" style="max-width:560px"><img id="pBestImg" src="/orig/${best.sha256}"></div></div></div>` : ""; })()}
       <div class="grid" style="margin:10px 0">${d.faces.map((f) => `<div class="tile ${chosen.has(f.face_id) ? "marked" : ""} ${f.is_best ? "focus" : ""}" data-id="${f.face_id}">
-        <img src="/face/${f.face_id}.jpg"><div class="val"><span>${f.is_best ? "★ лучший" : (f.excluded ? "скрыт" : "")}</span><span title="балл выбора лучшего кадра: качество 45 % · поворот 35 % · размер 10 % · наклон 10 %">${f.best_score != null ? "балл " + f.best_score.toFixed(2) : ""}</span></div>
-        <div class="hint" style="font-size:11px;padding:2px 4px">${f.best_parts ? `кач. ${f.best_parts.quality} · поворот ${f.cone != null ? Math.round(f.cone) + "°" : "?"} · разм. ${f.best_parts.size}` : ""}${f.reject_reason ? ` · <span class="bad">${esc(rejectRu(f.reject_reason))}</span>` : ""}</div></div>`).join("")}</div>
+        <img src="/face/${f.face_id}.jpg"><div class="val"><span>${f.is_best ? "★ лучший" : (f.excluded ? "скрыт" : "")}</span><span title="балл выбора лучшего кадра (D-076): поворот 30 % · пиксели лица 20 % · резкость 20 % · видимость 15 % · качество 10 % · наклон 5 %">${f.best_score != null ? "балл " + f.best_score.toFixed(2) : ""}</span></div>
+        <div class="hint" style="font-size:11px;padding:2px 4px">${f.best_explain ? scoreLine(f.best_explain) : ""}${f.reject_reason ? ` · <span class="bad">${esc(rejectRu(f.reject_reason))}</span>` : ""}</div></div>`).join("")}</div>
       <div class="actions">
         <button class="btn" id="pBest">Сделать выбранное лучшим</button>
         <button class="btn" id="pSplit">Выделить выбранные в нового человека</button>
@@ -1732,9 +1829,11 @@ function openBaseItem(it) {
       <button class="btn" id="closeModal">Закрыть (Esc)</button></div>
     <div class="hint">${file ? "Анализ ещё не разобрал этот снимок — рамки лиц появятся после него." : "Снимок не скачан — есть только то, что известно из сбора."}</div>
     <table class="flags" style="margin-top:6px">${rows.map(([k, v]) => `<tr><th style="text-align:left">${k}</th><td>${v}</td></tr>`).join("")}</table>
-    ${file ? `<div class="imgwrap fit" style="margin-top:8px"><img src="/photo/${it.image_id}" alt=""></div>` : ""}`;
+    ${file ? `<div class="imgwrap fit" style="margin-top:8px"><img src="/photo/${it.image_id}" alt=""></div>` : ""}
+    <div id="copiesBox" class="hint" style="margin-top:6px"></div>`;
   $("#modal").classList.add("open");
   $("#closeModal").addEventListener("click", closeModal);
+  fillCopies(it.sha256, $("#copiesBox"));
 }
 // ссылка с главной («Последние фото»): #photo=<номер фото> — открыть окно этого фото
 async function openImageById(id) {
@@ -2064,9 +2163,11 @@ async function openPhoto(sha, opts = {}) {
       <span class="legend"><span><i style="border-color:#16a34a"></i>годное</span><span><i style="border-color:#f59e0b"></i>отбраковано</span><span><i style="border-color:#7c3aed"></i>вручную</span></span></div>
     <div class="photogrid"><div><div class="imgwrap fit" id="pwrap" style="margin-top:8px"><img id="porig" src="/orig/${d.sha256}" draggable="false"></div></div>
     <div id="posePanel"></div></div>
-    <div id="tagBox"></div>`;
+    <div id="tagBox"></div>
+    <div id="copiesBox" class="hint" style="margin-top:6px"></div>`;
   $("#modal").classList.add("open");
   $("#closeModal").addEventListener("click", closeModal);
+  fillCopies(d.sha256, $("#copiesBox"));
   const img = $("#porig"), wrap = $("#pwrap");
   const drawer = faceDrawer({wrap, img, sha: d.sha256, hint: $("#drawHint"), tagBox: $("#tagBox"),
     onSaved: () => { openPhoto(sha); if (activeTab === "photos") loadPhotos(true); if (activeTab === "label") refreshQueueFaces(); }});

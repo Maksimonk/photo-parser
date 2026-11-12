@@ -348,3 +348,12 @@ def test_zone_model_goes_off_with_the_models_it_rests_on():
     for off in ("mp_landmarker", "parsing_r18"):
         assert "face_zones" not in registry.select("max", disable=[off])
         assert "face_zones" not in registry.select("max", task="attributes", disable=[off])
+
+
+def test_best_shot_score_uses_zone_visibility_total():
+    """Лучший кадр (D-076): видимость — итог по зонам, если он есть, иначе прежний visible_pct."""
+    from parser.analysis import face_score
+
+    assert face_score.visibility_value({"vis_total": 85.0, "visible_pct": 100.0, "vis_mouth": 23.0}) == (0.85, "vis_total")
+    assert face_score.visibility_value({"visible_pct": 100.0}) == (1.0, "visible_pct")
+    assert "vis_total" in face_score.VISIBILITY_ATTRS_SQL
