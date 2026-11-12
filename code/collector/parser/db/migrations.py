@@ -453,6 +453,19 @@ def _005_drop_dead_columns(db: Database) -> None:
     analyze(db)
 
 
+# --- 006: пачка «Собрать по ссылкам» и общий темп воркеров на одном сайте (D-072) ------------
+# links.batch_id — номер пачки: ваши ссылки и найденное обходом от них в этом прогоне
+# (``run --only-given`` не трогает прежний хвост очереди). sites.last_page_at — когда
+# последний раз начали грузить страницу домена (любой воркер): crawl-delay на домен целиком.
+# sites.solo_since — 429/503/капча: до конца прогона на домене одна страница за раз.
+_006_BATCH_SHARED_PACE = (
+    "ALTER TABLE links ADD COLUMN batch_id INTEGER",
+    "ALTER TABLE sites ADD COLUMN last_page_at REAL",
+    "ALTER TABLE sites ADD COLUMN solo_since REAL",
+    "CREATE INDEX idx_links_batch ON links(batch_id, status) WHERE batch_id IS NOT NULL",
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
@@ -460,6 +473,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(3, "003_dictionary_views", run=_003_dictionary_views),
     Migration(4, "004_indexes_time_fix", run=_004_indexes_time_fix),
     Migration(5, "005_drop_dead_columns", run=_005_drop_dead_columns),
+    Migration(6, "006_batch_shared_pace", _006_BATCH_SHARED_PACE),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

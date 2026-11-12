@@ -253,9 +253,9 @@ def effective_depth(args: Any) -> int:
 
 
 def due_count(links: "LinkRepository", max_depth: int, *,
-              allowed_domains: Optional[list[str]] = None) -> int:
+              allowed_domains: Optional[list[str]] = None, batch_id: Optional[int] = None) -> int:
     """Сколько страниц можно разобрать прямо сейчас: глубина ≤ ``max_depth``, срок
-    повтора наступил, домен не на паузе."""
+    повтора наступил, домен не на паузе. ``batch_id`` — только эта пачка (``--only-given``)."""
     import time
 
     from .db.repository import _DOMAIN_READY_SQL, QUEUE_PREDICATE_SQL
@@ -268,6 +268,9 @@ def due_count(links: "LinkRepository", max_depth: int, *,
         allowed = list(allowed_domains) or [""]
         sql += f" AND domain IN ({','.join('?' * len(allowed))})"
         params.extend(allowed)
+    if batch_id is not None:
+        sql += " AND batch_id = ?"
+        params.append(int(batch_id))
     row = links.db.query_one(sql, params)
     return int(row["n"]) if row else 0
 
