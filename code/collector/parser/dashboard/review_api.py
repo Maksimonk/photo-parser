@@ -405,6 +405,16 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
                     face_dups.decide(db, int(pair_id), pair["suggestion"], reviewer=who, now=now)
                     done += 1
             return 200, {"decided": done}
+        if route in ("face-dups/best", "face-dups/other"):  # «Дубли лиц» (D-076): поправить автоматический выбор
+            from ..analysis import face_groups
+
+            cfg = _analysis_config()
+            flags = {"auto_remove": cfg.face_dup_auto_remove, "one_per_person": cfg.person_one_face}
+            if route == "face-dups/best":
+                return 200, face_groups.make_best(db, int(body["group_key"]), int(body["face_id"]), reviewer=who,
+                                                  now=now, **flags)
+            return 200, face_groups.not_same_person(db, int(body["group_key"]), [int(x) for x in body["face_ids"]],
+                                                    reviewer=who, now=now, **flags)
         if route.startswith("group"):
             from ..analysis import face_groups
 

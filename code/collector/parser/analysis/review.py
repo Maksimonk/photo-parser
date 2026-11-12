@@ -429,6 +429,8 @@ def _queue_where(min_severity: float, include_rejected: bool, check: Optional[st
         WITH q AS (
             SELECT {_QFACE} AS face_id, rf.severity, {_QKEY} AS qkey, rf.attribute_or_check AS chk
               FROM review_flags rf WHERE rf.status = 'open' AND rf.severity >= ? AND {hide}
+               -- «тот же ли человек?» решается сам (D-076: один человек — одно лицо, «Дубли лиц»)
+               AND rf.attribute_or_check != '{IDENTITY_CHECK}'
         ), agg AS (
             SELECT face_id, MAX(severity) AS max_sev, COUNT(DISTINCT qkey) AS n_q
               FROM q WHERE face_id IS NOT NULL GROUP BY face_id

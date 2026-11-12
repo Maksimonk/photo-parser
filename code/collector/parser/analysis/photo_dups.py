@@ -20,7 +20,9 @@ CLIP картинки ≥ ``clip`` (0.92, ближайшие ``clip_k``). Кан
   ≤ ``same_max`` = 22. Замер на копии (833 пары dHash ≤ 12 одной формы): тот же снимок — 0…19.2
   (миниатюры 64–158 px рядом с оригиналом — 8–19), дальше пусто до 25.6, первые разные кадры —
   31.8 (флаги с одинаковой яркостью полос); кадры одной фотосессии, где люди сдвинулись, —
-  от 33 и выше. Порог — середина пустого промежутка;
+  от 33 и выше. Порог — середина пустого промежутка. Крупные пары (общая копия от 250 px)
+  проверяются ещё мелкой мерой (блоки 1/64, 99.9 %): баннер с другой надписью на том же фоне
+  крупная мера пропускала (12.1), мелкая — 38; у настоящих дублей мелкая ≤ 14.6, порог — 26;
 * «заглушка» (lazy-load: размытая миниатюра ~160 px вместо снимка): у меньшего нет мелких деталей
   (дисперсия лапласиана яркости на 256 px < 1; у настоящих снимков — от 2), а при сильном размытии
   обоих разница ≤ 12. На копии таких 5 пар (25.6–29.4 по обычной мере);
@@ -65,7 +67,7 @@ import numpy as np
 
 from ..db.connection import Database
 
-ALGO_VERSION = "photo-dups-v2"
+ALGO_VERSION = "photo-dups-v3"
 STATE_KEY = "photo_dups"
 REASON_MERGED = "merged"
 KIND_RU = {"same": "тот же снимок", "crop": "подрезка того же снимка", "placeholder": "размытая заглушка снимка"}
@@ -85,6 +87,8 @@ class Settings:
     clip: float = 0.92  # CLIP картинок ≥ — кандидат
     clip_k: int = 8
     same_max: float = 22.0  # ΔE, 99.5 % блоков — тот же снимок
+    fine_min_side: int = 250  # общая копия не мельче — ещё и мелкая мера (текст, мелкие детали)
+    fine_max: float = 26.0  # ΔE, 99.9 % блоков 1/64 стороны
     aspect_tol: float = 0.03  # |ln(отношение сторон)| — «та же форма»
     placeholder_hf: float = 1.0  # у заглушки деталей меньше
     placeholder_max: float = 12.0
@@ -165,6 +169,17 @@ def residual(a: Prepared, b: Prepared) -> float:
     A, B = _common(a.lab, b.lab)
     A, B = cv2.GaussianBlur(A, (0, 0), 1.0), cv2.GaussianBlur(B, (0, 0), 1.0)
     return _block_p995(_delta_e(A, B))
+
+
+def fine_residual(a: Prepared, b: Prepared) -> tuple[float, int]:
+    """Мелкая мера: блоки 1/64 стороны, 99.9-й процентиль — другая надпись на том же фоне (баннеры).
+    Возвращает (мера, меньшая сторона общей копии)."""
+    import cv2
+
+    A, B = _common(a.lab, b.lab)
+    D = _delta_e(cv2.GaussianBlur(A, (0, 0), 0.7), cv2.GaussianBlur(B, (0, 0), 0.7))
+    bs = max(3, min(D.shape) // 64)
+    return float(np.percentile(cv2.blur(D, (bs, bs)), 99.9)), int(min(D.shape))
 
 
 def detail(p: Prepared) -> float:
@@ -255,7 +270,14 @@ def compare(a: Prepared, b: Prepared, s: Settings = Settings()) -> Verdict:
         r = residual(a, b)
         m["residual"] = round(r, 3)
         if r <= s.same_max:
-            return Verdict("same", None, m)
+            fine, side = fine_residual(a, b)
+            if side < s.fine_min_side:
+                return Verdict("same", None, m)
+            m["fine"] = round(fine, 3)
+            if fine <= s.fine_max:
+                return Verdict("same", None, m)
+            m["note"] = "мелкие различия (другая надпись) — разные снимки"
+            return Verdict(None, None, m)
         hf = detail(small)
         m["detail_small"] = round(hf, 3)
         if hf < s.placeholder_hf:

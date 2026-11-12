@@ -69,12 +69,16 @@ def plan(db: Database, *, auto_remove: bool = False, one_per_person: bool = Fals
         "SELECT person_id, best_face_id FROM persons WHERE best_face_id IS NOT NULL")}
     rows: list[dict[str, Any]] = []
     writes: list[tuple[Optional[int], dict[str, Any]]] = []
+    to_best = _similarity_to_best(db, members, best)
     for person, items in members.items():
         if len(items) < 2:
             continue
         faces = [f for f, _ in sorted(items, key=lambda x: (-(x[1] if x[1] is not None else -1.0), x[0]))]
         edges = pairs.get(person, [])
-        sims = [float(e["similarity"] or 0) for e in edges] or [0.0]
+        # сходство лиц с лучшим кадром человека (D-076: «сомнительные» — ближе к порогу); без векторов —
+        # по парам, как раньше
+        sims = list(to_best.get(person, {}).values()) or [float(e["similarity"] or 0) for e in edges] or [0.0]
+        sims = [round(float(x), 4) for x in sims]
         # уверенно — когда все лица связаны «тот же снимок» и модели согласны
         linked = {int(e["face_a"]) for e in edges if int(e["confident"])} | \
                  {int(e["face_b"]) for e in edges if int(e["confident"])}
@@ -102,6 +106,39 @@ def plan(db: Database, *, auto_remove: bool = False, one_per_person: bool = Fals
             writes.append((None, {"keep": [], "drop": [], "undone": [int(r["face_id"])], "source": "auto",
                                   "reviewer": PERSON_RULE}))
     return rows, writes, {"groups": len(rows), "auto_removed_groups": auto, "person_hidden": person_hidden}
+
+
+def _similarity_to_best(db: Database, members: dict[int, list[tuple[int, Optional[float]]]],
+                        best: dict[int, int]) -> dict[int, dict[int, float]]:
+    """Персона → {лицо: косинус с лучшим кадром} по вектору модели личности (кроме самого лучшего)."""
+    import numpy as np
+
+    from .cluster import primary_model
+    from .embedders import from_blob
+
+    groups = {p: [f for f, _ in items] for p, items in members.items() if len(items) >= 2}
+    if not groups:
+        return {}
+    model = primary_model(db)
+    wanted = sorted({f for faces in groups.values() for f in faces})
+    vec: dict[int, Any] = {}
+    for start in range(0, len(wanted), 900):
+        chunk = wanted[start:start + 900]
+        for r in db.query_all(
+                f"SELECT face_id, vector, dim FROM face_embeddings WHERE model_name = ? "
+                f"AND face_id IN ({','.join('?' * len(chunk))}) ORDER BY computed_at", (model, *chunk)):
+            v = from_blob(r["vector"], r["dim"])
+            if v is not None and float(np.linalg.norm(v)) > 0:
+                vec[int(r["face_id"])] = v / float(np.linalg.norm(v))
+    out: dict[int, dict[int, float]] = {}
+    for person, faces in groups.items():
+        anchor = best.get(person)
+        if anchor not in vec:
+            anchor = next((f for f in faces if f in vec), None)
+        if anchor is None:
+            continue
+        out[person] = {f: float(vec[f] @ vec[anchor]) for f in faces if f != anchor and f in vec}
+    return out
 
 
 def rebuild(db: Database, *, now: float, auto_remove: bool = False, one_per_person: bool = False) -> dict[str, int]:
@@ -363,3 +400,144 @@ def counts(db: Database) -> dict[str, int]:
     row = db.query_one("SELECT COUNT(DISTINCT face_id) AS n FROM excluded_faces")
     out["excluded_faces"] = int(row["n"]) if row else 0
     return out
+
+
+# --- «Дубли лиц» (D-076): люди, склеенные автоматически, — только посмотреть и при желании поправить ---
+
+PEOPLE_SORTS = {
+    # сначала сомнительные: наименьшее сходство лица группы с лучшим кадром — ближе всего к порогу
+    "doubt": "g.min_similarity ASC, g.group_key",
+    "size": "g.size DESC, g.group_key",
+    "new": "newest DESC, g.group_key",
+}
+_NEWEST = ("MAX((SELECT COALESCE(MAX(f.created_at), 0) FROM faces f WHERE f.face_id IN "
+           "(SELECT value FROM json_each(g.face_ids_json))), (SELECT COALESCE(MAX(d.created_at), 0) FROM "
+           "face_dup_face_decisions d WHERE d.group_key = g.group_key))")
+
+
+def people_groups(db: Database, *, since: Optional[float] = None, sort: str = "doubt", after: Optional[list] = None,
+                  limit: int = 12) -> dict[str, Any]:
+    """Группы «один человек»: лучший кадр (выбран сам) и скрытые кадры, балл и его разбивка, причина.
+
+    ``since`` — только группы, где с этого времени появилось лицо или решение. Страницы — смещением
+    (``after`` = [смещение])."""
+    if sort not in PEOPLE_SORTS:
+        raise ValueError(f"сортировка: {', '.join(PEOPLE_SORTS)}")
+    where, params = ["1 = 1"], []
+    if since is not None:
+        where.append(f"{_NEWEST} >= ?")
+        params.append(float(since))
+    offset = int(after[0]) if after else 0
+    rows = db.query_all(
+        f"SELECT g.*, {_NEWEST} AS newest FROM face_dup_groups g WHERE {' AND '.join(where)} "
+        f"ORDER BY {PEOPLE_SORTS[sort]} LIMIT ? OFFSET ?", (*params, int(limit), offset))
+    items = [_people_item(db, r) for r in rows]
+    total = db.query_one(f"SELECT COUNT(*) AS n FROM face_dup_groups g WHERE {' AND '.join(where)}", params)
+    nxt = [offset + len(items)] if len(items) == limit else None
+    return {"items": items, "next": nxt, "total": int(total["n"]) if total else 0,
+            "counts": people_counts(db, since)}
+
+
+def people_counts(db: Database, since: Optional[float] = None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    row = db.query_one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS faces FROM face_dup_groups")
+    out["groups"], out["faces"] = (int(row["n"]), int(row["faces"])) if row else (0, 0)
+    row = db.query_one("SELECT COUNT(DISTINCT face_id) AS n FROM excluded_faces")
+    out["hidden"] = int(row["n"]) if row else 0
+    if since is not None:
+        row = db.query_one("SELECT COUNT(DISTINCT face_id) AS n FROM face_dup_face_decisions WHERE superseded_by IS NULL "
+                           "AND decision = 'drop' AND created_at >= ?", (float(since),))
+        out["hidden_today"] = int(row["n"]) if row else 0
+    try:
+        from .photo_dups import summary as photo_summary
+
+        out["photos"] = photo_summary(db, since=since)
+    except Exception:  # noqa: BLE001 — база до миграции 025
+        out["photos"] = None
+    return out
+
+
+def _people_item(db: Database, row: Any) -> dict[str, Any]:
+    from .cluster import Member, best_score, visibility_attrs
+    from .face_score import explain, visibility_value
+
+    faces = json.loads(row["face_ids_json"])
+    marks = ",".join("?" * len(faces))
+    person = json.loads(row["persons_json"] or "[]")
+    pid = person[0] if person else None
+    best = db.query_one("SELECT best_face_id FROM persons WHERE person_id = ?", (pid,)) if pid is not None else None
+    best_id = int(best["best_face_id"]) if best and best["best_face_id"] is not None else None
+    manual_best = db.query_one("SELECT face_id FROM manual_best_face WHERE person_id = ? AND superseded_by IS NULL",
+                               (pid,)) if pid is not None else None
+    info = {int(r["face_id"]): dict(r) for r in db.query_all(
+        f"SELECT f.face_id, f.sha256, f.image_id, f.h, f.reject_reason, f.created_at, q.total, q.inter_eye_px, "
+        f"q.sharpness, q.occlusion_score, fq.value_num AS face_quality, d.cone, d.roll "
+        f"FROM faces f LEFT JOIN face_quality q ON q.face_id = f.face_id "
+        f"LEFT JOIN face_attribute_ensemble fq ON fq.face_id = f.face_id AND fq.attribute = 'face_quality' "
+        f"LEFT JOIN face_pose_decision d ON d.face_id = f.face_id WHERE f.face_id IN ({marks})", faces)}
+    vis = visibility_attrs(db, faces)
+    state = {int(r["face_id"]): dict(r) for r in db.query_all(
+        f"SELECT face_id, decision, source, reviewer, created_at FROM face_dup_face_decisions "
+        f"WHERE superseded_by IS NULL AND face_id IN ({marks})", faces)}
+    hidden = {int(r["face_id"]) for r in db.query_all(
+        f"SELECT DISTINCT face_id FROM excluded_faces WHERE face_id IN ({marks})", faces)}
+    key = pid if pid is not None else -1
+    sims = _similarity_to_best(db, {key: [(f, None) for f in faces]}, {key: best_id} if best_id is not None else {})
+    sims = sims.get(key, {})
+    out_faces = []
+    for f in faces:
+        r = info.get(f, {"face_id": f})
+        visibility, source = visibility_value(vis.get(f, {}), r.get("occlusion_score"))
+        m = Member(f, r.get("total"), r.get("reject_reason"), r.get("inter_eye_px"), r.get("face_quality"),
+                   r.get("cone"), r.get("roll"), face_h=r.get("h"), sharpness=r.get("sharpness"),
+                   visibility=visibility)
+        score, _parts = best_score(m)
+        st = state.get(f) or {}
+        sim = sims.get(f)
+        if f == best_id:
+            why = "лучший кадр (выбран вручную)" if manual_best and int(manual_best["face_id"]) == f else "лучший кадр"
+        elif sim is not None:
+            why = f"тот же человек, сходство {sim:.2f} с лучшим кадром"
+        else:
+            why = "тот же человек"
+        out_faces.append({
+            "face_id": f, "image_id": r.get("image_id"), "sha256": r.get("sha256"), "is_best": f == best_id,
+            "hidden": f in hidden, "decision": st.get("decision"), "source": st.get("source"),
+            "auto": st.get("source") == "auto",
+            "score": round(score, 3), "explain": explain(m.shot()), "visibility_source": source,
+            "similarity": None if sim is None else round(sim, 3), "reason": why,
+            "reject_reason": r.get("reject_reason"), "created_at": r.get("created_at")})
+    out_faces.sort(key=lambda x: (not x["is_best"], -x["score"], x["face_id"]))
+    return {"group_key": int(row["group_key"]), "person_id": pid, "size": int(row["size"]), "best_face_id": best_id,
+            "manual_best": manual_best is not None, "min_similarity": row["min_similarity"],
+            "domains": json.loads(row["domains_json"] or "[]"), "faces": out_faces}
+
+
+def make_best(db: Database, group_key: int, face_id: int, *, reviewer: str, now: float, auto_remove: bool,
+              one_per_person: bool) -> dict[str, Any]:
+    """«Сделать лучшим»: ручной лучший кадр человека; остальные его кадры скрываются, как у правила."""
+    from .review import set_best_face
+
+    g = db.query_one("SELECT face_ids_json, persons_json FROM face_dup_groups WHERE group_key = ?", (group_key,))
+    if g is None or int(face_id) not in json.loads(g["face_ids_json"]):
+        raise KeyError("лицо не из этой группы")
+    person = json.loads(g["persons_json"] or "[]")
+    if not person:
+        raise ValueError("у группы нет человека")
+    set_best_face(db, int(person[0]), int(face_id), reviewer=reviewer, now=now)
+    # выбранное лицо — «выгружать» (решение человека); прежний лучший скроет правило «одно лицо»
+    with db.transaction():
+        _write(db, group_key, keep=[int(face_id)], drop=[], source="manual", reviewer=reviewer, now=now)
+    rebuild(db, now=now, auto_remove=auto_remove, one_per_person=one_per_person)
+    return {"group_key": group_key, "best_face_id": int(face_id)}
+
+
+def not_same_person(db: Database, group_key: int, face_ids: list[int], *, reviewer: str, now: float,
+                    auto_remove: bool, one_per_person: bool) -> dict[str, Any]:
+    """«Это другой человек»: лица — в нового человека; они снова видны, у группы — свой лучший кадр."""
+    from .cluster import update_best_shots
+
+    n = split_people(db, group_key, face_ids, reviewer=reviewer, now=now)
+    update_best_shots(db, now)
+    rebuild(db, now=now, auto_remove=auto_remove, one_per_person=one_per_person)
+    return {"group_key": group_key, "constraints": n}
