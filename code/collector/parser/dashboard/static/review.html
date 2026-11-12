@@ -1498,8 +1498,8 @@ async function openPerson(personId) {
           <div><div class="muted">${d.manual_best ? "лучший кадр — выбран вами" : "лучший кадр — сам: качество снимка и поворот головы (балл под каждым лицом); остальные снимки человека в набор не идут"}; ниже — где он на исходном фото:</div>
           <div class="imgwrap" id="pBestWrap" style="max-width:560px"><img id="pBestImg" src="/orig/${best.sha256}"></div></div></div>` : ""; })()}
       <div class="grid" style="margin:10px 0">${d.faces.map((f) => `<div class="tile ${chosen.has(f.face_id) ? "marked" : ""} ${f.is_best ? "focus" : ""}" data-id="${f.face_id}">
-        <img src="/face/${f.face_id}.jpg"><div class="val"><span>${f.is_best ? "★ лучший" : (f.excluded ? "скрыт" : "")}</span><span title="балл выбора лучшего кадра: качество 45 % · поворот 35 % · размер 10 % · наклон 10 %">${f.best_score != null ? "балл " + f.best_score.toFixed(2) : ""}</span></div>
-        <div class="hint" style="font-size:11px;padding:2px 4px">${f.best_parts ? `кач. ${f.best_parts.quality} · поворот ${f.cone != null ? Math.round(f.cone) + "°" : "?"} · разм. ${f.best_parts.size}` : ""}${f.reject_reason ? ` · <span class="bad">${esc(rejectRu(f.reject_reason))}</span>` : ""}</div></div>`).join("")}</div>
+        <img src="/face/${f.face_id}.jpg"><div class="val"><span>${f.is_best ? "★ лучший" : (f.excluded ? "скрыт" : "")}</span><span title="балл выбора лучшего кадра (D-076): поворот 30 % · пиксели лица 20 % · резкость 20 % · видимость 15 % · качество 10 % · наклон 5 %">${f.best_score != null ? "балл " + f.best_score.toFixed(2) : ""}</span></div>
+        <div class="hint" style="font-size:11px;padding:2px 4px">${f.best_explain ? scoreLine(f.best_explain) : ""}${f.reject_reason ? ` · <span class="bad">${esc(rejectRu(f.reject_reason))}</span>` : ""}</div></div>`).join("")}</div>
       <div class="actions">
         <button class="btn" id="pBest">Сделать выбранное лучшим</button>
         <button class="btn" id="pSplit">Выделить выбранные в нового человека</button>

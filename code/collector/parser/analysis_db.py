@@ -1023,6 +1023,55 @@ _STATE_SCHEMA = (
 )
 
 
+# --- 025: полные дубли фото — проверка пар и журнал склеек (D-076, analysis/photo_dups.py) ------------
+# Номер с запасом: 023–024 могут занять параллельные ветки (видимость по зонам и др.); при слиянии
+# номер может смениться — таблицы создаются IF NOT EXISTS, повтор безопасен.
+_PHOTO_DUPS_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS photo_pair_checks (
+        sha_a        TEXT NOT NULL,
+        sha_b        TEXT NOT NULL,
+        algo         TEXT NOT NULL,
+        kind         TEXT,
+        container    TEXT,
+        metrics_json TEXT,
+        checked_at   REAL NOT NULL,
+        PRIMARY KEY (sha_a, sha_b)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ppc_kind ON photo_pair_checks(kind) WHERE kind IS NOT NULL",
+    """
+    CREATE TABLE IF NOT EXISTS photo_merges (
+        id                    INTEGER PRIMARY KEY,
+        merged_sha            TEXT NOT NULL,
+        kept_sha              TEXT NOT NULL,
+        kind                  TEXT,
+        metrics_json          TEXT,
+        kept_image_id         INTEGER,
+        merged_image_ids_json TEXT,
+        files_json            TEXT,
+        pages_json            TEXT,
+        quarantine            TEXT,
+        labels_moved_json     TEXT,
+        status                TEXT NOT NULL CHECK (status IN ('merged', 'skipped')),
+        note                  TEXT,
+        merged_at             REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_pm_kept ON photo_merges(kept_sha)",
+    "CREATE INDEX IF NOT EXISTS idx_pm_merged ON photo_merges(merged_sha)",
+)
+
+
+def _025_photo_dups(db: Database) -> None:
+    from .db.migrations import pre_migration_backup
+
+    pre_migration_backup(db, "pre-025")
+    with db.transaction():
+        for sql in _PHOTO_DUPS_SCHEMA:
+            db.execute(sql)
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. Сводка по картинке для дашборда — v_image_summary (020).
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -1062,6 +1111,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(20, "020_image_summary_view", run=_020_image_summary_view),
     Migration(21, "021_current_manual_unique", run=_021_current_manual_unique),
     Migration(22, "022_analysis_state", _STATE_SCHEMA),
+    Migration(25, "025_photo_dups", run=_025_photo_dups),
 )
 
 

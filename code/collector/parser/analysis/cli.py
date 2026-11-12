@@ -115,6 +115,7 @@ def register(subparsers: Any) -> None:
     export.add_argument("--out", default=None, metavar="DIR", help="каталог выгрузки")
     export.set_defaults(func=cmd_export)
     _register_dups_and_zip(subparsers, export)
+    _register_dedup(subparsers)
     from .pose.commands import register as register_pose
 
     register_pose(subparsers)
@@ -858,6 +859,87 @@ def cmd_quality(args: argparse.Namespace, *, out: Callable[[str], None] = print)
 
 
 # --- этап 6: дубли по всей базе и выгрузка в zip -----------------------------------------
+
+
+def _register_dedup(subparsers: Any) -> None:
+    dedup = subparsers.add_parser(
+        "dedup",
+        help="полные дубли фото: склеить копии одного снимка, лучшая остаётся (D-076)",
+        description=(
+            "Тот же снимок в другом размере/формате/сжатии (и подрезка, размытая заглушка) — по пикселям, "
+            "не только по хэшу. Лучшая копия (больше пикселей, резче, больше файл) остаётся, файлы остальных — "
+            "в карантин collector/deleted/<время>/ со списком manifest.json; страницы, где встречались копии, "
+            "переходят к лучшей; ручные метки — на её лица. Идёт сбор — отказ (код 2). Анализ делает это сам "
+            "после каждого прохода; команда — чтобы запустить сейчас или посмотреть план (--dry-run)."
+        ),
+    )
+    dedup.add_argument("what", choices=("photos",), help="photos — полные дубли фото")
+    dedup.add_argument("--dry-run", action="store_true", help="только найти и показать, ничего не менять")
+    dedup.add_argument("--json", action="store_true", help="сводку — JSON в stdout")
+    dedup.set_defaults(func=cmd_dedup)
+
+
+def cmd_dedup(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    as_json = bool(getattr(args, "json", False))
+    human = _to_stderr if as_json else out
+    try:
+        from . import photo_dups
+        from .cluster import update_best_shots
+        from .config import load_config, lock_path
+        from .face_groups import rebuild as rebuild_groups
+        from .lock import AnalysisLockedError, analysis_lock
+    except ImportError as exc:
+        human(f"{_MISSING_DEPS} ({exc})")
+        return 1
+    import time
+
+    from ..analysis_db import initialize_analysis_database
+    from ..locks import is_locked
+
+    collector_db, analysis_db = db_paths(args)
+    collector_path = collector_db or base_config.db_path()
+    analysis_path = analysis_db or base_config.analysis_db_path()
+    if not os.path.isfile(analysis_path):
+        human(f"[!] dedup: нет базы анализа {analysis_path} — сначала analyze")
+        return 1
+    if not args.dry_run and is_locked(base_config.collector_lock_path()):
+        human("[!] dedup: идёт сбор — склеивать можно, когда он закончится (или --dry-run)")
+        return 2
+    cfg = load_config(warn=human)
+    try:
+        with analysis_lock(lock_path(analysis_path)):
+            db = initialize_analysis_database(analysis_path)
+            try:
+                revived = photo_dups.recheck_links(db, data_dir=base_config.data_dir(), now=time.time,
+                                                   dry_run=args.dry_run, log=human)
+                res = photo_dups.run(db, collector_path, data_dir=base_config.data_dir(), dry_run=args.dry_run,
+                                     now=time.time, log=human)
+                res.revived = revived
+                if not args.dry_run and res.merged:
+                    update_best_shots(db, time.time())
+                    rebuild_groups(db, now=time.time(), auto_remove=cfg.face_dup_auto_remove,
+                                   one_per_person=cfg.person_one_face)
+            finally:
+                db.close()
+    except AnalysisLockedError as exc:
+        human(f"[!] {exc}")
+        return 2
+    summary = res.as_dict()
+    if args.dry_run:
+        summary["plan"] = res.plan
+    if as_json:
+        _print_json(summary)
+        return 0
+    verb = "будет склеено" if args.dry_run else "склеено"
+    human(f"[+] дубли фото: пар-кандидатов {res.candidates}, проверено по пикселям {res.checked}; "
+          f"{verb} копий {res.merged} в {res.groups} снимках"
+          + (f", файлов в карантин {res.files} → {res.quarantine}" if res.quarantine else "")
+          + (f"; ждут анализа лучшей копии {res.waiting}" if res.waiting else "")
+          + (f"; не склеено (ручное не перенести) {len(res.skipped)}" if res.skipped else "")
+          + (f"; разные снимки, бывшие «почти-дублями», возвращены в анализ {revived}" if revived else ""))
+    for item in res.skipped[:20]:
+        human(f"    не склеено {item['loser'][:12]} → {item['keeper'][:12]}: {item['reason']}")
+    return 0
 
 
 def _register_dups_and_zip(subparsers: Any, export: argparse.ArgumentParser) -> None:

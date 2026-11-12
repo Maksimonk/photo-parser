@@ -228,6 +228,17 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, review.list_images(db, kind=_one(query, "kind", "all"),
                                            after=int(after) if after else None,
                                            limit=min(200, int(_one(query, "limit", 60))))
+        if route.startswith("photo-copies/"):  # окно фото: повторы файла и склеенные копии (D-076)
+            from ..analysis import photo_dups
+
+            return 200, photo_dups.photo_copies(db, ctx.db_path, route[len("photo-copies/"):])
+        if route == "face-dups":  # «Дубли лиц»: люди, склеенные автоматически (D-076)
+            from ..analysis import face_groups
+
+            since = _one(query, "since")
+            return 200, face_groups.people_groups(
+                db, since=float(since) if since else None, sort=_one(query, "sort", "doubt"),
+                after=_after(query), limit=min(50, int(_one(query, "limit", 12))))
         if route.startswith("image/"):
             found = review.image_detail(db, route[len("image/"):], collector_path=ctx.db_path)
             if found:

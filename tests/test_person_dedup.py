@@ -53,7 +53,7 @@ def test_best_score_weighs_quality_and_head_turn():
     # чуть лучше по качеству, но голова повёрнута почти на порог — выбирается анфас
     assert C.select_best([turned, frontal]) == (1, False)
     score, parts = C.best_score(frontal)
-    assert 0 < score <= 1 and set(parts) == {"quality", "pose", "size", "roll"}
+    assert 0 < score <= 1 and set(parts) == {"quality", "pose", "pixels", "blur", "visibility", "roll"}
     # без обученной оценки — общее качество; без конуса — середина
     assert C.best_score(C.Member(3, 0.8, None, None))[1]["quality"] == 0.8
 
@@ -75,9 +75,10 @@ def test_one_face_per_person_hides_the_rest_and_respects_manual(adb):
     assert stranger not in hidden(adb) and best not in hidden(adb)
     # повторный проход ничего не меняет
     assert face_groups.rebuild(adb, now=4.0, one_per_person=True)["person_hidden"] == 0
-    # скрытое правилом не мешает выбору лучшего: стало лучше по качеству — станет лучшим, прежний скроется
+    # скрытое правилом не мешает выбору лучшего: стало лучше (анфас, качество) — станет лучшим, прежний скроется
     adb.execute("UPDATE face_attribute_ensemble SET value_num = 100 WHERE face_id = ? AND attribute = 'face_quality'",
                 (other,))
+    adb.execute("UPDATE face_pose_decision SET cone = 0 WHERE face_id = ?", (other,))
     C.update_best_shots(adb, now=5.0)
     face_groups.rebuild(adb, now=6.0, one_per_person=True)
     assert hidden(adb) == {best, third}
