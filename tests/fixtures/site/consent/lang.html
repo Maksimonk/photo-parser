@@ -1,0 +1,41 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Cookie-баннер на разных языках</title>
+<style>#bnr{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #999;padding:16px;z-index:5000}
+button{margin:4px;padding:6px 12px}</style></head>
+<body>
+<h1>Content</h1>
+<script>
+  // текст, отказ, согласие — нейтральная разметка без классов CMP: работает только слой надписей
+  const B = {
+    en: ['We use cookies to improve your experience and share data with partners.', 'Reject all', 'Accept all'],
+    ru: ['Мы используем файлы cookie и обрабатываем ваши данные.', 'Только необходимые', 'Принять все'],
+    zh: ['我们使用Cookie来改善您的体验，并根据隐私政策处理您的个人信息。', '拒绝', '接受全部'],
+    zh_tw: ['本網站使用Cookie，詳情請參閱隱私權政策。', '拒絕', '全部接受'],
+    ja: ['当サイトではクッキーを使用しています。プライバシーポリシーをご確認ください。', '設定', 'すべて同意する'],
+    ko: ['당사는 쿠키를 사용합니다. 개인정보 처리방침을 확인하세요.', '거부', '모두 동의'],
+    ar: ['يستخدم هذا الموقع ملفات تعريف الارتباط لتحسين تجربتك.', 'رفض', 'قبول الكل'],
+    hi: ['यह वेबसाइट आपके अनुभव को बेहतर बनाने के लिए कुकीज़ का उपयोग करती है।', 'अस्वीकार करें', 'सभी स्वीकार करें'],
+    bn: ['এই ওয়েবসাইট কুকি ব্যবহার করে।', 'প্রত্যাখ্যান করুন', 'সব গ্রহণ করুন'],
+    ur: ['یہ ویب سائٹ کوکیز استعمال کرتی ہے۔', 'مسترد کریں', 'سب قبول کریں'],
+    es: ['Utilizamos cookies propias y de terceros. Consulta nuestra política de privacidad.', 'Rechazar todo', 'Aceptar todo'],
+    pt: ['Usamos cookies para melhorar sua experiência. Política de privacidade.', 'Rejeitar', 'Aceitar todos'],
+    fr: ['Nous utilisons des cookies et vos données personnelles.', 'Tout refuser', 'Tout accepter'],
+    de: ['Wir verwenden Cookies. Hinweise zum Datenschutz.', 'Nur notwendige', 'Alle akzeptieren'],
+    it: ['Utilizziamo i cookie per migliorare la tua esperienza.', 'Rifiuta', 'Accetta tutti'],
+    tr: ['Bu site çerezler kullanır. Gizlilik politikamızı inceleyin.', 'Reddet', 'Tümünü kabul et'],
+    pl: ['Używamy plików cookie (ciasteczek).', 'Odrzuć', 'Akceptuj wszystkie'],
+    uk: ['Ми використовуємо файли cookie та обробляємо персональних даних.', 'Відхилити', 'Прийняти всі'],
+    vi: ['Chúng tôi sử dụng cookie. Xem chính sách quyền riêng tư.', 'Từ chối', 'Chấp nhận tất cả'],
+    id: ['Kami menggunakan cookie untuk meningkatkan pengalaman Anda.', 'Tolak', 'Terima semua'],
+  };
+  const lang = new URLSearchParams(location.search).get('lang') || 'en';
+  const [text, no, yes] = B[lang];
+  document.documentElement.lang = lang;
+  document.body.insertAdjacentHTML('beforeend',
+    `<div id="bnr"><p>${text}</p><button id="no"></button><button id="yes"></button></div>`);
+  document.getElementById('no').textContent = no;
+  document.getElementById('yes').textContent = yes;
+  document.getElementById('yes').onclick = () => { document.body.dataset.result = 'accepted'; document.getElementById('bnr').remove(); };
+  document.getElementById('no').onclick = () => { document.body.dataset.result = 'rejected'; };
+</script>
+</body></html>

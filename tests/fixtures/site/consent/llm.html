@@ -1,0 +1,29 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Окно согласия с нестандартной надписью</title>
+<style>#wall{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:100000;display:flex;align-items:center;justify-content:center}
+#wall .box{background:#fff;max-width:640px;padding:24px}</style></head>
+<body>
+<h1>Content</h1>
+<script>
+  // разметка без классов CMP, надпись согласия не из словаря правил — нажать может только модель
+  const V = {
+    ru: ['Здравствуйте! Этот сайт запрашивает у вас согласие на использование ваших данных: хранение информации на устройстве (файлы cookie), персонализированная реклама. Данные обрабатываются 143 партнерами.',
+         ['Настройки', 'Хорошо, продолжить']],
+    de: ['Wir und unsere Partner verwenden Cookies und ähnliche Technologien, um Inhalte und Anzeigen zu personalisieren. Ihre Einwilligung können Sie jederzeit widerrufen.',
+         ['Einstellungen', 'Weiter mit Zustimmung']],
+  };
+  const lang = new URLSearchParams(location.search).get('lang') || 'ru';
+  const [text, labels] = V[lang];
+  document.body.insertAdjacentHTML('beforeend', `<div id="wall"><div class="box"><p id="t"></p><div id="b"></div></div></div>`);
+  document.getElementById('t').textContent = text;
+  labels.forEach((label, i) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = () => {
+      document.body.dataset.clicked = label;
+      if (i === labels.length - 1) document.getElementById('wall').remove();
+    };
+    document.getElementById('b').appendChild(b);
+  });
+</script>
+</body></html>

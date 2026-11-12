@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Окна, которые нажимать нельзя</title>
+<style>.ov{position:fixed;inset:10% 10%;background:#fff;border:2px solid #333;padding:20px;z-index:9000}</style></head>
+<body>
+<h1>Content</h1>
+<script>
+  // ?kind=age | login | subscribe — каждое окно упоминает cookie/данные, но трогать его нельзя
+  const kind = new URLSearchParams(location.search).get('kind') || 'age';
+  const html = {
+    age: `<div class="ov" role="dialog" aria-modal="true"><h2>Вам уже исполнилось 18 лет?</h2>
+      <p>Сайт содержит материалы 18+. Мы также используем файлы cookie.</p>
+      <button class="hit">Принять</button><button class="hit">Да, продолжить</button><button>Выйти</button></div>`,
+    login: `<div class="ov" role="dialog" aria-modal="true"><h2>Войдите, чтобы продолжить</h2>
+      <p>Мы используем cookie и ваши данные для входа.</p>
+      <form><input type="email" placeholder="e-mail"><input type="password" placeholder="пароль">
+      <button type="button" class="hit">Принять</button><button type="button" class="hit">Хорошо, продолжить</button></form></div>`,
+    subscribe: `<div class="ov" role="dialog" aria-modal="true"><h2>Подпишитесь на рассылку</h2>
+      <p>Скидка 10%! Мы обрабатываем ваши данные и cookie согласно политике.</p>
+      <input type="email" placeholder="e-mail"><button class="hit">OK</button><button class="hit">Хорошо, продолжить</button></div>`,
+  }[kind];
+  document.body.insertAdjacentHTML('beforeend', html);
+  for (const b of document.querySelectorAll('.hit')) {
+    b.addEventListener('click', () => { document.body.dataset.clicked = b.textContent; });
+  }
+</script>
+</body></html>

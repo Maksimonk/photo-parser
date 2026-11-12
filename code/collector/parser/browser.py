@@ -13,6 +13,8 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlunpa
 
 from .activity import log as activity_log
 from .captcha import bind_session, handle_if_captcha, page_captcha_verdict, unbind_session
+from . import consent
+from .consent import AGE_GATE_PATTERN, is_cookie_accept_label  # noqa: F401 — реэкспорт для старых импортов
 from .errors import report
 from .filters import is_image
 from .hostenv import sandbox_for
@@ -431,6 +433,7 @@ def adaptive_scroll(
         _safe_emit_hrefs(page, on_hrefs)
         return 0, False
 
+    try_accept_cookies(page, wait_ms=0)
     try_dismiss_auth(page)
     first_height = last_height  # высота не растёт — страница конечная, а не бесконечная лента
     extend_top = 0  # позиция при прошлом продлении: продлеваем, только если прокрутка движется
@@ -560,6 +563,10 @@ def adaptive_scroll(
         last_count = seen
         last_height = max(height, last_height)
 
+        # окно согласия, которое CMP дорисовал позже (Funding Choices грузится асинхронно):
+        # первые прокрутки и раз в 5; после нажатия на этом документе — флаг, повторов нет
+        if scrolls <= 3 or scrolls % 5 == 0:
+            try_accept_cookies(page, wait_ms=0)
         if scrolls == 1 or scrolls % 5 == 0:
             try_dismiss_auth(page)
             dismiss_modals(page)
@@ -569,20 +576,6 @@ def adaptive_scroll(
     page.wait_for_timeout(scale_ms(500))
     return scrolls, limited
 
-
-COOKIE_LABELS = (
-    "Принять все", "Принять всё", "Принять", "Разрешить все", "Разрешить",
-    "Хорошо", "Понятно", "Согласен", "Соглашаюсь",
-    "Allow all cookies", "Accept all", "Accept All", "Accept", "I agree",
-    "Agree", "Got it", "OK",
-)
-
-COOKIE_SELECTORS = (
-    "#onetrust-accept-btn-handler",
-    "button[data-testid='cookie-policy-manage-dialog-accept-button']",
-    "button[data-cookiebanner='accept_button']",
-    ".cookie-accept, .cookies-accept, .accept-cookies",
-)
 
 AUTH_SKIP_LABELS = (
     "Not now", "Not Now", "Не сейчас", "Позже",
@@ -1710,63 +1703,12 @@ def reveal_hidden_panels(page, store=None, *, pause_ms: int = REVEAL_PAUSE_MS,
     return clicked
 
 
-# Кнопка согласия: вся надпись целиком, а не подстрока («OK» в форме — не cookie).
-COOKIE_ACCEPT_PATTERN = (
-    r"^\s*(принять(\s+(все|всё))?(\s+(cookies?|куки|файлы\s+cookie))?|разрешить(\s+(все|всё))?"
-    r"(\s+(cookies?|куки))?|согласен|согласна|соглашаюсь|хорошо|понятно|ок|ok|okay|"
-    r"accept(\s+all)?(\s+cookies)?|allow(\s+all)?(\s+cookies)?|i\s+agree|agree|got\s+it|"
-    r"understood|alle\s+akzeptieren|accepter(\s+tout)?)\s*[.!]?\s*$"
-)
-# Контекст баннера: где-то среди предков кнопки должны говорить про cookie/согласие.
-COOKIE_CONTEXT_PATTERN = r"cookie|куки|consent|gdpr|cmp\b|согласие на обработку"
-# Возрастной барьер: подтверждать возраст за человека не будем никогда.
-AGE_GATE_PATTERN = (
-    r"(18|21)\s*\+|(18|21)\s*(лет|года|years|or\s+older)|исполнилось|старше\s+18|"
-    r"age\s+verification|verify\s+your\s+age|are\s+you\s+(over|of\s+legal)|legal\s+age|adults?\s+only"
-)
 # Рассылка/промо-окно: можно закрыть крестиком, ничего не подтверждая.
 NEWSLETTER_PATTERN = r"подпиш|подпис|рассылк|newsletter|subscribe|скидк|discount|promo|акци"
 MODAL_CLOSE_PATTERN = (
     r"^\s*(×|✕|✖|x|close|закрыть|закрыть окно|нет,?\s*спасибо|no,?\s*thanks|не сейчас|"
     r"not now|позже|later|skip|пропустить|dismiss)\s*$"
 )
-
-_MARK_CONSENT_JS = r"""(args) => {
-  const accept = new RegExp(args.accept, 'i');
-  const context = new RegExp(args.context, 'i');
-  const vis = (el) => {
-    const r = el.getBoundingClientRect();
-    const s = getComputedStyle(el);
-    return r.width > 4 && r.height > 4 && s.visibility !== 'hidden' && s.display !== 'none'
-      && Number(s.opacity) > 0.05;
-  };
-  document.querySelectorAll('[data-parser-consent]').forEach((el) => el.removeAttribute('data-parser-consent'));
-  const inConsent = (el) => {
-    let node = el.parentElement;
-    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
-      // body/html содержат весь текст страницы, включая сам баннер, — не контекст
-      if (node === document.body || node === document.documentElement) break;
-      const marks = (node.id || '') + ' ' + (typeof node.className === 'string' ? node.className : '')
-        + ' ' + (node.getAttribute('aria-label') || '');
-      if (context.test(marks)) return true;
-      const text = node.innerText || '';
-      if (text.length <= 3000 && context.test(text)) return true;
-    }
-    return false;
-  };
-  for (const b of document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
-    if (!vis(b)) continue;
-    const label = ((b.innerText || b.value || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
-    if (!label || label.length > 40 || !accept.test(label)) continue;
-    // форма входа/регистрации/подписки: её кнопки не трогаем ни при каких надписях
-    const form = b.closest('form');
-    if (form && form.querySelector('input[type="password"], input[type="email"], input[type="tel"]')) continue;
-    if (!inConsent(b)) continue;
-    b.setAttribute('data-parser-consent', '1');
-    return label;
-  }
-  return null;
-}"""
 
 _MODALS_JS = r"""(args) => {
   const age = new RegExp(args.age, 'i');
@@ -1810,54 +1752,22 @@ _MODALS_JS = r"""(args) => {
 }"""
 
 
-def is_cookie_accept_label(label: str) -> bool:
-    """Надпись кнопки согласия целиком (а не «OK» внутри «Book now» и т.п.)."""
-    return bool(re.match(COOKIE_ACCEPT_PATTERN, label or "", re.I))
+def try_accept_cookies(page, *, wait_ms: Optional[int] = None) -> Optional[str]:
+    """Закрыть окно согласия (cookie / «использование ваших данных») кнопкой согласия.
 
-
-def try_accept_cookies(page) -> Optional[str]:
-    """Закрыть cookie-баннер согласием. Только кнопки внутри баннера согласия.
-
-    Сначала — известные CMP (OneTrust и т.п.) по точному селектору; затем во всех
-    фреймах — кнопка с надписью согласия целиком, у которой среди предков есть
-    текст/класс про cookie/consent. Кнопки форм с паролем/e-mail/телефоном не
-    нажимаются никогда. Возвращает надпись нажатой кнопки или None.
+    Правила (известные CMP по селектору, надпись согласия на 20+ языках в окне про cookie/данные,
+    все фреймы и shadow DOM), а если не нажали и окно перекрывает экран — маленькая LLM
+    (``consent_llm``, D-073). ``wait_ms`` — сколько ждать появления баннера (None — само:
+    до 4 с, если на странице есть CMP). Возрастной барьер, вход, подписка, формы с
+    паролем/e-mail/телефоном не трогаются никогда. Возвращает надпись нажатой кнопки или None.
     """
-    for selector in COOKIE_SELECTORS:
-        try:
-            loc = page.locator(selector)
-            if loc.count() > 0 and loc.first.is_visible():
-                guarded_click(loc.first, timeout=1500)
-                page.wait_for_timeout(500)
-                print(f"[*] Cookie: согласился (баннер {selector})")
-                activity_log("cookies", page.url, f"selector={selector}")
-                return selector
-        except Exception:  # noqa: BLE001
-            continue
-    frames = [page]
     try:
-        frames.extend(f for f in page.frames if f is not page.main_frame)
-    except Exception:  # noqa: BLE001
-        pass
-    for frame in frames:
-        try:
-            label = frame.evaluate(
-                _MARK_CONSENT_JS,
-                {"accept": COOKIE_ACCEPT_PATTERN, "context": COOKIE_CONTEXT_PATTERN},
-            )
-        except Exception:  # noqa: BLE001 — фрейм уже уничтожен
-            continue
-        if not label:
-            continue
-        try:
-            guarded_click(frame.locator('[data-parser-consent="1"]').first, timeout=1500)
-        except Exception:  # noqa: BLE001
-            continue
-        page.wait_for_timeout(500)
-        print(f"[*] Cookie: согласился — «{label}»")
-        activity_log("cookies", page.url, f"label={label}")
-        return str(label)
-    return None
+        return consent.accept_consent(page, wait_ms=wait_ms)
+    except Exception as exc:  # noqa: BLE001 — согласие не должно ронять сбор страницы
+        if is_browser_dead(exc):
+            raise
+        report("cookies", getattr(page, "url", ""), f"{type(exc).__name__}: {exc}")
+        return None
 
 
 def dismiss_modals(page) -> dict:
@@ -2549,6 +2459,7 @@ def _capture_page(
     except Exception:  # noqa: BLE001
         pass
     grab_title()
+    # баннер согласия: ждём его появления (до 4 с, если на странице есть CMP)
     try_accept_cookies(page)
     if not pause_after_load:
         try_dismiss_auth(page)
@@ -2587,6 +2498,7 @@ def _capture_page(
             timeout_seconds=captcha_timeout,
             headed=headed,
         )
+        try_accept_cookies(page, wait_ms=0)
         try_dismiss_auth(page)
         _safe_emit_hrefs(page, on_hrefs)
 
@@ -2605,6 +2517,7 @@ def _capture_page(
         print(f"[*] Даю странице догрузиться {settle_ms} ms …")
         page.wait_for_timeout(settle_ms)
         grab_title()
+        try_accept_cookies(page, wait_ms=0)
         try_dismiss_auth(page)
         if reveal_tabs and stay.interactions_allowed:
             advance_carousels(page, store, humanize=motion)

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>SP Consent Message</title>
+<style>body{font:14px sans-serif;margin:16px}button{margin:4px;padding:8px}</style></head>
+<body>
+<div class="message-container">
+  <p>We value your privacy. We and our 842 partners store and/or access information on a device, such as cookies.</p>
+  <div id="buttons"></div>
+</div>
+<script>
+  const v = new URLSearchParams(location.search).get('v') || 'sp';
+  const box = document.getElementById('buttons');
+  if (v === 'sp') {
+    box.innerHTML = '<button class="message-component message-button sp_choice_type_12" title="Options">Options</button>'
+      + '<button class="message-component message-button sp_choice_type_11" title="Accept">Accept</button>';
+  } else {
+    // без классов Sourcepoint: только надпись (правила должны найти её во фрейме по тексту)
+    box.innerHTML = '<button id="o">Manage options</button><button id="a">I Agree</button>';
+  }
+  for (const b of box.querySelectorAll('button')) {
+    b.addEventListener('click', () => {
+      const accept = /accept|agree/i.test(b.textContent);
+      parent.postMessage({ choice: accept ? 'accept' : 'options' }, '*');
+    });
+  }
+</script>
+</body></html>

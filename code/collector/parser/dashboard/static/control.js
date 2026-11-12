@@ -262,7 +262,7 @@
     if (p.kind === "int" || p.kind === "float") {
       const lim = [p.min != null ? `min="${p.min}"` : "", p.max != null ? `max="${p.max}"` : ""].join(" ");
       return `<label class="field"><span>${esc(p.label)}</span><input type="number" id="${id}" data-p="${p.name}" ${lim}`
-        + ` step="${p.kind === "int" ? 1 : "any"}" placeholder="${p.default != null ? esc(p.default) : kind.group === "collect" ? "как в настройках" : "по умолчанию"}">${help}</label>`;
+        + ` step="${p.kind === "int" ? 1 : "any"}" placeholder="${p.placeholder ? esc(p.placeholder) : p.default != null ? esc(p.default) : kind.group === "collect" ? "как в настройках" : "по умолчанию"}">${help}</label>`;
     }
     if (p.kind === "choice") {
       const opts = p.choices.map(([v, l]) => `<option value="${esc(v)}" ${v === (p.default || "") ? "selected" : ""}>${esc(l)}</option>`).join("");

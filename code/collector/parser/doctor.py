@@ -328,6 +328,11 @@ def profile_weights(profile: Optional[str] = None) -> tuple[str, list[dict[str, 
             item["models"] += [f"pose:{u}" for u in users]
     except Exception:  # noqa: BLE001 — без фильтра позы список весов профиля всё равно нужен
         pass
+    # маленькая LLM окон согласия при сборе (D-073): нужна torch — только balanced / max
+    if chosen in ("balanced", "max"):
+        for weight in models.CONSENT_LLM_NAMES:
+            out.setdefault(weight, {"name": weight, "critical": False, "library": False,
+                                    "models": ["consent_llm"]})
     return chosen, sorted(out.values(), key=lambda w: w["name"])
 
 

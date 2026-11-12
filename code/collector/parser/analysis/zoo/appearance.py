@@ -107,8 +107,14 @@ WHITE_LEVEL = 215.0
 EXPOSURE_RANGE = (0.5, 3.0)
 # какие пиксели кожи: skin — класс «кожа» разбора (без губ, бровей, глаз, носа, волос); eroded —
 # без полосы у краёв (линия волос, борода, тени у носа); upper — eroded выше линии рта (щёки и
-# лоб: щетина и тень под подбородком не затемняют тон мужчин)
-MASK_MODES = ("skin", "eroded", "upper")
+# лоб: щетина и тень под подбородком не затемняют тон мужчин); zones — eroded, разбитая на 6 зон
+# лица (лоб, щёки, скулы с висками, подбородок): тон по каждой зоне отдельно, зоны с выбросом
+# светлоты (засвет, тень) отброшены, итог — зона со средним ITA° (D-071: лицо №689 засвечено в зоне глаз)
+MASK_MODES = ("skin", "eroded", "upper", "zones")
+ZONE_NAMES = ("forehead", "l_cheek", "r_cheek", "l_side", "r_side", "chin")
+MIN_ZONE_PX = 40  # пикселей кожи в зоне меньше — зона не в счёт
+MIN_ZONES = 3  # зон с кожей меньше — тон по всей маске eroded (как раньше)
+ZONE_OUTLIER_L = 8.0  # светлота зоны дальше от медианы зон — засвет или тень: зона не в счёт
 # какие пиксели по светлоте (перцентили L*): отсев теней и бликов
 TRIMS = ((10, 90), (25, 75), (40, 90), (50, 95))
 GAIN_RANGE = (0.7, 1.4)
@@ -144,8 +150,71 @@ def skin_regions(crop_bgr: np.ndarray, seg: np.ndarray, classes: dict[str, int])
     upper = eroded.copy()
     if mouth.sum() >= 10:
         upper[int(np.percentile(np.nonzero(mouth)[0], 20)):, :] = False
-    return {"skin": skin, "eroded": eroded, "upper": upper,
-            "eyes": np.isin(big, [classes["l_eye"], classes["r_eye"]]), "background": big == classes["background"]}
+    eyes = np.isin(big, [classes["l_eye"], classes["r_eye"]])
+    return {"skin": skin, "eroded": eroded, "upper": upper, "zones": eroded,
+            "zone_list": face_zones(eroded, big, classes, eyes, mouth),
+            "eyes": eyes, "background": big == classes["background"]}
+
+
+def face_zones(eroded: np.ndarray, big: np.ndarray, classes: dict[str, int], eyes: np.ndarray,
+               mouth: np.ndarray) -> list[np.ndarray]:
+    """Кожа (eroded), разбитая на зоны ``ZONE_NAMES`` по карте лица (разбор BiSeNet).
+
+    Ориентиры: линия глаз (или бровей), линия рта, ось носа. Лоб — выше линии бровей/глаз;
+    между глазами и ртом — щёки (ближе к оси носа, чем половина полуширины лица) и скулы с
+    висками (дальше); подбородок — ниже рта. Ориентиров нет — пустой список.
+    """
+    ys, xs = np.nonzero(eroded)
+    if len(xs) < MIN_ZONE_PX * MIN_ZONES:
+        return []
+    brows = np.isin(big, [classes["l_brow"], classes["r_brow"]])
+    nose = big == classes["nose"]
+    top_ref = brows if brows.sum() >= 10 else eyes
+    if top_ref.sum() < 10 or mouth.sum() < 10:
+        return []
+    eye_y = float(np.median(np.nonzero(eyes)[0])) if eyes.sum() >= 10 else float(np.median(np.nonzero(top_ref)[0]))
+    top_y = float(np.percentile(np.nonzero(top_ref)[0], 10))
+    mouth_y = float(np.median(np.nonzero(mouth)[0]))
+    cx = float(np.median(np.nonzero(nose)[1])) if nose.sum() >= 10 else float(np.median(xs))
+    half = max(1.0, (float(np.percentile(xs, 97)) - float(np.percentile(xs, 3))) / 2.0)
+    yy, xx = np.mgrid[0:eroded.shape[0], 0:eroded.shape[1]]
+    mid = (yy >= eye_y) & (yy < mouth_y)
+    inner = np.abs(xx - cx) < 0.5 * half
+    left, right = xx < cx, xx >= cx
+    zones = {"forehead": yy < top_y, "l_cheek": mid & inner & left, "r_cheek": mid & inner & right,
+             "l_side": mid & ~inner & left, "r_side": mid & ~inner & right, "chin": yy >= mouth_y}
+    return [eroded & zones[n] for n in ZONE_NAMES]
+
+
+def zones_lab(crop_bgr: np.ndarray, zone_list: list[np.ndarray], gains: np.ndarray,
+              trim: tuple[int, int]) -> Optional[tuple[float, float, float]]:
+    """Тон по зонам: медиана Lab каждой зоны (после баланса и отсева по светлоте), зоны с выбросом
+    светлоты (засвет, тень — дальше ``ZONE_OUTLIER_L`` от медианы зон) не в счёт; итог — зона со
+    средним по порядку ITA°.
+    Зон с кожей меньше ``MIN_ZONES`` — None (тогда — по всей маске)."""
+    labs = []
+    for z in zone_list:
+        pixels = crop_bgr[z].astype(np.float64)
+        if len(pixels) < MIN_ZONE_PX or (pixels > 250).any(axis=1).mean() > 0.25:
+            continue
+        lab = _lab(np.clip(pixels * gains, 0, 255)[:, ::-1])
+        lo, hi = np.percentile(lab[:, 0], list(trim))
+        core = lab[(lab[:, 0] >= lo) & (lab[:, 0] <= hi)]
+        if len(core) >= MIN_ZONE_PX // 3:
+            labs.append(np.median(core, axis=0))
+    if len(labs) < MIN_ZONES:
+        return None
+    arr = np.asarray(labs)
+    keep = np.abs(arr[:, 0] - np.median(arr[:, 0])) <= ZONE_OUTLIER_L
+    if keep.sum() >= MIN_ZONES:
+        arr = arr[keep]
+    # итог — среднее зон без самой светлой и самой тёмной по ITA° (засвет и тень по краям не
+    # тянут тон; одна «средняя» зона — шумнее, замер D-071)
+    itas = np.array([ita_degrees(float(z[0]), float(z[2])) for z in arr])
+    order = np.argsort(itas)
+    core = arr[order[1:-1]] if len(arr) >= 4 else arr
+    lightness, a, b = (float(v) for v in core.mean(axis=0))
+    return lightness, a, b
 
 
 def _gray_gains(pixels_bgr: np.ndarray) -> np.ndarray:
@@ -220,7 +289,11 @@ def skin_tone_by_method(crop_bgr: np.ndarray, seg: np.ndarray, classes: dict[str
     """Тон кожи выбранным замером способом (D-058): ITA° и шкала Монка по ITA (со сдвигом снимка к эталонам)."""
     attrs = ("skin_tone", "skin_ita")
     regions = skin_regions(crop_bgr, seg, classes)
-    lab, why = skin_lab(crop_bgr, regions[method.mask], wb_gains(method.wb, crop_bgr, regions, frame_bgr), method.trim)
+    gains = wb_gains(method.wb, crop_bgr, regions, frame_bgr)
+    lab = zones_lab(crop_bgr, regions["zone_list"], gains, method.trim) if method.mask == "zones" else None
+    why = None
+    if lab is None:
+        lab, why = skin_lab(crop_bgr, regions[method.mask], gains, method.trim)
     if lab is None:
         return [Prediction(a, null_reason=why) for a in attrs]
     lightness, a, b = lab
