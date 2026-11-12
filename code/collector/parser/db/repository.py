@@ -1609,7 +1609,9 @@ class LinkRepository:
 
     def new_batch_id(self) -> int:
         """Номер новой пачки «только ваши ссылки»: больше всех, что уже были."""
-        row = self.db.query_one("SELECT COALESCE(MAX(batch_id), 0) AS n FROM links")
+        # WHERE — чтобы MAX шёл по частичному индексу idx_links_batch, а не по всей таблице
+        row = self.db.query_one(
+            "SELECT COALESCE(MAX(batch_id), 0) AS n FROM links WHERE batch_id IS NOT NULL")
         return (int(row["n"]) if row else 0) + 1
 
     def get(self, url: str) -> Optional[sqlite3.Row]:
