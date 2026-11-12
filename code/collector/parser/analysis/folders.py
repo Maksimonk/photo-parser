@@ -410,7 +410,9 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     for r in adb.query_all(
             "SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, f.landmarks_json, a.path, "
             "a.source_kind, a.video_sha256, a.frame_ms, a.alpha_fill FROM faces f "
-            "JOIN analysis_images a ON a.sha256 = f.sha256 ORDER BY f.sha256, f.x, f.face_id"):
+            "JOIN analysis_images a ON a.sha256 = f.sha256 "
+            # склеенная худшая копия снимка (D-076): файла нет (карантин), её лица есть у лучшей копии
+            "WHERE COALESCE(a.reject_reason, '') != 'merged' ORDER BY f.sha256, f.x, f.face_id"):
         face = dict(r)
         # «под вопросом» — итог фильтра позы (ручная метка «поворот головы» сильнее)
         face["decision"] = pose_store.effective(adb, int(face["face_id"]))[0] if face["reject_reason"] is None else "reject"

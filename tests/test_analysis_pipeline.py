@@ -161,7 +161,8 @@ def test_full_pipeline_outcomes(env, scene):
     assert image_state(scene.missing.sha256)["reject_reason"] == "missing_file"
     assert image_state(scene.broken.sha256)["reject_reason"] == "decode_error"
     dup = image_state(scene.dup.sha256)
-    assert dup["reject_reason"] == "duplicate" and dup["near_dup_of"] == scene.a1.sha256
+    # почти-дубль склеен с лучшей копией после прохода (D-076)
+    assert dup["reject_reason"] == "merged" and dup["near_dup_of"] == scene.a1.sha256
     assert faces_of(scene.dup.sha256) == []  # дубликат лица не ищем
     for stored in (scene.a1, scene.a2, scene.b1, scene.small):
         state = image_state(stored.sha256)
@@ -448,7 +449,8 @@ def test_bigger_near_duplicate_becomes_canonical(env):
     summary = run(env)
     assert summary["stages"]["prefilter"]["rejected"] == {"duplicate": 1}
     old = image_state(first.sha256)
-    assert old["status"] == "rejected" and old["reject_reason"] == "duplicate"
+    # меньшая копия — почти-дубль, а после прохода склеена с крупной (D-076)
+    assert old["status"] == "rejected" and old["reject_reason"] == "merged"
     assert old["near_dup_of"] == second.sha256
     assert image_state(second.sha256)["status"] == "done"
     [small_face] = faces_of(first.sha256)

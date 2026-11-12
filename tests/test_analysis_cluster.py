@@ -154,9 +154,11 @@ def test_select_best_prefers_clean_faces():
         C.Member(2, 0.7, None, 40.0),
         C.Member(3, 0.6, None, 60.0),
     ]
-    assert C.select_best(members) == (2, False)
+    # годное раньше отклонённого; среди годных (D-076) — больше пикселей лица (межглазье 60 против 40)
+    # весит больше, чем небольшая разница прежнего общего качества
+    assert C.select_best(members) == (3, False)
     rejected_only = [C.Member(1, 0.5, "blurry", 50.0), C.Member(2, 0.8, "extreme_pose", 10.0)]
-    assert C.select_best(rejected_only) == (2, True)
+    assert C.select_best(rejected_only) == (1, True)  # только отклонённые — запасной выбор; лицо 120 px, не 24 px
     tie = [C.Member(5, 0.7, None, 30.0), C.Member(4, 0.7, None, 30.0), C.Member(6, 0.7, None, 31.0)]
     assert C.select_best(tie) == (6, False)
     assert C.select_best([]) == (None, False)

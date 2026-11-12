@@ -178,6 +178,10 @@ class AnalysisConfig:
     # худший скрывается сам: решение source=auto, откат одной кнопкой, файлы не трогаются;
     # False — каждый дубль решает человек на странице «Дубли лиц»
     face_dup_auto_remove: bool = True
+    # полные дубли фото (D-076): тот же снимок в другом размере/формате/сжатии склеивается сам —
+    # лучшая копия остаётся, остальные файлы — в карантин collector/deleted/ (analysis/photo_dups.py);
+    # False — только поиск (python -m scraper dedup photos --dry-run)
+    photo_dups_auto: bool = True
 
     # --- папки для человека: data/photos/{raw,faces,annotated} (analysis/folders.py) ---
     photos_folders: bool = True  # досчитывать в конце каждого анализа

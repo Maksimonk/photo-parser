@@ -40,6 +40,7 @@ from typing import Iterable, Optional, Sequence
 import numpy as np
 
 from ..db.connection import Database
+from . import face_score
 from .embedders import from_blob, l2_normalize, to_blob
 from .quality import CLUSTER_EXCLUDED
 
@@ -612,34 +613,31 @@ class Member:
     face_quality: Optional[float] = None  # обученная оценка качества лица 0–100 (CR-FIQA/MagFace, ансамбль)
     cone: Optional[float] = None  # поворот головы по фильтру «анфас», градусы
     roll: Optional[float] = None  # наклон набок, градусы
+    face_h: Optional[float] = None  # высота рамки лица, px (D-076)
+    sharpness: Optional[float] = None  # резкость кропа лица → размытость 0–100 (D-076)
+    visibility: Optional[float] = None  # доля видимого лица 0–1 (face_score.visibility_value, D-076)
+
+    def shot(self) -> "face_score.Shot":
+        return face_score.Shot(cone=self.cone, roll=self.roll, face_h=self.face_h, inter_eye_px=self.inter_eye_px,
+                               sharpness=self.sharpness, visibility=self.visibility,
+                               face_quality=self.face_quality, total=self.total)
 
 
-# Лучший кадр человека (D-064): качество снимка и поворот головы вместе. Доли — от «на документ»:
-# качество лица (обученная оценка — она же видит размытие, свет, перекрытие) весит больше всего,
-# поворот почти столько же (анфас — главное требование), размер и наклон добирают остальное.
-BEST_WEIGHTS = {"quality": 0.45, "pose": 0.35, "size": 0.10, "roll": 0.10}
-BEST_CONE_SPAN = 20.0  # поворот 0° — полный балл, 20° и больше — ноль
-BEST_ROLL_SPAN = 15.0  # наклон набок: 0° — полный балл, 15° — ноль (кроп выпрямляется, но хуже)
-BEST_IOD_FULL = 120.0  # px между глазами — полный балл за размер (норма ISO 19794-5 — от 90/120)
+# Лучший кадр человека (D-076, было D-064): поворот, пиксели лица, размытость, перекрытие и обученное
+# качество — веса и обоснование в analysis/face_score.py. Прежние имена — для совместимости.
+BEST_WEIGHTS = face_score.WEIGHTS
+BEST_CONE_SPAN = face_score.POSE_SPAN
 
 
 def best_score(m: Member) -> tuple[float, dict[str, float]]:
     """Балл лица для выбора лучшего кадра (0–1) и его части — для объяснения «почему этот»."""
-    if m.face_quality is not None:
-        quality = min(max(float(m.face_quality) / 100.0, 0.0), 1.0)
-    else:
-        quality = min(max(float(m.total or 0.0), 0.0), 1.0)  # базы без обученной оценки
-    pose = 0.5 if m.cone is None else max(0.0, 1.0 - float(m.cone) / BEST_CONE_SPAN)
-    size = 0.0 if m.inter_eye_px is None else min(float(m.inter_eye_px) / BEST_IOD_FULL, 1.0)
-    roll = 1.0 if m.roll is None else max(0.0, 1.0 - abs(float(m.roll)) / BEST_ROLL_SPAN)
-    parts = {"quality": quality, "pose": pose, "size": size, "roll": roll}
-    return sum(BEST_WEIGHTS[k] * v for k, v in parts.items()), parts
+    return face_score.score(m.shot())
 
 
 def select_best(members: Sequence[Member]) -> tuple[Optional[int], bool]:
     """(лучшее лицо, это запасной выбор?). Сначала только лица без reject_reason.
 
-    Порядок: балл ``best_score`` ↓ (качество + поворот + размер + наклон), затем меньший
+    Порядок: балл ``best_score`` ↓ (поворот, пиксели, размытость, видимость, качество, наклон), затем меньший
     face_id (стабильность при равенстве).
     """
     if not members:
@@ -664,6 +662,24 @@ def _manual_choices(db: Database) -> tuple[set[int], dict[int, int]]:
     return excluded, manual
 
 
+def visibility_attrs(db: Database, face_ids: Optional[Iterable[int]] = None) -> dict[int, dict[str, float]]:
+    """Числовые признаки видимости/перекрытия ансамбля по лицам (для ``face_score.visibility_value``)."""
+    sql = (f"SELECT face_id, attribute, value_num FROM face_attribute_ensemble "
+           f"WHERE value_num IS NOT NULL AND ({face_score.VISIBILITY_ATTRS_SQL})")
+    out: dict[int, dict[str, float]] = defaultdict(dict)
+    if face_ids is None:
+        rows = db.query_all(sql)
+    else:
+        ids = sorted({int(f) for f in face_ids})
+        rows = []
+        for start in range(0, len(ids), 900):
+            chunk = ids[start:start + 900]
+            rows += db.query_all(f"{sql} AND face_id IN ({','.join('?' * len(chunk))})", chunk)
+    for r in rows:
+        out[int(r["face_id"])][str(r["attribute"])] = float(r["value_num"])
+    return out
+
+
 def plan_best_shots(db: Database) -> tuple[list[tuple[int, int, int, int]], list[tuple[int, Optional[int], int, int]],
                                             dict[str, int]]:
     """Что поменял бы пересчёт лучших кадров, без записи (общий для ``update_best_shots`` и проверки полноты).
@@ -677,7 +693,8 @@ def plan_best_shots(db: Database) -> tuple[list[tuple[int, int, int, int]], list
         SELECT fp.person_id AS person_id, fp.face_id AS face_id,
                fp.is_best AS is_best, fp.duplicate_of_person AS dup,
                f.reject_reason AS reject_reason,
-               q.total AS total, q.inter_eye_px AS inter_eye_px,
+               q.total AS total, q.inter_eye_px AS inter_eye_px, q.sharpness AS sharpness,
+               q.occlusion_score AS occlusion_score, f.h AS face_h,
                fq.value_num AS face_quality, d.cone AS cone, d.roll AS roll
           FROM face_person AS fp
           JOIN faces AS f ON f.face_id = fp.face_id
@@ -687,8 +704,11 @@ def plan_best_shots(db: Database) -> tuple[list[tuple[int, int, int, int]], list
          ORDER BY fp.person_id, fp.face_id
         """
     )
+    vis_attrs = visibility_attrs(db)
     grouped: dict[int, list[tuple[Member, int, int]]] = defaultdict(list)
     for row in rows:
+        visibility, _source = face_score.visibility_value(vis_attrs.get(int(row["face_id"]), {}),
+                                                          row["occlusion_score"])
         member = Member(
             face_id=int(row["face_id"]),
             total=row["total"],
@@ -697,6 +717,9 @@ def plan_best_shots(db: Database) -> tuple[list[tuple[int, int, int, int]], list
             face_quality=row["face_quality"],
             cone=row["cone"],
             roll=row["roll"],
+            face_h=row["face_h"],
+            sharpness=row["sharpness"],
+            visibility=visibility,
         )
         grouped[int(row["person_id"])].append((member, int(row["is_best"]), int(row["dup"])))
     persons = {

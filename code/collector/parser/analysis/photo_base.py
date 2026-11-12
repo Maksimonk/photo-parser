@@ -35,7 +35,8 @@ STATUS_RU = {"pending": "ждёт анализа", "done": "разобрано",
 DOWNLOAD_RU = {"downloaded": "скачано", "duplicate": "повтор файла", "pending": "в очереди", "downloading": "качается",
                "failed": "ошибка", "skipped": "пропущено", "deleted": "удалено"}
 REASON_RU = {"no_face": "лиц нет", "duplicate": "почти такой же снимок уже есть", "too_small": "слишком мелкая картинка",
-             "missing_file": "файла нет", "decode_error": "не читается", "source_deleted": "удалено из сбора"}
+             "missing_file": "файла нет", "decode_error": "не читается", "source_deleted": "удалено из сбора",
+             "merged": "склеено с лучшей копией этого снимка"}
 
 
 def _attach(db: Database, collector_path: str) -> bool:
@@ -47,6 +48,10 @@ def _attach(db: Database, collector_path: str) -> bool:
         pass
     return True
 
+
+# строка сбора — худшая копия, склеенная с лучшей (D-076): deleted + duplicate_of + metadata_json.merged
+_MERGED_ROW = ("({t}.download_status = 'deleted' AND {t}.duplicate_of IS NOT NULL "
+               "AND json_extract({t}.metadata_json, '$.merged') IS NOT NULL)")
 
 _BASE = f"""
     SELECT ci.image_id, ci.domain AS page_domain, ci.page_url, ci.page_title, ci.source_url,
@@ -64,6 +69,8 @@ _BASE = f"""
      -- проход сайта, параллельные браузеры), склеивается с первой записью; число повторов — copies
      WHERE ci.sha256 IS NULL OR NOT EXISTS (
            SELECT 1 FROM col.images o WHERE o.sha256 = ci.sha256 AND o.image_id < ci.image_id)
+       -- худшие копии снимка, склеенные с лучшей (D-076, photo_dups): показываются в её окне
+       AND NOT {_MERGED_ROW.format(t='ci')}
 """
 
 
@@ -103,12 +110,28 @@ def rows(db: Database, collector_path: str, *, kind: str = "all", after: Optiona
         sql += " LIMIT ?"
         params.append(int(limit))
     items = [dict(r) for r in db.query_all(sql, params)]
+    merged = _merged_counts(db, [it["image_id"] for it in items])
     for it in items:
         it["analysis"] = analysis_text(it)
         it["download"] = DOWNLOAD_RU.get(it["download_status"], it["download_status"])
+        it["merged"] = merged.get(int(it["image_id"]), 0)
     counts = {k: int(db.query_one(f"SELECT COUNT(*) AS n FROM ({_BASE}) p WHERE {cond}")["n"]) for k, (_, cond) in KINDS.items()}
     nxt = items[-1]["image_id"] if limit is not None and len(items) == limit else None
     return {"items": items, "next": nxt, "counts": counts, "kinds": {k: t for k, (t, _) in KINDS.items()}}
+
+
+def _merged_counts(db: Database, image_ids: list[int]) -> dict[int, int]:
+    """Сколько худших копий склеено с каждой строкой (D-076)."""
+    out: dict[int, int] = {}
+    for start in range(0, len(image_ids), 900):
+        chunk = [int(i) for i in image_ids[start:start + 900]]
+        if not chunk:
+            continue
+        for r in db.query_all(
+                f"SELECT m.duplicate_of AS k, COUNT(*) AS n FROM col.images m WHERE m.duplicate_of IN "
+                f"({','.join('?' * len(chunk))}) AND {_MERGED_ROW.format(t='m')} GROUP BY m.duplicate_of", chunk):
+            out[int(r["k"])] = int(r["n"])
+    return out
 
 
 HEAD = ["фото №", "сайт", "страница", "заголовок страницы", "адрес картинки", "alt", "формат", "ширина", "высота",
