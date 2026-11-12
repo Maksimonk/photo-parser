@@ -31,7 +31,7 @@ import numpy as np
 
 from .agegender_bench import PAD, _bucket, _prepare, sample
 from .zoo.appearance import (MASK_MODES, MIN_SKIN_PX, TRIMS, WB_MODES, SkinMethod, _lab, ita_degrees,
-                             skin_regions, wb_gains)
+                             skin_regions, wb_gains, zones_lab)
 
 LFW_MIN_IMAGES = 6
 LFW_PER_PERSON = 6
@@ -128,6 +128,11 @@ class Measurer:
                     out[tag] = None
                     if lab is None:
                         continue
+                    if mask == "zones":  # по зонам; зон мало — по всей маске, как в анализе
+                        z = zones_lab(crop, regions["zone_list"], gains, trim)
+                        if z is not None:
+                            out[tag] = [round(float(v), 3) for v in z]
+                            continue
                     lo, hi = np.percentile(lab[:, 0], list(trim))
                     core = lab[(lab[:, 0] >= lo) & (lab[:, 0] <= hi)]
                     if len(core) >= MIN_SKIN_PX // 3:
@@ -299,7 +304,7 @@ def run(*, data_dir: Optional[str] = None, log: Callable[[str], None] = print) -
             raise RuntimeError(f"нет набора {d}: python -m scraper datasets download lfw fairface")
     m = Measurer(log=log)
     root = os.path.join(cache_dir(), "skintone_bench")
-    stem = f"lab@{hashlib.sha1((m.detector.tag + '|v2').encode()).hexdigest()[:10]}"
+    stem = f"lab@{hashlib.sha1((m.detector.tag + '|v4').encode()).hexdigest()[:10]}"
     lfw = lfw_faces(dataset_dir("lfw"))
     ff = fairface_faces(dataset_dir("fairface"))
     got_lfw = measure(lfw, m, os.path.join(root, f"{stem}-lfw.jsonl"), log=log)

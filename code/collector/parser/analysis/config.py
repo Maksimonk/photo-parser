@@ -66,8 +66,9 @@ class AnalysisConfig:
     detect_nms_threshold: float = 0.3
     detect_top_k: int = 5000
     min_det_score: float = 0.7  # ниже — faces.reject_reason = low_confidence
-    # лицо меньше этой доли меньшей стороны кадра — фон/толпа (too_small)
-    min_face_fraction: float = 0.05
+    # лицо меньше этой доли меньшей стороны кадра — фон/толпа (too_small); 0 — не проверять
+    # (D-074: владелец убрал отбор «5 % кадра»; размер лица — min_face_px / min_inter_eye_px)
+    min_face_fraction: float = 0.0
     min_face_px: int = 40  # абсолютный минимум меньшей стороны рамки лица
     # строгий отбор (D-057): линейный размер лица — высота итоговой рамки детекторов (как лицо
     # видят модели, без запаса кропа), px; меньше — too_small. 0 — не проверять

@@ -365,6 +365,27 @@ def sharpness_value(gray_face: Optional[np.ndarray]) -> float:
     return float(cv2.Laplacian(normalized, cv2.CV_64F).var())
 
 
+# степень размытости лица 0–100 (D-074): логарифмическая шкала по резкости (дисперсия лапласиана
+# лица 112×112). 0 — резкость BLUR_SHARP_HI и выше, 100 — BLUR_SHARP_LO и ниже. На годных лицах
+# копии базы резкость 22–107 (5–95 %) — это примерно 10–56 по шкале; порог отказа blurry (12) — ≈ 74.
+BLUR_SHARP_LO = 5.0
+BLUR_SHARP_HI = 150.0
+
+
+def blur_degree(sharpness: Optional[float]) -> Optional[int]:
+    """Резкость лица → размытость 0 (резкое) … 100 (сильно размыто); нет замера — None."""
+    if sharpness is None:
+        return None
+    s = min(max(float(sharpness), BLUR_SHARP_LO), BLUR_SHARP_HI)
+    return int(round(100.0 * math.log(BLUR_SHARP_HI / s) / math.log(BLUR_SHARP_HI / BLUR_SHARP_LO)))
+
+
+def sharpness_for_blur(degree: float) -> float:
+    """Обратно: размытость 0–100 → резкость (для условий в SQL)."""
+    d = min(max(float(degree), 0.0), 100.0) / 100.0
+    return float(BLUR_SHARP_HI * math.exp(-d * math.log(BLUR_SHARP_HI / BLUR_SHARP_LO)))
+
+
 def sharpness_score(value: float, cfg: AnalysisConfig) -> float:
     return float(1.0 - math.exp(-max(0.0, value) / max(cfg.sharpness_scale, 1e-6)))
 
