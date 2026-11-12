@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Sourcepoint-подобный (iframe с другого origin)</title>
+<style>#sp_message_container_123{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:2147483646;display:flex;align-items:center;justify-content:center}
+#sp_message_iframe_123{width:600px;height:320px;border:0;background:#fff}</style></head>
+<body>
+<h1>News</h1>
+<div id="sp_message_container_123"><iframe id="sp_message_iframe_123" title="SP Consent Message"></iframe></div>
+<script>
+  // другой origin: 127.0.0.1 ↔ localhost на том же порту
+  const other = location.hostname === '127.0.0.1' ? 'localhost' : '127.0.0.1';
+  const variant = new URLSearchParams(location.search).get('v') || 'sp';
+  document.getElementById('sp_message_iframe_123').src = `http://${other}:${location.port}/consent/sp_frame.html?v=${variant}`;
+  window.addEventListener('message', (e) => {
+    if (!e.data || !e.data.choice) return;
+    document.body.dataset.sp = e.data.choice;
+    if (e.data.choice === 'accept') document.getElementById('sp_message_container_123').remove();
+  });
+</script>
+</body></html>

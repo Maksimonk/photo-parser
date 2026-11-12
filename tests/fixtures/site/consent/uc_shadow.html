@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><title>Usercentrics-подобный (shadow DOM)</title></head>
+<body>
+<h1>Shop</h1>
+<div id="usercentrics-root"></div>
+<!-- второй баннер без известного CMP: надпись согласия внутри вложенного shadow root -->
+<x-banner id="custom"></x-banner>
+<script>
+  const host = document.getElementById('usercentrics-root');
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = `
+    <style>.uc{position:fixed;left:0;right:0;bottom:0;background:#fff;padding:20px;z-index:9999;border-top:1px solid #ccc}</style>
+    <div class="uc" role="dialog" aria-label="Privatsphäre-Einstellungen">
+      <p>Wir verwenden Cookies und ähnliche Technologien. Ihre Daten werden mit Partnern geteilt.</p>
+      <button data-testid="uc-deny-all-button">Ablehnen</button>
+      <button data-testid="uc-more-button">Einstellungen</button>
+      <button data-testid="uc-accept-all-button">Alle akzeptieren</button>
+    </div>`;
+  root.querySelector('[data-testid="uc-accept-all-button"]').addEventListener('click', () => {
+    host.remove(); document.body.dataset.uc = 'accepted';
+  });
+  root.querySelector('[data-testid="uc-deny-all-button"]').addEventListener('click', () => {
+    document.body.dataset.uc = 'denied';
+  });
+  class XBanner extends HTMLElement {
+    connectedCallback() {
+      const r = this.attachShadow({ mode: 'open' });
+      r.innerHTML = '<div style="position:fixed;top:0;left:0;right:0;background:#eee;z-index:10;padding:10px"><x-inner></x-inner></div>';
+    }
+  }
+  class XInner extends HTMLElement {
+    connectedCallback() {
+      const r = this.attachShadow({ mode: 'open' });
+      r.innerHTML = '<p>This site uses cookies to personalise content.</p><button id="no">Reject all</button><button id="yes">Accept all</button>';
+      r.getElementById('yes').addEventListener('click', () => { document.body.dataset.custom = 'accepted'; document.getElementById('custom').remove(); });
+      r.getElementById('no').addEventListener('click', () => { document.body.dataset.custom = 'rejected'; });
+    }
+  }
+  customElements.define('x-banner', XBanner);
+  customElements.define('x-inner', XInner);
+</script>
+</body></html>

@@ -56,9 +56,14 @@ _BASE = f"""
            (SELECT COUNT(*) FROM faces f WHERE f.sha256 = ci.sha256 AND {_REAL}) AS faces,
            (SELECT COUNT(*) FROM faces f WHERE f.sha256 = ci.sha256 AND {_GOOD}) AS good,
            (SELECT MIN(d.cone) FROM faces f JOIN face_pose_decision d ON d.face_id = f.face_id
-             WHERE f.sha256 = ci.sha256 AND {_GOOD}) AS best_cone
+             WHERE f.sha256 = ci.sha256 AND {_GOOD}) AS best_cone,
+           (SELECT COUNT(*) FROM col.images o WHERE o.sha256 = ci.sha256 AND o.image_id != ci.image_id) AS copies
       FROM col.images ci
       LEFT JOIN analysis_images a ON a.sha256 = ci.sha256
+     -- один файл — одна строка (D-074): тот же снимок, найденный повторно (другой адрес, повторный
+     -- проход сайта, параллельные браузеры), склеивается с первой записью; число повторов — copies
+     WHERE ci.sha256 IS NULL OR NOT EXISTS (
+           SELECT 1 FROM col.images o WHERE o.sha256 = ci.sha256 AND o.image_id < ci.image_id)
 """
 
 

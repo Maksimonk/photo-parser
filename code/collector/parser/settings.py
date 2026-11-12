@@ -190,6 +190,17 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         minimum=0, group="captcha", default="300",
     ),
     SettingSpec(
+        "consent_llm", "consent_llm", "bool",
+        "Окна согласия (cookie, «сайт запрашивает согласие на использование ваших данных»): "
+        "кнопку «Принять»/«Соглашаюсь» жмут правила (известные CMP, надписи на 20+ языках). "
+        "Если правила кнопку не узнали, а окно перекрывает страницу, маленькая локальная модель "
+        "Qwen3-0.6B выбирает кнопку согласия (один раз на окно сайта; профили balanced/max, "
+        "веса — models download). Возрастной барьер, вход, подписку, оплату и формы с "
+        "паролем/e-mail/телефоном не трогает никогда. false — только правила. None = включено "
+        "(если модель скачана).",
+        group="page", default="true",
+    ),
+    SettingSpec(
         "humanize", "humanize", "bool",
         "Человекоподобные скролл и мышь: случайные паузы между мини-шагами колеса, "
         "иногда чуть прокрутить назад, курсор к стрелке карусели по кривой. "
@@ -357,6 +368,7 @@ class RunSettings:
     video_mode: Optional[str] = None
     analysis_mode: Optional[str] = None
     humanize: Optional[bool] = None
+    consent_llm: Optional[bool] = None
     scroll: Optional[bool] = None
     reveal_tabs: Optional[bool] = None
     settle_ms: Optional[int] = None

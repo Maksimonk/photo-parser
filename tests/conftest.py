@@ -49,6 +49,8 @@ def _isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_BACKGROUND_ANALYSIS", "0")
     # сторож сети в тестах не стучится наружу (свои тесты — в test_netguard с подменой)
     monkeypatch.setenv("PHOTO_PARSER_NETGUARD", "0")
+    # маленькая LLM окон согласия в тестах не грузится (свои тесты — test_consent, с подменой модели)
+    monkeypatch.setenv("PHOTO_PARSER_CONSENT_LLM", "0")
     # выборы по открытым наборам (configs/*.yaml) — данные, а не логика: тесты от них не зависят
     # (свои тесты — test_attr_bench, test_identity, test_quality_bench, с явными файлами)
     monkeypatch.setenv("PHOTO_PARSER_ATTRIBUTE_WEIGHTS", str(tmp_path / "absent-attribute-weights.yaml"))

@@ -14,6 +14,9 @@
 * ``/special/<name>`` — «плохие» картинки: пустая, HTML вместо JPEG, обрезанная,
   огромная, пиксель, иконка, SVG, анимированные GIF/WebP, CMYK, EXIF-поворот;
 * ``/robots.txt`` — с ``Crawl-delay`` и запретом ``/private/``;
+* ``/fan/index.html`` → ``/fan/<n>.html`` (``FAN_PAGES`` статей, отвечают с задержкой
+  ``FAN_DELAY``, ссылаются друг на друга) — «сайт» для нескольких браузеров сразу;
+  ``SiteStats`` считает одновременные запросы и время начала каждого;
 * ``/__stats`` — JSON-счётчики запросов (для проверки вежливости и дедупа).
 
 Запуск вручную: ``python tests/fixture_site.py --port 8000``.
@@ -36,6 +39,9 @@ from typing import Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 SITE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "site")
+# /fan/: статей и сколько секунд сервер «думает» над каждой
+FAN_PAGES = 8
+FAN_DELAY = 2.0
 
 _IMAGE_TYPES = {
     "jpg": ("JPEG", "image/jpeg"),
@@ -152,11 +158,25 @@ class SiteStats:
         # тот же путь под разными именами хоста (127.0.0.1 / localhost) — разные домены
         self.host_hits: Counter[str] = Counter()
         self.started = time.monotonic()
+        # страницы /fan/: сколько запросов одновременно (максимум) и когда начат каждый
+        self.fan_inflight = 0
+        self.fan_max_inflight = 0
+        self.fan_starts: list[float] = []
 
     def hit(self, path: str, host: str = "") -> None:
         with self._lock:
             self.hits[path] += 1
             self.host_hits[f"{host.split(':')[0]}{path}"] += 1
+
+    def fan_enter(self) -> None:
+        with self._lock:
+            self.fan_inflight += 1
+            self.fan_max_inflight = max(self.fan_max_inflight, self.fan_inflight)
+            self.fan_starts.append(time.time())
+
+    def fan_leave(self) -> None:
+        with self._lock:
+            self.fan_inflight -= 1
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:
@@ -170,6 +190,8 @@ class SiteStats:
         with self._lock:
             self.hits.clear()
             self.host_hits.clear()
+            self.fan_inflight = self.fan_max_inflight = 0
+            self.fan_starts.clear()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -285,6 +307,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/bench/"):
             self._send_bench(path, head=head)
             return
+        if path.startswith("/fan/"):
+            self._send_fan(path, stats, head=head)
+            return
         if path in ("", "/"):
             path = "/index.html"
         self._send_page(path, head=head)
@@ -328,6 +353,34 @@ class _Handler(BaseHTTPRequestHandler):
             f"<body><h1>Bench {n}</h1>{imgs}<p><a href='/bench/{n + 1}.html'>next</a></p></body></html>"
         )
         self._html(200, html)
+
+    def _send_fan(self, path: str, stats: "SiteStats", *, head: bool) -> None:
+        """Стартовая ``/fan/index.html`` ссылается на все статьи; статья — медленная (FAN_DELAY),
+        с картинкой и ссылками на соседей и назад (одни и те же ссылки находятся многократно)."""
+        name = path.rsplit("/", 1)[1]
+        if name in ("", "index.html"):
+            items = "".join(f"<li><a href='/fan/{k}.html'>статья {k}</a></li>" for k in range(1, FAN_PAGES + 1))
+            self._html(200, f"<!doctype html><html><head><meta charset='utf-8'><title>Fan</title></head>"
+                            f"<body><h1>Fan</h1><ul>{items}</ul></body></html>")
+            return
+        try:
+            n = int(name.split(".")[0])
+        except ValueError:
+            n = 0
+        if not 1 <= n <= FAN_PAGES:
+            self._html(404, "<h1>404</h1>")
+            return
+        stats.fan_enter()
+        try:
+            time.sleep(FAN_DELAY)  # «тяжёлая» статья: соседние браузеры успевают начать свои
+            nxt, far = n % FAN_PAGES + 1, (n + 2) % FAN_PAGES + 1
+            html = (f"<!doctype html><html><head><meta charset='utf-8'><title>Fan {n}</title></head>"
+                    f"<body><h1>Статья {n}</h1><img src='/img/fan-{n}.jpg?w=400&h=300' width='400'>"
+                    f"<p><a href='/fan/index.html'>к началу</a> <a href='/fan/{nxt}.html'>дальше</a> "
+                    f"<a href='/fan/{far}.html'>ещё</a></p></body></html>")
+            self._html(200, html)
+        finally:
+            stats.fan_leave()
 
     def _send_image(self, name: str, query: dict[str, list[str]], *, head: bool) -> None:
         stem, _, ext = name.rpartition(".")

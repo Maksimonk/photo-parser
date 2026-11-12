@@ -107,6 +107,16 @@ class DiskLow(CrawlInterrupted):
     stop_reason = "disk_low"
 
 
+class DomainPaused(Exception):
+    """Пока страница ждала своей очереди к домену, сосед-воркер поставил домен на паузу
+    (429/503/капча): страницу не открываем, она без попытки возвращается в очередь."""
+
+    def __init__(self, domain: str, seconds: float):
+        super().__init__(f"домен {domain} на паузе ещё {int(seconds)} с")
+        self.domain = domain
+        self.seconds = seconds
+
+
 class StopRequested(KeyboardInterrupt):
     """SIGTERM/SIGHUP — мягкая остановка, как Ctrl+C."""
 

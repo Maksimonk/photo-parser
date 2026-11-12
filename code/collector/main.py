@@ -28,6 +28,7 @@ from parser.browser import (
 from parser.stopkey import PageStop
 from parser.tabs import set_popup_recorder
 from parser.crawl import HrefList, crawl_site, page_domain
+from parser.db.repository import MAX_PER_SITE
 from parser.db import (
     DEFAULT_MAX_ATTEMPTS,
     BlockedAttemptRepository,
@@ -43,6 +44,7 @@ from parser.outcomes import (
     CaptchaBlocked,
     CrawlInterrupted,
     DiskLow,
+    DomainPaused,
     StopRequested,
     TimeLimitReached,
     graceful_signals,
@@ -825,6 +827,10 @@ def _run_capture_locked(args, images, runs, links) -> int:
     owner = owner_id()
 
     worker_mode = getattr(args, "worker_slot", None) is not None
+    # --only-given: только ссылки этой пачки (ваши и найденные от них), прежний хвост очереди ждёт
+    batch_id = getattr(args, "batch_id", None)
+    # страниц одного сайта одновременно (воркеры); после 429/капчи с начала прогона — 1
+    per_site = max(1, min(MAX_PER_SITE, int(getattr(args, "per_site", None) or 1)))
     # --- сверка после прошлого обрыва (kill -9, сбой питания) -----------------
     if runs is not None:
         stale = runs.reconcile_stale()
@@ -844,8 +850,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
         # разбор очереди: нечего делать сейчас — без прогона и без браузера
         from parser.queuefile import due_count
 
-        allowed = links.seed_domains() if same_domain_only else None
-        if not due_count(links, crawl_depth, allowed_domains=allowed):
+        allowed = links.seed_domains(batch_id) if same_domain_only else None
+        if not due_count(links, crawl_depth, allowed_domains=allowed, batch_id=batch_id):
             print("[*] очередь пуста: разбирать сейчас нечего")
             activity_log("resume", "links", "empty")
             return EXIT_OK
@@ -890,6 +896,9 @@ def _run_capture_locked(args, images, runs, links) -> int:
         ),
         sites=sites,
         crawl_delay=robots.crawl_delay if respect_robots else None,
+        # начала загрузок страниц домена — общие на всех воркеров (sites.last_page_at)
+        shared_pace=True,
+        log=print,
     )
     downloader = None
     if images is not None and int(getattr(args, "download_workers", 8) or 0) > 0:
@@ -992,6 +1001,11 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 holder.page = next_page
 
             domain = throttle.acquire(url)
+            paused = sites.paused_for(domain) if sites is not None else 0.0
+            if paused > 0:
+                # пока ждали очереди к домену, сосед поймал 429/капчу: не открываем
+                throttle.release(domain, ok=False)
+                raise DomainPaused(domain, paused)
             if links is not None:
                 # учёт доменов для коллег (Excel/domains.xlsx): домен страницы в работе — в файл сразу
                 from parser import domains_file
@@ -1078,6 +1092,11 @@ def _run_capture_locked(args, images, runs, links) -> int:
             sites.backoff(domain, seconds, reason=outcome.detail,
                           captcha=isinstance(outcome, CaptchaBlocked))
             print(f"[*] Домен {domain} на паузе {int(seconds)} с ({outcome.detail})")
+            if throttled:
+                # сайт просит помедленнее: до конца прогона — одна страница за раз (все воркеры)
+                sites.mark_solo(domain)
+                if per_site > 1:
+                    print(f"[*] Домен {domain}: до конца прогона одна страница за раз")
 
         if links is None:
             if queue_only:
@@ -1127,6 +1146,9 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     resume=bool(getattr(args, "resume", False)),
                     robots=robots.disallow_reason if respect_robots else None,
                     worker_mode=worker_mode,
+                    per_site=per_site,
+                    solo_since=run_started_at,
+                    batch_id=batch_id,
                 )
         if downloader is not None:
             cap = float(getattr(args, "download_drain_seconds", None) or 0) or None

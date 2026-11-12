@@ -832,6 +832,22 @@ _DOMAIN_READY_SQL = (
     "(SELECT domain FROM sites WHERE backoff_until IS NOT NULL AND backoff_until > ?))"
 )
 MAX_BACKOFF_SECONDS = 6 * 3600
+# mark_parsing: на домене уже столько страниц в работе у соседей, сколько разрешено (--per-site)
+DOMAIN_FULL = -1
+MAX_PER_SITE = 8
+
+
+def domain_has_room_sql(column: str = "domain") -> str:
+    """Условие «на домене ещё есть место»: страниц в работе у других живых аренд меньше
+    разрешённого. Предел — ``--per-site``, но 1, если на домене с начала прогона был 429/503/
+    капча (``sites.solo_since``). Параметры: владелец, сейчас, начало прогона, per_site."""
+    return (
+        f"({column} IS NULL OR {column} NOT IN (SELECT b.domain FROM links b"
+        " WHERE b.status = 'parsing' AND b.lease_owner IS NOT ? AND b.lease_expires_at >= ?"
+        " AND b.domain IS NOT NULL GROUP BY b.domain HAVING COUNT(*) >= (CASE WHEN EXISTS"
+        " (SELECT 1 FROM sites s WHERE s.domain = b.domain AND s.solo_since IS NOT NULL"
+        " AND s.solo_since >= ?) THEN 1 ELSE ? END)))"
+    )
 
 
 def owner_alive(owner: Optional[str]) -> bool:
@@ -928,8 +944,13 @@ class LinkRepository:
         source_url: str,
         depth: int,
         domain: Optional[str] = None,
+        batch_id: Optional[int] = None,
     ) -> int:
         """Добавить найденные ссылки. Уже известные не дублируются; статус не сбрасывается.
+
+        ``batch_id`` — пачка «только ваши ссылки» (``run --only-given``): новые строки
+        получают её номер, уже известные и ещё не разобранные — тоже («найдено обходом
+        от ваших ссылок в этом прогоне»); разобранные не трогаются.
 
         ``domain`` у каждой строки — домен самого URL (page_domain), не исходного сайта.
         Так очередь может сначала исчерпать свой сайт, потом внешние.
@@ -957,19 +978,22 @@ class LinkRepository:
                         """
                         UPDATE links
                            SET depth = MIN(depth, ?), url = ?,
-                               status = CASE WHEN status = ? THEN NULL ELSE status END
+                               status = CASE WHEN status = ? THEN NULL ELSE status END,
+                               batch_id = CASE WHEN ? IS NOT NULL AND status IS NOT 'parsed'
+                                               THEN ? ELSE batch_id END
                          WHERE url_key = ?
                         """,
-                        (depth, stored, LINK_POPUP_CLOSED, key),
+                        (depth, stored, LINK_POPUP_CLOSED, batch_id, batch_id, key),
                     )
                     continue
                 self.db.execute(
                     """
                     INSERT INTO links
-                        (link_id, url, source_url, status, url_key, domain, depth, discovered_at)
-                    VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
+                        (link_id, url, source_url, status, url_key, domain, depth, discovered_at,
+                         batch_id)
+                    VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
                     """,
-                    (next_id, stored, source, key, host, depth, now),
+                    (next_id, stored, source, key, host, depth, now, batch_id),
                 )
                 next_id += 1
         return self.count() - before
@@ -980,12 +1004,20 @@ class LinkRepository:
                      owner: Optional[str] = None,
                      lease_seconds: Optional[float] = None,
                      run_id: Optional[int] = None,
-                     exclusive: bool = False) -> int:
+                     exclusive: bool = False,
+                     per_site: Optional[int] = None,
+                     solo_since: Optional[float] = None) -> int:
         """Страница сейчас в работе: аренда ``owner`` на ``lease_seconds``, попытка +1.
 
         Не трогает уже parsed, если не ``allow_reparse``. Возвращает номер попытки
         подряд (0 — строку не тронули). Без аренды (старый вызов) строка считается
         «брошенной» сразу — так ведут себя тесты и однопроцессный режим.
+
+        ``exclusive`` (воркеры): страницу с живой чужой арендой не берём (0).
+        ``per_site`` (с ``exclusive``): если на домене у соседей уже столько страниц в
+        работе — ``DOMAIN_FULL``, строка не тронута. Предел 1, если ``sites.solo_since``
+        не раньше ``solo_since`` (начала прогона). Проверка и захват — одна транзакция
+        BEGIN IMMEDIATE: два воркера не превысят предел и не возьмут одну ссылку.
         """
         stored, key, source = self._stored_page(url, source_url)
         now = utcnow()
@@ -994,8 +1026,12 @@ class LinkRepository:
         domain = domain or urls.normalize_domain(stored)
         with self.db.transaction():
             found = self.db.query_one(
-                "SELECT link_id, status, attempts FROM links WHERE url_key = ?", (key,)
+                "SELECT link_id, status, attempts, domain FROM links WHERE url_key = ?", (key,)
             )
+            if exclusive and per_site is not None:
+                site = (found["domain"] if found is not None else None) or domain
+                if site and self._domain_full(site, key, owner, ts, per_site, solo_since):
+                    return DOMAIN_FULL
             if found:
                 if found["status"] == "parsed" and not allow_reparse:
                     return 0
@@ -1034,6 +1070,26 @@ class LinkRepository:
             )
             return 1
 
+    def _domain_full(self, domain: str, key: str, owner: Optional[str], ts: float,
+                     per_site: int, solo_since: Optional[float]) -> bool:
+        row = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM links WHERE domain = ? AND status = 'parsing' "
+            "AND lease_owner IS NOT ? AND lease_expires_at >= ? AND url_key != ?",
+            (domain, owner, ts, key),
+        )
+        busy = int(row["n"]) if row else 0
+        if busy == 0:
+            return False
+        cap = max(1, int(per_site))
+        if cap > 1 and solo_since is not None:
+            solo = self.db.query_one(
+                "SELECT 1 FROM sites WHERE domain = ? AND solo_since IS NOT NULL AND solo_since >= ?",
+                (domain, solo_since),
+            )
+            if solo is not None:
+                cap = 1
+        return busy >= cap
+
     def extend_lease(self, url: str, owner: Optional[str], lease_seconds: float) -> None:
         """Продлить аренду длинной страницы (лента на 20 минут)."""
         key = urls.page_url_key(urls.stored_http_url(url))
@@ -1043,20 +1099,23 @@ class LinkRepository:
             (_now() + lease_seconds, key, owner, owner),
         )
 
-    def release(self, url: str, *, keep_attempt: bool = False) -> None:
+    def release(self, url: str, *, keep_attempt: bool = False, forget_run: bool = False) -> None:
         """Вернуть страницу в очередь без вердикта (Ctrl+C, лимит времени, падение браузера).
 
         ``keep_attempt=False`` — попытка не по вине страницы, счётчик откатывается.
         Падение браузера (``keep_attempt=True``) засчитывается: страница-убийца
         браузера после N попыток станет ``dead``.
+        ``forget_run`` — страница даже не открывалась (домен встал на паузу, пока ждали
+        очереди к нему): в этом же прогоне её можно взять снова.
         """
         key = urls.page_url_key(urls.stored_http_url(url))
         decrement = 0 if keep_attempt else 1
+        forget = ", last_run_id = NULL" if forget_run else ""
         self.db.execute(
-            """
+            f"""
             UPDATE links
                SET status = NULL, lease_owner = NULL, lease_expires_at = NULL,
-                   attempts = MAX(attempts - ?, 0)
+                   attempts = MAX(attempts - ?, 0){forget}
              WHERE url_key = ? AND status = 'parsing'
             """,
             (decrement, key),
@@ -1426,8 +1485,15 @@ class LinkRepository:
         min_depth: int = 1,
         allowed_domains: Optional[Sequence[str]] = None,
         busy_owner: Optional[str] = None,
+        per_site: int = 1,
+        solo_since: Optional[float] = None,
+        batch_id: Optional[int] = None,
     ) -> Optional[sqlite3.Row]:
         """Следующая страница: сначала тот же domain, потом внешние.
+
+        ``busy_owner`` (воркеры): домены, где у соседей уже ``per_site`` страниц в работе
+        (1 — после 429/капчи с ``solo_since``), пропускаются. ``batch_id`` — только
+        ссылки этой пачки (``run --only-given``).
 
         ``min_depth=0`` — режим возобновления: берутся и стартовые страницы
         (depth 0), которые не дошли до конца из-за обрыва.
@@ -1446,6 +1512,9 @@ class LinkRepository:
             min_depth,
             allowed_domains,
             busy_owner,
+            per_site,
+            solo_since,
+            batch_id,
         )
         if same is not None:
             return same
@@ -1460,6 +1529,9 @@ class LinkRepository:
             min_depth,
             allowed_domains,
             busy_owner,
+            per_site,
+            solo_since,
+            batch_id,
         )
 
     def _next_unparsed_row(
@@ -1472,6 +1544,9 @@ class LinkRepository:
         min_depth: int = 1,
         allowed_domains: Optional[Sequence[str]] = None,
         busy_owner: Optional[str] = None,
+        per_site: int = 1,
+        solo_since: Optional[float] = None,
+        batch_id: Optional[int] = None,
     ) -> Optional[sqlite3.Row]:
         now = _now()
         params: list[Any] = [*domain_params, now, now, now, max_depth, min_depth]
@@ -1481,12 +1556,14 @@ class LinkRepository:
             exclude_sql += f" AND domain IN ({','.join('?' * len(allowed))})"
             params.extend(allowed)
         if busy_owner is not None:
-            # вежливость между воркерами: на домене не больше одной страницы сразу
-            exclude_sql += (
-                " AND (domain IS NULL OR domain NOT IN (SELECT domain FROM links"
-                " WHERE status = 'parsing' AND lease_owner IS NOT ? AND lease_expires_at >= ?))"
-            )
-            params.extend([busy_owner, now])
+            # вежливость между воркерами: на домене не больше per_site страниц сразу
+            exclude_sql += " AND " + domain_has_room_sql()
+            # без начала прогона «одна страница после 429» не включается: +inf — ни одна отметка
+            params.extend([busy_owner, now, solo_since if solo_since is not None else float("inf"),
+                           max(1, int(per_site or 1))])
+        if batch_id is not None:
+            exclude_sql += " AND batch_id = ?"
+            params.append(int(batch_id))
         exclude = list(exclude_keys or ())
         if run_id is not None:
             # «уже пробовали в этом прогоне» — колонкой, а не списком NOT IN на тысячи ключей
@@ -1519,14 +1596,23 @@ class LinkRepository:
         )
         return any(owner_alive(r["lease_owner"]) for r in rows)
 
-    def seed_domains(self) -> list[str]:
-        """Домены стартовых страниц (depth 0) — «свои» сайты для режима «весь сайт»."""
-        return [
-            row["domain"]
-            for row in self.db.query_all(
-                "SELECT DISTINCT domain FROM links WHERE depth = 0 AND domain IS NOT NULL"
-            )
-        ]
+    def seed_domains(self, batch_id: Optional[int] = None) -> list[str]:
+        """Домены стартовых страниц (depth 0) — «свои» сайты для режима «весь сайт».
+
+        ``batch_id`` — только стартовые этой пачки (``run --only-given``)."""
+        sql = "SELECT DISTINCT domain FROM links WHERE depth = 0 AND domain IS NOT NULL"
+        params: tuple[Any, ...] = ()
+        if batch_id is not None:
+            sql += " AND batch_id = ?"
+            params = (int(batch_id),)
+        return [row["domain"] for row in self.db.query_all(sql, params)]
+
+    def new_batch_id(self) -> int:
+        """Номер новой пачки «только ваши ссылки»: больше всех, что уже были."""
+        # WHERE — чтобы MAX шёл по частичному индексу idx_links_batch, а не по всей таблице
+        row = self.db.query_one(
+            "SELECT COALESCE(MAX(batch_id), 0) AS n FROM links WHERE batch_id IS NOT NULL")
+        return (int(row["n"]) if row else 0) + 1
 
     def get(self, url: str) -> Optional[sqlite3.Row]:
         from .. import urls as urlmod
@@ -1711,6 +1797,41 @@ class SiteRepository:
         activity_log("site_backoff", domain, f"{reason} seconds={int(seconds)}", level="warn")
         row = self.get(domain)
         return float(row["backoff_until"] or 0) if row else until
+
+    def paused_for(self, domain: str) -> float:
+        """Сколько секунд ещё длится пауза домена (0 — не на паузе)."""
+        if not domain:
+            return 0.0
+        row = self.db.query_one("SELECT backoff_until FROM sites WHERE domain = ?", (domain,))
+        until = float(row["backoff_until"] or 0) if row else 0.0
+        return max(0.0, until - _now())
+
+    def mark_solo(self, domain: str) -> None:
+        """429/503/капча: до конца текущего прогона на домене одна страница за раз (все воркеры)."""
+        if not domain:
+            return
+        self.ensure(domain)
+        now = _now()
+        self.db.execute("UPDATE sites SET solo_since = ?, updated_at = ? WHERE domain = ?",
+                        (now, now, domain))
+
+    def reserve_page_start(self, domain: str, delay: float) -> float:
+        """Занять время начала следующей загрузки страницы домена (epoch) — общее на всех воркеров.
+
+        Начало = max(сейчас, прошлое начало + ``delay``): между началами загрузок страниц
+        одного домена всеми процессами — не меньше ``delay`` (пауза домена, crawl-delay).
+        Атомарно (один UPDATE … RETURNING): двое не займут одно окно.
+        """
+        now = _now()
+        if not domain:
+            return now
+        self.ensure(domain)
+        rows = self.db.execute_returning(
+            "UPDATE sites SET last_page_at = MAX(?, COALESCE(last_page_at, 0) + ?) WHERE domain = ? "
+            "RETURNING last_page_at",
+            (now, max(0.0, float(delay)), domain),
+        )
+        return float(rows[0]["last_page_at"]) if rows else now
 
     def record_error(self, domain: str) -> int:
         """Ошибка страницы без паузы домена. Возвращает число ошибок подряд."""

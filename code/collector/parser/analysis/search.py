@@ -27,7 +27,7 @@ from .config import AnalysisConfig
 from .quality import (NOT_REAL_FACES, REASON_BLURRY, REASON_DUPLICATE, REASON_EXTREME_POSE, REASON_LOW_CONFIDENCE,
                       REASON_LOW_QUALITY, REASON_MANUAL_REJECTED, REASON_MANUAL_REMOVED, REASON_NOT_FACE,
                       REASON_NOT_LIVE, REASON_NOT_PHOTO, REASON_PASSPORT, REASON_POSE_NOT_FRONTAL, REASON_POSE_TILTED,
-                      REASON_SOURCE_DELETED, REASON_TOO_SMALL)
+                      REASON_SOURCE_DELETED, REASON_TOO_SMALL, blur_degree, sharpness_for_blur)
 from .taxonomy import UNABLE
 
 # признаки для фильтров: только наблюдаемые (чувствительные — тон кожи, этничность — нет)
@@ -53,6 +53,8 @@ SORTS = {
     "date": ("face_id", "desc"),
     "age": ("COALESCE(age, 1e9)", "asc"),  # сначала младшие; без возраста — в конце
     "age_desc": ("COALESCE(age, -1)", "desc"),  # сначала старшие
+    "sharp": ("COALESCE(sharpness, -1)", "desc"),  # сначала резкие (D-074)
+    "blurry": ("COALESCE(sharpness, 1e9)", "asc"),  # сначала размытые
 }
 # возраст → группа таксономии (как agegender.group_of): ручной возраст задаёт группу
 _AGE_GROUP_SQL = ("CASE WHEN {a} IS NULL THEN NULL WHEN {a} < 13 THEN '0-12' WHEN {a} < 18 THEN '13-17' "
@@ -86,6 +88,8 @@ class Query:
     age_max: Optional[float] = None
     ita_min: Optional[float] = None  # тон кожи ITA° (ваша метка, иначе оценка по фото), включительно
     ita_max: Optional[float] = None
+    blur_min: Optional[float] = None  # размытость лица 0–100 (quality.blur_degree), включительно
+    blur_max: Optional[float] = None
     vis_min: Optional[float] = None  # видимость лица по зонам (D-075), %: не ниже
     vis_zone: str = "total"  # чья: total — итог, key_min — самая закрытая главная зона, иначе зона (face_oval…)
 
@@ -114,7 +118,7 @@ class Query:
                    min_quality=num("min_quality"), domain=params.get("domain") or None,
                    person=int(person) if person not in (None, "") else None,
                    age_min=num("age_min"), age_max=num("age_max"), ita_min=num("ita_min"), ita_max=num("ita_max"),
-                   **_visibility_params(params))
+                   blur_min=num("blur_min"), blur_max=num("blur_max"), **_visibility_params(params))
 
 
 REVIEWS = ("unreviewed", "accept", "reject")
@@ -178,6 +182,10 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
                     ELSE egrp.value END AS age_grp,
                CASE
                  WHEN ex.face_id IS NOT NULL THEN 'rejected'
+                 -- поворот ещё не посчитан, а задание анализа ждёт: не «годно», а «ожидает анализа»
+                 WHEN f.reject_reason IS NULL AND d.face_id IS NULL AND EXISTS (
+                      SELECT 1 FROM analysis_jobs j WHERE j.sha256 = f.sha256 AND j.stage IN ('pose', 'attributes')
+                         AND j.status NOT IN ('done', 'skipped', 'failed')) THEN 'pending'
                  WHEN f.reject_reason IS NULL THEN 'good'
                  WHEN f.reject_reason = '{REASON_POSE_NOT_FRONTAL}' AND d.cone IS NOT NULL AND {roll_ok}
                       AND (q.sharpness IS NULL OR q.sharpness >= ?) AND {fq_ok}
@@ -217,6 +225,16 @@ def _default_cone(cfg: AnalysisConfig) -> float:
     return float(cfg.pose_max_cone)
 
 
+def _decision_cone(cfg: AnalysisConfig) -> Optional[float]:
+    """Порог решения фильтра «анфас» по оценке моделей (``max_cone + shift`` выбранного правила)."""
+    try:
+        from .pose.runtime import PoseFilter
+
+        return float(PoseFilter.from_config(cfg, log=lambda _m: None).rules.threshold)
+    except Exception:  # noqa: BLE001 — правила нет: порог как в настройках
+        return None
+
+
 def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[str] = None,
            with_false: bool = False) -> tuple[list[str], list[Any]]:
     where: list[str] = []
@@ -241,7 +259,7 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
         else:
             where.append("st = 'good'")
     elif q.status == "rejected":
-        where.append("st != 'good'")
+        where.append("st NOT IN ('good', 'pending')")
     if q.status in ("rejected", "all"):
         # поворот у отклонённых и у всех — просто условие на конус
         if q.max_cone is not None:
@@ -278,6 +296,12 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
             where.append("EXISTS (SELECT 1 FROM effective_attributes ea WHERE ea.face_id = b.face_id AND "
                          f"ea.attribute = 'skin_ita' AND CAST(COALESCE(ea.value, ea.value_num) AS REAL) {op} ?)")
             params.append(float(bound))
+    if q.blur_max is not None:  # не размытее — резкость не ниже
+        where.append("sharpness IS NOT NULL AND sharpness >= ?")
+        params.append(sharpness_for_blur(q.blur_max) - 1e-9)
+    if q.blur_min is not None:
+        where.append("sharpness IS NOT NULL AND sharpness <= ?")
+        params.append(sharpness_for_blur(q.blur_min) + 1e-9)
     _visibility_where(q, where, params)
     if q.min_eye is not None:
         where.append("inter_eye_px >= ?")
@@ -341,6 +365,7 @@ def search(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality"
     _pose_members(db, items, cfg)
     for it in items:
         it["why"] = why(it, cfg)
+        it["blur"] = blur_degree(it.get("sharpness"))
     cursor = None
     if len(items) == limit:
         last = items[-1]
@@ -373,6 +398,7 @@ def face_status(db: Database, face_id: int, cfg: AnalysisConfig) -> Optional[dic
     _strict_details(db, out, cfg, warnings=True)
     _pose_members(db, [out], cfg)
     out["why"] = why(out, cfg)
+    out["blur"] = blur_degree(out.get("sharpness"))
     out["direction"] = direction(out.get("yaw"), out.get("pitch"))
     out["max_cone"] = _default_cone(cfg)
     out["size_px"] = out.get("h")
@@ -547,6 +573,8 @@ def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
     status = row.get("status")
     if status == "good":
         return None
+    if status == "pending":
+        return "ожидает анализа: поворот головы и признаки ещё не посчитаны (фоновый анализ)"
     limit = _default_cone(cfg)
     if status == "near":
         if row.get("pose_reason") in _UNCLEAR:
@@ -575,6 +603,11 @@ def _reason_text(row: dict[str, Any], cfg: AnalysisConfig, reason: Optional[str]
         if cone is None:
             return "поворот головы не удалось оценить"
         text = f"голова {_turned(row, limit)}, допустимо до {limit:.0f}°"
+        decision_at = _decision_cone(cfg)
+        if decision_at is not None and decision_at < limit and float(cone) <= limit:
+            # правило фильтра сдвигает порог по оценке моделей (они завышают угол на открытых наборах)
+            text = (f"голова {_turned(row, limit)}: по оценке моделей годно до {decision_at:g}° "
+                    f"(порог {limit:.0f}° с поправкой {decision_at - limit:+g}°, подобранной на открытых наборах)")
         sharp = row.get("sharpness")
         if sharp is not None and sharp < cfg.blur_min_sharpness:
             text += "; ещё и размыто"
@@ -695,7 +728,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
             "влево (+) / вправо (−), °", "вниз (+) / вверх (−), °", "наклон набок, °",
             "высота лица, px", "px между глазами", "качество 0–1", "качество лица 0–100", "возраст, лет",
             *[ATTRIBUTE_LABELS.get(a, a) for a in FILTER_ATTRS], "сайт", "человек", "фото №"]
-    status_ru = {"good": "годно", "near": "почти анфас", "rejected": "не годно"}
+    status_ru = {"good": "годно", "near": "почти анфас", "rejected": "не годно", "pending": "ожидает анализа"}
     labels = {a: value_labels(a) for a in FILTER_ATTRS}
 
     def num(v: Any, d: int = 1) -> Any:
