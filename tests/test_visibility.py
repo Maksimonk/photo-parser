@@ -338,3 +338,13 @@ def test_card_live_zones_endpoint_draws_and_caches(zone_model, tmp_path):
     assert os.listdir(tmp_path / "zones_explain")
     assert review_api.handle_get("/api/review/zones/1", {}, ctx)[1] == out
     assert review_api.handle_get("/api/review/zones/9", {}, ctx)[0] == 404
+
+
+def test_zone_model_goes_off_with_the_models_it_rests_on():
+    """Выключили точки MediaPipe или разбор — видимость по зонам тоже выключена (и её веса не качаются)."""
+    from parser.analysis.zoo import registry
+
+    assert "face_zones" in registry.select("fast", task="attributes")
+    for off in ("mp_landmarker", "parsing_r18"):
+        assert "face_zones" not in registry.select("max", disable=[off])
+        assert "face_zones" not in registry.select("max", task="attributes", disable=[off])

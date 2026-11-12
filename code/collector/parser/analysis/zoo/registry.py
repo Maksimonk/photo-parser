@@ -29,6 +29,9 @@ class ZooEntry:
     weights: tuple[str, ...]  # имена из models.REGISTRY
     factory: Callable[[], Any]
     note: str = ""
+    # модели, на ответах которых держится эта (face_zones — на точках MediaPipe и разборе): выключили
+    # одну из них (disable_models, профиль) — выключается и эта, её веса не скачиваются
+    requires: tuple[str, ...] = ()
 
 
 def _path(name: str) -> str:
@@ -172,7 +175,8 @@ ZOO: dict[str, ZooEntry] = {e.name: e for e in (
              _attr_path("FaceParsing", "parsing_r34", named=True)),
     # видимость по зонам (D-075): те же веса MediaPipe и BiSeNet, точки и маска — из кэша лица
     ZooEntry("face_zones", "attributes", ALL, ("mp_landmarker", "parsing_r18"), _zones,
-             "видимость овала, глаз, рта, ноздрей и ушей: точки MediaPipe + разбор BiSeNet"),
+             "видимость овала, глаз, рта, ноздрей и ушей: точки MediaPipe + разбор BiSeNet",
+             requires=("mp_landmarker", "parsing_r18")),
     ZooEntry("fairface", "attributes", BAL, ("fairface",), _attr_path("FairFace", "fairface"),
              "нужен requirements-analysis-full; веса исследовательские"),
     # этническая группа по внешности: голова по ArcFace (D-058) — только если её выбрал замер
@@ -216,7 +220,8 @@ def select(profile: str = "balanced", *, task: Optional[str] = None,
             continue
         if (profile in entry.profiles or entry.name in on) and entry.name not in off:
             names.append(entry.name)
-    return names
+    chosen = set(select(profile, enable=enable, disable=disable)) if task is not None else set(names)
+    return [n for n in names if all(r in chosen for r in ZOO[n].requires)]
 
 
 def missing_weights(name: str) -> list[str]:
