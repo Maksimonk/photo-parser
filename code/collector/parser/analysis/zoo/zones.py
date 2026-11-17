@@ -45,8 +45,10 @@ class FaceZones:
             self._occlusion = OfiqOcclusion(occlusion_path)
             self.version += f"+{os.path.basename(occlusion_path)}"
         self.version += f"/{vis.VERSION}"
-        self._mesh = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=mesh_path), num_faces=4))
+        from ...quiet import quiet_native_stderr
+        with quiet_native_stderr():  # служебные W0000-строки MediaPipe
+            self._mesh = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=mesh_path), num_faces=4))
         # имя как у модели parsing_r18: маска из её кэша на этом лице подходит
         self._parsing = FaceParsing("parsing_r18", parsing_path)
 

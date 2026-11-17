@@ -149,6 +149,11 @@ class YuNetDetector:
             raise FileNotFoundError(model_path)
         self.model_path = model_path
         self.version = f"2023mar/opencv-{cv2.__version__}"
+        # сеть OpenCV не потокобезопасна (setInputSize + detect): дашборд отдаёт миниатюры из
+        # нескольких потоков — иначе «buf.shape() == m.shape()» в forwardGraph
+        import threading
+
+        self._lock = threading.Lock()
         with quiet_opencv():
             self._net = cv2.FaceDetectorYN.create(
                 model_path, "", (320, 320), float(score_threshold), float(nms_threshold), int(top_k)
@@ -156,8 +161,9 @@ class YuNetDetector:
 
     def detect(self, bgr: np.ndarray) -> list[Detection]:
         height, width = bgr.shape[:2]
-        self._net.setInputSize((int(width), int(height)))
-        _, faces = self._net.detect(bgr)
+        with self._lock:
+            self._net.setInputSize((int(width), int(height)))
+            _, faces = self._net.detect(bgr)
         if faces is None:
             return []
         result = []

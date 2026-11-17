@@ -123,7 +123,9 @@ class MediaPipeDetector:
             base_options=BaseOptions(model_asset_path=model_path),
             min_detection_confidence=score_threshold,
         )
-        self._net = vision.FaceDetector.create_from_options(options)
+        from ...quiet import quiet_native_stderr
+        with quiet_native_stderr():  # служебные W0000-строки MediaPipe
+            self._net = vision.FaceDetector.create_from_options(options)
         # тот же класс — и для полного диапазона (mp_detector_full): другой файл весов
         self.name = name
         self.version = version

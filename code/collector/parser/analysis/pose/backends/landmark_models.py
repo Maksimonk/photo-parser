@@ -84,7 +84,9 @@ class MediaPipeMesh(PoseBackend):
             options = vision.FaceLandmarkerOptions(
                 base_options=BaseOptions(model_asset_path=path),
                 output_facial_transformation_matrixes=True, num_faces=MP_FACES)
-            return vision.FaceLandmarker.create_from_options(options)
+            from ....quiet import quiet_native_stderr
+            with quiet_native_stderr():  # служебные W0000-строки MediaPipe
+                return vision.FaceLandmarker.create_from_options(options)
 
         self._net = build()  # у MediaPipe свой граф на экземпляр: не делим между потоками
 

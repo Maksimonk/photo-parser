@@ -347,7 +347,9 @@ class MediaPipeLandmarker:
             output_facial_transformation_matrixes=True,
             num_faces=4,  # в кропе с запасом может быть и сосед: берётся лицо на месте рамки (D-063)
         )
-        self._net = vision.FaceLandmarker.create_from_options(options)
+        from ...quiet import quiet_native_stderr
+        with quiet_native_stderr():  # служебные W0000-строки MediaPipe
+            self._net = vision.FaceLandmarker.create_from_options(options)
 
     def predict(self, ctx: FaceContext) -> list[Prediction]:
         import mediapipe as mp

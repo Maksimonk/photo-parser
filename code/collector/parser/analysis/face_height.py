@@ -67,9 +67,11 @@ class Meter:
     def __init__(self, model_path: str):
         from mediapipe.tasks.python import BaseOptions, vision
 
-        self._net = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=model_path),
-            num_faces=4))  # в кропе с запасом бывает и сосед: берётся лицо на месте рамки
+        from ..quiet import quiet_native_stderr
+        with quiet_native_stderr():  # служебные W0000-строки MediaPipe
+            self._net = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=model_path),
+                num_faces=4))  # в кропе с запасом бывает и сосед: берётся лицо на месте рамки
 
     @classmethod
     def create(cls, log: Callable[[str], None] = lambda _m: None) -> Optional["Meter"]:

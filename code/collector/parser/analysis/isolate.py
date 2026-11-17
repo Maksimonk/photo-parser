@@ -252,8 +252,11 @@ def _strong_blur(color: np.ndarray, sigma: float) -> np.ndarray:
 
 
 def _checker() -> Optional[Any]:
-    """Проверочный детектор (YuNet с порогом ``BLUR_SCORE``); весов нет — None."""
-    if "det" not in _CHECKER:
+    """Проверочный детектор (YuNet с порогом ``BLUR_SCORE``) — свой на поток; весов нет — None."""
+    import threading
+
+    key = f"det-{threading.get_ident()}"
+    if key not in _CHECKER:
         det = None
         try:
             from . import models
@@ -263,8 +266,8 @@ def _checker() -> Optional[Any]:
                 det = YuNetDetector(models.model_path("yunet"), score_threshold=BLUR_SCORE)
         except Exception:  # noqa: BLE001 — нет проверки: размытие берётся заведомо сильным
             det = None
-        _CHECKER["det"] = det
-    return _CHECKER["det"]
+        _CHECKER[key] = det
+    return _CHECKER[key]
 
 
 def _foreign_faces(checker: Any, part: np.ndarray, face: dict[str, Any], region: tuple[int, int, int, int]) -> bool:
@@ -277,7 +280,11 @@ def _foreign_faces(checker: Any, part: np.ndarray, face: dict[str, Any], region:
     elif img.shape[2] == 4:
         img = np.ascontiguousarray(img[:, :, :3])
     own = _ellipse(face_box(face), KEEP)
-    for d in checker.detect(np.ascontiguousarray(img)):
+    try:
+        found = checker.detect(np.ascontiguousarray(img))
+    except Exception:  # noqa: BLE001 — проверка не удалась: считаем, что лицо ещё видно (размыть сильнее)
+        return True
+    for d in found:
         cx, cy = region[0] + d.x + d.w / 2.0, region[1] + d.y + d.h / 2.0
         if float(_dist(np.float32(cx), np.float32(cy), own)) > 1.0:
             return True
