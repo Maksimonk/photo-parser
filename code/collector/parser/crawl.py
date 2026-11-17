@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -30,6 +32,23 @@ _SKIP_PATH_MARKERS = (
     "/logout", "/log-out", "/signout", "/sign-out", "/sign_out",
 )
 _SKIP_SCHEMES = ("mailto", "tel", "javascript", "data", "blob", "file")
+# вход, регистрация, сброс пароля: фото людей там нет, зато капча в форме (declarator.org/accounts/…)
+# — найденные обходом такие страницы не открываются; вписанные человеком — открываются
+_AUTH_PATH = re.compile(
+    r"/(accounts?|auth|users?|profile)/(login|log-in|signin|sign-in|signup|sign-up|register|registration|"
+    r"reset-password|password[-_]?reset|forgot[-_]?password|recover)(/|$)|"
+    r"/(login|log-in|signin|sign-in|signup|sign-up|register|registration|reset-password|password[-_]?reset|"
+    r"forgot[-_]?password|wp-login\.php)(/|$)",
+    re.I,
+)
+
+
+def is_auth_page(url: str) -> bool:
+    """Страница входа / регистрации / сброса пароля (по пути адреса)."""
+    try:
+        return bool(_AUTH_PATH.search(urlparse(url).path or ""))
+    except ValueError:
+        return False
 # ловушки обхода: календари/фильтры генерируют бесконечные URL
 MAX_URL_LENGTH = 2048
 # сегмент пути, повторённый столько раз (/a/b/a/b/a/b), — петля относительных ссылок
@@ -454,7 +473,7 @@ def crawl_site(
 
         def record_hrefs(raw_hrefs: Sequence[str]) -> None:
             followable = [
-                u for u in resolve_hrefs(raw_hrefs, url) if is_followable(u)
+                u for u in resolve_hrefs(raw_hrefs, url) if is_followable(u) and not is_auth_page(u)
             ]
             if not followable:
                 return

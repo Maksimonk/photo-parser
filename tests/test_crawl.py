@@ -699,7 +699,7 @@ def test_blocked_pattern_is_skipped_when_allow_false(db, capsys):
     def visit(url, depth, is_first, record_hrefs=None):
         visited.append(url)
         if url.rstrip("/") == "https://example.com":
-            return ["https://example.com/login", "https://example.com/about"]
+            return ["https://example.com/cart", "https://example.com/about"]
         return []
 
     policy = BlockPolicy(
@@ -715,7 +715,7 @@ def test_blocked_pattern_is_skipped_when_allow_false(db, capsys):
         blocked_attempts=attempts,
         run_id=None,
     )
-    assert not any("login" in u for u in visited)
+    assert not any("cart" in u for u in visited)
     assert any(u.rstrip("/").endswith("/about") for u in visited)
     assert stats.blocked_skipped == 1
     row = db.query_one("SELECT * FROM blocked_attempts")
@@ -974,3 +974,23 @@ def test_crawl_traps_and_downloads_are_not_followed():
     assert not is_followable("https://example.com/a/b/a/b/a/b/a/")
     assert not is_followable("https://example.com/cal?d=" + "x" * 3000)
     assert is_followable("https://example.com/news/2026/10/11/story")
+
+
+def test_discovered_auth_pages_are_not_followed():
+    from parser.crawl import is_auth_page
+
+    assert is_auth_page("https://declarator.org/accounts/login/?next=%2F")
+    assert is_auth_page("https://declarator.org/accounts/signup/")
+    assert is_auth_page("https://declarator.org/accounts/reset-password/")
+    assert not is_auth_page("https://x.ru/news/login-to-success")
+    assert not is_auth_page("https://x.ru/registration-of-events/")
+
+
+def test_captcha_in_auth_form_does_not_block():
+    from parser.captcha.detect import captcha_verdict
+
+    reason, blocks = captcha_verdict(url="https://declarator.org/accounts/login/", title="Вход",
+                                     iframe_srcs=["https://www.google.com/recaptcha/api2/anchor"],
+                                     selector_hits=["iframe[src*='recaptcha']"], visible_text_len=120,
+                                     large_images=0, auth_form=True)
+    assert reason and not blocks

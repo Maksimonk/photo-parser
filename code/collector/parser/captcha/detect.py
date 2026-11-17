@@ -161,6 +161,7 @@ def captcha_verdict(
     visible_text_len: Optional[int] = None,
     large_images: Optional[int] = None,
     widget_boxes: Sequence[Sequence[float]] = (),
+    auth_form: bool = False,
 ) -> tuple[Optional[str], bool]:
     """``(причина, блокирует ли)``.
 
@@ -178,6 +179,10 @@ def captcha_verdict(
     if is_strong_signal(url=url, title=title, text=text,
                         iframe_srcs=iframe_srcs, selector_hits=selector_hits):
         return reason, True
+    if auth_form:
+        # капча в форме входа / регистрации (declarator.org/accounts/login): страница сама по себе
+        # «тонкая», но это не заглушка — ждать человека не нужно
+        return reason, False
     thin = (
         visible_text_len is not None
         and visible_text_len < THIN_TEXT_CHARS
@@ -203,6 +208,14 @@ _PROBE_JS = """
       const el = document.querySelector(sel);
       if (el && !el.closest('.grecaptcha-badge')) hits.push(sel);
     } catch (e) {}
+  }
+  // капча внутри формы входа / регистрации / сброса пароля — часть формы, а не заглушка антибота
+  let authForm = false;
+  for (const el of document.querySelectorAll("iframe[src*='captcha'], .g-recaptcha, .h-captcha, [data-sitekey]")) {
+    const form = el.closest('form');
+    if (form && form.querySelector("input[type=password], input[type=email], input[name*=mail i], input[name*=login i]")) {
+      authForm = true; break;
+    }
   }
   const iframes = [];
   const boxes = [];
@@ -230,6 +243,7 @@ _PROBE_JS = """
     widget_boxes: boxes.slice(0, 10),
     iframe_srcs: iframes.slice(0, 30),
     selector_hits: hits.slice(0, 10),
+    auth_form: authForm,
   };
 }
 """
@@ -253,6 +267,7 @@ def page_captcha_verdict(page) -> tuple[Optional[str], bool]:
         visible_text_len=snapshot.get("visible_text_len"),
         large_images=snapshot.get("large_images"),
         widget_boxes=snapshot.get("widget_boxes") or (),
+        auth_form=bool(snapshot.get("auth_form")),
     )
 
 

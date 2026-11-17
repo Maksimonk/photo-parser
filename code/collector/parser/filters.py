@@ -46,7 +46,8 @@ TRACKER_HOST_SUFFIXES = (
     "mc.yandex.ru",
     "mc.yandex.com",
 )
-TRACKER_PATH_MARKERS = ("/b/ss/",)
+# картинки капчи (reCAPTCHA/hCaptcha: payload, иконки) — не контент страницы
+TRACKER_PATH_MARKERS = ("/b/ss/", "/recaptcha/", "/hcaptcha/")
 
 
 def _path_lower(url: str) -> str:

@@ -138,6 +138,12 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
     if ns.whole_site:
         args.crawl_whole_site = True
         args.same_domain_only = True
+    if getattr(args, "crawl_whole_site", False) and ns.max_pages is None:
+        # «весь сайт» — все страницы: «страниц за прогон» из настроек его не обрезает (D-081;
+        # у владельца max_pages=1 в settings.json превращал обход сайта в одну страницу на браузер)
+        from .settings import UNLIMITED_PAGES
+
+        args.max_pages = UNLIMITED_PAGES
     if ns.time_limit is not None:
         args.time_limit_seconds = ns.time_limit
     if ns.max_attempts is not None:
