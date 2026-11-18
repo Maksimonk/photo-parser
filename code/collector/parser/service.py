@@ -232,10 +232,9 @@ def pause_for_upgrade(log: Callable[[str], None] = print) -> bool:
     """Остановить работающую службу на время обновления. True — остановили (потом запустить)."""
     if inside_service() or not is_active():
         return False
-    from . import config
-    from .locks import is_locked
+    from .locks import any_collecting
 
-    if is_locked(config.collector_lock_path()):
+    if any_collecting():
         # сбор (часто — запущенный из дашборда службы) не обрываем: обновление само откажется
         log(f"[*] служба {UNIT} работает и идёт сбор — службу не останавливаю")
         return False

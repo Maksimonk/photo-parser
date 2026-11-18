@@ -338,14 +338,13 @@ def migrate(path: Optional[str] = None, *, dry_run: bool = False, hash_files: bo
 def status(db: Database) -> dict[str, Any]:
     """Сводка для ``python -m scraper status`` (и JSON для скриптов)."""
     from .db import ImageRepository, LinkRepository
-    from .locks import locked_holder_pid
 
     images = ImageRepository(db)
     links = LinkRepository(db)
     out: dict[str, Any] = {
         "db": db.path,
         "schema": current_version(db),
-        "collector_running_pid": locked_holder_pid(config.collector_lock_path()),
+        "collector_running_pid": _collecting_pid(),
         "links": links.stats(),
         "images": images.stats()["by_download_status"],
         "image_files": db.query_one("SELECT COUNT(*) AS n FROM image_files")["n"],
@@ -373,3 +372,9 @@ def status(db: Database) -> dict[str, Any]:
     except OSError:
         pass
     return out
+
+
+def _collecting_pid():
+    from .locks import collecting_pid
+
+    return collecting_pid()  # любой из идущих сборов (D-082)

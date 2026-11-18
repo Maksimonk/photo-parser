@@ -452,7 +452,8 @@ def counts(db: Database) -> dict[str, int]:
 PEOPLE_SORTS = {
     # сначала сомнительные: наименьшее сходство лица группы с лучшим кадром — ближе всего к порогу
     "doubt": "g.min_similarity ASC, g.group_key",
-    "size": "g.size DESC, g.group_key",
+    "size": "g.size DESC, g.group_key",  # больше фото — сначала (по умолчанию в «Дублях лиц», D-083)
+    "size_asc": "g.size ASC, g.group_key",
     "new": "newest DESC, g.group_key",
 }
 _NEWEST = ("MAX((SELECT COALESCE(MAX(f.created_at), 0) FROM faces f WHERE f.face_id IN "

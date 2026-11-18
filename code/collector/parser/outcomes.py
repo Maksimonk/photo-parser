@@ -164,6 +164,9 @@ def _fallback_exit() -> None:
 
         kill_browser_processes()
         kill_own_driver()
+        from .analysis_background import stop_background_analysis
+
+        stop_background_analysis(reason="сбор не остановился вовремя")
     finally:
         print(f"[!] Не остановился за {STOP_FALLBACK_SECONDS:.0f} с после сигнала — браузер закрыт, выход",
               flush=True)

@@ -59,16 +59,27 @@ LUMINANCE_WARN = (20.0, 80.0)  # средняя яркость лица, % — �
 ILLUMINATION_HARD, ILLUMINATION_WARN = 25.0, 50.0  # равномерность лево/право, 0–100
 DYNAMIC_RANGE_WARN = 5.0  # бит
 COLOUR_WARN = 50.0  # естественность цвета кожи, 0–100
+# цветной свет (D-083, лицо №12650: оранжевый фонарь): естественность ниже — отказ. На калибровочных
+# половинах CelebA / FairFace — 0.8 % / 2.6 % отказов (там тоже есть сценический свет)
+COLOUR_HARD = 10.0
+# тени в середине лица (D-083, лицо №12649: вечер, глазницы и рот темнее лба и щёк): яркость зоны глаз,
+# носа и рта, % от лба и щёк. Сама по себе мера ловит и обычные снимки с верхним светом (ниже 75 —
+# 4 % CelebA, 12 % FairFace), поэтому отказ — только вместе с неровным светом (равномерность < 55):
+# 0.8 % / 2.4 %; предупреждение — ниже 85
+CENTER_SHADOW_HARD, CENTER_SHADOW_WARN, CENTER_SHADOW_ILLUM = 76.0, 85.0, 55.0
+# свет двух цветов (красный сбоку, синий с другой стороны): разница a*, b* щёк от 30 при неровном
+# свете (< 40) — отказ (0 % CelebA, 2.4 % FairFace)
+COLOUR_SPLIT_HARD, COLOUR_SPLIT_ILLUM = 30.0, 40.0
 BACKGROUND_WARN = 60.0  # однородность фона, 0–100
 INTER_EYE_WARN = 90.0  # px: ICAO 9303 рекомендует от 90 (минимум 60)
 
 # атрибуты ансамбля (действующие: ручная метка сильнее модели) и числа по моделям
 EFFECTIVE = ("eyes", "glasses", "hair_over_eyes", "mouth", "face_mask", "occlusion", "headwear",
-             "expression", "gaze_at_camera", "color_mode")
+             "expression", "teeth", "gaze_at_camera", "color_mode")
 PER_MODEL = {"eye_openness": "mp_landmarker", "mouth_openness": "mp_landmarker",
              "visible_pct": None, "icao_luminance": "icao", "icao_dark": "icao", "icao_bright": "icao",
              "icao_dynamic_range": "icao", "icao_illumination": "icao", "icao_colour": "icao",
-             "icao_background": "icao"}
+             "icao_background": "icao", "icao_center_shadow": "icao", "icao_colour_split": "icao"}
 
 
 @dataclass
@@ -182,6 +193,15 @@ def assess(inp: FaceInputs) -> Verdict:
         add("side_light", True, f"свет резко с одной стороны: равномерность {illum:.0f} из 100")
     elif illum is not None and illum < ILLUMINATION_WARN:
         add("uneven_light", False, f"свет неравномерный: {illum:.0f} из 100")
+    shadow = n.get("icao_center_shadow")
+    if shadow is not None and shadow < CENTER_SHADOW_HARD and illum is not None and illum < CENTER_SHADOW_ILLUM:
+        add("center_shadow", True, f"глазницы, нос и рот в тени: {shadow:.0f} % яркости лба и щёк "
+                                   f"(свет неровный: {illum:.0f} из 100)")
+    elif shadow is not None and shadow < CENTER_SHADOW_WARN:
+        add("center_shadow_warn", False, f"у глаз, носа и рта темнее, чем на лбу и щеках: {shadow:.0f} %")
+    split = n.get("icao_colour_split")
+    if split is not None and split >= COLOUR_SPLIT_HARD and illum is not None and illum < COLOUR_SPLIT_ILLUM:
+        add("two_colour_light", True, f"свет разного цвета слева и справа: разница {split:.0f} (CIELAB)")
     dr = n.get("icao_dynamic_range")
     if dr is not None and dr < DYNAMIC_RANGE_WARN:
         add("low_contrast", False, f"мало оттенков на лице: {dr:.1f} бит")
@@ -189,14 +209,21 @@ def assess(inp: FaceInputs) -> Verdict:
     colour = n.get("icao_colour")
     if inp.value("color_mode", 0.6) == "black_and_white":
         add("black_and_white", False, "чёрно-белый снимок (ICAO: нужен цветной)")
+    elif colour is not None and colour < COLOUR_HARD:
+        add("coloured_light", True, f"свет неподходящего цвета: естественность цвета кожи {colour:.0f} из 100")
     elif colour is not None and colour < COLOUR_WARN:
         add("unnatural_colour", False, f"неестественный цвет кожи: {colour:.0f} из 100")
     background = n.get("icao_background")
     if background is not None and background < BACKGROUND_WARN:
         add("busy_background", False, f"фон неоднородный: {background:.0f} из 100")
     expression = inp.value("expression", 0.55)
-    if expression == "smile":
+    teeth = inp.value("teeth", 0.6) == "visible"
+    if expression == "smile" and teeth:
+        add("smile", False, "широкая улыбка, видны зубы (ICAO: выражение нейтральное, рот закрыт)")
+    elif expression == "smile":
         add("smile", False, "улыбка (ICAO: выражение нейтральное)")
+    elif teeth:
+        add("teeth", False, "видны зубы (ICAO: рот закрыт)")
     elif expression == "other":
         add("expression", False, "выражение не нейтральное")
     if inp.value("gaze_at_camera", 0.6) == "no":

@@ -159,6 +159,7 @@
   <button class="active" data-tab="now">Сейчас</button>
   <button data-tab="tasks">Задачи<span class="badge" id="runBadge"></span></button>
   <button data-tab="history">Журнал задач</button>
+  <button data-tab="categories" title="Свои списки ссылок по категориям: новости, госсайты, мероприятия…">Ссылки по категориям</button>
   <button data-tab="asettings">Настройки анализа</button>
   <button data-tab="csettings">Настройки сбора</button>
 </nav>
@@ -217,6 +218,19 @@
           </table>
         </div>
       </section>
+      <section class="panel" id="categories">
+        <div class="card">
+          <h2>Ссылки по категориям</h2>
+          <p class="small muted" style="margin:0">Свои списки ссылок или доменов (по одной на строку), разложенные по
+            категориям: новостные сайты, госсайты, мероприятия — любые свои. «Собрать» открывает задачу «Собрать по ссылкам»
+            с этим списком, «Бесконечный парсинг» — список сайтов для опроса. Сводка — из базы сбора.
+            Файл <code id="catPath"></code> (прежний — рядом, <code>.bak</code>).</p>
+        </div>
+        <div id="catList"><div class="card muted">загрузка…</div></div>
+        <div class="savebar"><button class="btn" id="catAdd">Добавить категорию</button>
+          <button class="btn primary" id="catSave" disabled>Сохранить</button><span id="catMsg" class="small"></span></div>
+        <div class="card" id="catLoose"></div>
+      </section>
       <section class="panel" id="asettings">
         <div class="card">
           <h2>Настройки анализа лиц</h2>
@@ -252,7 +266,9 @@
         <div class="captcha" id="logCaptcha" hidden>Сбор ждёт капчу: пройдите её в окне браузера на компьютере, где запущена
           программа. Сбор продолжит сам, когда капча исчезнет (или через «Ждать капчу» секунд страница отложится).</div>
         <div class="actions" id="logActions" style="margin-bottom:6px"></div>
-        <pre class="log" id="log" tabindex="0" aria-live="off">Выберите задачу — здесь будет её вывод.</pre>
+        <pre class="log" id="log" tabindex="0" aria-live="off" title="Щёлкните — нажатия клавиш уйдут в задачу (Enter, y/n…)">Выберите задачу — здесь будет её вывод.</pre>
+        <div class="small muted" id="logInput" hidden>⌨ ввод в задачу: <code id="logInputText"></code><span class="caret">▌</span>
+          — Enter отправляет строку, Esc — перестать перехватывать</div>
       </div>
     </aside>
   </div>

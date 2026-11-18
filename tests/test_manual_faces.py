@@ -26,7 +26,7 @@ def adb(tmp_path):
 
 def test_photo_list_filters(adb):
     data = review.list_images(adb)
-    assert [i["image_id"] for i in data["items"]] == [1, 2]  # мелкая картинка — не фото
+    assert [i["image_id"] for i in data["items"]] == [2, 1]  # новые сверху; мелкая картинка — не фото
     assert data["counts"]["no_face"] == 1 and data["counts"]["with_faces"] == 1
     assert [i["image_id"] for i in review.list_images(adb, kind="no_face")["items"]] == [1]
 

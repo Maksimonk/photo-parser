@@ -95,7 +95,9 @@ class AnalysisConfig:
     not_face_single_score: float = 0.85
 
     # --- quality ---------------------------------------------------------
-    min_inter_eye_px: float = 16.0  # px между глазами: меньше — too_small
+    # px между глазами: меньше — too_small; 0 — не проверять (D-083: владелец убрал этот отбор, размер
+    # лица задаёт высота лица min_face_height_px, D-078)
+    min_inter_eye_px: float = 0.0
     resolution_target_px: float = 90.0  # px между глазами, дающие resolution_score = 1
     # резкость = дисперсия лапласиана нормированного кропа 112×112;
     # score = 1 - exp(-sharpness / sharpness_scale)

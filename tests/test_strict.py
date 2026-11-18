@@ -246,3 +246,51 @@ def test_static_strict_js_is_served():
     assert os.path.isfile(os.path.join(static, "strict.js"))
     html = open(os.path.join(static, "review.html"), encoding="utf-8").read()
     assert '<script src="/static/strict.js"></script>' in html
+
+
+def test_center_shadow_and_coloured_light():
+    """D-083: глазницы/нос/рот темнее лба и щёк при неровном свете; цветной свет; два цвета света."""
+    even = icao.measure(_aligned())
+    assert even["icao_center_shadow"] > 97 and even["icao_colour_split"] < 1
+    img = _aligned()
+    for mask in icao.SHADOW_CENTER.values():  # тени под глазами, у носа и рта
+        img[mask] = (img[mask] * 0.45).astype(np.uint8)
+    shaded = icao.measure(img)
+    assert shaded["icao_center_shadow"] < 60
+    split = _aligned()
+    split[icao.SHADOW_REF["cheek_l"]] = (60, 60, 230)  # красный свет слева
+    assert icao.measure(split)["icao_colour_split"] > 30
+
+    def verdict(**n):
+        return {v.code for v in passport.assess(passport.FaceInputs(numbers=n)).hard}
+
+    assert "center_shadow" in verdict(icao_center_shadow=70.0, icao_illumination=50.0)
+    assert "center_shadow" not in verdict(icao_center_shadow=70.0, icao_illumination=80.0)  # верхний свет, ровно
+    assert "coloured_light" in verdict(icao_colour=0.0)
+    assert "two_colour_light" in verdict(icao_colour_split=50.0, icao_illumination=30.0)
+    warn = passport.assess(passport.FaceInputs(numbers={"icao_center_shadow": 80.0, "icao_illumination": 90.0}))
+    assert warn.compliant and {v.code for v in warn.warnings} == {"center_shadow_warn"}
+
+
+def test_teeth_from_mouth_pixels():
+    """D-083: светлое и бесцветное внутри рта — зубы; тёмная внутренность — нет; рот закрыт — нет."""
+    from parser.analysis.zoo import teeth
+
+    img = np.zeros((200, 200, 3), np.uint8)
+    img[:] = (120, 150, 190)
+    lips = np.zeros((200, 200), bool)
+    lips[90:110, 60:140] = True
+    inner = np.zeros((200, 200), bool)
+    inner[96:104, 70:130] = True
+    lips &= ~inner
+    img[lips] = (90, 80, 170)  # губы: красные
+    img[inner] = (235, 235, 235)  # зубы: светлые, без цвета
+    share = teeth.teeth_share(img, inner, lips, 80.0)
+    assert share > 0.05 and teeth.prediction(share).value == "visible"
+    img[inner] = (40, 30, 70)  # открытый рот без зубов: тёмный
+    assert teeth.prediction(teeth.teeth_share(img, inner, lips, 80.0)).value == "hidden"
+    assert teeth.teeth_share(img, np.zeros_like(inner), lips, 80.0) == 0.0
+    assert teeth.teeth_share(img, inner, lips, 10.0) is None  # рот мельче 18 px
+    big = passport.FaceInputs(attributes={"expression": ("smile", 0.9), "teeth": ("visible", 0.9)})
+    assert {v.code for v in passport.assess(big).warnings} == {"smile"}
+    assert "зубы" in passport.assess(big).warnings[0].text

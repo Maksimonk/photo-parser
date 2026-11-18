@@ -58,6 +58,33 @@ def _say(log, text: str) -> None:
     log.flush()
 
 
+def _feed_input(proc: subprocess.Popen, path: str) -> None:
+    """Поток: новые байты файла ``path`` (их дописывает дашборд) — в stdin процесса, пока он жив."""
+    import threading
+
+    def run() -> None:
+        offset = os.path.getsize(path) if os.path.isfile(path) else 0
+        while proc.poll() is None:
+            try:
+                size = os.path.getsize(path) if os.path.isfile(path) else 0
+                if size > offset:
+                    with open(path, "rb") as fh:
+                        fh.seek(offset)
+                        data = fh.read(size - offset)
+                    offset = size
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.2)
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 3 or not TASK_ID.match(argv[2]):
         print("использование: task_runner.py <папка задач> <id>", file=sys.stderr)
@@ -112,8 +139,11 @@ def main(argv: list[str]) -> int:
         prefix = f"[{number}/{len(steps)}] " if len(steps) > 1 else ""
         _say(log, f"── {prefix}$ python {shown}")
         try:
-            proc = subprocess.Popen(step, cwd=state.get("cwd") or None, stdin=subprocess.DEVNULL,
-                                    stdout=log, stderr=subprocess.STDOUT)
+            # ввод из терминала «Управления» (D-083): клавиши страницы → <id>.input → stdin шага
+            env = dict(os.environ, PHOTO_PARSER_STDIN_PIPE="1")
+            proc = subprocess.Popen(step, cwd=state.get("cwd") or None, stdin=subprocess.PIPE,
+                                    stdout=log, stderr=subprocess.STDOUT, env=env)
+            _feed_input(proc, f"{base}.input")
         except OSError as exc:
             _say(log, f"[!] не запустилось: {exc}")
             code = 127

@@ -24,6 +24,12 @@ def set_unattended(value: bool = True) -> None:
         os.environ.pop(UNATTENDED_ENV, None)
 
 
+def pipe_input() -> bool:
+    """Задача «Управления»: stdin — труба от терминала страницы (D-083). Только для опроса без
+    ожидания (Enter при капче): блокирующих вопросов через неё не задаём — задача не повиснет."""
+    return os.environ.get("PHOTO_PARSER_STDIN_PIPE") == "1" and not unattended()
+
+
 def can_ask() -> bool:
     """Есть живой терминал и не включён автономный режим."""
     if unattended():

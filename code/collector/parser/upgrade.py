@@ -222,6 +222,10 @@ def preflight(root: str, *, pull: bool, deps: bool, fresh: bool = False) -> tupl
                                                         "analysis.follow.lock"))):
         if is_locked(path):
             busy.append(label)
+    from .locks import any_collecting
+
+    if any_collecting() and "сбор" not in busy:
+        busy.insert(0, "сбор")
     if busy:
         problems.append(f"сейчас идёт: {', '.join(busy)} — дождитесь окончания или остановите (Ctrl+C), "
                         "базы нельзя мигрировать на ходу")

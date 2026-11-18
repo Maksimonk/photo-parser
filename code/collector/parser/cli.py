@@ -293,6 +293,13 @@ def cmd_run(ns: argparse.Namespace) -> int:
         workers = int(getattr(ns, "workers", 1) or 1)
         if getattr(ns, "tabs", None):
             workers = int(ns.tabs)
+        browsers = int(getattr(ns, "browsers", None) or 1)
+        if slot is None:
+            _warn_many(browsers, workers)
+        if browsers > 1 and slot is None and parallel_mode(ns) == "tabs":
+            db.close()
+            db = None
+            return _run_browsers(ns, args, browsers, max(1, workers))
         if workers > 1 and slot is None:
             db.close()
             db = None
@@ -302,6 +309,70 @@ def cmd_run(ns: argparse.Namespace) -> int:
     finally:
         if db is not None:
             db.close()
+
+
+MANY_PARALLEL = 8  # больше браузеров или вкладок в браузере — предупреждение (может подвисать)
+
+
+def _warn_many(browsers: int, tabs: int) -> None:
+    if browsers > MANY_PARALLEL or tabs > MANY_PARALLEL:
+        print(f"[!] Браузеров {browsers}, вкладок в каждом {tabs}: больше {MANY_PARALLEL} может вызвать "
+              "зависания (память, процессор, сайты отвечают медленнее)", flush=True)
+
+
+def _run_browsers(ns: argparse.Namespace, args: argparse.Namespace, browsers: int, tabs: int) -> int:
+    """B браузеров × T вкладок (D-082): B параллельных сборов, у каждого свой браузер на T вкладок.
+
+    Ссылки уже в общей очереди (поставил этот процесс); дочерние сборы — ``run --tabs T`` без
+    ссылок, с теми же лимитами и пачкой (``--batch``), каждый берёт свой замок ``collector.lock.runN``.
+    Очередь, аренды, «страниц одного сайта» и crawl-delay — общие на всех. Сигналы — всем.
+    """
+    import signal
+    import subprocess
+
+    from .locks import LockBusy, acquire_collector
+
+    try:
+        lock = acquire_collector(f"browsers x{browsers}")
+    except LockBusy as busy:
+        print(f"[!] Не удалось занять замок сбора: pid={busy.holder.get('pid')}")
+        return 75
+    common = worker_flags(ns, args)
+    common = [c for c in common if c != "--no-profile"] + ["--no-profile", "--since", repr(time.time())]
+    db_flag = ["--db", ns.db] if ns.db else []
+    procs: list[subprocess.Popen] = []
+
+    def forward(signum, frame):  # noqa: ARG001
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+
+    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    print(f"[*] Запускаю браузеров: {browsers}, вкладок в каждом: {tabs} (всего {browsers * tabs}); "
+          "одну ссылку двое не откроют", flush=True)
+    activity_log("scraper_browsers", "run", f"browsers={browsers} tabs={tabs}", level="ok")
+    try:
+        for _ in range(browsers):
+            cmd = [sys.executable, "-m", "scraper", *db_flag, "run", "--tabs", str(tabs), "--mode", "tabs", *common]
+            procs.append(subprocess.Popen(cmd))
+            time.sleep(0.5)  # замки .runN и браузеры — по очереди
+        codes = []
+        for proc in procs:
+            while True:
+                try:
+                    codes.append(proc.wait())
+                    break
+                except KeyboardInterrupt:
+                    forward(signal.SIGTERM, None)
+    finally:
+        for sig, old in previous.items():
+            signal.signal(sig, old)
+        lock.release()
+    bad = [c for c in codes if c not in (0, 4)]
+    return max(bad) if bad else (4 if 4 in codes else 0)
 
 
 def parallel_mode(ns: argparse.Namespace) -> str:
@@ -333,12 +404,14 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
 
     import main as collector_main
 
-    from .locks import LockBusy, ProcessLock
+    from .locks import LockBusy
 
     mode = parallel_mode(ns)
 
     try:
-        lock = ProcessLock(config.collector_lock_path(), purpose=f"coordinator x{workers}").acquire()
+        from .locks import acquire_collector
+
+        lock = acquire_collector(f"coordinator x{workers}")  # занят — параллельный сбор (D-082)
     except LockBusy as busy:
         print(f"[!] Сбор этого датасета уже идёт: pid={busy.holder.get('pid')}")
         return collector_main.EXIT_BUSY
@@ -542,7 +615,7 @@ def cmd_watch(ns: argparse.Namespace) -> int:
     import main as collector_main
 
     from .db import LinkRepository
-    from .locks import LockBusy, ProcessLock
+    from .locks import LockBusy
     from .outcomes import graceful_signals
     from .queuefile import begin_queue_run, due_count, effective_depth, import_queue, print_import_result
     from .settings import load_settings
@@ -555,7 +628,9 @@ def cmd_watch(ns: argparse.Namespace) -> int:
         print(f"[!] {exc}")
         return EXIT_PROBLEMS
     try:
-        lock = ProcessLock(config.collector_lock_path(), purpose="watch").acquire()
+        from .locks import acquire_collector
+
+        lock = acquire_collector("watch")
     except LockBusy as busy:
         print(f"[!] Сбор этого датасета уже идёт: pid={busy.holder.get('pid')} "
               f"({busy.holder.get('purpose', '?')}). Остановить: python -m scraper stop")
@@ -700,41 +775,51 @@ def cmd_monitor(ns: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _any_collecting() -> bool:
+    from .locks import any_collecting
+
+    return any_collecting()
+
+
 def cmd_stop(ns: argparse.Namespace) -> int:
-    """Мягко остановить сбор, кто бы его ни держал (run, watch, воркеры)."""
+    """Мягко остановить все идущие сборы (run, watch, координаторы, параллельные сборы — D-082).
+
+    Мягко: просьба (файл остановки) и SIGTERM — сбор дособирает текущую страницу и выходит (D-079).
+    ``--now``: второй SIGTERM — сразу, текущая страница вернётся в очередь.
+    """
     import signal
 
-    from .locks import is_locked, locked_holder_pid, read_holder
+    from .locks import collecting_holders, is_locked
     from .watch import clear_stop, request_stop
 
-    lock_path = config.collector_lock_path()
-    if not is_locked(lock_path):
+    holders = collecting_holders()
+    if not holders:
         print("[*] Сбор не идёт — останавливать нечего")
         clear_stop()
         return EXIT_OK
-    holder = read_holder(lock_path) or {}
-    pid = locked_holder_pid(lock_path)
     request_stop(now=ns.now)
-    what = f"pid {pid or holder.get('pid', '?')} ({holder.get('purpose', 'сбор')})"
-    if ns.now and pid:
+    for holder in holders:
+        pid = holder.get("pid")
+        what = f"pid {pid or '?'} ({holder.get('purpose', 'сбор')})"
         try:
-            os.kill(pid, signal.SIGTERM)
-            print(f"[*] {what}: SIGTERM — текущая страница вернётся в очередь")
+            # свой процесс сигналом не трогаем (замок держит тот, кто просит остановку, — тест,
+            # встроенный вызов): ему хватит файла-просьбы, сигнал убил бы его самого
+            if pid and int(pid) != os.getpid():
+                os.kill(int(pid), signal.SIGTERM)
+                if ns.now:
+                    time.sleep(0.3)
+                    os.kill(int(pid), signal.SIGTERM)  # второй сигнал — без ожидания конца страницы
+            print(f"[*] {what}: " + ("остановить сразу" if ns.now else "остановиться после текущей страницы"))
         except OSError as exc:
-            print(f"[!] {what}: не удалось послать SIGTERM: {exc}")
-    else:
-        print(f"[*] {what}: попросил остановиться после текущей страницы")
-    activity_log("stop_request", lock_path, what, level="warn")
+            print(f"[!] {what}: не удалось послать сигнал: {exc}")
+        activity_log("stop_request", holder.get("path", ""), what, level="warn")
+    paths = [h["path"] for h in holders]
     deadline = time.monotonic() + max(0.0, float(ns.wait))
-    while time.monotonic() < deadline:
-        if not is_locked(lock_path):
-            clear_stop()
-            print("[+] Сбор остановлен. Продолжить: python -m scraper run (или watch)")
-            return EXIT_OK
+    while time.monotonic() < deadline and any(is_locked(p) for p in paths):
         time.sleep(0.5)
-    if not is_locked(lock_path):
+    if not any(is_locked(p) for p in paths):
         clear_stop()
-        print("[+] Сбор остановлен")
+        print("[+] Сбор остановлен. Продолжить: python -m scraper run (или watch)")
         return EXIT_OK
     if ns.wait:
         print(f"[*] За {int(ns.wait)} с ещё не остановился: дособирает страницу (или ждёт капчу). "
@@ -897,7 +982,6 @@ def cmd_retry_failed(ns: argparse.Namespace) -> int:
 
 
 def cmd_verify(ns: argparse.Namespace) -> int:
-    from .locks import is_locked
     from .maintenance import verify
 
     try:
@@ -907,7 +991,7 @@ def cmd_verify(ns: argparse.Namespace) -> int:
         return EXIT_PROBLEMS
     try:
         report = verify(db, hash_files=ns.hash,
-                        lock_held_by_other=is_locked(config.collector_lock_path()))
+                        lock_held_by_other=_any_collecting())
     finally:
         db.close()
     print(report.render())
@@ -931,6 +1015,8 @@ def cmd_sweep(ns: argparse.Namespace) -> int:
         if ns.apply:
             # уборка только когда сборщик не пишет файлы
             try:
+                if _any_collecting():  # параллельный сбор (D-082) пишет файлы
+                    raise LockBusy(config.collector_lock_path(), None)
                 with ProcessLock(config.collector_lock_path(), purpose="sweep"):
                     report = sweep(db, apply=True)
             except LockBusy as busy:
@@ -1175,12 +1261,17 @@ def build_parser() -> argparse.ArgumentParser:
                        help="страниц параллельно: вкладок одного браузера (по умолчанию) или окон, см. --mode")
         p.add_argument("--tabs", type=int, default=None, metavar="N",
                        help="то же, что --workers N --mode tabs: N вкладок в одном браузере")
+        p.add_argument("--browsers", type=int, default=None, metavar="B",
+                       help="браузеров параллельно (режим «вкладки»): у каждого --tabs вкладок; больше 8 — "
+                            "может подвисать")
         p.add_argument("--mode", choices=("tabs", "windows"), default=None,
                        help="tabs — один браузер, вкладки (общие cookies, меньше памяти; по умолчанию); "
                             "windows — у каждого свой браузер в своём окне (parallel_mode в настройках)")
 
     parallel(run)
     per_site(run)
+    run.add_argument("--batch", type=int, default=None, help=argparse.SUPPRESS)
+    run.add_argument("--since", type=float, default=None, help=argparse.SUPPRESS)
     run.add_argument("--only-given", action="store_true",
                      help="только эти ссылки и найденное обходом от них в этом прогоне; "
                           "очередь с прошлых раз не трогать (она останется в очереди)")

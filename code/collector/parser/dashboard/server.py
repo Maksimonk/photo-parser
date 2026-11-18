@@ -352,11 +352,12 @@ def _reclaim_previous(preferred: int) -> None:
     мог достаться чужому процессу. И никогда не трогаем процесс, который держит
     блокировку сборщика: это идущий сбор, новый дашборд встанет на соседний порт.
     """
-    from ..locks import locked_holder_pid
 
     pids: set[int] = set()
     service_pids: set[int] = set()
-    collector_pid = locked_holder_pid(config.collector_lock_path())
+    from ..locks import collecting_pid
+
+    collector_pid = collecting_pid()
     lock = _read_lock()
     if lock:
         try:
@@ -497,6 +498,15 @@ _TIME_KEYS = frozenset(
 
 _EXPORT_KINDS = frozenset({"images", "links", "runs", "blocked", "activity"})
 _XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _thumb_url(item: dict, path) -> "str | None":
+    """Плитка — миниатюра ≤ 320 px из кэша (как в «Разметке»), а не оригинал: десятки полноразмерных
+    снимков сразу тормозили страницу (D-083). Нет sha (ещё не скачано) — оригинал."""
+    if not path:
+        return None
+    sha = item.get("sha256")
+    return f"/thumb/{sha}.jpg" if sha else f"/photo/{item['image_id']}"
 
 
 def _row_dict(row: Any) -> dict[str, Any]:
@@ -695,7 +705,7 @@ def _collect_images(db_path: str, data_dir: str) -> list[dict[str, Any]]:
             item = _image_view(_row_dict(row))
             path = resolve_photo_path(data_dir, item.get("path"))
             item["has_file"] = path is not None
-            item["thumb"] = f"/photo/{item['image_id']}" if path else None
+            item["thumb"] = _thumb_url(item, path)
             items.append(item)
         return items
     finally:
@@ -722,7 +732,7 @@ def live_images(
                 item = _image_view(_row_dict(row))
                 path = resolve_photo_path(data_dir, item.get("path"))
                 item["has_file"] = path is not None
-                item["thumb"] = f"/photo/{item['image_id']}" if path else None
+                item["thumb"] = _thumb_url(item, path)
                 items.append(item)
             return {"items": items, "total": total, "limit": limit, "offset": offset}
         finally:

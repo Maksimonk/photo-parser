@@ -100,3 +100,27 @@ def start_background_analysis(*, mode: Optional[str] = None, log: Callable[[str]
         f"журнал: {analysis_log_path()}")
     activity_log("analysis_background", analysis_log_path(), f"pid={proc.pid}", level="info")
     return proc.pid
+
+
+def stop_background_analysis(*, only_if_idle: bool = True, reason: str = "",
+                             log: Callable[[str], None] = print) -> Optional[int]:
+    """Остановить фоновый анализ (SIGTERM — сделанное сохранено, досчитает проверка полноты D-069).
+
+    ``only_if_idle`` — только если не идёт ни один сбор (параллельные сборы D-082 его ещё кормят).
+    Вернуть pid, которому послан сигнал, или None.
+    """
+    import signal
+
+    from .locks import any_collecting
+
+    pid = locked_holder_pid(follow_lock_path())
+    if not pid or (only_if_idle and any_collecting()):
+        return None
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return None
+    log(f"[*] Фоновый анализ (pid {pid}) остановлен{': ' + reason if reason else ''} — сделанное сохранено, "
+        "недосчитанное подхватится следующим запуском")
+    activity_log("analysis_stop", "analysis --follow", f"pid={pid} {reason}", level="warn")
+    return pid

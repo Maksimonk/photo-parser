@@ -60,10 +60,91 @@
     if (location.hash !== hash) history.replaceState(null, "", hash);
     if ((tab === "asettings" || tab === "csettings") && !state.settings) loadSettings();
     if (tab === "history") loadTasks();
+    if (tab === "categories") loadCategories();
   }
   $("tabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-tab]");
     if (b) setTab(b.dataset.tab);
+  });
+
+  // --- ссылки по категориям (D-083) -------------------------------------------------------
+  const cat = { data: null, dirty: false };
+  function catRead() {
+    return [...document.querySelectorAll("#catList [data-cat]")].map((n) => ({
+      id: n.dataset.cat, name: n.querySelector("[data-cname]").value.trim(),
+      urls: n.querySelector("[data-curls]").value.split("\n").map((x) => x.trim()).filter(Boolean) }));
+  }
+  function catDirty(on) { cat.dirty = on; $("catSave").disabled = !on; if (on) $("catMsg").textContent = "есть несохранённые правки"; }
+  function renderCategories(d) {
+    cat.data = d;
+    $("catPath").textContent = d.path || "";
+    $("catList").innerHTML = d.categories.map((c) => {
+      const st = c.stats || {};
+      return `<div class="card" data-cat="${esc(c.id)}">
+        <div class="actions" style="justify-content: space-between">
+          <input type="text" data-cname value="${esc(c.name)}" style="font-weight:600;min-width:240px" maxlength="80">
+          <span class="small muted">доменов: ${fmt(st.domains)} · в базе: ${fmt(st.in_db)} · страниц: ${fmt(st.pages)} · картинок: ${fmt(st.images)}</span>
+        </div>
+        <textarea data-curls rows="5" spellcheck="false" style="width:100%;margin-top:6px" placeholder="https://site.ru/news\nsite.gov.ru">${esc((c.urls || []).join("\n"))}</textarea>
+        <div class="actions small"><button class="btn" data-cgo="collect">Собрать</button>
+          <button class="btn" data-cgo="monitor" title="Каждый сайт — опрос раз в 15 мин, старые страницы — раз в час (правится в задаче)">Бесконечный парсинг</button>
+          <button class="btn" data-cdel title="Убрать категорию (после «Сохранить»)">Удалить</button></div></div>`;
+    }).join("") || '<div class="card muted">категорий нет — «Добавить категорию»</div>';
+    const names = Object.fromEntries(d.categories.map((c) => [c.id, c.name]));
+    const loose = d.unassigned || [];
+    const hinted = loose.filter((x) => x.suggest).length;
+    $("catLoose").innerHTML = `<h2>Домены базы без категории: ${fmt(d.unassigned_total)}</h2>`
+      + (loose.length ? `<div class="actions small" style="margin-bottom:6px"><button class="btn" id="catAssign" ${hinted ? "" : "disabled"}
+          title="Добавить в категории домены, для которых по адресу есть подсказка (.gov, news, afisha…)">Разложить по подсказке (${fmt(hinted)})</button></div>
+        <table><thead><tr><th>Домен</th><th>Страниц</th><th>Картинок</th><th>Подсказка</th></tr></thead><tbody>`
+        + loose.slice(0, 200).map((x) => `<tr><td>${esc(x.domain)}</td><td>${fmt(x.pages)}</td><td>${fmt(x.images)}</td>
+          <td>${x.suggest ? esc(names[x.suggest] || x.suggest) : '<span class="muted">—</span>'}</td></tr>`).join("") + "</tbody></table>"
+        : '<p class="small muted">все домены базы разложены</p>');
+    catDirty(false);
+    $("catMsg").textContent = "";
+  }
+  async function loadCategories() {
+    try { renderCategories(await api("/api/control/categories")); }
+    catch (e) { $("catList").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
+  }
+  async function saveCategories() {
+    try { renderCategories(await api("/api/control/categories", { categories: catRead() })); $("catMsg").textContent = "сохранено"; }
+    catch (e) { $("catMsg").textContent = e.message; }
+  }
+  function fillTask(kindId, field, text) {
+    openTask(kindId);
+    const ta = $(`f-${kindId}-${field}`);
+    if (ta) { ta.value = text; ta.dispatchEvent(new Event("input", { bubbles: true })); ta.focus(); }
+  }
+  $("catList").addEventListener("input", () => catDirty(true));
+  $("catList").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-cat]");
+    if (!card) return;
+    if (e.target.closest("[data-cdel]")) {
+      const name = card.querySelector("[data-cname]").value;
+      if (confirm(`Убрать категорию «${name}»? Ссылки из неё пропадут из списка после «Сохранить».`)) { card.remove(); catDirty(true); }
+      return;
+    }
+    const go = e.target.closest("[data-cgo]");
+    if (!go) return;
+    const lines = card.querySelector("[data-curls]").value.split("\n").map((x) => x.trim()).filter((x) => x && !x.startsWith("#"));
+    if (!lines.length) { $("catMsg").textContent = "в категории нет ссылок"; return; }
+    if (go.dataset.cgo === "collect") fillTask("collect", "urls", lines.join("\n"));
+    else fillTask("monitor", "sites", lines.map((u) => `${u} 15 60`).join("\n"));
+  });
+  $("catAdd").addEventListener("click", () => {
+    const d = cat.data || { categories: [], unassigned: [] };
+    const cur = catRead();
+    cur.push({ id: "", name: `Новая категория ${cur.length + 1}`, urls: [] });
+    renderCategories({ ...d, categories: cur.map((c) => ({ ...c, stats: (d.categories.find((x) => x.id === c.id) || {}).stats })) });
+    catDirty(true);
+  });
+  $("catSave").addEventListener("click", saveCategories);
+  $("catLoose").addEventListener("click", async (e) => {
+    if (!e.target.closest("#catAssign")) return;
+    if (cat.dirty && !confirm("Есть несохранённые правки категорий — они пропадут. Продолжить?")) return;
+    try { const r = await api("/api/control/categories/assign", {}); renderCategories(r); $("catMsg").textContent = `разложено доменов: ${r.moved}`; }
+    catch (err) { $("catMsg").textContent = err.message; }
   });
 
   // --- сводка «Сейчас» --------------------------------------------------------------------
@@ -440,6 +521,15 @@
       if (word == null) return;
       params._confirm = word.trim().toLowerCase();
     }
+    // больше 8 браузеров или вкладок — окно с уточнением (D-082): «да» ставит галку и запускает
+    const many = Math.max(Number(params.browsers) || 0, Number(params.workers) || 0);
+    if ("confirm_many" in params && many > 8 && !params.confirm_many) {
+      if (!confirm(`Больше 8 браузеров или вкладок (${many}) может вызвать зависания: каждой вкладке нужны память и `
+        + `процессор, сайты чаще отвечают капчей. Запустить всё равно?`)) return;
+      params.confirm_many = true;
+      const box = root.querySelector('[data-p="confirm_many"]');
+      if (box) box.checked = true;
+    }
     button.disabled = true;
     try {
       const t = await api("/api/control/tasks", { kind: kindId, params });
@@ -533,13 +623,40 @@
     const a = s.analysis || {};
     const btn = (key, label, on) => `<button data-${key} class="${on ? "on" : ""}">${esc(label)}</button>`;
     const parts = [];
-    const recent = (s.tasks || []).concat(state.tasks.filter((t) => !t.running)).slice(0, 4);
+    // над терминалом — только идущие задачи; законченные и прерванные — в «Журнале задач»
+    const recent = (s.tasks || []).filter((t) => t.running !== false);
     if (logView.kind === "task" && logView.task && !recent.some((t) => t.id === logView.id)) recent.unshift(logView.task);
     for (const t of recent) parts.push(btn(`view="${t.id}"`, t.title, logView.kind === "task" && logView.id === t.id));
     parts.push(btn('ext="analysis"', "анализ в фоне (analysis.log)" + ((a.background || {}).running ? " ●" : ""), logView.kind === "ext" && logView.which === "analysis"));
     parts.push(btn('ext="console"', "терминал сбора (console.log)", logView.kind === "ext" && logView.which === "console"));
     $("logSrc").innerHTML = parts.join("");
   }
+
+  // --- ввод в задачу (D-083): щелчок по терминалу — клавиши уходят в stdin идущей задачи --------
+  const termInput = { on: false, buf: "" };
+  function termInputShow() {
+    const box = $("logInput");
+    const live = logView.kind === "task" && logView.task && logView.task.running;
+    box.hidden = !(termInput.on && live);
+    $("logInputText").textContent = termInput.buf;
+  }
+  async function termSend(text) {
+    if (!(logView.kind === "task" && logView.id)) return;
+    try { await api(`/api/control/tasks/${logView.id}/input`, { text }); }
+    catch (e) { termInput.on = false; termInputShow(); alert(e.message); }
+  }
+  $("log").addEventListener("click", () => {
+    if (!(logView.kind === "task" && logView.task && logView.task.running)) return;
+    termInput.on = true; $("log").focus(); termInputShow();
+  });
+  $("log").addEventListener("blur", () => { termInput.on = false; termInputShow(); });
+  $("log").addEventListener("keydown", (e) => {
+    if (!termInput.on || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "Escape") { termInput.on = false; termInputShow(); return; }
+    if (e.key === "Enter") { e.preventDefault(); const line = termInput.buf + "\n"; termInput.buf = ""; termInputShow(); termSend(line); return; }
+    if (e.key === "Backspace") { e.preventDefault(); termInput.buf = termInput.buf.slice(0, -1); termInputShow(); return; }
+    if (e.key.length === 1) { e.preventDefault(); termInput.buf += e.key; termInputShow(); }
+  });
 
   function renderTaskHead(t) {
     logView.task = t;

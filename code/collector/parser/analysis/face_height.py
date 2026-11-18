@@ -224,3 +224,39 @@ def text(height: Optional[float], src: Optional[str] = None) -> str:
 
 __all__ = ["HAIRLINE_FACTOR", "BOX_FACTOR", "Meter", "from_mesh", "from_box", "measure_all", "size_of", "size_sql",
            "backfill", "stale_count", "text"]
+
+
+
+# --- «Разбор высоты» в карточке лица (D-083): как программа мерит, точками на снимке ------------
+_EXPLAIN: dict[str, Any] = {}
+
+
+def explain(bgr: np.ndarray, box: tuple[float, float, float, float]) -> dict[str, Any]:
+    """Что берёт код: подбородок (152), верх сетки (10), линия волос (×``HAIRLINE_FACTOR``) — px снимка.
+
+    Нет точек или они не сходятся с рамкой — высота по рамке (``BOX_FACTOR``), рисуется рамка.
+    """
+    import threading
+
+    lock = _EXPLAIN.setdefault("lock", threading.Lock())
+    with lock:  # один MediaPipe на дашборд, вызовы по очереди (граф не потокобезопасен)
+        if "meter" not in _EXPLAIN:
+            _EXPLAIN["meter"] = Meter.create()
+        meter = _EXPLAIN["meter"]
+        try:
+            pts = meter.points(bgr, box) if meter is not None else None
+        except Exception:  # noqa: BLE001
+            pts = None
+    x, y, w, h = (float(v) for v in box)
+    out: dict[str, Any] = {"box": [x, y, w, h], "box_factor": BOX_FACTOR, "hairline_factor": HAIRLINE_FACTOR}
+    if pts is not None and len(pts) > CHIN:
+        height = from_mesh(pts)
+        if plausible(height, h):
+            top, chin = pts[TOP][:2], pts[CHIN][:2]
+            hair = chin + (top - chin) * HAIRLINE_FACTOR  # на снимке (проекция; сама высота — в 3D)
+            out.update(source=SRC_MESH, height=round(height, 1), chin=[float(v) for v in chin],
+                       top=[float(v) for v in top], hairline=[float(v) for v in hair],
+                       mesh_3d=round(float(np.linalg.norm(pts[TOP] - pts[CHIN])), 1))
+            return out
+    out.update(source=SRC_BOX, height=round(from_box(h), 1))
+    return out

@@ -137,7 +137,7 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
               "откладывается, домен ставится на паузу", default=True, env="PHOTO_PARSER_ATTENDED"),
         Param("captcha_timeout", "int", "Ждать капчу, с", "пусто — 300; 0 — без предела",
               flag="--captcha-timeout", minimum=0, maximum=24 * 3600),
-        Param("fast", "flag", "Быстро", "без фиксированных пауз — ждать только по факту сети", flag="--fast"),
+        Param("fast", "flag", "Быстро", "без человеческих пауз (чтение страницы, 2…6 с между страницами сайта) — ждать только по факту сети", flag="--fast"),
         Param("analysis", "choice", "Анализ лиц", "background — сам, параллельно со сбором",
               flag="--analysis", choices=(("", "как в настройках"), ("background", "в фоне, параллельно"),
                                           ("manual", "только вручную"))),
@@ -148,9 +148,12 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
               "(входы на сайты не сохранятся)", flag="--no-profile"),
     ]
     if workers:
-        out.append(Param("workers", "int", "Страниц параллельно", "сколько страниц разбирается сразу — вкладок "
-                         "одного браузера или отдельных окон (ниже); одну ссылку двое не откроют",
-                         flag="--workers", minimum=1, maximum=8))
+        out.append(Param("browsers", "int", "Браузеров", "сколько отдельных браузеров (режим «вкладки»); пусто — 1. "
+                         "Больше 8 — может подвисать", flag="--browsers", minimum=1, maximum=64, placeholder="1"))
+        out.append(Param("workers", "int", "Вкладок в каждом браузере (страниц параллельно)",
+                         "сколько страниц разбирается сразу в одном браузере — вкладок или отдельных окон (ниже); "
+                         "одну ссылку двое не откроют. Больше 8 — может подвисать",
+                         flag="--workers", minimum=1, maximum=64))
         out.append(Param("mode", "choice", "Параллельно — во вкладках или в окнах",
                          "вкладки — один браузер (общие cookies и входы, меньше памяти), вкладки работают в "
                          "фоне, капча сама выйдет вперёд; окна — у каждой страницы свой браузер",
@@ -159,7 +162,9 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
         out.append(Param("per_site", "int", "Страниц одного сайта одновременно",
                          "пусто — 1 (вежливо). Больше 1 — быстрее, но нагрузка на сайт выше; сайты с "
                          "crawl-delay всё равно ограничат скорость; после 429 / капчи на сайте — снова 1 "
-                         "до конца прогона", flag="--per-site", minimum=1, maximum=8, placeholder="1"))
+                         "до конца прогона", flag="--per-site", minimum=1, maximum=64, placeholder="1"))
+        out.append(Param("confirm_many", "flag", "Понимаю: больше 8 браузеров или вкладок может вызвать зависания",
+                         "нужно отметить, если браузеров или вкладок больше 8", env="PHOTO_PARSER_CONFIRM_MANY"))
     if force:
         out.append(Param("force", "flag", "Разобрать заново", "ваши ссылки, уже разобранные раньше, — ещё раз",
                          flag="--force"))
@@ -574,6 +579,10 @@ def validate(kind: Kind, raw: Any) -> dict[str, Any]:
             values["_skipped"] = skipped
         if p.required and values.get(p.name) in (None, "", []):
             raise ValueError(f"{p.label}: обязательно")
+    many = max(int(values.get("browsers") or 1), int(values.get("workers") or 1))
+    if "confirm_many" in known and many > 8 and not values.get("confirm_many"):
+        raise ValueError("больше 8 браузеров или вкладок может вызвать зависания — отметьте галку "
+                         "«Понимаю…» внизу формы и запустите снова")
     return values
 
 
@@ -776,9 +785,10 @@ def conflict_reason(kind: Kind, running: list[dict[str, Any]]) -> Optional[str]:
     for task in running:
         if task.get("conflict") == "upgrade":
             return "идёт обновление программы — дождитесь конца"
-        if task.get("kind") == kind.id:
+        # сборы — сколько угодно одновременно, каждый в своих браузерах (D-082)
+        if task.get("kind") == kind.id and kind.conflict != "collector":
             return f"«{kind.title}» уже идёт — журнал справа"
-    collector = _lock_holder(config.collector_lock_path())
+    collector = _collecting_holder()
     follow = _lock_holder(_follow_lock_path())
     manual = _lock_holder(_analysis_lock_path())
     if kind.conflict == "upgrade":
@@ -790,12 +800,9 @@ def conflict_reason(kind: Kind, running: list[dict[str, Any]]) -> Optional[str]:
         if follow or manual:
             return "идёт анализ лиц — дождитесь конца или остановите его"
         return None
-    same = [t for t in running if t.get("conflict") == kind.conflict and kind.conflict != "free"]
+    same = [t for t in running if t.get("conflict") == kind.conflict and kind.conflict not in ("free", "collector")]
     if same:
         return f"сначала дождитесь «{same[0]['title']}» — вместе нельзя"
-    if kind.conflict == "collector" and collector:
-        return (f"сбор уже идёт (pid {collector.get('pid', '?')}, {collector.get('purpose') or 'сбор'}) — "
-                "второй не запускаю; остановить — «Остановить сбор»")
     if kind.id == "stop_collector" and not collector:
         return "сбор сейчас не идёт — останавливать нечего"
     if kind.id in ("analyze", "follow"):
@@ -886,6 +893,20 @@ def start_task(kind_id: str, raw_params: Any, ctx: Any) -> dict[str, Any]:
     return task_state(task_id) or state
 
 
+def task_input(task_id: str, text: Any) -> dict[str, Any]:
+    """Ввод в идущую задачу из терминала «Управления» (Enter, y/n…): дописать в ``<id>.input``."""
+    if not isinstance(text, str) or len(text) > 4096:
+        raise ApiError(400, "text: строка до 4096 знаков")
+    state = task_state(task_id)
+    if state is None:
+        raise ApiError(404, "нет такой задачи")
+    if not state["running"]:
+        raise ApiError(409, "задача уже закончилась")
+    with open(_base(task_id) + ".input", "ab") as fh:
+        fh.write(text.encode("utf-8"))
+    return {"ok": True}
+
+
 def stop_task(task_id: str, mode: str) -> dict[str, Any]:
     """soft — мягко (сбор: просьба остановиться после страницы, остальное — SIGTERM);
     now — SIGTERM текущему шагу; kill — SIGKILL всей группе процессов задачи."""
@@ -906,12 +927,21 @@ def stop_task(task_id: str, mode: str) -> dict[str, Any]:
         raise ApiError(409, "задача ещё запускается — повторите через секунду")
     _write_json(base + ".stop", {"mode": mode, "at": time.time()})
     if mode == "soft" and state.get("soft_stop") == "collector":
-        from ..watch import request_stop
-
-        request_stop(now=False)
+        # мягко — SIGTERM своему сбору: он дособирает страницу и выйдет (D-079); общая просьба
+        # «scraper stop» остановила бы и параллельные сборы (D-082)
+        try:
+            os.kill(runner, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
     elif mode == "kill":
         _kill_task_tree(runner)
         _finalize_after_kill(task_id)
+        if state.get("soft_stop") == "collector":
+            # «Прервать» сбор — и его фоновый анализ (отдельная сессия: killpg до него не доходит),
+            # если другие сборы его не кормят; сделанное сохранено, досчитает проверка полноты
+            from ..analysis_background import stop_background_analysis
+
+            stop_background_analysis(reason="сбор прерван", log=lambda _m: None)
     else:
         try:
             os.kill(runner, signal.SIGTERM)  # посредник перешлёт текущему шагу
@@ -1068,6 +1098,17 @@ def env_sync_now(body: dict[str, Any]) -> dict[str, Any]:
 # --- сводка «что идёт» ---------------------------------------------------------------------
 
 
+def _collecting_holder() -> Optional[dict[str, Any]]:
+    """Первый из идущих сборов (их может быть несколько — D-082)."""
+    from ..locks import collector_lock_paths
+
+    for path in collector_lock_paths():
+        holder = _lock_holder(path)
+        if holder:
+            return holder
+    return None
+
+
 def _lock_view(path: str) -> dict[str, Any]:
     holder = _lock_holder(path)
     if holder is None:
@@ -1098,7 +1139,11 @@ def _status_uncached(ctx: Any) -> dict[str, Any]:
 
     db_path = getattr(ctx, "db_path", None) or config.db_path()
     data: dict[str, Any] = {"db_exists": os.path.isfile(db_path)}
-    collector = _lock_view(config.collector_lock_path())
+    from ..locks import collecting_holders, collector_lock_paths
+
+    running_paths = [h["path"] for h in collecting_holders()]
+    collector = _lock_view(running_paths[0] if running_paths else collector_lock_paths()[0])
+    collector["runs"] = len(running_paths)  # сборов одновременно (D-082)
     collector["stop_requested"] = bool(collector["running"] and os.path.isfile(stop_file_path())
                                        and stop_requested(0))
     data["collector"] = collector
@@ -1339,8 +1384,6 @@ ANALYSIS_FIELDS: tuple[SettingField, ...] = (
        "наборах (задача «Порог качества лица»); 0 — не проверять.", 0, 100, step=1),
     _A("min_det_score", "Качество", "float", "Уверенность детектора",
        "Ниже — «неуверенное лицо». 0.7 по умолчанию.", 0, 1, step=0.05),
-    _A("min_inter_eye_px", "Качество", "float", "Минимум между глазами, px", "Меньше — «мелкое лицо».",
-       1, 500, step=1),
     _A("min_face_height_px", "Качество", "int", "Высота лица, px, не меньше",
        "Высота самого лица (не фото): от линии роста волос до низа подбородка, вдоль лица — наклон головы "
        "учтён (по точкам лица MediaPipe; без точек — по рамке лица). Ниже — «мелкое лицо: N px по высоте, "
@@ -1694,6 +1737,10 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, completeness_view()
         if route == "env":
             return 200, env_view()
+        if route == "categories":  # ссылки по категориям (D-083)
+            from .. import link_categories
+
+            return 200, link_categories.view()
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}
@@ -1711,6 +1758,9 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
         match = re.fullmatch(r"tasks/([0-9a-f-]+)/stop", route)
         if match:
             return 200, stop_task(match.group(1), str(body.get("mode") or "soft"))
+        match = re.fullmatch(r"tasks/([0-9a-f-]+)/input", route)
+        if match:
+            return 200, task_input(match.group(1), body.get("text"))
         if route == "background/stop":
             return 200, stop_background_analysis()
         if route == "parse-list":
@@ -1723,6 +1773,16 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
             return 200, completeness_check(body)
         if route == "env/sync":
             return 200, env_sync_now(body)
+        if route in ("categories", "categories/assign"):
+            from .. import link_categories
+
+            if route == "categories/assign":
+                return 200, {**link_categories.assign_suggested(), **link_categories.view()}
+            try:
+                link_categories.save(body.get("categories"))
+            except ValueError as exc:
+                return 400, {"error": str(exc)}
+            return 200, link_categories.view()
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}

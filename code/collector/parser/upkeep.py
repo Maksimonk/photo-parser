@@ -134,6 +134,10 @@ def busy_reason() -> Optional[str]:
                       (envsync.lock_path(), "идёт синхронизация окружения")):
         if is_locked(path):
             return why
+    from .locks import any_collecting
+
+    if any_collecting():
+        return "идёт сбор"
     folder = os.path.join(config.database_dir(), "tasks")
     try:
         names = sorted(n for n in os.listdir(folder) if n.endswith(".lock"))

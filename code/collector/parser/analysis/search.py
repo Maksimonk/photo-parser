@@ -33,7 +33,7 @@ from .taxonomy import UNABLE
 
 # признаки для фильтров: только наблюдаемые (чувствительные — тон кожи, этничность — нет)
 # тон кожи, цвет глаз, этническая группа — оценка моделей по внешности; отбор и по ним (D-071)
-FILTER_ATTRS = ("gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes",
+FILTER_ATTRS = ("gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "teeth", "eyes",
                 "skin_tone", "skin_group", "eye_color", "ethnic_group", "ethnicity")
 STATUSES = ("good", "rejected", "all")
 # варианты в интерфейсе: (значение, подпись); «» — порог анализа (15°)
@@ -630,9 +630,11 @@ def _reason_text(row: dict[str, Any], cfg: AnalysisConfig, reason: Optional[str]
 
             return size_text(height, cfg)
         eye = row.get("inter_eye_px")
-        if eye is not None and eye < cfg.min_inter_eye_px:
+        if eye is not None and cfg.min_inter_eye_px > 0 and eye < cfg.min_inter_eye_px:
             return f"мелкое лицо: {eye:.0f} px между глазами, нужно от {cfg.min_inter_eye_px:.0f}"
         side = min(row.get("w") or 0, row.get("h") or 0)
+        if side >= cfg.min_face_px:  # отказ прежнего правила (межглазье убрано, D-083): пересчёт снимет
+            return f"мелкое лицо: {side:.0f} px — меньше 5 % кадра или по прежнему порогу"
         return f"мелкое лицо: {side:.0f} px — меньше {cfg.min_face_px} px или 5 % кадра"
     if reason == REASON_PASSPORT:
         hard = [v["text"] for v in ((row.get("passport") or {}).get("hard") or [])]
@@ -730,7 +732,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
     res = search(db, q, cfg, sort=sort, limit=CSV_LIMIT, collector_path=collector_path)
     head = ["лицо №", "статус", "почему не в годных", "поворот от камеры, °",
             "влево (+) / вправо (−), °", "вниз (+) / вверх (−), °", "наклон набок, °",
-            "высота лица, px", "px между глазами", "качество 0–1", "качество лица 0–100", "возраст, лет",
+            "высота лица, px", "качество 0–1", "качество лица 0–100", "возраст, лет",
             *[ATTRIBUTE_LABELS.get(a, a) for a in FILTER_ATTRS], "сайт", "человек", "фото №"]
     status_ru = {"good": "годно", "near": "почти анфас", "rejected": "не годно", "pending": "ожидает анализа"}
     labels = {a: value_labels(a) for a in FILTER_ATTRS}
@@ -748,7 +750,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
         attrs = it.get("attributes") or {}
         out.writerow([it["face_id"], status_ru.get(it["status"], it["status"]), it.get("why") or "",
                       num(it.get("cone")), num(it.get("yaw")), num(it.get("pitch")), num(it.get("roll")),
-                      num(it.get("size_px"), 0), num(it.get("inter_eye_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
+                      num(it.get("size_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
                       num(it.get("age"), 0),
                       *[labels[a].get(attrs[a], attrs[a]) if a in attrs else "" for a in FILTER_ATTRS],
                       it.get("domain") or "", it.get("person_id") or "", it.get("image_id") or ""])

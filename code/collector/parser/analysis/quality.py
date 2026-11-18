@@ -791,7 +791,7 @@ def quality_reject_reason(quality: FaceQuality, det: Detection, cfg: AnalysisCon
     reasons: list[str] = []
     if det.score < cfg.min_det_score:
         reasons.append(REASON_LOW_CONFIDENCE)
-    if quality.inter_eye_px < cfg.min_inter_eye_px:
+    if cfg.min_inter_eye_px > 0 and quality.inter_eye_px < cfg.min_inter_eye_px:
         reasons.append(REASON_TOO_SMALL)
     if cfg.min_face_height_px > 0 and face_size_px(det) < cfg.min_face_height_px:
         reasons.append(REASON_TOO_SMALL)

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import random
 import threading
 import time
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ class DomainState:
     in_flight: int = 0
     throttled: int = 0
     ok: int = 0
+    gap: float = 0.0  # случайная «человеческая» добавка к паузе до следующей страницы (D-083)
 
 
 class DomainThrottle:
@@ -56,6 +58,8 @@ class DomainThrottle:
         clock: Callable[[], float] = time.monotonic,
         shared_pace: bool = False,
         log: Optional[Callable[[str], None]] = None,
+        human_gap: Optional[tuple[float, float]] = None,
+        rng: Optional[random.Random] = None,
     ):
         self.min_delay = max(0.0, float(min_delay))
         self.max_delay = max(self.min_delay, float(max_delay))
@@ -69,6 +73,14 @@ class DomainThrottle:
         self.clock = clock
         self.shared_pace = bool(shared_pace) and sites is not None
         self.log = log
+        # человек между страницами одного сайта читает: пауза не ровная, а случайная lo…hi с
+        # (поверх выученной AIMD-паузы и crawl-delay). None — без добавки (--fast, тесты).
+        self.human_gap = None
+        if human_gap is not None:
+            lo, hi = (max(0.0, float(v)) for v in human_gap)
+            if hi > 0:
+                self.human_gap = (min(lo, hi), max(lo, hi))
+        self._rng = rng or random.Random()
         self._lock = threading.Condition()
         self._state: dict[str, DomainState] = {}
         self._floor: dict[str, float] = {}
@@ -121,11 +133,12 @@ class DomainThrottle:
             state = self._get(domain, url)
             while True:
                 now = self.clock()
-                wait = state.last_request + state.delay - now
+                wait = state.last_request + state.delay + state.gap - now
                 if state.in_flight < state.concurrency and wait <= 0:
                     state.in_flight += 1
                     state.last_request = now
-                    delay = state.delay
+                    delay = state.delay + state.gap
+                    state.gap = self._draw_gap()
                     break
                 timeout = wait if wait > 0 else 0.5
                 # Condition.wait отпускает замок: другие домены не ждут этот
@@ -140,6 +153,12 @@ class DomainThrottle:
         if self.shared_pace and domain != NO_DOMAIN:
             self._wait_shared(domain, delay)
         return domain
+
+    def _draw_gap(self) -> float:
+        if self.human_gap is None:
+            return 0.0
+        lo, hi = self.human_gap
+        return self._rng.uniform(lo, hi)
 
     def _wait_shared(self, domain: str, delay: float) -> None:
         """Общее на все процессы окно начала загрузки страницы домена (``sites.last_page_at``)."""
@@ -160,7 +179,7 @@ class DomainThrottle:
         now = self.clock()
         with self._lock:
             return [d for d, s in self._state.items()
-                    if s.in_flight >= s.concurrency or s.last_request + s.delay > now]
+                    if s.in_flight >= s.concurrency or s.last_request + s.delay + s.gap > now]
 
     def release(self, domain: str, *, ok: bool, throttled: bool = False) -> None:
         """Итог запроса: успех ускоряет домен, троттлинг — резко тормозит."""

@@ -101,6 +101,10 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
     _cat("mouth", ("closed", "open"), threshold=0.6, min_inter_eye=FACE_PART_PX,
          max_abs_yaw=PROFILE_YAW),
     _cat("expression", ("neutral", "smile", "other"), threshold=0.55, min_inter_eye=FACE_PART_PX),
+    # видны ли зубы (D-083, zoo/teeth.py): MediaPipe — внутренний контур губ, BiSeNet — класс «рот»;
+    # с улыбкой — «широкая улыбка» в метке лица; для фото на документ — замечание (рот закрыт)
+    _cat("teeth", ("visible", "hidden"), threshold=0.6, min_inter_eye=FACE_PART_PX, max_abs_yaw=PROFILE_YAW,
+         description="видны ли зубы (светлое внутри контура губ)"),
     _cat("gaze_at_camera", ("yes", "no"), threshold=0.6, critical=True,
          min_inter_eye=SMALL_DETAIL_PX, max_abs_yaw=PROFILE_YAW),
     _cat("head_pose", ("frontal", "slight_turn", "strong_turn", "profile"), threshold=0.5,
@@ -140,8 +144,8 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
          description="пригодность снимка для датасета"),
     # живое лицо на фото или изображение лица (CLIP по кропу лица, D-057): отказ not_live решает
     # analysis/strict.py по вероятности «не живое» у моделей; флагов в очередь не даёт
-    _cat("face_realness", ("real", "drawing", "sculpture", "mask", "render", "logo"), threshold=0.5,
-         description="живое лицо или рисунок, статуя, маска, рендер, логотип"),
+    _cat("face_realness", ("real", "painting", "print", "drawing", "sculpture", "mask", "render", "logo"),
+         threshold=0.5, description="живое лицо или картина, печать на стене, рисунок, статуя, маска, рендер, логотип"),
     # --- чувствительные: оценки по внешности для обучения своих моделей (решение владельца,
     # 2026-10-20); не истина, а мнение модели/эвристики ---
     _cat("skin_tone", tuple(str(i) for i in range(1, 11)), threshold=0.3, sensitive=True,
@@ -177,6 +181,10 @@ ATTRIBUTES: dict[str, AttributeSpec] = {a.name: a for a in (
                   description="равномерность освещения левой и правой половин лица, 0–100 (OFIQ)"),
     AttributeSpec("icao_colour", "per_model", description="естественность цвета кожи, 0–100 (OFIQ)"),
     AttributeSpec("icao_background", "per_model", description="однородность фона, 0–100 (OFIQ)"),
+    AttributeSpec("icao_center_shadow", "per_model",
+                  description="яркость глазниц, носа и рта против лба и щёк, % (100 — ровно; D-083)"),
+    AttributeSpec("icao_colour_split", "per_model",
+                  description="разница цвета света на левой и правой щеке, единиц CIELAB (D-083)"),
 )}
 
 # чувствительные атрибуты: выгрузка исключает их без явного --include-sensitive
@@ -187,7 +195,7 @@ ATTRIBUTE_LABELS: dict[str, str] = {
     "gender": "пол", "age_group": "возрастная группа", "age_estimate": "возраст", "glasses": "очки",
     "headwear": "головной убор", "face_mask": "маска", "facial_hair": "борода и усы",
     "tattoo_visible": "татуировка", "piercing_visible": "пирсинг", "heavy_makeup_or_filter": "макияж/фильтр",
-    "eyes": "глаза", "mouth": "рот", "expression": "выражение", "gaze_at_camera": "взгляд в камеру",
+    "eyes": "глаза", "mouth": "рот", "teeth": "зубы", "expression": "выражение", "gaze_at_camera": "взгляд в камеру",
     "head_pose": "поворот головы", "yaw": "поворот (yaw)", "pitch": "наклон (pitch)", "roll": "крен (roll)",
     "hair_over_eyes": "волосы на глазах", "face_visibility": "видимость лица", "visible_pct": "видно лица, %",
     "lighting": "свет", "background": "фон", "image_type": "тип кадра", "color_mode": "цвет снимка",
@@ -205,7 +213,8 @@ ATTRIBUTE_LABELS: dict[str, str] = {
     "icao_luminance": "яркость лица, %", "icao_dark": "тёмных пикселей лица, %",
     "icao_bright": "пересвеченных пикселей лица, %", "icao_dynamic_range": "динамический диапазон, бит",
     "icao_illumination": "равномерность света лево/право", "icao_colour": "естественность цвета кожи",
-    "icao_background": "однородность фона",
+    "icao_background": "однородность фона", "icao_center_shadow": "тени у глаз, носа и рта, % от лба и щёк",
+    "icao_colour_split": "разница цвета света слева/справа",
     "skin_tone": "Тон кожи (шкала Монка)", "skin_ita": "Тон кожи, ITA°",
     "eye_color": "Цвет глаз",
     "ethnicity": "Этническая принадлежность (по внешности, оценка модели)",
@@ -226,6 +235,7 @@ VALUE_LABELS: dict[str, dict[str, str]] = {
     "eyes": {"open": "открыты", "closed": "закрыты"},
     "mouth": {"closed": "закрыт", "open": "открыт"},
     "expression": {"neutral": "нейтральное", "smile": "улыбка", "other": "другое"},
+    "teeth": {"visible": "видны", "hidden": "не видны"},
     "head_pose": {"frontal": "анфас", "slight_turn": "лёгкий поворот", "strong_turn": "сильный поворот",
                   "profile": "профиль"},
     "face_visibility": {"full": "полностью", "mostly": "почти полностью", "partial": "частично", "low": "мало"},
@@ -234,7 +244,8 @@ VALUE_LABELS: dict[str, dict[str, str]] = {
     "image_type": {"photo": "фото", "drawing": "рисунок", "screenshot": "скриншот", "render": "3D/рендер"},
     "color_mode": {"color": "цветное", "black_and_white": "чёрно-белое", "toned": "тонированное (сепия)"},
     "relevance": {"relevant": "годится", "irrelevant": "не годится"},
-    "face_realness": {"real": "живое лицо", "drawing": "рисунок", "sculpture": "статуя", "mask": "маска/кукла",
+    "face_realness": {"real": "живое лицо", "painting": "картина", "print": "печать/плакат на стене",
+                      "drawing": "рисунок", "sculpture": "статуя", "mask": "маска/кукла",
                       "render": "рендер/персонаж", "logo": "логотип/значок"},
     "occlusion": {"none": "ничем", "hand": "рукой", "mask": "маской/тканью", "hair": "волосами",
                   "glasses_sunglasses": "очками", "other": "другим"},

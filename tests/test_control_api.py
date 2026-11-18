@@ -208,13 +208,16 @@ def test_kill_task_and_state_survives_server_restart(dataset, monkeypatch):
         stop_dashboard(handle)
 
 
-def test_collector_tasks_refused_while_collector_lock_held(dash):
+def test_second_collect_runs_alongside_and_upgrade_refused(dash):
     from parser import config
     from parser.locks import ProcessLock
 
     with ProcessLock(config.collector_lock_path(), purpose="watch"):
-        status, err = _post(dash, "/api/control/tasks", {"kind": "queue", "params": {}})
-        assert status == 409 and "сбор уже идёт" in err["error"]
+        # D-082: второй сбор не отказывает — встаёт рядом своим замком и браузером
+        status, task = _post(dash, "/api/control/tasks", {"kind": "queue", "params": {}})
+        assert status == 200, task
+        _post(dash, f"/api/control/tasks/{task['id']}/stop", {"mode": "kill"})
+        # обновление при идущем сборе — по-прежнему нет
         status, err = _post(dash, "/api/control/tasks", {"kind": "upgrade", "params": {"_confirm": "обновить"}})
         assert status == 409
     status, err = _post(dash, "/api/control/tasks", {"kind": "stop_collector", "params": {}})

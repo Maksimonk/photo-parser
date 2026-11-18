@@ -57,8 +57,10 @@ def is_browser_name(name: str) -> bool:
 def process_table() -> list[Proc]:
     """Все процессы через ``ps`` (macOS и Linux). Пусто — ``ps`` недоступен."""
     try:
+        # LC_ALL=C: на Ubuntu с русской локалью lstart иначе печатается по-русски (другое число слов)
         out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,lstart=,comm="],
-                             capture_output=True, text=True, timeout=10).stdout
+                             capture_output=True, text=True, timeout=10,
+                             env={**os.environ, "LC_ALL": "C", "LANG": "C"}).stdout
     except Exception:  # noqa: BLE001 — нет ps / песочница: сторожить нечем
         return []
     rows: list[Proc] = []

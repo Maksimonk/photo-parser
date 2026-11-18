@@ -307,8 +307,11 @@ def test_assess_face_on_photo_like_image():
     assert Q.quality_reject_reason(quality, det, CFG) is None
     small = Detection(det.x, det.y, det.w, det.h, 0.95, det.landmarks * 0.1)
     small_quality = Q.assess_face(image, small, CFG)
-    assert small_quality.inter_eye_px < CFG.min_inter_eye_px
-    assert Q.quality_reject_reason(small_quality, small, AnalysisConfig(blur_min_sharpness=-1)) == "too_small"
+    # межглазье по умолчанию не проверяется (D-083: 0 — выключено); включённое — по-прежнему отказ
+    assert CFG.min_inter_eye_px == 0 and small_quality.inter_eye_px < 16
+    assert Q.quality_reject_reason(small_quality, small, AnalysisConfig(blur_min_sharpness=-1,
+                                                                        min_inter_eye_px=16)) == "too_small"
+    assert Q.quality_reject_reason(small_quality, small, AnalysisConfig(blur_min_sharpness=-1)) != "too_small"
 
 
 

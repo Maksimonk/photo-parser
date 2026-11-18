@@ -67,10 +67,13 @@ _BASE = f"""
       LEFT JOIN analysis_images a ON a.sha256 = ci.sha256
      -- один файл — одна строка (D-074): тот же снимок, найденный повторно (другой адрес, повторный
      -- проход сайта, параллельные браузеры), склеивается с первой записью; число повторов — copies
-     WHERE ci.sha256 IS NULL OR NOT EXISTS (
-           SELECT 1 FROM col.images o WHERE o.sha256 = ci.sha256 AND o.image_id < ci.image_id)
+     WHERE (ci.sha256 IS NULL OR NOT EXISTS (
+           SELECT 1 FROM col.images o WHERE o.sha256 = ci.sha256 AND o.image_id < ci.image_id
+             AND o.download_status IS NOT 'deleted'))
        -- худшие копии снимка, склеенные с лучшей (D-076, photo_dups): показываются в её окне
        AND NOT {_MERGED_ROW.format(t='ci')}
+       -- удалённые в карантин (без лиц, D-065/D-078) в базе фото не показываются
+       AND ci.download_status IS NOT 'deleted'
 """
 
 
@@ -115,9 +118,17 @@ def rows(db: Database, collector_path: str, *, kind: str = "all", after: Optiona
         it["analysis"] = analysis_text(it)
         it["download"] = DOWNLOAD_RU.get(it["download_status"], it["download_status"])
         it["merged"] = merged.get(int(it["image_id"]), 0)
-    counts = {k: int(db.query_one(f"SELECT COUNT(*) AS n FROM ({_BASE}) p WHERE {cond}")["n"]) for k, (_, cond) in KINDS.items()}
+    counts = _counts(db)
     nxt = items[-1]["image_id"] if limit is not None and len(items) == limit else None
     return {"items": items, "next": nxt, "counts": counts, "kinds": {k: t for k, (t, _) in KINDS.items()}}
+
+
+def _counts(db: Database) -> dict[str, int]:
+    """Счётчики всех видов за один проход выборки (D-083: было по проходу на вид — 6 полных
+    проходов с подзапросами на каждую строку при каждом открытии и автообновлении)."""
+    cols = ", ".join(f"COALESCE(SUM(CASE WHEN {cond} THEN 1 ELSE 0 END), 0) AS \"{k}\"" for k, (_, cond) in KINDS.items())
+    row = db.query_one(f"SELECT {cols} FROM ({_BASE}) p")
+    return {k: int(row[k] or 0) for k in KINDS}
 
 
 def _merged_counts(db: Database, image_ids: list[int]) -> dict[int, int]:
@@ -212,9 +223,9 @@ def delete_no_face(db: Database, collector_path: str, image_ids: list[int], *, d
 
     from .. import config as base_config
     from ..db import ImageRepository
-    from ..locks import is_locked
+    from ..locks import any_collecting
 
-    if is_locked(base_config.collector_lock_path()):
+    if any_collecting():
         raise RuntimeError("идёт сбор — удалять можно, когда он закончится")
     ids = sorted({int(i) for i in image_ids})
     if not ids:
@@ -272,14 +283,12 @@ def auto_delete_no_face(db: Database, collector_path: str, *, data_dir: str, now
     """После прохода анализа (D-078): снимки без лиц — в карантин. Идёт сбор — отложить (не ошибка).
 
     Журнал — строкой в журнал прохода (``analysis.log``) и в ``activity.log``."""
-    from .. import config as base_config
     from ..activity import log as activity_log
-    from ..locks import is_locked
 
     ids = auto_candidates(db, collector_path)
     if not ids:
         return {"deleted": 0, "photos": 0, "files": 0}
-    if is_locked(base_config.collector_lock_path()):
+    if _collecting():
         log(f"[*] фото без лиц: {len(ids)} ждут удаления — идёт сбор, удалю после него")
         return {"deferred": len(ids), "deleted": 0, "photos": 0, "files": 0}
     res = delete_no_face(db, collector_path, ids, data_dir=data_dir, now=now, auto=True,
@@ -300,10 +309,8 @@ def restore_deleted(quarantine: str, collector_path: str, *, data_dir: str) -> d
     import json
     import shutil
 
-    from .. import config as base_config
-    from ..locks import is_locked
 
-    if is_locked(base_config.collector_lock_path()):
+    if _collecting():
         raise RuntimeError("идёт сбор — возвращать можно, когда он закончится")
     with open(os.path.join(quarantine, "manifest.json"), encoding="utf-8") as fh:
         manifest = json.load(fh)
@@ -335,3 +342,9 @@ def restore_deleted(quarantine: str, collector_path: str, *, data_dir: str) -> d
     finally:
         cdb.close()
     return out
+
+
+def _collecting() -> bool:
+    from ..locks import any_collecting
+
+    return any_collecting()  # любой из сборов, в т.ч. параллельные (D-082)

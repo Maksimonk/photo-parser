@@ -250,7 +250,7 @@ class ImageRepository:
 
     _RECENT_COLUMNS = (
         "image_id, path, source_url, page_url, domain, download_status, "
-        "width, height, file_size, format, created_at, run_id, duplicate_of, page_title"
+        "width, height, file_size, format, created_at, run_id, duplicate_of, page_title, sha256"
     )
 
     def get(self, image_id: int) -> Optional[sqlite3.Row]:
@@ -258,17 +258,20 @@ class ImageRepository:
 
     def dashboard_rows(self) -> list[sqlite3.Row]:
         """Все строки для фильтра и Excel. Порядок как на дашборде."""
+        # удалённые (карантин D-065/D-076/D-078) на дашборде не показываются
         return self.db.query_all(
-            f"SELECT {self._RECENT_COLUMNS} FROM images ORDER BY image_id DESC"
+            f"SELECT {self._RECENT_COLUMNS} FROM images WHERE download_status IS NOT 'deleted' "
+            "ORDER BY image_id DESC"
         )
 
     def page(self, *, limit: int = 40, offset: int = 0) -> tuple[list[sqlite3.Row], int]:
         """Страница таблицы дашборда: свежий SELECT + общее число строк."""
         limit = max(1, min(int(limit), 200))
         offset = max(0, int(offset))
-        total = self.count()
+        total = int(self.db.query_one(
+            "SELECT COUNT(*) AS n FROM images WHERE download_status IS NOT 'deleted'")["n"])
         rows = self.db.query_all(
-            f"SELECT {self._RECENT_COLUMNS} FROM images "
+            f"SELECT {self._RECENT_COLUMNS} FROM images WHERE download_status IS NOT 'deleted' "
             "ORDER BY image_id DESC LIMIT ? OFFSET ?",
             (limit, offset),
         )
@@ -834,7 +837,7 @@ _DOMAIN_READY_SQL = (
 MAX_BACKOFF_SECONDS = 6 * 3600
 # mark_parsing: на домене уже столько страниц в работе у соседей, сколько разрешено (--per-site)
 DOMAIN_FULL = -1
-MAX_PER_SITE = 8
+MAX_PER_SITE = 64  # больше 8 — с предупреждением (D-082)
 
 
 def domain_has_room_sql(column: str = "domain") -> str:

@@ -788,9 +788,14 @@ def _run_capture_with_lock(args, images, runs, links) -> int:
         # автосбор (scraper watch) держит блокировку всю сессию и сам запустил фоновый анализ
         with graceful_signals():
             return _run_capture_locked(args, images, runs, links)
-    lock = ProcessLock(lock_path, purpose="collector" if slot is None else f"worker {slot}")
     try:
-        lock.acquire()
+        if slot is None:
+            from parser.locks import acquire_collector
+
+            # другой сбор уже идёт — этот параллельно, со своим замком и браузером (D-082)
+            lock = acquire_collector("collector")
+        else:
+            lock = ProcessLock(lock_path, purpose=f"worker {slot}").acquire()
     except LockBusy as busy:
         holder = busy.holder
         print(
@@ -804,12 +809,22 @@ def _run_capture_with_lock(args, images, runs, links) -> int:
         from parser.analysis_background import start_background_analysis
 
         start_background_analysis()
+    forced = False
     try:
         with graceful_signals():
             return _run_capture_locked(args, images, runs, links)
+    except KeyboardInterrupt:
+        forced = True  # Ctrl+C / второй сигнал — принудительная остановка
+        raise
     finally:
         lock.release()
-        _say_background_analysis()
+        if forced and slot is None:
+            # принудительно остановили сбор — и фоновый анализ, если другие сборы его не кормят
+            from parser.analysis_background import stop_background_analysis
+
+            stop_background_analysis(reason="сбор остановлен принудительно")
+        else:
+            _say_background_analysis()
 
 
 def _say_background_analysis() -> None:
@@ -822,8 +837,9 @@ def _say_background_analysis() -> None:
     except Exception:  # noqa: BLE001 — подсказка не роняет сбор
         return
     if pid:
-        print(f"[*] Анализ новых фото идёт сам, параллельно (pid {pid}): последний проход — и он закончит; "
-              f"лица — в «Разметке» (Найдено, База фото), журнал: {analysis_log_path()}")
+        print(f"[*] Анализ новых фото идёт сам, отдельным процессом (pid {pid}): последний проход — и он "
+              f"закончит; лица — в «Разметке» (Лица, База фото), журнал: {analysis_log_path()}. "
+              "Остановить сейчас: python -m scraper analysis stop")
 
 
 def _run_capture_locked(args, images, runs, links) -> int:
@@ -938,12 +954,16 @@ def _run_capture_locked(args, images, runs, links) -> int:
     sites = SiteRepository(images.db) if images is not None else None
     respect_robots = getattr(args, "respect_robots", True) is not False
     robots = RobotsPolicy(sites, enabled=respect_robots)
+    page_min_delay = float(
+        getattr(args, "min_domain_delay", None)
+        if getattr(args, "min_domain_delay", None) is not None
+        else config.min_domain_delay_default()
+    )
     throttle = DomainThrottle(
-        min_delay=float(
-            getattr(args, "min_domain_delay", None)
-            if getattr(args, "min_domain_delay", None) is not None
-            else config.min_domain_delay_default()
-        ),
+        min_delay=page_min_delay,
+        # человеческий темп: между страницами сайта ещё случайные 2…6 с «чтения» (D-083)
+        human_gap=config.human_page_gap(page_min_delay,
+                                        fast=getattr(args, "humanize", True) is False),
         sites=sites,
         crawl_delay=robots.crawl_delay if respect_robots else None,
         # начала загрузок страниц домена — общие на всех воркеров (sites.last_page_at)

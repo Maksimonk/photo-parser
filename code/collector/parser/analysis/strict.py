@@ -204,7 +204,8 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
                         score=float(r["det_score"] or 0),
                         face_height_px=None if r["face_height_px"] is None else float(r["face_height_px"]))
         small = size_reason(cfg, det, r["width"], r["height"]) is not None or (
-            r["inter_eye_px"] is not None and float(r["inter_eye_px"]) < cfg.min_inter_eye_px)
+            cfg.min_inter_eye_px > 0 and r["inter_eye_px"] is not None
+            and float(r["inter_eye_px"]) < cfg.min_inter_eye_px)
         if small and most_severe(reason, REASON_TOO_SMALL) == REASON_TOO_SMALL and reason != REASON_TOO_SMALL:
             with db.transaction():
                 db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (REASON_TOO_SMALL, face_id))

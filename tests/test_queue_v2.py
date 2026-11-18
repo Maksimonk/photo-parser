@@ -246,11 +246,12 @@ def open_db():
     return Database(config.db_path())
 
 
-def test_second_collector_is_refused(dataset, monkeypatch, capsys):
+def test_second_collector_runs_alongside(dataset, monkeypatch, capsys):
+    """D-082: при идущем сборе второй не отказывает, а берёт свой замок (collector.lock.run2)."""
     stub(monkeypatch, lambda page, url, store, capture, **kw: page)
     with ProcessLock(config.collector_lock_path(), purpose="other"):
-        assert run_cli(monkeypatch, "--url", "https://example.com/") == cli.EXIT_BUSY
-    assert "уже идёт" in capsys.readouterr().out
+        assert run_cli(monkeypatch, "--url", "https://example.com/") == cli.EXIT_OK
+    assert "параллельно" in capsys.readouterr().out
 
 
 def test_sigterm_interrupts_run_and_keeps_queue(dataset, monkeypatch):

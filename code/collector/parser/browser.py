@@ -437,6 +437,7 @@ def adaptive_scroll(
     try_dismiss_auth(page)
     first_height = last_height  # высота не растёт — страница конечная, а не бесконечная лента
     extend_top = 0  # позиция при прошлом продлении: продлеваем, только если прокрутка движется
+    at_bottom = False  # прошлый шаг упёрся в дно
     while True:
         if scrolls >= scroll_budget:
             # лимит прокруток — защита от бесконечной ленты; конечную страницу (высота не
@@ -498,8 +499,11 @@ def adaptive_scroll(
             apply_extra("images", *decided)
             continue
 
-        # шагаем по одному экрану: прыжок сразу вниз пропускает lazy-картинки
-        if humanize is not None and humanize.enabled:
+        # шагаем по одному экрану: прыжок сразу вниз пропускает lazy-картинки. Уже у дна и ничего
+        # не подгрузилось — не крутим колесо впустую (D-083: тратило время), только ждём подгрузки
+        if idle > 0 and at_bottom:
+            page.wait_for_timeout(min(pause_ms, 700))
+        elif humanize is not None and humanize.enabled:
             humanize.pause_ms = pause_ms
             human_scroll_down(page, humanize)
         else:
@@ -2527,6 +2531,12 @@ def _capture_page(
         _safe_emit_hrefs(page, on_hrefs)
 
     if scroll:
+        def page_shape() -> tuple[int, int, int]:
+            try:
+                return int(page_scroll_height(page)), int(page.evaluate("document.images.length")), len(store.saved)
+            except Exception:  # noqa: BLE001
+                return (-1, -1, len(store.saved))
+
         for i in range(1, max(1, scroll_passes) + 1):
             print(f"[*] Скролл, проход {i}/{scroll_passes} …")
             _, limited = adaptive_scroll(
@@ -2541,6 +2551,7 @@ def _capture_page(
                 confirm_extend=confirm_extend,
                 stay=stay,
             )
+            shape_scrolled = page_shape()
             if stay.check():
                 continue  # вернулись на страницу — следующий проход прокрутки
             # слайдеры часто ниже первого экрана и оживают только после скролла
@@ -2552,6 +2563,11 @@ def _capture_page(
             wait_until_quiet(page, capture, quiet_ms=quiet_ms)
             _safe_emit_hrefs(page, on_hrefs)
             if limited:
+                break
+            if i < scroll_passes and page_shape() == shape_scrolled:
+                # после прокрутки ничего не догрузилось (высота, картинки, сохранённое) — второй проход
+                # прошёл бы по тому же самому (D-083: тратило время)
+                print("[*] Скролл: повторный проход не нужен — после прокрутки ничего не догрузилось")
                 break
     else:
         if reveal_tabs and stay.interactions_allowed:

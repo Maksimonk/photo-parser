@@ -162,6 +162,27 @@ def min_domain_delay_default() -> float:
         return 1.0
 
 
+def human_page_gap(min_delay: float, *, fast: bool = False) -> "tuple[float, float] | None":
+    """Случайная добавка к паузе между страницами одного сайта, с (D-083).
+
+    Человек открывает следующую страницу не ровно через секунду, а почитав: по умолчанию
+    ещё 2…6 с сверху паузы домена. ``PHOTO_PARSER_HUMAN_GAP="lo,hi"`` меняет окно, ``0`` — выключает.
+    Без добавки: ``--fast`` и явная нулевая пауза домена (тесты, осознанный быстрый сбор).
+    """
+    if fast or min_delay <= 0:
+        return None
+    raw = (os.environ.get("PHOTO_PARSER_HUMAN_GAP") or "").strip()
+    if not raw:
+        return (2.0, 6.0)
+    try:
+        parts = [max(0.0, float(x)) for x in raw.replace(";", ",").split(",") if x.strip()]
+    except ValueError:
+        return (2.0, 6.0)
+    if not parts or max(parts) <= 0:
+        return None
+    return (min(parts), max(parts))
+
+
 def dashboard_port() -> int:
     raw = (os.environ.get("PHOTO_PARSER_DASHBOARD_PORT") or "").strip()
     if raw:

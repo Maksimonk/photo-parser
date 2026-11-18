@@ -96,9 +96,9 @@ def unbind_session() -> None:
 
 
 def _stdin_has_line(timeout: float = 0.0) -> bool:
-    from ..interactive import can_ask
+    from ..interactive import can_ask, pipe_input
 
-    if not can_ask():
+    if not (can_ask() or pipe_input()):
         return False
     try:
         ready, _, _ = select.select([sys.stdin], [], [], timeout)

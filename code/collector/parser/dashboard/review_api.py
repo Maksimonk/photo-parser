@@ -206,6 +206,8 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
                                         after=int(after) if after else None,
                                         limit=min(500, int(_one(query, "limit", 100))),
                                         image_id=int(image) if image else None)
+        if route.startswith("height/"):
+            return _height_explain(db, int(route[len("height/"):]), ctx)
         if route.startswith("pose/"):
             from ..analysis.pose import explain
 
@@ -631,3 +633,24 @@ def original_image(sha256: str, ctx: Any) -> Optional[tuple[str, bytes]]:
         return None  # путь вне датасета — не отдаём
     with open(path, "rb") as fh:
         return mimetypes.guess_type(path)[0] or "application/octet-stream", fh.read()
+
+
+def _height_explain(db: Any, face_id: int, ctx: Any) -> tuple[int, dict[str, Any]]:
+    """«Разбор высоты» (D-083): точки, по которым код мерит высоту лица, и итог."""
+    row = db.query_one("SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.face_height_px, f.face_height_src "
+                       "FROM faces f WHERE f.face_id = ?", (face_id,))
+    if row is None:
+        return 404, {"error": "нет такого лица"}
+    found = original_image(str(row["sha256"]), ctx)
+    if found is None:
+        return 404, {"error": "нет файла снимка"}
+    from ..analysis.decode import decode, to_bgr
+    from ..analysis.face_height import explain
+
+    bgr = to_bgr(decode(found[1]).rgb)
+    out = explain(bgr, (float(row["x"]), float(row["y"]), float(row["w"]), float(row["h"])))
+    out["stored"] = {"height": row["face_height_px"], "source": row["face_height_src"]}
+    from ..analysis.config import load_config
+
+    out["min_height"] = load_config(warn=lambda _m: None).min_face_height_px
+    return 200, out

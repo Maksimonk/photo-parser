@@ -334,9 +334,10 @@ class MediaPipeLandmarker:
     name = "mp_landmarker"
     # /eyecolor-v1: + цвет радужки (чувствительный атрибут, appearance.eye_color)
     # /pitch-v2: знак pitch исправлен по замеру на AFLW2000-3D (голова опущена — pitch > 0)
-    version = "face_landmarker/float16/1/eyecolor-v1/pitch-v2"
+    # /teeth-v1: видны ли зубы внутри контура губ (D-083, zoo/teeth.py)
+    version = "face_landmarker/float16/1/eyecolor-v1/pitch-v2/teeth-v1"
     attributes = ("yaw", "pitch", "roll", "head_pose", "eyes", "mouth", "expression",
-                  "gaze_at_camera", "eye_openness", "mouth_openness", "eye_color")
+                  "gaze_at_camera", "eye_openness", "mouth_openness", "eye_color", "teeth")
 
     def __init__(self, model_path: str):
         from mediapipe.tasks.python import BaseOptions, vision
@@ -397,6 +398,9 @@ class MediaPipeLandmarker:
                            "neutral": max(0.0, 1 - p_smile - p_other)}))
         out.append(self._gaze(result.face_landmarks[i], yaw))
         out.append(self._eye_color(ctx, crop, result.face_landmarks[i], blink, shapes))
+        from .teeth import from_mesh
+
+        out.append(from_mesh(crop, result.face_landmarks[i]))
         return out
 
     @staticmethod
@@ -472,14 +476,15 @@ class FaceParsing:
 
     attributes = ("visible_pct", "face_visibility", "glasses", "headwear", "face_mask",
                   "piercing_visible", "hair_over_eyes", "occlusion", "occlusion_pct",
-                  "skin_tone", "skin_ita")
+                  "skin_tone", "skin_ita", "teeth")
 
     def __init__(self, name: str, model_path: str):
         import onnxruntime as ort
 
         self.name = name
         # v2: + перекрытие лица (тип и доля) и тон кожи — старые ответы досчитываются по версии
-        self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1/v2-occl-skin"
+        # teeth1: + видны ли зубы (класс «рот» разбора, D-083)
+        self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1/v2-occl-skin-teeth1"
         # тон кожи — способом, выбранным замером (demographics select, D-058); нет правила — как было
         from .. import demographics
 
@@ -548,6 +553,9 @@ class FaceParsing:
         out.append(Prediction.binary("piercing_visible", sigmoid((earring - 0.0008) / 0.0003)))
         out += occlusion_predictions(seg, inside, center[1], visible)
         crop, _ = ctx.crop(margin=0.4, square=True)
+        from .teeth import from_parsing
+
+        out.append(from_parsing(crop, seg, _C["mouth"], (_C["u_lip"], _C["l_lip"])))
         if self._skin is not None:
             out += appearance.skin_tone_by_method(crop, seg, _C, ctx.bgr, self._skin, self._monk_shift)
         else:

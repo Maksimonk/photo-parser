@@ -290,7 +290,8 @@ def register(subparsers: Any) -> None:
                     "базы; код выхода 0 — всё посчитано, 1 — есть недосчитанное. --start — как "
                     "регламентная проверка дашборда: недосчитанное — фоновым проходом анализа.",
     )
-    check.add_argument("action", choices=("check",))
+    check.add_argument("action", choices=("check", "stop"),
+                       help="check — полнота расчёта; stop — остановить фоновый анализ (сделанное сохранено)")
     check.add_argument("--json", action="store_true", help="итог — JSON в stdout")
     check.add_argument("--start", action="store_true",
                        help="недосчитанное — запустить фоновый проход (если анализ и сбор не идут; "
@@ -301,7 +302,15 @@ def register(subparsers: Any) -> None:
 
 
 def cmd_check(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
-    """``python -m scraper analysis check``: таблица полноты; 0 — всё посчитано, 1 — нет."""
+    """``python -m scraper analysis check``: таблица полноты; 0 — всё посчитано, 1 — нет.
+
+    ``analysis stop`` — остановить фоновый анализ (сделанное сохранено)."""
+    if getattr(args, "action", "check") == "stop":
+        from ..analysis_background import stop_background_analysis
+
+        if stop_background_analysis(only_if_idle=False, reason="по команде", log=out) is None:
+            out("[*] фоновый анализ сейчас не идёт")
+        return 0
     try:
         from . import completeness as cm
         from .completeness_schedule import check as scheduled_check
@@ -476,9 +485,8 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
     """
     import time
 
-    from .. import config as base_config
     from ..analysis_background import FOLLOW_INTERVAL, follow_lock_path
-    from ..locks import LockBusy, ProcessLock, is_locked
+    from ..locks import LockBusy, ProcessLock
 
     try:
         lock = ProcessLock(follow_lock_path(), purpose="analysis follow").acquire()
@@ -486,7 +494,6 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
         out(f"[*] фоновый анализ уже идёт (pid {busy.holder.get('pid')})")
         return 0
     _background_priority()
-    collector_lock = base_config.collector_lock_path()
     stamp = lambda: time.strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
     try:
         out(f"[*] {stamp()} фоновый анализ: старт (pid {os.getpid()})")
@@ -495,7 +502,7 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
         if stages != ("all",):
             out(f"[*] {stamp()} первый проход — этапы {', '.join(stages)}")
         while True:
-            collector_running = is_locked(collector_lock)
+            collector_running = _collecting_any()
             try:
                 summary = run_analysis(cfg=cfg_override, stages=stages, profile=getattr(args, "profile", None),
                                        collector_db=collector_db, analysis_db=analysis_db,
@@ -509,7 +516,7 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
             if not collector_running:
                 break
             deadline = time.monotonic() + FOLLOW_INTERVAL
-            while time.monotonic() < deadline and is_locked(collector_lock):
+            while time.monotonic() < deadline and _collecting_any():
                 time.sleep(1.0)
         out(f"[+] {stamp()} фоновый анализ: сбор закончен, новые фото разобраны — выход")
         return 0
@@ -932,7 +939,6 @@ def cmd_dedup(args: argparse.Namespace, *, out: Callable[[str], None] = print) -
     import time
 
     from ..analysis_db import initialize_analysis_database
-    from ..locks import is_locked
 
     collector_db, analysis_db = db_paths(args)
     collector_path = collector_db or base_config.db_path()
@@ -940,7 +946,9 @@ def cmd_dedup(args: argparse.Namespace, *, out: Callable[[str], None] = print) -
     if not os.path.isfile(analysis_path):
         human(f"[!] dedup: нет базы анализа {analysis_path} — сначала analyze")
         return 1
-    if not args.dry_run and is_locked(base_config.collector_lock_path()):
+    from ..locks import any_collecting
+
+    if not args.dry_run and any_collecting():
         human("[!] dedup: идёт сбор — склеивать можно, когда он закончится (или --dry-run)")
         return 2
     cfg = load_config(warn=human)
@@ -1118,3 +1126,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(main())
+
+
+def _collecting_any() -> bool:
+    from ..locks import any_collecting
+
+    return any_collecting()  # фоновый анализ живёт, пока идёт любой из сборов (D-082)

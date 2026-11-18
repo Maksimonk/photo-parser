@@ -16,6 +16,11 @@ OFIQ (BSI-OFIQ/OFIQ-Project, ``OFIQlib/modules/measures``) считает мер
   яркости левой и правой половин лица, 0–100 (OFIQ *IlluminationUniformity*);
 * ``icao_colour`` — естественность цвета кожи: средние a*, b* CIELAB щёк и носа против
   диапазона живой кожи, 0–100 (OFIQ *NaturalColour*); ч/б снимок — около 0;
+* ``icao_center_shadow`` — тени в середине лица (D-083): медиана яркости L* под глазами, на
+  переносице, над губой и под нижней губой против медианы лба и щёк, % (100 — ровно, меньше —
+  глазницы, нос и рот темнее лба и щёк: верхний или боковой свет, вечер, тень от козырька);
+* ``icao_colour_split`` — разница цвета (a*, b*) левой и правой щеки, единиц CIELAB (свет двух
+  цветов: красный с одной стороны, синий с другой);
 * ``icao_background`` — однородность фона: 100 − средний модуль градиента яркости вне головы
   (OFIQ *BackgroundUniformity*); у нашего кропа фон — фон исходного снимка, поэтому это
   только предупреждение.
@@ -44,6 +49,21 @@ BACKGROUND_SCALE = 2.5  # средний градиент 40 (0–255) → од�
 # голова с волосами в выровненном кадре (шире области лица): вне её — фон
 HEAD_ELLIPSE = ((308, 300), (175, 235))
 MIN_INTER_EYE = 24.0  # px между глазами на исходном снимке: мельче мерить нечего
+
+
+def _rect(x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+    m = np.zeros((SIZE, SIZE), bool)
+    m[y0:y1, x0:x1] = True
+    return m
+
+
+# зоны кожи в выровненном кадре (опорные точки OFIQ: глаза 251/364 × 272, нос 308 × 336, углы рта
+# 262/355 × 402): опора — лоб и щёки; середина — под глазами, переносица, над губой, под губой (D-083)
+SHADOW_REF = {"forehead": _rect(270, 200, 346, 232), "cheek_l": _rect(222, 322, 268, 372),
+              "cheek_r": _rect(348, 322, 394, 372)}
+SHADOW_CENTER = {"undereye_l": _rect(232, 290, 272, 310), "undereye_r": _rect(344, 290, 384, 310),
+                 "bridge": _rect(294, 262, 322, 298), "philtrum": _rect(292, 360, 324, 384),
+                 "chin": _rect(284, 426, 332, 446)}
 
 
 def _masks() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -142,6 +162,7 @@ def measure(aligned: np.ndarray, valid: Optional[np.ndarray] = None) -> Optional
         b = float(lab[..., 2][skin].mean() - 128.0)
         out["icao_colour"] = colour_naturalness(a, b)
         out["_a"], out["_b"] = a, b
+    out.update(zone_light(aligned, ok))
     back = ~_HEAD & ok
     if back.sum() > 0.05 * SIZE * SIZE:
         gx = cv2.Sobel(y, cv2.CV_32F, 1, 0, ksize=3)
@@ -154,13 +175,36 @@ def measure(aligned: np.ndarray, valid: Optional[np.ndarray] = None) -> Optional
     return out
 
 
+def zone_light(aligned: np.ndarray, ok: np.ndarray) -> dict[str, float]:
+    """Тени в середине лица против лба и щёк и разница цвета света слева и справа (D-083)."""
+    lab = cv2.cvtColor(aligned, cv2.COLOR_BGR2LAB).astype(np.float32)
+    zones: dict[str, tuple[float, float, float]] = {}
+    for name, mask in {**SHADOW_REF, **SHADOW_CENTER}.items():
+        m = mask & ok
+        if m.sum() < 0.6 * mask.sum():
+            continue  # зона за краем снимка
+        zones[name] = (float(np.median(lab[..., 0][m])) * 100.0 / 255.0,
+                       float(np.median(lab[..., 1][m])) - 128.0, float(np.median(lab[..., 2][m])) - 128.0)
+    out: dict[str, float] = {}
+    refs = [zones[k][0] for k in SHADOW_REF if k in zones]
+    centre = [zones[k][0] for k in SHADOW_CENTER if k in zones]
+    # медиана опор: одна из трёх (чёлка на лбу, щека в тени) не решает
+    if len(refs) >= 2 and len(centre) >= 3:
+        out["icao_center_shadow"] = float(100.0 * np.mean(centre) / max(float(np.median(refs)), 1.0))
+    if "cheek_l" in zones and "cheek_r" in zones:
+        (_, al, bl), (_, ar, br) = zones["cheek_l"], zones["cheek_r"]
+        out["icao_colour_split"] = float(math.hypot(al - ar, bl - br))
+    return out
+
+
 class IcaoMeasures:
     """Модель зоопарка ``icao``: меры OFIQ по выровненному лицу (см. модуль)."""
 
     name = "icao"
-    version = "ofiq-measures-v1"
+    version = "ofiq-measures-v2-zones"
     attributes = ("icao_luminance", "icao_dark", "icao_bright", "icao_dynamic_range",
-                  "icao_illumination", "icao_colour", "icao_background")
+                  "icao_illumination", "icao_colour", "icao_background", "icao_center_shadow",
+                  "icao_colour_split")
 
     def predict(self, ctx: FaceContext) -> list[Prediction]:
         iod = _inter_eye(ctx)

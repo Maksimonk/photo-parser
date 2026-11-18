@@ -1001,11 +1001,15 @@ _IMAGE_USABLE = "(a.status != 'rejected' OR a.reject_reason = 'no_face')"
 
 def list_images(db: Database, *, kind: str = "all", after: Optional[int] = None, limit: int = 60,
                 collector_path: Optional[str] = None) -> dict[str, Any]:
-    """Картинки для вкладки «Фото» (в т.ч. где модели лиц не нашли). Keyset по image_id."""
+    """Картинки для вкладки «Фото» (в т.ч. где модели лиц не нашли). Новые сверху, keyset по image_id.
+
+    Новые сверху (D-083): при анализе в фоне свежие снимки появляются в начале списка, а не
+    в конце за кнопкой «Ещё» (жалоба владельца: «фото не сразу добавляются, а годных лиц больше»).
+    """
     where = [_IMAGE_USABLE, _IMAGE_FILTERS.get(kind, "1 = 1"), "a.image_id IS NOT NULL"]
     params: list[Any] = []
     if after is not None:
-        where.append("a.image_id > ?")
+        where.append("a.image_id < ?")
         params.append(int(after))
     rows = [dict(r) for r in db.query_all(
         f"""SELECT a.sha256, a.image_id, a.width, a.height, a.status, a.reject_reason,
@@ -1014,10 +1018,11 @@ def list_images(db: Database, *, kind: str = "all", after: Optional[int] = None,
                    (SELECT COUNT(*) FROM manual_faces m WHERE m.sha256 = a.sha256
                      AND m.removed_at IS NULL) AS manual
               FROM analysis_images a WHERE {' AND '.join(where)}
-             ORDER BY a.image_id LIMIT ?""", (*params, int(limit)))]
-    counts = {k: int(db.query_one(f"SELECT COUNT(*) AS n FROM analysis_images a WHERE {_IMAGE_USABLE} "
-                                  f"AND a.image_id IS NOT NULL AND {cond}")["n"])
-              for k, cond in _IMAGE_FILTERS.items()}
+             ORDER BY a.image_id DESC LIMIT ?""", (*params, int(limit)))]
+    # все счётчики — один проход (D-083): вкладка «Фото» обновляется сама раз в 20 с
+    cols = ", ".join(f"COALESCE(SUM(CASE WHEN {cond} THEN 1 ELSE 0 END), 0) AS \"{k}\"" for k, cond in _IMAGE_FILTERS.items())
+    row = db.query_one(f"SELECT {cols} FROM analysis_images a WHERE {_IMAGE_USABLE} AND a.image_id IS NOT NULL")
+    counts = {k: int(row[k] or 0) for k in _IMAGE_FILTERS}
     return {"items": rows, "next": rows[-1]["image_id"] if len(rows) == limit else None, "counts": counts}
 
 

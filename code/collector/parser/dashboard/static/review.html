@@ -211,7 +211,7 @@
   <button class="active" data-tab="found" title="Годные лица в анфас: поиск по признакам, строгость поворота, выгрузка">Лица</button>
   <button data-tab="label">Разметить<span class="badge" id="labelBadge"></span></button>
   <button data-tab="facedups" title="Один человек — одно лицо: склеено автоматически, лучший кадр выбран сам (D-076)">Дубли лиц</button>
-  <button data-tab="dups" hidden>Дубли: ручной разбор<span class="badge" id="dupsBadge"></span></button>
+  <span hidden><button data-tab="dups" hidden><span class="badge" id="dupsBadge"></span></button></span>
   <button data-tab="verify">Быстрая проверка по признаку</button>
   <button data-tab="photos">Фото</button>
   <button data-tab="base" title="Каждая собранная картинка: сайт и страница, размер, что показал анализ">База фото</button>
@@ -229,7 +229,6 @@
       <label>Порядок <select id="fSort"><option value="date" selected>сначала новые</option><option value="quality">сначала лучшее качество</option><option value="frontal">сначала самые прямые</option><option value="size">сначала крупные</option><option value="age">сначала младшие</option><option value="age_desc">сначала старшие</option><option value="sharp">сначала резкие</option><option value="blurry">сначала размытые</option></select></label>
       <details id="fMoreBox"><summary>Ещё фильтры</summary><div>
         <span class="fattrs" id="fAttrsMore"></span>
-        <label title="расстояние между центрами глаз на исходном фото">Лицо не мельче <select id="fEye"><option value="">любое</option><option value="30">30 px между глазами</option><option value="45">45 px</option><option value="60">60 px</option><option value="90">90 px</option></select></label>
         <label title="Тон кожи, ITA° (ваша метка, иначе оценка по фото): больше — светлее; пусто — без границы">Тон кожи, ITA° <input type="number" id="fItaMin" min="-90" max="90" placeholder="от" style="width:56px"> – <input type="number" id="fItaMax" min="-90" max="90" placeholder="до" style="width:56px"></label>
         <label title="Размытость лица: 0 — резкое, 100 — сильно размыто (по резкости кропа лица). Порог отказа «размыто» — около 74">Размытость лица <input type="number" id="fBlurMin" min="0" max="100" placeholder="от" style="width:56px"> – <input type="number" id="fBlurMax" min="0" max="100" placeholder="до" style="width:56px"></label>
         <label>Качество <select id="fQuality"><option value="">любое</option><option value="0.4">среднее и выше</option><option value="0.6">высокое</option></select></label>
@@ -279,9 +278,8 @@
     <div class="hint" id="fdSummary"></div>
     <div class="bar">
       <span class="groups" id="fdWhen"><button class="btn active" data-w="all">Все</button><button class="btn" data-w="today">Новые за сегодня</button></span>
-      <label>Порядок <select id="fdSort"><option value="doubt">сначала сомнительные (ближе к порогу)</option><option value="size">больше кадров</option><option value="new">новые сверху</option></select></label>
+      <label>Порядок <select id="fdSort"><option value="size">больше фото — сначала</option><option value="size_asc">меньше фото — сначала</option><option value="doubt">сначала сомнительные (ближе к порогу)</option><option value="new">новые сверху</option></select></label>
       <span class="hint">Всё склеено и выбрано автоматически — делать ничего не нужно. Кнопки — только если хотите поправить.</span>
-      <button class="btn" id="fdOld" title="Прежний раздел: решения по группам вручную, «возможно один человек»">Ручной разбор (старый) →</button>
     </div>
     <div class="cards" id="fdList"></div>
     <div class="actions"><button class="btn" id="fdMore">Ещё →</button></div>
@@ -583,7 +581,7 @@ function drawBox(wrap, img, b, color, label, extra = "") {
 const F = {status: "good", items: [], next: null, loaded: false, data: null, seq: 0, view: "grid"};
 const F_STATUS = {good: "Годные", rejected: "Отклонённые", all: "Все"};
 // тон кожи, цвет глаз, этническая группа — оценка моделей по внешности (D-071: отбор и по ним)
-const F_ATTRS = ["gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "eyes",
+const F_ATTRS = ["gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "teeth", "eyes",
   "skin_tone", "skin_group", "eye_color", "ethnic_group", "ethnicity"];
 const F_MAIN = new Set(["gender", "age_group", "glasses"]);  // на виду; остальные — в «Ещё фильтры»
 const F_REASON_RU = {pose_not_frontal: "поворот головы", pose_uncertain: "поворот неясен (оценщики не согласны)", pose_tilted: "голова наклонена набок",
@@ -599,7 +597,6 @@ function foundParams() {
   if (F.status !== "good" && fval("#fReason")) p.reason = fval("#fReason");
   F_ATTRS.forEach((a) => { const v = $("#fa_" + a) ? fval("#fa_" + a) : (F.wantAttrs || {})[a]; if (v) p["a_" + a] = v; });
   if (fval("#fDomain")) p.domain = fval("#fDomain");
-  if ($("#fEye").value) p.min_eye = $("#fEye").value;
   if ($("#fQuality").value) p.min_quality = $("#fQuality").value;
   if ($("#fAgeMin").value !== "") p.age_min = $("#fAgeMin").value;
   if ($("#fAgeMax").value !== "") p.age_max = $("#fAgeMax").value;
@@ -614,7 +611,7 @@ function foundParams() {
 function saveFoundState() {
   const p = foundParams();
   writeState({fStatus: p.status === "good" ? "" : p.status, fAngle: fval("#fAngle"), fReason: p.reason || "",
-              fSort: $("#fSort").value === "date" ? "" : $("#fSort").value, fDomain: p.domain || "", fEye: p.min_eye || "",
+              fSort: $("#fSort").value === "date" ? "" : $("#fSort").value, fDomain: p.domain || "", 
               fQ: p.min_quality || "", fAge: p.age_min || p.age_max ? `${p.age_min || ""}-${p.age_max || ""}` : "",
               fIta: p.ita_min || p.ita_max ? `${p.ita_min || ""}/${p.ita_max || ""}` : "",
               fBlur: p.blur_min || p.blur_max ? `${p.blur_min || ""}/${p.blur_max || ""}` : "", fAttrs: F_ATTRS.filter((a) => p["a_" + a]).map((a) => a + ":" + p["a_" + a]).join(",")});
@@ -673,13 +670,13 @@ function turnWords(it) {
 function foundTable(items) {
   const STATUS = {good: "годно", near: "почти анфас", rejected: "не годно", pending: "ожидает анализа"};
   const head = ["", "№", "статус / почему", "поворот от камеры", "влево/вправо", "вверх/вниз", "наклон набок",
-    "px между глазами", "качество", "размытость", "возраст, лет", ...(window.visHead ? visHead() : []), ...F_ATTRS.filter((a) => attrSpec(a)).map((a) => aru(a)), "сайт", "человек"];
+    "высота лица, px", "качество", "размытость", "возраст, лет", ...(window.visHead ? visHead() : []), ...F_ATTRS.filter((a) => attrSpec(a)).map((a) => aru(a)), "сайт", "человек"];
   const rows = items.map((it) => {
     const a = it.attributes || {}, t = turnWords(it);
     return `<tr data-id="${it.face_id}"><td><img loading="lazy" src="/face/${it.face_id}.jpg" alt=""></td><td>${it.face_id}</td>
       <td class="why ${it.status === "near" ? "near" : ""}">${it.status === "good" ? '<span class="ok">годно</span>' : esc(`${STATUS[it.status] || ""}: ${it.why || ""}`)}</td>
       <td class="num"><b>${it.cone != null ? Math.round(it.cone) + "°" : "—"}</b></td><td>${t.yaw}</td><td>${t.pitch}</td><td class="num">${t.roll}</td>
-      <td class="num">${it.inter_eye_px != null ? Math.round(it.inter_eye_px) : "—"}</td>
+      <td class="num">${it.size_px != null ? Math.round(it.size_px) : "—"}</td>
       <td>${esc(qualityWord(it.quality) || "—")}${it.face_quality != null ? ` <span class="muted">${Math.round(it.face_quality)}/100</span>` : ""}</td>
       <td class="num">${it.blur != null ? it.blur : "—"}</td>
       <td class="num">${it.age != null ? Math.round(it.age) + (it.age_source === "manual" ? " (вы)" : "") : "—"}</td>
@@ -694,9 +691,12 @@ function foundTile(it) {
   // возраст числом (итоговый: ваша метка, иначе модель), без него — группа
   const age = it.age != null ? `${yearsRu(it.age)}${it.age_source === "manual" ? " (вы)" : ""}` : a.age_group ? vru("age_group", a.age_group) : null;
   const who = [a.gender ? vru("gender", a.gender) : null, age].filter(Boolean).join(", ");
-  const extra = ["glasses", "face_mask", "headwear"].filter((k) => a[k] && a[k] !== "none").map((k) => vru(k, a[k])).join(", ");
+  // видны зубы (D-083): с улыбкой — «широкая улыбка», без неё — просто «зубы видны»
+  const teeth = a.teeth === "visible" ? (a.expression === "smile" ? "широкая улыбка (зубы видны)" : "зубы видны") : null;
+  const extra = [...["glasses", "face_mask", "headwear"].filter((k) => a[k] && a[k] !== "none").map((k) => vru(k, a[k])), teeth]
+    .filter(Boolean).join(", ");
   const angle = it.cone != null ? `${Math.round(it.cone)}°` : "";
-  const size = window.strictSize ? strictSize(it) : it.inter_eye_px != null ? `${Math.round(it.inter_eye_px)} px` : "";
+  const size = window.strictSize ? strictSize(it) : it.size_px != null ? `${Math.round(it.size_px)} px` : "";
   const pose = it.status === "good" ? `<button class="btn" data-pose="slight_turn" title="Фильтр ошибся: голова повёрнута — убрать из годных">не анфас</button>`
     : (it.status === "near" || it.reject_reason === "pose_not_frontal") && !it.dup_hidden ? `<button class="btn" data-pose="frontal" title="Фильтр ошибся: это анфас — вернуть в годные">это анфас</button>` : "";
   const manual = it.manual_pose ? `<span class="hint">вы: ${esc(vru("head_pose", it.manual_pose))}</span>` : "";
@@ -763,7 +763,7 @@ $("#fGrid").addEventListener("click", async (e) => {
   }
   if (e.target.tagName === "IMG") openFace(id, F.items.map((x) => x.face_id));
 });
-["#fAngle", "#fReason", "#fDomain", "#fSort", "#fEye", "#fQuality", "#fAgeMin", "#fAgeMax", "#fItaMin", "#fItaMax", "#fBlurMin", "#fBlurMax"].forEach((sel) => $(sel).addEventListener("change", () => loadFound(true)));
+["#fAngle", "#fReason", "#fDomain", "#fSort", "#fQuality", "#fAgeMin", "#fAgeMax", "#fItaMin", "#fItaMax", "#fBlurMin", "#fBlurMax"].forEach((sel) => $(sel).addEventListener("change", () => loadFound(true)));
 $("#fNext").addEventListener("click", () => loadFound(false));
 $("#fExport").addEventListener("click", async () => {
   const total = F.data ? F.data.total : 0;
@@ -787,7 +787,6 @@ function restoreFoundState(st) {
   const want = (sel, v) => { if (v) { $(sel).dataset.want = v; } };
   want("#fAngle", st.fAngle); want("#fReason", st.fReason); want("#fDomain", st.fDomain);
   if (st.fSort) $("#fSort").value = st.fSort;
-  if (st.fEye) { $("#fEye").value = st.fEye; $("#fMoreBox").open = true; }
   if (st.fQ) { $("#fQuality").value = st.fQ; $("#fMoreBox").open = true; }
   if (st.fBlur) { const [lo, hi] = st.fBlur.split("/"); $("#fBlurMin").value = lo || ""; $("#fBlurMax").value = hi || ""; $("#fMoreBox").open = true; }
   if (st.fIta) { const [lo, hi] = st.fIta.split("/"); $("#fItaMin").value = lo || ""; $("#fItaMax").value = hi || ""; $("#fMoreBox").open = true; }
@@ -1377,7 +1376,7 @@ $("#dNext").addEventListener("click", () => D.next ? loadPairs(false) : toast("�
 // ============================ «Дубли лиц» (D-076) ===============================================
 // Люди, склеенные автоматически: лучший кадр (поворот, пиксели лица, резкость, видимость, качество) и
 // скрытые кадры того же человека — с баллом, его разбивкой и причиной. Человеку решать нечего.
-const FD = {items: [], next: null, when: "all", sort: "doubt", seq: 0};
+const FD = {items: [], next: null, when: "all", sort: "size", seq: 0};
 function scoreLine(ex) {
   return (ex || []).map((p) => `${p.label}: ${p.raw ?? "нет замера"} → ${Math.round(p.points * 100)}`).join(" · ");
 }
@@ -1437,7 +1436,6 @@ $("#fdWhen").querySelectorAll("button").forEach((b) => b.addEventListener("click
 }));
 $("#fdSort").addEventListener("change", (e) => { FD.sort = e.target.value; loadFaceDups(true); });
 $("#fdMore").addEventListener("click", () => FD.next ? loadFaceDups(false) : toast("Больше нет"));
-$("#fdOld").addEventListener("click", () => showTab("dups"));
 
 // окно фото: повторы того же файла и склеенные копии снимка (D-074, D-076)
 async function fillCopies(sha, box) {
@@ -1483,6 +1481,27 @@ let FACE_NAV = null;  // {ids, i}: ←/→ — соседние лица тог�
 function showDev() { try { return localStorage.getItem("showModels") === "1"; } catch (e) { return false; } }
 // карточка лица: разбор поворота на месте признаков (кнопка «Разбор поворота» ↔ «Признаки»), до закрытия окна
 let FACE_POSE = false;
+// «Разбор высоты» (D-083): поверх фото — как мерится высота лица; выбор запоминается
+let FACE_HEIGHT = (() => { try { return localStorage.getItem("faceHeight") === "1"; } catch (e) { return false; } })();
+function drawHeight(wrap, img, h) {
+  wrap.querySelectorAll(".hgt-overlay").forEach((n) => n.remove());
+  if (!h) return;
+  const k = img.clientWidth / (img.naturalWidth || 1), W = img.clientWidth, H = img.clientHeight;
+  const P = (p) => `${(p[0] * k).toFixed(1)},${(p[1] * k).toFixed(1)}`;
+  let body = "";
+  if (h.source === "mesh") {
+    body = `<line x1="${h.chin[0] * k}" y1="${h.chin[1] * k}" x2="${h.top[0] * k}" y2="${h.top[1] * k}" stroke="#22d3ee" stroke-width="3"/>
+      <line x1="${h.top[0] * k}" y1="${h.top[1] * k}" x2="${h.hairline[0] * k}" y2="${h.hairline[1] * k}" stroke="#22d3ee" stroke-width="3" stroke-dasharray="6 4"/>
+      ${[["chin", "подбородок (точка 152)"], ["top", "верх сетки (точка 10)"], ["hairline", `линия волос (×${h.hairline_factor})`]].map(([key, t]) =>
+        `<circle cx="${h[key][0] * k}" cy="${h[key][1] * k}" r="5" fill="#22d3ee" stroke="#0e7490"/>
+         <text x="${h[key][0] * k + 9}" y="${h[key][1] * k + 4}" font-size="12" fill="#fff" stroke="#000" stroke-width="3" paint-order="stroke">${t}</text>`).join("")}`;
+  } else {
+    const [x, y, w, bh] = h.box;
+    body = `<rect x="${x * k}" y="${y * k}" width="${w * k}" height="${bh * k}" fill="none" stroke="#22d3ee" stroke-width="3" stroke-dasharray="6 4"/>
+      <text x="${(x + w) * k + 6}" y="${(y + bh / 2) * k}" font-size="12" fill="#fff" stroke="#000" stroke-width="3" paint-order="stroke">рамка × ${h.box_factor} (точек лица нет)</text>`;
+  }
+  wrap.insertAdjacentHTML("beforeend", `<svg class="hgt-overlay" width="${W}" height="${H}" style="position:absolute;left:0;top:0;pointer-events:none;overflow:visible">${body}</svg>`);
+}
 // Приблизить снимок к лицу: нос ± 1,4 высоты лица — стрелки, круги конуса и кадры моделей видны крупно.
 function cardZoom(img, wrap, view, face) {
   const W = img.naturalWidth, H = img.naturalHeight;
@@ -1541,7 +1560,7 @@ async function openFace(faceId, ids) {
     <div>${sourceLine(d)}</div>
     <div class="hint" id="cardFacesLine"></div>
     <div class="posebar"><button class="btn" id="openPhoto">Всё фото / добавить лицо</button>
-      <button class="btn ${FACE_POSE ? "primary" : ""}" id="facePose" title="${FACE_POSE ? "Вернуть признаки лица" : "Как оценщики посчитали поворот головы: стрелки, их кадры и точки лица, итог фильтра «анфас»"}">${FACE_POSE ? "Признаки" : "Разбор поворота"}</button>${agButton()}${agBar()}
+      <button class="btn ${FACE_POSE ? "primary" : ""}" id="facePose" title="${FACE_POSE ? "Вернуть признаки лица" : "Как оценщики посчитали поворот головы: стрелки, их кадры и точки лица, итог фильтра «анфас»"}">${FACE_POSE ? "Признаки" : "Разбор поворота"}</button><button class="btn ${FACE_HEIGHT ? "primary" : ""}" id="faceHeight" title="Как программа мерит высоту лица: подбородок, верх сетки точек, линия волос (×1,15) — поверх фото">Разбор высоты</button>${agButton()}${agBar()}
       ${FACE_POSE ? `<label title="Тонкая сплошная — ответ по исходному лицу, тонкая пунктирная — по зеркальному отражению"><input type="checkbox" id="posePair" ${POSE.pair ? "checked" : ""}> прямой и зеркальный ответы</label>
       <label title="Остальные оценщики (в решении не участвуют) — для сравнения"><input type="checkbox" id="poseExtra" ${POSE.extra ? "checked" : ""}> все 12 оценщиков</label>
       <label title="Точки лица, по которым модели считали поворот"><input type="checkbox" id="posePoints" ${POSE.points ? "checked" : ""}> точки лица</label>
@@ -1571,6 +1590,7 @@ async function openFace(faceId, ids) {
     if (FACE_AG) { cardZoom(img, wrap, $("#zoomview"), d); drawAgeGender(img, wrap); return; }
     drawBox(wrap, img, headBox(d, img), "#facc15", "лицо");
     boxes.forEach((b) => drawBox(wrap, img, b, b.color, b.model_name, "devcol"));
+    if (FACE_HEIGHT && d._height) drawHeight(wrap, img, d._height);
     // другие лица того же снимка: пунктирной рамкой, клик — их карточка
     const k = img.clientWidth / (img.naturalWidth || 1);
     (CARD_ALL_FACES ? d._others || [] : []).forEach((o) => {
@@ -1603,6 +1623,23 @@ async function openFace(faceId, ids) {
   img.addEventListener("load", draw);
   if (img.complete && img.naturalWidth) draw();
   $("#facePose").addEventListener("click", () => { FACE_POSE = !FACE_POSE; if (FACE_POSE) FACE_AG = false; openFace(faceId); });
+  $("#faceHeight").addEventListener("click", () => {
+    FACE_HEIGHT = !FACE_HEIGHT; lsSet("faceHeight", FACE_HEIGHT ? "1" : "0");
+    if (FACE_HEIGHT) { FACE_POSE = false; FACE_AG = false; }
+    openFace(faceId);
+  });
+  if (FACE_HEIGHT && !FACE_POSE && !FACE_AG) {
+    getJSON("/api/review/height/" + d.face_id).then((h) => {
+      if ($("#modalBox").dataset.face !== String(faceId)) return;
+      d._height = h;
+      const line = $("#cardFacesLine");
+      if (line) line.insertAdjacentHTML("afterend", `<div class="hint" id="heightLine">высота лица: <b>${Math.round(h.height)} px</b>
+        ${h.source === "mesh" ? `по точкам лица: подбородок → верх сетки ${Math.round(h.mesh_3d)} px (в 3D, наклон не укорачивает) × ${h.hairline_factor} до линии волос`
+                              : `по рамке лица × ${h.box_factor} (точки лица не нашлись)`}
+        · порог годности ${h.min_height ? h.min_height + " px" : "выключен"}</div>`);
+      draw();
+    }).catch((e) => toast(e.message, true));
+  }
   if (FACE_POSE) cardPose(d, img, wrap, draw);
   agBind(faceId, d, img, wrap, draw);  // разбор возраста и пола (static/agegender.js)
   $("#showModels").addEventListener("change", (e) => { try { localStorage.setItem("showModels", e.target.checked ? "1" : "0"); } catch (x) {} $("#faceDetail").classList.toggle("hide-dev", !e.target.checked); });
@@ -1857,17 +1894,22 @@ async function loadPhotos(reset) {
   $("#pKinds").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { P.kind = b.dataset.k; loadPhotos(true); }));
   $("#pGrid").innerHTML = P.items.length ? P.items.map((it) => `<div class="tile" data-sha="${it.sha256}">
       <img loading="lazy" src="/thumb/${it.sha256}.jpg" alt="">${it.manual ? `<span class="tag">вручную: ${it.manual}</span>` : ""}
-      <div class="val"><span>${it.faces ? `лиц: ${it.faces}` : "лиц нет"}</span><span>фото №${it.image_id}</span></div></div>`).join("")
+      <div class="val"><span>${it.faces ? `лиц: ${it.faces}` : it.status === "pending" ? "ждёт анализа" : "лиц нет"}</span><span>фото №${it.image_id}</span></div></div>`).join("")
     : '<div class="empty">Здесь пусто.</div>';
   $("#pGrid").querySelectorAll(".tile").forEach((t) => t.addEventListener("click", () => openPhoto(t.dataset.sha, {pose: $("#pPose").checked})));
   $("#pMore").hidden = !P.next;
 }
 $("#pMore").addEventListener("click", () => loadPhotos(false));
+// анализ в фоне: открытая «Фото» сама подтягивает свежие снимки (новые сверху), пока не листали дальше
+setInterval(() => {
+  if (activeTab !== "photos" || document.hidden || P.items.length > 60 || $("#modal").classList.contains("open")) return;
+  loadPhotos(true).catch(() => {});
+}, 20000);
 $("#pToBase").addEventListener("click", () => showTab("base"));
 $("#pPose").checked = lsGet("poseView") === "1";
 $("#pPose").addEventListener("change", (e) => { POSE.on = e.target.checked; lsSet("poseView", POSE.on ? "1" : "0"); });
 
-const TAG_ATTRS = ["gender", "glasses", "headwear", "face_mask", "facial_hair", "expression", "eyes", "mouth",
+const TAG_ATTRS = ["gender", "glasses", "headwear", "face_mask", "facial_hair", "expression", "eyes", "mouth", "teeth",
   "head_pose", "gaze_at_camera", "tattoo_visible", "piercing_visible", "heavy_makeup_or_filter", "relevance"];
 let PHOTO_DRAWER = null, Q_DRAWER = null;  // рисование в окне «Фото» и в карточке «Разметить»
 // ---- новое лицо вручную: рамка мышью + теги (общая часть «Фото» и «Разметить») ----
@@ -2326,7 +2368,8 @@ document.addEventListener("keydown", (e) => {
     restoreFoundState(st);
     if (st.bKind) B.kind = st.bKind;
     if (st.pView === "table" && st.tab === "photos") st.tab = "base";  // прежняя ссылка на таблицу во «Фото»
-    const tab = ["found", "label", "dups", "verify", "photos", "base", "balance", "dev"].includes(st.tab) ? st.tab : "found";
+    const tab = ["found", "label", "facedups", "verify", "photos", "base", "balance", "dev"].includes(st.tab) ? st.tab
+    : st.tab === "dups" ? "facedups" : "found";  // старый ручной разбор дублей убран (D-083)
     showTab(tab);
     if (/^\d+$/.test(st.photo || "")) openImageById(+st.photo);
     setInterval(() => loadSummary().catch(() => {}), 30000);

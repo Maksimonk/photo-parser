@@ -362,7 +362,7 @@ def test_worker_flags_carry_batch_per_site_and_parse_back():
     worker = build_parser().parse_args(["worker", "--slot", "3", *flags, "--since", "123.5"])
     assert worker.per_site == 8 and worker.batch == 5 and worker.since == 123.5 and worker.whole_site
     with pytest.raises(SystemExit):
-        build_parser().parse_args(["run", "x", "--per-site", "9"])
+        build_parser().parse_args(["run", "x", "--per-site", "65"])  # до 64 (D-082)
     with pytest.raises(SystemExit):
         build_parser().parse_args(["run", "x", "--per-site", "0"])
 
@@ -388,7 +388,12 @@ def test_dashboard_collect_queue_checkbox_and_per_site():
     assert "--only-given" in off[0] and "--workers" in off[0] and "--whole-site" in off[0]
     assert off[0][-1] == "https://ru.wikipedia.org/wiki/X"
     with pytest.raises(ValueError):
-        validate(kind, {**base, "per_site": 9})
+        validate(kind, {**base, "per_site": 65})
+    # больше 8 вкладок или браузеров — только с галкой «понимаю, может подвисать» (D-082)
+    with pytest.raises(ValueError, match="зависания"):
+        validate(kind, {**base, "workers": 12})
+    many = build_steps(kind, validate(kind, {**base, "workers": 12, "browsers": 3, "confirm_many": True}))
+    assert "--browsers" in many[0] and "3" in many[0] and "12" in many[0]
     # много ссылок без прежней очереди — один run по файлу (та же пачка), не import + run
     values = validate(kind, {**base, "old_queue": False})
     values["urls"] = [f"https://ru.wikipedia.org/wiki/{i}" for i in range(400)]

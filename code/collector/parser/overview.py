@@ -145,7 +145,11 @@ def overview(db: Any) -> dict[str, Any]:
     from .install_state import load_install_state
     from .watch import stop_file_path, stop_requested
 
-    collector = _lock_info(config.collector_lock_path())
+    from .locks import collecting_holders, collector_lock_paths
+
+    running_paths = [h["path"] for h in collecting_holders()]
+    collector = _lock_info(running_paths[0] if running_paths else collector_lock_paths()[0])
+    collector["runs"] = len(running_paths)
     collector["stop_requested"] = bool(collector["running"] and os.path.isfile(stop_file_path())
                                        and stop_requested(0))
     data: dict[str, Any] = {"collector": collector}

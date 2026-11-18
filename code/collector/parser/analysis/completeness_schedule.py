@@ -76,7 +76,9 @@ def busy() -> Optional[str]:
         return "идёт фоновый анализ"
     if is_locked(lock_path(base_config.analysis_db_path())):
         return "идёт анализ (команда или задача дашборда)"
-    if is_locked(base_config.collector_lock_path()):
+    from ..locks import any_collecting
+
+    if any_collecting():
         return "идёт сбор — он сам запускает анализ"
     return None
 

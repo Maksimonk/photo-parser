@@ -133,3 +133,24 @@ def test_address_without_host_is_throttled_but_not_written_to_sites(db):
     t.release(domain, ok=False, throttled=True)
     assert domain == "?" and "?" in t.snapshot()
     assert db.query_one("SELECT COUNT(*) AS n FROM sites")["n"] == 0
+
+
+def test_human_gap_makes_page_starts_irregular_and_slower():
+    """Человеческий темп (D-083): между страницами сайта — пауза домена плюс случайные 2…6 с."""
+    import random
+
+    from parser import config
+
+    clock = FakeClock()
+    t = DomainThrottle(min_delay=1.0, human_gap=(2.0, 6.0), rng=random.Random(7),
+                       clock=clock, sleep=clock.sleep)
+    starts = []
+    for _ in range(8):
+        d = t.acquire("https://a.ru/p")
+        starts.append(clock.now)
+        t.release(d, ok=True)
+    gaps = [b - a for a, b in zip(starts, starts[1:], strict=False)]
+    assert all(2.9 <= g <= 7.01 for g in gaps), gaps
+    assert len({round(g, 2) for g in gaps}) > 3  # не ровный шаг
+    assert config.human_page_gap(1.0) == (2.0, 6.0)
+    assert config.human_page_gap(0.0) is None and config.human_page_gap(1.0, fast=True) is None

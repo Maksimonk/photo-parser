@@ -883,10 +883,11 @@ def run(adb: Database, collector_path: str, *, data_dir: str, s: Settings = Sett
 
     res = Result(dry_run=dry_run)
     if collector_locked is None:
-        from ..locks import is_locked
 
         def collector_locked() -> bool:
-            return is_locked(base_config.collector_lock_path())
+            from ..locks import any_collecting
+
+            return any_collecting()
 
     if not os.path.isfile(collector_path):
         return res

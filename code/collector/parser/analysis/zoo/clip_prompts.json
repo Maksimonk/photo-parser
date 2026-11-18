@@ -164,12 +164,14 @@
       "irrelevant": ["a picture without a real human face", "a logo, text, object or animal picture"]
     }
   },
-  "_face_realness": "D-057: живое лицо на фото против рисунка, статуи, маски, рендера, логотипа (отказ not_live — analysis/strict.py). Подсказки выбраны на копии базы, CelebA, LFW и стилизациях CelebA; класса «экран/плакат» нет: CLIP путает его со студийными портретами на однотонном фоне.",
+  "_face_realness": "D-057: живое лицо на фото против рисунка, статуи, маски, рендера, логотипа (отказ not_live — analysis/strict.py). Подсказки выбраны на копии базы, CelebA, LFW и стилизациях CelebA; D-083: добавлены «картина» (маслом, акварель) и «печать на стене» (плакат, рамка на выставке, фото фотографии) — прежний «рисунок» не ловил картины в музее и портреты на стенах; подсказки «печати» — про стену/выставку, а не про однотонный фон (CLIP путает просто «плакат» со студийным портретом).",
   "face_realness": {
     "scope": "face",
     "classes": {
-      "real": ["a photo of a real person's face", "a close-up photo of a human face", "a portrait photograph of a real person"],
-      "drawing": ["a drawing or painting of a face", "a cartoon or illustration of a face", "a pencil sketch of a face"],
+      "real": ["a photo of a real person's face", "a close-up photo of a human face", "a portrait photograph of a real person", "a candid snapshot of a person"],
+      "painting": ["an oil painting of a face", "a painted portrait with visible brush strokes", "a painting of a person, fine art", "a watercolor or acrylic painting of a face"],
+      "print": ["a printed poster of a face hanging on a wall", "a framed print of a portrait in an exhibition", "a photo of a printed photograph", "a tinted halftone print of a face"],
+      "drawing": ["a pencil sketch of a face", "a cartoon or illustration of a face", "a comic book drawing of a face"],
       "sculpture": ["a statue or sculpture of a face", "a bust carved in stone or bronze"],
       "mask": ["a mask, doll or mannequin face", "a toy figure face"],
       "render": ["a 3D cartoon character", "a video game character"],

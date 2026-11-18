@@ -143,3 +143,84 @@ def locked_holder_pid(path: str) -> Optional[int]:
     if holder.get("host") and holder.get("host") != socket.gethostname():
         return None
     return pid or None
+
+
+# --- несколько сборов сразу (D-082) ------------------------------------------------------------
+# Каждый сбор (run / координатор воркеров / watch) держит свой замок: основной ``collector.lock``
+# или следующий свободный ``collector.lock.run<N>``. Сборы делят общую очередь в SQLite: аренды и
+# эксклюзивный захват не дают двоим открыть одну ссылку, ``reclaim_stale`` трогает только аренды
+# умерших владельцев. Свой замок процесс записывает в PHOTO_PARSER_COLLECTOR_LOCK — от него считаются
+# слоты воркеров, адрес общего браузера вкладок и файл остановки, поэтому сборы не мешают друг другу.
+RUN_SUFFIX = ".run"
+MAX_PARALLEL_RUNS = 64
+
+
+def collector_lock_base() -> str:
+    """Основной замок сбора (без суффикса ``.runN`` своего сбора)."""
+    import re
+
+    from . import config
+
+    return re.sub(r"\.run\d+$", "", config.collector_lock_path())
+
+
+def collector_lock_paths() -> list[str]:
+    """Основной замок и замки дополнительных сборов, которые есть на диске."""
+    import glob
+    import re
+
+    base = collector_lock_base()
+    extra = [p for p in glob.glob(base + RUN_SUFFIX + "*") if re.search(r"\.run\d+$", p)]
+    return [base] + sorted(extra, key=lambda p: int(p.rsplit(RUN_SUFFIX, 1)[1]))
+
+
+def collecting_holders() -> list[dict[str, Any]]:
+    """Идущие сборы: владельцы занятых замков (``path`` — какой замок)."""
+    out = []
+    for path in collector_lock_paths():
+        if is_locked(path):
+            out.append({**(read_holder(path) or {}), "path": path})
+    return out
+
+
+def any_collecting() -> bool:
+    return any(is_locked(p) for p in collector_lock_paths())
+
+
+def collecting_pid() -> Optional[int]:
+    """pid первого идущего сбора (для подписей «идёт сбор, pid …»)."""
+    for path in collector_lock_paths():
+        pid = locked_holder_pid(path)
+        if pid:
+            return pid
+    return None
+
+
+def acquire_collector(purpose: str, *, parallel: bool = True) -> "ProcessLock":
+    """Замок нового сбора: основной, а если он занят — следующий свободный ``.runN``.
+
+    ``parallel=False`` — только основной (как раньше). Занятый своим сбором путь записывается в
+    окружение (наследуют воркеры). Все заняты — ``LockBusy`` основного замка.
+    """
+    from . import config
+
+    base = collector_lock_base()
+    try:
+        lock = ProcessLock(base, purpose=purpose).acquire()
+        os.environ["PHOTO_PARSER_COLLECTOR_LOCK"] = base
+        return lock
+    except LockBusy:
+        if not parallel:
+            raise
+        first_busy = sys.exc_info()[1]
+    for n in range(2, MAX_PARALLEL_RUNS + 1):
+        path = f"{base}{RUN_SUFFIX}{n}"
+        try:
+            lock = ProcessLock(path, purpose=f"{purpose} (сбор {n})").acquire()
+        except LockBusy:
+            continue
+        os.environ["PHOTO_PARSER_COLLECTOR_LOCK"] = path
+        print(f"[*] Уже идёт другой сбор — этот запускаю параллельно (сбор {n}, свои браузеры)", flush=True)
+        _ = config  # путь своего сбора — config.collector_lock_path() в этом процессе и потомках
+        return lock
+    raise first_busy  # type: ignore[misc]

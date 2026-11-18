@@ -516,7 +516,47 @@ def apply_migrations(
     ``upto`` останавливает накат на указанной версии — нужно тестам, которые
     проверяют переход между версиями схемы.
     ``migrations`` — другой набор (например analysis.sqlite); по умолчанию коллектор.
+
+    Под замком ``<база>.migrate.lock`` (ждёт): два процесса, стартовавших одновременно (параллельные
+    сборы D-082, сбор и дашборд), не накатывают одну миграцию дважды — второй увидит, что всё сделано.
     """
+    with _migrate_lock(getattr(db, "path", None)):
+        return _apply_migrations(db, upto, migrations=migrations)
+
+
+def _migrate_lock(path):
+    import contextlib
+    import os
+
+    if not path or path == ":memory:" or str(path).startswith("file::memory"):
+        return contextlib.nullcontext()
+
+    @contextlib.contextmanager
+    def held():
+        try:
+            import fcntl
+        except ImportError:  # Windows — без замка, как раньше
+            yield
+            return
+        fh = open(os.path.abspath(str(path)) + ".migrate.lock", "a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+    return held()
+
+
+def _apply_migrations(
+    db: Database,
+    upto: Optional[int] = None,
+    *,
+    migrations: Optional[tuple[Migration, ...]] = None,
+) -> list[str]:
     _ensure_migrations_table(db)
     chain = migrations if migrations is not None else MIGRATIONS
     check_history(db, chain)

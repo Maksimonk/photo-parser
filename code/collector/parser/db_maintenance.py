@@ -273,10 +273,11 @@ def _busy_locks(kind: str) -> list[str]:
     from .locks import is_locked
 
     analysis_dir = os.path.dirname(os.path.abspath(config.analysis_db_path()))
-    checks = [("сбор", config.collector_lock_path()),
-              ("анализ", os.path.join(analysis_dir, "analysis.lock")),
+    from .locks import any_collecting
+
+    checks = [("анализ", os.path.join(analysis_dir, "analysis.lock")),
               ("фоновый анализ", follow_lock_path())]
-    return [label for label, path in checks if is_locked(path)]
+    return (["сбор"] if any_collecting() else []) + [label for label, path in checks if is_locked(path)]
 
 
 def restore_plan(source: str) -> dict[str, Any]:
