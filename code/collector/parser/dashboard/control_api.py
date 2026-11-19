@@ -1745,8 +1745,12 @@ def quarantine_resume(domain: Any, ctx: Any, *, wait_captcha: bool = True) -> di
     finally:
         db.close()
     start = urls[:quarantine.MAX_START_URLS] or [known[domain]["stopped_url"] or f"https://{domain}/"]
-    task = start_task("collect", {"urls": "\n".join(start), "whole_site": True, "wait_captcha": bool(wait_captcha)},
-                      ctx)
+    params: dict[str, Any] = {"urls": "\n".join(start), "whole_site": True, "wait_captcha": bool(wait_captcha)}
+    if not wait_captcha:
+        # в фоне (автопродолжение, кнопка без «я у компьютера») — ни одного окна: браузер без окна, капча
+        # не ждёт человека и не выводит окно вперёд — домен просто снова уходит в карантин
+        params["window"] = "headless"
+    task = start_task("collect", params, ctx)
     return {"domain": domain, "start_urls": len(start), "task": task}
 
 

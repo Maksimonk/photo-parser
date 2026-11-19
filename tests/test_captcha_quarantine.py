@@ -86,6 +86,7 @@ def test_resume_now_and_auto_resume_start_a_whole_site_collect(dataset, monkeypa
     assert status == 200 and out["start_urls"] == 1
     kind, params = started[0]
     assert kind == "collect" and params["whole_site"] is True and params["wait_captcha"] is True
+    assert "window" not in params  # человек у компьютера — окно как в настройках
     assert params["urls"] == "https://declarator.org/en/person/0/"
     assert control_api.handle_post("/api/control/quarantine/resume", {"domain": "declarator.org"},
                                    {"X-Photo-Parser": "1"}, ctx)[0] == 404  # уже не в карантине
@@ -96,6 +97,7 @@ def test_resume_now_and_auto_resume_start_a_whole_site_collect(dataset, monkeypa
     db.close()
     assert resumer.tick() == ["declarator.org"]
     assert started[-1][1]["wait_captcha"] is False
+    assert started[-1][1]["window"] == "headless"  # в фоне — ни одного окна
     running.append({"id": started and f"t{len(started)}"})  # автозапуск ещё идёт
     db = initialize_database()
     db.execute("UPDATE links SET status = 'captcha' WHERE url LIKE '%/person/2/'")
@@ -104,3 +106,14 @@ def test_resume_now_and_auto_resume_start_a_whole_site_collect(dataset, monkeypa
     assert resumer.tick() == []  # свой прошлый запуск этого домена ещё идёт — второй не нужен
     running.clear()
     assert resumer.tick() == ["declarator.org"]
+
+
+def test_background_resume_command_has_no_window():
+    """Фоновое продолжение: в команде --headless, ожидания человека (PHOTO_PARSER_ATTENDED) нет."""
+    from parser.dashboard.control_api import KINDS, build_steps, validate
+
+    kind = KINDS["collect"]
+    values = validate(kind, {"urls": "https://declarator.org/en/person/1/", "whole_site": True,
+                             "wait_captcha": False, "window": "headless"})
+    step = build_steps(kind, values)[0]
+    assert "--headless" in step and "--headed" not in step and values.get("wait_captcha") is False
