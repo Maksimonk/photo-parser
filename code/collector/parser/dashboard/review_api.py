@@ -625,21 +625,41 @@ def original_image(sha256: str, ctx: Any) -> Optional[tuple[str, bytes]]:
 
     if not re.fullmatch(r"[0-9a-f]{64}", sha256 or ""):
         return None
-    db = _db(ctx.analysis_path)
-    if db is None:
-        return None
-    try:
-        row = db.query_one("SELECT path FROM analysis_images WHERE sha256 = ?", (sha256,))
-    finally:
-        db.close()
-    if row is None or not row["path"]:
-        return None
     root = os.path.realpath(ctx.data_dir)
-    path = os.path.realpath(os.path.join(root, row["path"]))
-    if not path.startswith(root + os.sep) or not os.path.isfile(path):
-        return None  # путь вне датасета — не отдаём
-    with open(path, "rb") as fh:
-        return mimetypes.guess_type(path)[0] or "application/octet-stream", fh.read()
+    for rel in _original_paths(sha256, ctx):
+        path = os.path.realpath(os.path.join(root, rel))
+        if not path.startswith(root + os.sep) or not os.path.isfile(path):
+            continue  # путь вне датасета — не отдаём; файла нет — следующий кандидат
+        with open(path, "rb") as fh:
+            return mimetypes.guess_type(path)[0] or "application/octet-stream", fh.read()
+    return None
+
+
+def _original_paths(sha256: str, ctx: Any) -> list[str]:
+    """Где лежит снимок: путь анализа, затем — база сбора. Свежескачанное анализ ещё не видел (идёт
+    массовый сбор, анализ позади): без базы сбора миниатюры «Последних фото» были пустыми."""
+    paths: list[str] = []
+    db = _db(ctx.analysis_path)
+    if db is not None:
+        try:
+            row = db.query_one("SELECT path FROM analysis_images WHERE sha256 = ?", (sha256,))
+        finally:
+            db.close()
+        if row is not None and row["path"]:
+            paths.append(str(row["path"]))
+    collector = getattr(ctx, "db_path", None)
+    if collector and os.path.isfile(collector):
+        cdb = Database(collector, read_only=True)
+        try:
+            rows = []
+            if cdb.query_one("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'image_files'"):
+                rows += cdb.query_all("SELECT path FROM image_files WHERE sha256 = ?", (sha256,))
+            rows += cdb.query_all("SELECT path FROM images WHERE sha256 = ? AND path IS NOT NULL "
+                                  "ORDER BY image_id LIMIT 3", (sha256,))
+        finally:
+            cdb.close()
+        paths += [str(r["path"]) for r in rows if r["path"] and str(r["path"]) not in paths]
+    return paths
 
 
 def _height_explain(db: Any, face_id: int, ctx: Any) -> tuple[int, dict[str, Any]]:

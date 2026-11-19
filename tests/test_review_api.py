@@ -77,6 +77,31 @@ def test_original_is_served_by_sha_and_only_inside_dataset(ctx, tmp_path):
     assert review_api.original_image("../x", ctx) is None
 
 
+def test_thumbnail_of_fresh_download_comes_from_collector(ctx, tmp_path):
+    """Свежескачанное анализ ещё не видел: миниатюра «Последних фото» — по файлу из базы сбора."""
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    from parser.db import initialize_database
+
+    (tmp_path / "collector").mkdir()
+    Image.new("RGB", (800, 600), (200, 50, 50)).save(tmp_path / "collector" / "new.jpg")
+    sha = hashlib.sha256(b"fresh").hexdigest()
+    ctx.db_path = str(tmp_path / "database.sqlite")
+    cdb = initialize_database(ctx.db_path)
+    with cdb.transaction():
+        cdb.execute("INSERT INTO images (image_id, source_url, source_url_key, path, sha256, download_status, "
+                    "created_at, updated_at) VALUES (1, 'https://a.ru/i.jpg', 'k', 'collector/new.jpg', ?, "
+                    "'downloaded', 'x', 'x')", (sha,))
+    cdb.close()
+    body = review_api.image_thumbnail(sha, ctx)
+    assert body is not None and body[:2] == b"\xff\xd8"  # JPEG
+    assert Image.open(io.BytesIO(body)).size == (320, 240)
+    assert review_api.image_thumbnail(hashlib.sha256(b"none").hexdigest(), ctx) is None
+
+
 def test_search_route_and_export_guards(ctx):
     status, res = review_api.handle_get("/api/review/search", {}, ctx)
     assert status == 200 and [i["face_id"] for i in res["items"]] == [1] and res["settings"]["max_cone"] == 15.0

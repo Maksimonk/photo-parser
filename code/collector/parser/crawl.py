@@ -129,12 +129,19 @@ def resolve_log_known_links(explicit: Optional[bool]) -> bool:
     return load_settings().log_known_links is True
 
 
+_REPARSE_NOTED = False  # пояснение «не интерактивный запуск» — один раз за процесс, а не на каждую ссылку
+
+
 def ask_reparse(url: str) -> bool:
     """y/n в терминале. Не TTY и обрыв ввода — нет (ничего не трогаем)."""
+    global _REPARSE_NOTED
     from .interactive import can_ask
 
     if not can_ask():
-        print("[*] повторно не спрашиваю (не интерактивный запуск) — оставляю как есть")
+        if not _REPARSE_NOTED:
+            _REPARSE_NOTED = True
+            print("[*] ссылки на уже разобранные страницы других сайтов пропускаю (запуск без вопросов; "
+                  "разобрать их заново — «Разобрать заново» / --force). Дальше об этом не пишу")
         return False
     try:
         with pause_keys():

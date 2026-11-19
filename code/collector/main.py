@@ -1081,7 +1081,11 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 raise TimeLimitReached("лимит времени прогона исчерпан")
             check_disk()
             capture.page_url = url
-            print(f"[*] Страница {depth}/{crawl_depth}: {url}")
+            # глубина обхода: «1/3» — ссылка первого уровня из трёх; «весь сайт» — без предела глубины
+            # (внутри это 1 000 000 — UNLIMITED_DEPTH, человеку число ни к чему)
+            level = (f"глубина {depth}, весь сайт" if crawl_depth >= UNLIMITED_DEPTH
+                     else f"глубина {depth}/{crawl_depth}")
+            print(f"[*] Страница ({level}): {url}")
 
             def remember(next_page) -> None:
                 holder.page = next_page
