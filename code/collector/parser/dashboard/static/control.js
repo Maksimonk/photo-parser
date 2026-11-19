@@ -61,11 +61,49 @@
     if ((tab === "asettings" || tab === "csettings") && !state.settings) loadSettings();
     if (tab === "history") loadTasks();
     if (tab === "categories") loadCategories();
+    if (tab === "quarantine") loadQuarantine();
   }
   $("tabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-tab]");
     if (b) setTab(b.dataset.tab);
   });
+
+  // --- карантин доменов после капчи (D-086) ----------------------------------------------
+  function left(sec) {
+    if (!sec) return "истёк — продолжится в течение минуты";
+    const m = Math.ceil(sec / 60);
+    return m >= 60 ? `ещё ${Math.floor(m / 60)} ч ${m % 60} мин` : `ещё ${m} мин`;
+  }
+  async function loadQuarantine() {
+    let d;
+    try { d = await api("/api/control/quarantine"); }
+    catch (e) { $("qList").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+    $("qMinutes").textContent = d.minutes; $("qWait").textContent = d.wait_seconds;
+    $("qAuto").textContent = d.auto ? "сам" : "только по кнопке (автопродолжение выключено в настройках)";
+    $("qBadge").textContent = d.domains.length ? ` ${d.domains.length}` : "";
+    $("qList").innerHTML = d.domains.length ? `<table><thead><tr><th>Домен</th><th>Карантин</th><th>Где остановились</th>
+        <th>Страниц с капчей</th><th>Осталось ссылок</th><th>Разобрано</th><th>Капч всего</th><th></th></tr></thead><tbody>`
+      + d.domains.map((q) => `<tr><td><b>${esc(q.domain)}</b></td>
+        <td>${q.busy ? "собирается сейчас" : esc(left(q.left_seconds))}</td>
+        <td>${q.stopped_url ? `<a href="${esc(q.stopped_url)}" target="_blank" rel="noopener">${esc(q.stopped_url.slice(0, 70))}</a>` : '<span class="muted">—</span>'}</td>
+        <td>${fmt(q.captcha_pages)}</td><td>${fmt(q.left_pages)}</td><td>${fmt(q.parsed_pages)}</td><td>${fmt(q.captcha_hits)}</td>
+        <td><button class="btn" data-qgo="${esc(q.domain)}" ${q.busy ? "disabled" : ""}
+          title="Снять карантин и продолжить сбор этого домена с места остановки в новом браузере">Продолжить сейчас</button></td></tr>`).join("")
+      + "</tbody></table>"
+      : "в карантине никого — капчи не было или все домены уже продолжены";
+  }
+  $("qList").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-qgo]");
+    if (!b) return;
+    b.disabled = true;
+    try {
+      const r = await api("/api/control/quarantine/resume", { domain: b.dataset.qgo, wait_captcha: $("qAttended").checked });
+      $("qMsg").textContent = `${r.domain}: сбор продолжен (с ${r.start_urls} стр.) — задача в «Сейчас»`;
+      refreshStatus(true);
+      loadQuarantine();
+    } catch (err) { $("qMsg").textContent = err.message; b.disabled = false; }
+  });
+  setInterval(() => { if (state.tab === "quarantine") loadQuarantine(); }, 30000);
 
   // --- ссылки по категориям (D-083) -------------------------------------------------------
   const cat = { data: null, dirty: false };

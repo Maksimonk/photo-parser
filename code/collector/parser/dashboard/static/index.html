@@ -890,7 +890,7 @@
         const actPage = pages.activity;
         const [overview, previewResp, imagesResp, linksResp, runsResp, blockedResp, consoleResp, errorsResp, activityResp] = await Promise.all([
           getJSON("/api/overview"),
-          getJSON(`/api/images?limit=${previewLimit()}&offset=0`),
+          getJSON(`/api/images?limit=${previewLimit()}&offset=0&photos=1`),  // только настоящие фото
           getJSON(`/api/images?limit=${apiLimit(imgPage)}&offset=${imgPage.offset}${filtersQuery("images")}`),
           getJSON(`/api/links?limit=${apiLimit(linkPage)}&offset=${linkPage.offset}${filtersQuery("links")}`),
           getJSON(`/api/runs?limit=${apiLimit(runPage)}&offset=${runPage.offset}${filtersQuery("runs")}`),

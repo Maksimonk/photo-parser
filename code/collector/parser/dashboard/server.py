@@ -129,6 +129,7 @@ def start_dashboard(
         _start_autocalibrate(analysis_path)
         _start_domains_checker(db_path)
         _start_completeness()
+        _start_quarantine(ctx)
         handle = DashboardHandle(
             url=f"http://{_url_host()}:{bound}/",
             port=bound,
@@ -154,6 +155,19 @@ def _start_domains_checker(db_path: str) -> None:
     from .. import domains_file
 
     _domains = domains_file.Checker(db_path).start()
+
+
+_quarantine = None
+
+
+def _start_quarantine(ctx: Any) -> None:
+    """Карантин после капчи (D-086): истёк — продолжить сбор домена (настройка captcha_auto_resume)."""
+    global _quarantine
+    if _quarantine is not None or os.environ.get("PHOTO_PARSER_QUARANTINE", "1") == "0":
+        return
+    from .control_api import QuarantineResumer
+
+    _quarantine = QuarantineResumer(ctx).start()
 
 
 def _start_autocalibrate(analysis_path: str) -> None:
@@ -718,9 +732,29 @@ def live_images(
     limit: Optional[int],
     offset: int = 0,
     filters: Optional[dict[str, Any]] = None,
+    photos_only: bool = False,
 ) -> dict[str, Any]:
     empty = {"items": [], "total": 0, "limit": limit, "offset": offset}
     filters = filters or {}
+    if photos_only and limit is not None:
+        # «Последние фото»: только настоящие фото с файлом — без failed, skipped и прочих строк без файла
+        db = _open_collector(db_path)
+        if db is None:
+            return empty
+        try:
+            rows, total = ImageRepository(db).page(limit=limit, offset=offset, photos_only=True)
+            items = []
+            for row in rows:
+                item = _image_view(_row_dict(row))
+                path = resolve_photo_path(data_dir, item.get("path"))
+                if path is None:
+                    continue  # строка есть, файла нет (перенесён) — плитку не показывать
+                item["has_file"] = True
+                item["thumb"] = _thumb_url(item, path)
+                items.append(item)
+            return {"items": items, "total": total, "limit": limit, "offset": offset}
+        finally:
+            db.close()
     if not filters and limit is not None:
         db = _open_collector(db_path)
         if db is None:
@@ -1212,7 +1246,8 @@ def _make_handler(ctx: _DashboardContext):
                 offset = _clamp_offset((query.get("offset") or [None])[0])
                 self._send_json(
                     live_images(
-                        ctx.db_path, ctx.data_dir, limit, offset, _filters_of(query)
+                        ctx.db_path, ctx.data_dir, limit, offset, _filters_of(query),
+                        photos_only=(query.get("photos") or [""])[0] == "1",
                     )
                 )
                 return

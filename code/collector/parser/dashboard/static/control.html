@@ -160,6 +160,7 @@
   <button data-tab="tasks">Задачи<span class="badge" id="runBadge"></span></button>
   <button data-tab="history">Журнал задач</button>
   <button data-tab="categories" title="Свои списки ссылок по категориям: новости, госсайты, мероприятия…">Ссылки по категориям</button>
+  <button data-tab="quarantine" title="Домены, где сайт показал капчу: ждут, потом продолжаются сами или по кнопке">Карантин (капча)<span class="badge" id="qBadge"></span></button>
   <button data-tab="asettings">Настройки анализа</button>
   <button data-tab="csettings">Настройки сбора</button>
 </nav>
@@ -230,6 +231,19 @@
         <div class="savebar"><button class="btn" id="catAdd">Добавить категорию</button>
           <button class="btn primary" id="catSave" disabled>Сохранить</button><span id="catMsg" class="small"></span></div>
         <div class="card" id="catLoose"></div>
+      </section>
+      <section class="panel" id="quarantine">
+        <div class="card">
+          <h2>Карантин после капчи</h2>
+          <p class="small muted" style="margin:0">Сайт показал капчу, а её не прошли за <b id="qWait">300</b> с (или вас не было
+            у компьютера) — домен уходит сюда, остальные сайты собираются дальше. Капчу программа не проходит сама: это
+            прямая просьба сайта «только люди». Через <b id="qMinutes">60</b> мин (настройка «Карантин домена после капчи»;
+            снова капча подряд — вдвое дольше) сбор домена продолжится <b id="qAuto">сам</b> с места остановки, в новом
+            браузере, параллельно с другими сборами. Или — кнопкой сейчас.</p>
+          <label class="small" style="display:inline-flex;gap:6px;margin-top:6px"><input type="checkbox" id="qAttended" checked>
+            Я у этого компьютера — ждать, пока пройду капчу (для кнопки «Продолжить сейчас»)</label>
+        </div>
+        <div class="card"><div id="qList" class="small muted">загрузка…</div><span id="qMsg" class="small"></span></div>
       </section>
       <section class="panel" id="asettings">
         <div class="card">

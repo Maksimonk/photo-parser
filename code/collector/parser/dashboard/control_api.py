@@ -1716,6 +1716,82 @@ def _offset(query: dict[str, list[str]]) -> Optional[int]:
         return None
 
 
+# --- карантин доменов после капчи (D-086) ----------------------------------------------------
+
+
+def quarantine_view(ctx: Any) -> dict[str, Any]:
+    from ..captcha import quarantine
+    from ..settings import load_settings
+
+    st = load_settings()
+    return {"domains": quarantine.view(ctx.db_path),
+            "minutes": st.captcha_quarantine_minutes or quarantine.DEFAULT_QUARANTINE_MINUTES,
+            "auto": st.captcha_auto_resume is not False,
+            "wait_seconds": st.captcha_timeout if st.captcha_timeout is not None else 300}
+
+
+def quarantine_resume(domain: Any, ctx: Any, *, wait_captcha: bool = True) -> dict[str, Any]:
+    """Снять карантин домена и продолжить его сбор с места остановки (новый браузер, весь сайт)."""
+    from ..captcha import quarantine
+    from ..db.connection import Database
+
+    domain = str(domain or "").strip().lower()
+    known = {d["domain"]: d for d in quarantine.view(ctx.db_path)}
+    if domain not in known:
+        raise ApiError(404, "этого домена нет в карантине")
+    db = Database(ctx.db_path)
+    try:
+        urls = quarantine.release(db, domain)
+    finally:
+        db.close()
+    start = urls[:quarantine.MAX_START_URLS] or [known[domain]["stopped_url"] or f"https://{domain}/"]
+    task = start_task("collect", {"urls": "\n".join(start), "whole_site": True, "wait_captcha": bool(wait_captcha)},
+                      ctx)
+    return {"domain": domain, "start_urls": len(start), "task": task}
+
+
+class QuarantineResumer:
+    """Раз в минуту: у кого карантин истёк — продолжить сбор домена (настройка captcha_auto_resume)."""
+
+    def __init__(self, ctx: Any, interval: float = 60.0):
+        self.ctx, self.interval = ctx, interval
+        self.launched: dict[str, str] = {}  # домен → задача, которую запустили сами
+        self._stop = threading.Event()
+
+    def tick(self) -> list[str]:
+        from ..captcha import quarantine
+        from ..settings import load_settings
+
+        if load_settings().captcha_auto_resume is False:
+            return []
+        started = []
+        running = {t.get("id") for t in running_tasks()}
+        for d in quarantine.due(self.ctx.db_path):
+            if self.launched.get(d["domain"]) in running:
+                continue  # прошлый запуск ещё идёт
+            try:
+                out = quarantine_resume(d["domain"], self.ctx, wait_captcha=False)
+            except ApiError as exc:
+                from ..activity import log as activity_log
+
+                activity_log("captcha_quarantine_auto", d["domain"], exc.message, level="warn")
+                continue
+            self.launched[d["domain"]] = out["task"].get("id")
+            started.append(d["domain"])
+        return started
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 — сбой проверки не роняет дашборд
+                pass
+
+    def start(self) -> "QuarantineResumer":
+        threading.Thread(target=self._loop, name="captcha-quarantine", daemon=True).start()
+        return self
+
+
 def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tuple[int, Any]]:
     if not path.startswith("/api/control/"):
         return None
@@ -1747,6 +1823,8 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             from .. import link_categories
 
             return 200, link_categories.view()
+        if route == "quarantine":  # карантин доменов после капчи (D-086)
+            return 200, quarantine_view(ctx)
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}
@@ -1779,6 +1857,8 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
             return 200, completeness_check(body)
         if route == "env/sync":
             return 200, env_sync_now(body)
+        if route == "quarantine/resume":
+            return 200, quarantine_resume(body.get("domain"), ctx, wait_captcha=body.get("wait_captcha") is not False)
         if route in ("categories", "categories/assign"):
             from .. import link_categories
 

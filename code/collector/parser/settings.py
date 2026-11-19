@@ -22,6 +22,23 @@ _RESET = "\033[0m"
 
 UNLIMITED_DEPTH = 1_000_000
 UNLIMITED_PAGES = 1_000_000
+# фото меньше 300 × 300 px не собираются и не хранятся (владелец, 2026-11-19): ширина и высота —
+# отдельные настройки (min_image_width / min_image_height), 0 — не проверять. Тесты и их подпроцессы
+# выключают правило переменной PHOTO_PARSER_MIN_IMAGE_SIZE=0x0 (conftest): тестовые картинки мелкие
+MIN_IMAGE_WIDTH = 300
+MIN_IMAGE_HEIGHT = 300
+
+
+def default_min_image_size() -> tuple[int, int]:
+    """(ширина, высота) по умолчанию: ``PHOTO_PARSER_MIN_IMAGE_SIZE`` («300x300», «0x0») или 300 × 300."""
+    raw = (os.environ.get("PHOTO_PARSER_MIN_IMAGE_SIZE") or "").lower().replace("×", "x").strip()
+    if raw:
+        try:
+            w, _, h = raw.partition("x")
+            return max(0, int(w)), max(0, int(h or w))
+        except ValueError:
+            pass
+    return MIN_IMAGE_WIDTH, MIN_IMAGE_HEIGHT
 
 CHANNELS = ("chromium", "chrome", "chrome-beta", "msedge")
 
@@ -198,6 +215,19 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         minimum=0, group="captcha", default="300",
     ),
     SettingSpec(
+        "captcha_quarantine_minutes", "captcha_quarantine_minutes", "int",
+        "Карантин домена после капчи, мин: столько программа не открывает его страницы (капчу не "
+        "проходит сама — только вы в окне браузера). Капча снова подряд — вдвое дольше, до суток. "
+        "Карантин и кнопка «Продолжить сейчас» — «Управление → Карантин». None = 60.",
+        minimum=1, group="captcha", default="60",
+    ),
+    SettingSpec(
+        "captcha_auto_resume", "captcha_auto_resume", "bool",
+        "Карантин истёк — дашборд сам продолжает сбор домена с места остановки (в новом браузере, "
+        "параллельно с другими сборами). false — только кнопкой. None = включено.",
+        group="captcha", default="true",
+    ),
+    SettingSpec(
         "consent_llm", "consent_llm", "bool",
         "Окна согласия (cookie, «сайт запрашивает согласие на использование ваших данных»): "
         "кнопку «Принять»/«Соглашаюсь» жмут правила (известные CMP, надписи на 20+ языках). "
@@ -299,6 +329,18 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         minimum=1, group="robust", default="32",
     ),
     SettingSpec(
+        "min_image_width", "min_image_width", "int",
+        "Минимальная ширина фото, px. Уже — не собираем и не храним (ни файла, ни строки в базе). "
+        "0 — не проверять.",
+        minimum=0, group="robust", default="300",
+    ),
+    SettingSpec(
+        "min_image_height", "min_image_height", "int",
+        "Минимальная высота фото, px. Ниже — не собираем и не храним (ни файла, ни строки в базе). "
+        "0 — не проверять.",
+        minimum=0, group="robust", default="300",
+    ),
+    SettingSpec(
         "max_image_mb", "max_image_mb", "int",
         "Максимальный размер одной картинки, МБ. Больше — строка skipped (too_large).",
         minimum=1, group="robust", default="50",
@@ -382,6 +424,8 @@ class RunSettings:
     pause_after_load: Optional[bool] = None
     captcha_assist: Optional[bool] = None
     captcha_timeout: Optional[int] = None
+    captcha_quarantine_minutes: Optional[int] = None
+    captcha_auto_resume: Optional[bool] = None
     video_mode: Optional[str] = None
     parallel_mode: Optional[str] = None
     analysis_mode: Optional[str] = None
@@ -403,6 +447,8 @@ class RunSettings:
     unattended: Optional[bool] = None
     max_attempts: Optional[int] = None
     min_image_side: Optional[int] = None
+    min_image_width: Optional[int] = None
+    min_image_height: Optional[int] = None
     max_image_mb: Optional[int] = None
     min_free_disk_mb: Optional[int] = None
     page_deadline_seconds: Optional[int] = None
@@ -493,7 +539,8 @@ class RunSettings:
             args.db_batch_size = self.db_batch_size
         if self.log_known_links is not None:
             args.log_known_links = self.log_known_links
-        for name in ("unattended", "max_attempts", "min_image_side", "max_image_mb",
+        for name in ("unattended", "max_attempts", "min_image_side", "min_image_width", "min_image_height",
+                     "max_image_mb", "captcha_quarantine_minutes",
                      "min_free_disk_mb", "page_deadline_seconds", "respect_robots",
                      "min_domain_delay"):
             value = getattr(self, name)

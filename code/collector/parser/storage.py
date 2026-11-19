@@ -201,6 +201,8 @@ class ImageStore:
         batch_size: int = DEFAULT_BATCH_SIZE,
         min_side: int = DEFAULT_MIN_SIDE,
         max_bytes: int = imageinfo.DEFAULT_MAX_BYTES,
+        min_width: int = 0,
+        min_height: int = 0,
     ):
         self.all_dir = all_dir or config.raw_all_dir()
         self.run_no = run_no
@@ -209,6 +211,9 @@ class ImageStore:
         self.batch_size = max(1, batch_size)
         self.min_side = max(0, int(min_side))
         self.max_bytes = max(0, int(max_bytes))
+        # фото меньше этой ширины / высоты не сохраняется (0 — не проверять); прогон ставит из настроек
+        self.min_width = max(0, int(min_width or 0))
+        self.min_height = max(0, int(min_height or 0))
         self.page_title: Optional[str] = None
         # заголовок — свой у каждой страницы: картинки прошлой страницы докачиваются,
         # когда браузер уже на следующей, и брать «текущий» заголовок им нельзя
@@ -299,7 +304,8 @@ class ImageStore:
         if self._skip_svg(url, content_type):
             activity_log("image_skip_svg", url, f"page={page_url}")
             return None
-        verdict = imageinfo.validate(body, min_side=self.min_side, max_bytes=self.max_bytes)
+        verdict = imageinfo.validate(body, min_side=self.min_side, max_bytes=self.max_bytes,
+                                     min_width=self.min_width, min_height=self.min_height)
         info = verdict.info
         if not verdict.ok:
             self.last_reject = verdict.reason

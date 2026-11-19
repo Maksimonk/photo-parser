@@ -264,14 +264,18 @@ class ImageRepository:
             "ORDER BY image_id DESC"
         )
 
-    def page(self, *, limit: int = 40, offset: int = 0) -> tuple[list[sqlite3.Row], int]:
-        """Страница таблицы дашборда: свежий SELECT + общее число строк."""
+    def page(self, *, limit: int = 40, offset: int = 0, photos_only: bool = False) -> tuple[list[sqlite3.Row], int]:
+        """Страница таблицы дашборда: свежий SELECT + общее число строк.
+
+        ``photos_only`` — только настоящие фото с файлом («Последние фото»): без failed, skipped и т. п.
+        """
         limit = max(1, min(int(limit), 200))
         offset = max(0, int(offset))
-        total = int(self.db.query_one(
-            "SELECT COUNT(*) AS n FROM images WHERE download_status IS NOT 'deleted'")["n"])
+        where = ("download_status IN ('downloaded', 'duplicate') AND path IS NOT NULL" if photos_only
+                 else "download_status IS NOT 'deleted'")
+        total = int(self.db.query_one(f"SELECT COUNT(*) AS n FROM images WHERE {where}")["n"])
         rows = self.db.query_all(
-            f"SELECT {self._RECENT_COLUMNS} FROM images WHERE download_status IS NOT 'deleted' "
+            f"SELECT {self._RECENT_COLUMNS} FROM images WHERE {where} "
             "ORDER BY image_id DESC LIMIT ? OFFSET ?",
             (limit, offset),
         )

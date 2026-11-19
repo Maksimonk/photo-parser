@@ -59,7 +59,7 @@ from parser.envfile import load_dotenv
 from parser.enrich import enrich_phash, fill_page_titles, link_phash_duplicates
 from parser.menu import run_clean_all, run_menu, run_set_clean_password
 from parser.network_capture import NetworkImageCapture
-from parser.settings import UNLIMITED_DEPTH, load_settings
+from parser.settings import UNLIMITED_DEPTH, default_min_image_size, load_settings
 from parser.activity import log as activity_log
 from parser.queuefile import begin_queue_run, import_queue, print_import_result
 from parser.console import install as install_console
@@ -372,6 +372,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=32,
         help="Меньшая сторона картинки меньше этого (px) — иконка, не сохраняем (32)",
+    )
+    min_w, min_h = default_min_image_size()
+    ap.add_argument(
+        "--min-image-width",
+        type=int,
+        default=min_w,
+        help=f"Фото уже стольких px не собираем и не храним; 0 — не проверять ({min_w})",
+    )
+    ap.add_argument(
+        "--min-image-height",
+        type=int,
+        default=min_h,
+        help=f"Фото ниже стольких px не собираем и не храним; 0 — не проверять ({min_h})",
     )
     ap.add_argument(
         "--max-image-mb",
@@ -735,14 +748,20 @@ def _tab_watchdog_fire(label: str) -> None:
     activity_log("watchdog_fire", label, how, level="error")
 
 
-def _site_backoff_seconds(outcome, consecutive: int, captcha_hits: int) -> float:
-    """Пауза домена: Retry-After, иначе экспонента (капча — дольше)."""
+def _site_backoff_seconds(outcome, consecutive: int, captcha_hits: int,
+                          quarantine_minutes: Optional[float] = None) -> float:
+    """Пауза домена: Retry-After, иначе экспонента (капча — карантин, D-086)."""
     if outcome.retry_after:
         return float(outcome.retry_after)
     if isinstance(outcome, CaptchaBlocked):
-        # заглушка антибота — про весь домен; виджет на одной странице — коротко
-        base = 1800.0 if getattr(outcome, "strong", True) else 60.0
-        return min(24 * 3600.0, base * (2 ** max(0, captcha_hits)))
+        if not getattr(outcome, "strong", True):
+            # виджет капчи на одной странице, а не заглушка на весь сайт — коротко
+            return min(24 * 3600.0, 60.0 * (2 ** max(0, captcha_hits)))
+        # заглушка антибота — про весь домен: карантин captcha_quarantine_minutes (по умолчанию час);
+        # снова капча без единой удачной страницы между ними — вдвое дольше, до суток
+        from parser.captcha.quarantine import quarantine_seconds
+
+        return quarantine_seconds(quarantine_minutes, consecutive)
     return min(6 * 3600.0, 300.0 * (2 ** max(0, consecutive)))
 
 
@@ -930,6 +949,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
         batch_size=args.db_batch_size,
         min_side=int(getattr(args, "min_image_side", None) or 2),
         max_bytes=int(getattr(args, "max_image_mb", None) or 50) * 1024 * 1024,
+        min_width=_min_image(args, "min_image_width", 0),
+        min_height=_min_image(args, "min_image_height", 1),
     )
     if runs is not None:
         runs.start(
@@ -1178,10 +1199,15 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 if sites.record_error(domain) < SERVER_ERROR_STREAK:
                     return
             consecutive, captchas = sites.counters(domain)
-            seconds = _site_backoff_seconds(outcome, consecutive, captchas)
+            seconds = _site_backoff_seconds(outcome, consecutive, captchas,
+                                            getattr(args, "captcha_quarantine_minutes", None))
             sites.backoff(domain, seconds, reason=outcome.detail,
                           captcha=isinstance(outcome, CaptchaBlocked))
-            print(f"[*] Домен {domain} на паузе {int(seconds)} с ({outcome.detail})")
+            if isinstance(outcome, CaptchaBlocked) and getattr(outcome, "strong", True):
+                print(f"[*] Домен {domain} — в карантин на {int(seconds) // 60} мин после капчи; остальные "
+                      f"сайты собираются дальше. Продолжить раньше — «Управление → Карантин»")
+            else:
+                print(f"[*] Домен {domain} на паузе {int(seconds)} с ({outcome.detail})")
             if throttled:
                 # сайт просит помедленнее: до конца прогона — одна страница за раз (все воркеры)
                 sites.mark_solo(domain)
@@ -1360,13 +1386,19 @@ def _run_capture_locked(args, images, runs, links) -> int:
     return exit_code
 
 
+def _min_image(args, name: str, index: int) -> int:
+    """Порог размера фото: из аргументов / настроек, не задан — по умолчанию (300 или из окружения)."""
+    value = getattr(args, name, None)
+    return int(value) if value is not None else default_min_image_size()[index]
+
+
 def _config_snapshot(args) -> str:
     """Настройки прогона в runs.config_json (без секретов: только параметры сбора)."""
     keys = (
         "url", "crawl_depth", "max_pages", "max_images", "time_limit_seconds", "headed",
         "channel", "scroll_passes", "settle_ms", "wait_ms", "quiet_ms", "idle_rounds",
         "max_scrolls", "max_scroll_seconds", "humanize", "captcha_assist", "max_attempts",
-        "min_image_side", "max_image_mb", "unattended", "queue_only",
+        "min_image_side", "min_image_width", "min_image_height", "max_image_mb", "unattended", "queue_only",
     )
     return json.dumps({k: getattr(args, k, None) for k in keys}, ensure_ascii=False, default=str)
 

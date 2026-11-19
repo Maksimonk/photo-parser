@@ -230,6 +230,21 @@ def test_photo_is_served_only_from_dataset(dashboard, dataset, images):
     assert escaped.value.code == 404
 
 
+def test_recent_photos_show_only_real_photos(dashboard, dataset, images):
+    """«Последние фото» (photos=1): только скачанные фото с файлом — без failed, skipped, без файла."""
+    raw = dataset / "collector" / "raw_all"
+    raw.mkdir(parents=True)
+    (raw / "ok.png").write_bytes(b"\x89PNG\r\n\x1a\nphoto")
+    ok = images.save(ImageRecord(source_url="https://cdn.example.com/ok.png",
+                                 path=os.path.join("collector", "raw_all", "ok.png"), download_status="downloaded"))
+    images.save(ImageRecord(source_url="https://cdn.example.com/bad.png", download_status="failed"))
+    images.save(ImageRecord(source_url="https://cdn.example.com/gone.png",
+                            path=os.path.join("collector", "raw_all", "gone.png"), download_status="downloaded"))
+    recent = _json(f"{dashboard.url}api/images?limit=12&offset=0&photos=1")
+    assert [i["image_id"] for i in recent["items"]] == [ok]
+    assert len(_json(f"{dashboard.url}api/images?limit=12&offset=0")["items"]) == 3  # таблица — все строки
+
+
 def test_resolve_photo_path_rejects_escape(dataset):
     root = str(dataset)
     inside = os.path.join("collector", "raw_all", "a.jpg")

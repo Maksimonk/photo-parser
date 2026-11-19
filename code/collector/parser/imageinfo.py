@@ -278,6 +278,8 @@ def validate(
     *,
     min_side: int = 2,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    min_width: int = 0,
+    min_height: int = 0,
 ) -> Verdict:
     """Проверить тело ответа до записи на диск.
 
@@ -313,6 +315,11 @@ def validate(
                 return Verdict(False, info, "tracker")
             if min_side and min(im.width, im.height) < min_side:
                 return Verdict(False, info, "too_small", detail=f"{im.width}x{im.height}")
+            # мелкое фото (по умолчанию меньше 300 × 300, настройки min_image_width / min_image_height):
+            # не сохраняется вовсе — ни файла, ни строки в базе
+            if (min_width and im.width < min_width) or (min_height and im.height < min_height):
+                return Verdict(False, info, "too_small",
+                               detail=f"{im.width}x{im.height} < {min_width or 0}x{min_height or 0}")
             if fmt == "jpeg":
                 im.draft("RGB", (max(1, im.width // 8), max(1, im.height // 8)))
             try:

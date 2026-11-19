@@ -7,6 +7,11 @@ import os
 
 import pytest
 
+# фото меньше 300 × 300 не собираются (правило владельца для настоящих сайтов) — тестовые картинки
+# мелкие: правило выключено на весь сеанс, и в подпроцессах сбора тоже (переменная окружения);
+# свои тесты — test_min_image_size, с явными порогами
+os.environ["PHOTO_PARSER_MIN_IMAGE_SIZE"] = "0x0"
+
 from parser.db import Database, ImageRepository, RunRepository, initialize_database
 
 # Каталог Chromium — до любого теста: анализ (apply_cache_env) подменяет XDG_CACHE_HOME, и на Linux
@@ -49,6 +54,7 @@ def _isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_DOMAINS_FILE", "0")
     # проверка полноты расчёта дашбордом (и запуск досчёта) в тестах не нужна (test_completeness)
     monkeypatch.setenv("PHOTO_PARSER_COMPLETENESS", "0")
+    monkeypatch.setenv("PHOTO_PARSER_QUARANTINE", "0")  # автопродолжение после капчи (D-086)
     # фоновый анализ при сборе в тестах не запускается (проверяется в test_analysis_background)
     monkeypatch.setenv("PHOTO_PARSER_BACKGROUND_ANALYSIS", "0")
     # окружение под код (pip, Chromium, веса) и перезапуск на новый код — не в тестах: настоящий pip

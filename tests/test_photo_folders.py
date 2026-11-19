@@ -303,6 +303,24 @@ def test_false_faces_are_not_drawn(dataset, tmp_path):
     adb.close()
 
 
+def test_deleted_photo_is_skipped_not_reported_unreadable(dataset, tmp_path):
+    """Снимок удалён (файл в карантине collector/deleted/): папка лиц его не читает и не ругается."""
+    db = initialize_database()
+    gone = store_image(ImageRepository(db), "gone", _png())
+    db.close()
+    os.remove(os.path.join(config.data_dir(), gone.path))  # как перенос в карантин
+    adb = initialize_analysis_database(config.analysis_db_path())
+    adb.execute("INSERT INTO analysis_images (sha256, image_id, path, status, reject_reason) "
+                "VALUES (?, ?, ?, 'rejected', 'source_deleted')", (gone.sha256, gone.image_id, gone.path))
+    adb.execute("INSERT INTO faces (sha256, image_id, x, y, w, h, det_score, reject_reason, created_at) "
+                "VALUES (?, ?, 40, 10, 100, 120, 0.95, 'source_deleted', 0)", (gone.sha256, gone.image_id))
+    logs: list[str] = []
+    stats = folders.sync(adb, data_dir=config.data_dir(), collector_path=config.db_path(),
+                         out_dir=str(tmp_path / "photos"), crop=CropSettings(), log=logs.append)
+    assert stats["errors"] == 0 and stats["faces"] == 0 and not [m for m in logs if "не читается" in m]
+    adb.close()
+
+
 def test_crop_is_rebuilt_when_a_neighbour_face_goes_away(dataset, tmp_path):
     db = initialize_database()
     pair = store_image(ImageRepository(db), "pair", _png())
