@@ -70,9 +70,9 @@ def _dataset(root: str) -> None:
 def _env(root: str, tmp: str) -> dict:
     settings = os.path.join(tmp, "settings.json")
     if not os.path.exists(settings):
-        # лица тестовых картинок мельче строгого порога 400 px (D-057): анализ должен идти целиком
+        # лица тестовых картинок мельче строгого порога 400 px (D-057, D-084): анализ должен идти целиком
         with open(settings, "w", encoding="utf-8") as fh:
-            json.dump({"min_face_height_px": 0}, fh)
+            json.dump({"min_face_height_px": 0, "min_face_frame_px": 0}, fh)
     return dict(os.environ, PHOTO_PARSER_DATA_DIR=root,
                 PHOTO_PARSER_ANALYSIS_SETTINGS=os.path.join(tmp, "settings.json"),
                 PHOTO_PARSER_ENV=os.path.join(tmp, "absent.env"), PHOTO_PARSER_DASHBOARD="0",

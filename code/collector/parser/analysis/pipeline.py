@@ -159,6 +159,7 @@ def _detection_from_row(row: Any) -> Detection:
         score=float(row["det_score"] if row["det_score"] is not None else 0.0),
         landmarks=landmarks,
         face_height_px=_row_get(row, "face_height_px"),
+        frame_height_px=_row_get(row, "frame_height_px"),
     )
 
 
@@ -667,6 +668,13 @@ class Pipeline:
             det.face_height_px = height
         return heights
 
+    def _frame_height(self, det: Detection, members: Optional[dict[str, Detection]] = None) -> float:
+        """Высота кадра кропа (D-084) — до отбора по размеру: по рамкам всех детекторов, как в папке лиц."""
+        from .folders import frame_height
+
+        boxes = [(name, m.x, m.y, m.w, m.h) for name, m in (members or {}).items()]
+        return round(frame_height({"x": det.x, "y": det.y, "w": det.w, "h": det.h, "boxes": boxes}, self.cfg), 1)
+
     def _relevance_reason(self, det: Detection, bgr: np.ndarray,
                           members: Optional[dict[str, Detection]] = None,
                           detectors: int = 1) -> Optional[str]:
@@ -706,6 +714,8 @@ class Pipeline:
                                              image_size=(bgr.shape[1], bgr.shape[0]))
             detections = [c.detection for c in consensus]
             heights = self._measure_heights(bgr, detections)
+            for c in consensus:
+                c.detection.frame_height_px = self._frame_height(c.detection, c.members)
             det_name = "consensus"
             det_version = "+".join(per_model)
             faces = [(c.detection, self._relevance_reason(c.detection, bgr, c.members, len(per_model)))
@@ -718,6 +728,8 @@ class Pipeline:
             detections = per_model[self.detector.name][1] if self.detector.name in per_model else []
             detections.sort(key=lambda d: (-d.score, d.x, d.y))
             heights = self._measure_heights(bgr, detections)
+            for det in detections:
+                det.frame_height_px = self._frame_height(det)
             det_name, det_version = self.detector.name, self.detector.version
             faces = [(det, self._relevance_reason(det, bgr)) for det in detections]
         now = self.now()
@@ -728,8 +740,8 @@ class Pipeline:
                     """
                     INSERT INTO faces (sha256, image_id, x, y, w, h, landmarks_json, det_score,
                                        detector, detector_version, reject_reason, created_at,
-                                       face_height_px, face_height_src)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       face_height_px, face_height_src, frame_height_px)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         job.sha256,
@@ -746,6 +758,7 @@ class Pipeline:
                         now,
                         None if height is None else round(height, 1),
                         height_src,
+                        det.frame_height_px,
                     ),
                 )
                 face_ids.append(int(cursor.lastrowid))
@@ -1713,8 +1726,9 @@ def run_analysis(
                 from . import strict
 
                 strict_changes = strict.refilter(db, cfg, queue, now())
+                strict_changes.pop("frames", 0)  # досчитанная высота кадра сама по себе отбор не меняет
                 if any(strict_changes.values()):
-                    note(f"строгий отбор (размер от {cfg.min_face_height_px} px, паспорт, живое лицо): "
+                    note(f"строгий отбор (кадр лица от {cfg.min_face_frame_px} px, паспорт, живое лицо): "
                          f"в отказ мелких {strict_changes['too_small']}, возвращено {strict_changes['returned']}, "
                          f"пересчитать годность на {strict_changes['requeued']} картинках")
                 rechecked = multimodel.recheck_detection_flags(db, now=now())

@@ -235,8 +235,10 @@ POSE_COLUMNS = ("pose_cone", "pose_yaw", "pose_pitch", "pose_roll", "pose_decisi
 
 
 def _where(filters: ExportFilters, cfg: Optional[AnalysisConfig] = None) -> tuple[str, list[Any]]:
-    where = [f"COALESCE(f.reject_reason, '') NOT IN ({_marks(len(FALSE_FACES))})"]
-    params: list[Any] = list(FALSE_FACES)
+    # ложные лица — не лица; но список лиц, выбранный человеком в «Лицах» (любой раздел и фильтр,
+    # в том числе «отклонённые: не лицо»), выгружается ровно таким, как найден
+    where = [] if filters.face_ids else [f"COALESCE(f.reject_reason, '') NOT IN ({_marks(len(FALSE_FACES))})"]
+    params: list[Any] = [] if filters.face_ids else list(FALSE_FACES)
     if filters.max_cone is not None:
         from .search import angle_ids_sql
 

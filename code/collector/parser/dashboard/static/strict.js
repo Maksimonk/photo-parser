@@ -6,12 +6,16 @@
   const NOT_OVERRIDABLE = ["duplicate", "source_deleted", "manual_removed"];
   const SEL_RU = {accept: "вы вернули в годные", reject: "вы подтвердили отказ"};
   const minSize = () => (F && F.data && F.data.settings && F.data.settings.min_face_height_px) || 0;
+  const minFrame = () => (F && F.data && F.data.settings && F.data.settings.min_face_frame_px) || 0;
 
   // --- фильтры «Лица»: высота лица и ручная проверка ---------------------------------------
   const bar = document.querySelector("#found .bar");
   if (bar) {
     bar.insertAdjacentHTML("beforeend",
-      `<label title="Высота лица на исходном фото: от линии роста волос до низа подбородка, вдоль лица (наклон головы учтён; по точкам лица MediaPipe, без точек — по рамке)">Высота лица
+      `<label title="Высота всей рамки с лицом на исходном фото — кадра, который уходит в папку лиц и в выгрузку (общая рамка детекторов с запасом, 3:4). По ней отбор по размеру (настройка «Высота кадра лица»)">Высота кадра
+         <select id="fFrame"><option value="">любая</option><option value="300">от 300 px</option><option value="400">от 400 px</option>
+         <option value="600">от 600 px</option><option value="800">от 800 px</option><option value="1000">от 1000 px</option></select></label>
+       <label title="Высота лица на исходном фото: от линии роста волос до низа подбородка, вдоль лица (наклон головы учтён; по точкам лица MediaPipe, без точек — по рамке)">Высота лица
          <select id="fSize"><option value="">любая</option><option value="200">от 200 px</option><option value="300">от 300 px</option>
          <option value="400">от 400 px</option><option value="600">от 600 px</option><option value="800">от 800 px</option></select></label>
        <label id="fReviewBox" title="Отсеянные фильтрами можно вернуть вручную («всё же годное») или подтвердить отказ">Проверка
@@ -23,8 +27,8 @@
       if (saved) el.value = saved;
       el.addEventListener("change", () => { lsSet("strict:" + id, el.value); loadFound(true); });
     };
-    keep("fSize"); keep("fReview");
-    if (lsGet("strict:fSize") || lsGet("strict:fReview")) setTimeout(() => loadFound(true), 0);
+    keep("fFrame"); keep("fSize"); keep("fReview");
+    if (lsGet("strict:fFrame") || lsGet("strict:fSize") || lsGet("strict:fReview")) setTimeout(() => loadFound(true), 0);
   }
   const hint = document.getElementById("fHint");
   if (hint) hint.insertAdjacentHTML("beforeend", " Отсеянное — «Отклонённые»: причина, «всё же годное» / «подтвердить отказ».");
@@ -32,17 +36,21 @@
   window.strictParams = () => {
     const p = {};
     const size = document.getElementById("fSize"), review = document.getElementById("fReview");
+    const frame = document.getElementById("fFrame");
+    if (frame && frame.value) p.min_frame = frame.value;
     if (size && size.value) p.min_size = size.value;
     if (review && review.value) p.review = review.value;
     return p;
   };
 
-  // текст (плитка экранирует его сама): высота лица (линия волос — подбородок, D-078); мельче порога — с пометкой
+  // текст (плитка экранирует его сама): кадр лица (D-084) и высота лица (линия волос — подбородок, D-078);
+  // мельче порога — с пометкой
   window.strictSize = (it) => {
+    const parts = [];
+    if (it.frame_px != null) parts.push(`кадр ${Math.round(it.frame_px)} px${minFrame() && it.frame_px < minFrame() ? ` < ${minFrame()}` : ""}`);
     const h = it.size_px != null ? it.size_px : it.h;
-    if (h == null) return "";
-    const small = minSize() && h < minSize();
-    return `высота лица ${Math.round(h)} px${small ? ` < ${minSize()}` : ""}`;
+    if (h != null) parts.push(`лицо ${Math.round(h)} px${minSize() && h < minSize() ? ` < ${minSize()}` : ""}`);
+    return parts.join(", ");
   };
 
   window.strictButtons = (it) => {
@@ -75,6 +83,11 @@
     const f = d.found;
     if (!f) return "";
     const parts = [];
+    if (f.frame_px != null) {
+      const small = f.min_face_frame_px && f.frame_px < f.min_face_frame_px;
+      parts.push(`высота кадра лица <b${small ? ' class="bad"' : ""}>${Math.round(f.frame_px)} px</b> <span class="muted">(вся рамка с лицом, как в выгрузке)</span>` +
+        (f.min_face_frame_px ? ` <span class="muted">нужно от ${f.min_face_frame_px}</span>` : ""));
+    }
     if (f.size_px != null) {
       const small = f.min_face_height_px && f.size_px < f.min_face_height_px;
       const how = f.size_src === "box" ? "по рамке лица: точки не нашлись" : "от линии волос до подбородка";

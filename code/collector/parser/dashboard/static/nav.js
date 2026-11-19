@@ -12,7 +12,9 @@
   ];
   const css = `
 #pp-appbar{display:flex;align-items:center;gap:2px 4px;flex-wrap:wrap;padding:0 12px;min-height:32px;
-  background:#1f2328;color:#d8dee4;font:12px/1.3 system-ui,"Segoe UI",Tahoma,sans-serif;user-select:none}
+  background:#1f2328;color:#d8dee4;font:12px/1.3 system-ui,"Segoe UI",Tahoma,sans-serif;user-select:none;
+  position:sticky;top:0;z-index:9}
+html{scroll-padding-top:var(--pp-appbar-h,0px)}
 #pp-appbar a{color:#d8dee4;text-decoration:none;padding:8px 9px;border-radius:0;display:inline-block}
 #pp-appbar a:hover{background:#2d333b;color:#fff}
 #pp-appbar a.pp-on{color:#fff;font-weight:600;box-shadow:inset 0 -2px 0 #fff}
@@ -49,6 +51,12 @@
     const chips = el("span", { class: "pp-chips", id: "pp-chips" });
     bar.appendChild(chips);
     document.body.insertBefore(bar, document.body.firstChild);
+    // панель закреплена сверху (не уезжает при прокрутке): её высота — в --pp-appbar-h, чтобы прилипающие
+    // заголовки таблиц и журнал вставали под ней; окна и карточки (z-index ≥ 10) — поверх панели
+    const fit = () => document.documentElement.style.setProperty("--pp-appbar-h", bar.offsetHeight + "px");
+    fit();
+    if (window.ResizeObserver) new ResizeObserver(fit).observe(bar);
+    else window.addEventListener("resize", fit);
   }
 
   function chip(text, strong, cls, href, title) {

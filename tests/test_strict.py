@@ -36,10 +36,51 @@ def det(h: float, w: float | None = None, score: float = 0.95) -> Detection:
 def test_size_rule_is_on_by_default_400():
     import parser.analysis.config as config_module
 
-    assert config_module.MIN_FACE_HEIGHT_PX == 0  # в тестах выключено conftest-ом
-    assert dataclasses.replace(STRICT).min_face_height_px == 400
-    # владелец (D-078): по умолчанию лицо от 400 px по высоте; 0 — выключить в настройках
-    assert "MIN_FACE_HEIGHT_PX = 400" in open(config_module.__file__, encoding="utf-8").read()
+    assert config_module.MIN_FACE_FRAME_PX == 0  # в тестах выключено conftest-ом
+    source = open(config_module.__file__, encoding="utf-8").read()
+    # владелец (D-084): по умолчанию кадр лица от 400 px по высоте; высота самого лица — не отбор, фильтр
+    assert "MIN_FACE_FRAME_PX = 400" in source
+    assert "MIN_FACE_HEIGHT_PX = 0" in source
+
+
+FRAME = AnalysisConfig(min_face_frame_px=400, min_face_height_px=0)
+
+
+def test_frame_height_is_crop_frame_height():
+    from parser.analysis.folders import frame_height
+
+    # рамка 300 px: запас 40 % (по 20 % сверху и снизу), край не дальше 30 % лица, 3:4 → 437 px
+    assert frame_height({"x": 10, "y": 10, "w": 234, "h": 300}, FRAME) == pytest.approx(437, abs=1)
+    # широкая рамка другого детектора раздвигает кадр (но не дальше 30 % лица)
+    wide = {"x": 10, "y": 10, "w": 234, "h": 300, "boxes": [("yunet", 0, -20, 260, 360)]}
+    assert frame_height(wide, FRAME) > frame_height({"x": 10, "y": 10, "w": 234, "h": 300}, FRAME)
+    assert frame_height(wide, FRAME) <= 300 * 1.6 / 0.75 + 1
+
+
+def test_size_reason_uses_frame_height():
+    # кадр — решает он; высота самого лица (0 — выключена) не мешает
+    assert size_reason(FRAME, det(300), 2000, 2000) is None  # кадр ≈ 437 px
+    assert size_reason(FRAME, det(250), 2000, 2000) == REASON_TOO_SMALL  # кадр ≈ 364 px
+    assert size_reason(FRAME, dataclasses.replace(det(300), frame_height_px=399.0), 2000, 2000) == REASON_TOO_SMALL
+    assert size_reason(FRAME, dataclasses.replace(det(300), face_height_px=200.0), 2000, 2000) is None
+    assert size_reason(AnalysisConfig(min_face_frame_px=0, min_face_height_px=0), det(120), 1000, 1000) is None
+
+
+def test_refilter_stores_frame_height_and_applies_threshold(tmp_path):
+    from parser.analysis.jobs import JobQueue
+
+    db, fid = _db_with_face(tmp_path, None, h=250.0)
+    try:
+        out = strict.refilter(db, FRAME, JobQueue(db), 5.0)
+        row = db.query_one("SELECT frame_height_px, reject_reason FROM faces WHERE face_id = ?", (fid,))
+        assert row["frame_height_px"] == pytest.approx(200 * 1.4 / 0.75, abs=1)  # ширина 200 → кадр 3:4 and row["reject_reason"] == REASON_TOO_SMALL
+        assert out["too_small"] == 1 and out["frames"] == 1
+        # порог ниже — лицо вернулось; высота кадра уже в базе — не пишется снова
+        out = strict.refilter(db, AnalysisConfig(min_face_frame_px=300, min_face_height_px=0), JobQueue(db), 6.0)
+        assert out["returned"] == 1 and out["frames"] == 0
+        assert db.query_one("SELECT reject_reason FROM faces WHERE face_id = ?", (fid,))["reject_reason"] is None
+    finally:
+        db.close()
 
 
 def test_size_reason_uses_measured_face_height():
@@ -159,7 +200,7 @@ def test_refilter_applies_new_size_threshold(tmp_path):
         queue = JobQueue(db)
         assert strict.refilter(db, STRICT, queue, 5.0)["too_small"] == 1
         assert db.query_one("SELECT reject_reason FROM faces")["reject_reason"] == REASON_TOO_SMALL
-        assert strict.refilter(db, STRICT, queue, 6.0) == {"too_small": 0, "returned": 0, "requeued": 0}
+        assert strict.refilter(db, STRICT, queue, 6.0) == {"too_small": 0, "returned": 0, "requeued": 0, "frames": 0}
         lower = AnalysisConfig(min_face_height_px=200)
         assert strict.refilter(db, lower, queue, 7.0)["returned"] == 1
         assert db.query_one("SELECT reject_reason FROM faces")["reject_reason"] is None

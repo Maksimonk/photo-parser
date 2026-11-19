@@ -51,6 +51,7 @@ SORTS = {
     "quality": ("COALESCE(quality, -1)", "desc"),
     "frontal": ("COALESCE(cone, 1e9)", "asc"),
     "size": ("COALESCE(size_px, 0)", "desc"),  # высота лица от линии волос до подбородка (D-057, D-078)
+    "frame": ("COALESCE(frame_px, 0)", "desc"),  # высота кадра лица (D-084)
     "date": ("face_id", "desc"),
     "age": ("COALESCE(age, 1e9)", "asc"),  # сначала младшие; без возраста — в конце
     "age_desc": ("COALESCE(age, -1)", "desc"),  # сначала старшие
@@ -80,6 +81,7 @@ class Query:
     attributes: dict[str, str] = field(default_factory=dict)
     min_eye: Optional[float] = None  # px между глазами
     min_size: Optional[float] = None  # px: высота лица от линии волос до подбородка (D-057, D-078)
+    min_frame: Optional[float] = None  # px: высота кадра лица на исходном фото (D-084)
     # ручное решение по отбору: unreviewed — ещё нет; accept — «всё же годное»; reject — отказ подтверждён
     review: Optional[str] = None
     min_quality: Optional[float] = None  # 0–1
@@ -115,7 +117,7 @@ class Query:
         person = params.get("person")
         return cls(status=status, max_cone=None if angle in (None, "any", "all") or min_cone is not None else float(angle),
                    min_cone=min_cone, any_angle=angle in ("any", "all"), reason=params.get("reason") or None, attributes=attrs,
-                   min_eye=num("min_eye"), min_size=num("min_size"), review=_review(params.get("review")),
+                   min_eye=num("min_eye"), min_size=num("min_size"), min_frame=num("min_frame"), review=_review(params.get("review")),
                    min_quality=num("min_quality"), domain=params.get("domain") or None,
                    person=int(person) if person not in (None, "") else None,
                    age_min=num("age_min"), age_max=num("age_max"), ita_min=num("ita_min"), ita_max=num("ita_max"),
@@ -168,6 +170,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
     age_group = _AGE_GROUP_SQL.format(a=age)
     sql = f"""
         SELECT f.face_id, f.sha256, f.image_id, f.w, f.h, {size_sql('f')} AS size_px, f.face_height_src AS size_src,
+               f.frame_height_px AS frame_px,
                f.det_score, f.reject_reason, f.detector,
                q.total AS quality, q.sharpness, q.inter_eye_px, fq.value_num AS face_quality,
                d.cone, d.yaw, d.pitch, d.roll, d.spread, d.reason AS pose_reason, d.fallback AS pose_fallback,
@@ -311,6 +314,9 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
     if q.min_size is not None:
         where.append("size_px >= ?")
         params.append(float(q.min_size))
+    if q.min_frame is not None:
+        where.append("frame_px >= ?")
+        params.append(float(q.min_frame))
     if q.review == "unreviewed":
         where.append("selection IS NULL")
     elif q.review:
@@ -378,6 +384,7 @@ def search(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality"
             "domains": domain_counts(db, q, cfg, joined) if joined else {},
             "settings": {"max_cone": _default_cone(cfg), "max_roll": cfg.pose_max_roll,
                          "min_inter_eye_px": cfg.min_inter_eye_px, "min_face_height_px": cfg.min_face_height_px,
+                         "min_face_frame_px": cfg.min_face_frame_px,
                          "angles": [[v, t.format(max=f"{_default_cone(cfg):g}")] for v, t in ANGLES]}}
 
 
@@ -405,9 +412,11 @@ def face_status(db: Database, face_id: int, cfg: AnalysisConfig) -> Optional[dic
     out["max_cone"] = _default_cone(cfg)
     out["size_src"] = out.get("size_src")
     out["min_face_height_px"] = cfg.min_face_height_px
+    out["min_face_frame_px"] = cfg.min_face_frame_px
     return {k: out.get(k) for k in ("status", "why", "cone", "yaw", "pitch", "roll", "direction", "max_cone",
                                     "manual_pose", "pose_reason", "reject_reason", "selection", "size_px",
-                                    "size_src", "min_face_height_px", "passport", "not_live")}
+                                    "size_src", "min_face_height_px", "frame_px", "min_face_frame_px",
+                                    "passport", "not_live")}
 
 
 def _strict_details(db: Database, it: dict[str, Any], cfg: AnalysisConfig, *, warnings: bool = False) -> None:
@@ -625,6 +634,11 @@ def _reason_text(row: dict[str, Any], cfg: AnalysisConfig, reason: Optional[str]
                 if roll is not None and cfg.pose_max_roll is not None else "голова наклонена набок")
     if reason == REASON_TOO_SMALL:
         height = row.get("size_px")
+        frame_h = row.get("frame_px")
+        if frame_h is not None and cfg.min_face_frame_px > 0 and frame_h < cfg.min_face_frame_px:
+            from .strict import frame_text
+
+            return frame_text(frame_h, cfg)
         if height is not None and cfg.min_face_height_px > 0 and height < cfg.min_face_height_px:
             from .strict import size_text
 
@@ -732,7 +746,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
     res = search(db, q, cfg, sort=sort, limit=CSV_LIMIT, collector_path=collector_path)
     head = ["лицо №", "статус", "почему не в годных", "поворот от камеры, °",
             "влево (+) / вправо (−), °", "вниз (+) / вверх (−), °", "наклон набок, °",
-            "высота лица, px", "качество 0–1", "качество лица 0–100", "возраст, лет",
+            "высота кадра лица, px", "высота лица, px", "качество 0–1", "качество лица 0–100", "возраст, лет",
             *[ATTRIBUTE_LABELS.get(a, a) for a in FILTER_ATTRS], "сайт", "человек", "фото №"]
     status_ru = {"good": "годно", "near": "почти анфас", "rejected": "не годно", "pending": "ожидает анализа"}
     labels = {a: value_labels(a) for a in FILTER_ATTRS}
@@ -750,7 +764,7 @@ def table_csv(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quali
         attrs = it.get("attributes") or {}
         out.writerow([it["face_id"], status_ru.get(it["status"], it["status"]), it.get("why") or "",
                       num(it.get("cone")), num(it.get("yaw")), num(it.get("pitch")), num(it.get("roll")),
-                      num(it.get("size_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
+                      num(it.get("frame_px"), 0), num(it.get("size_px"), 0), num(it.get("quality"), 2), num(it.get("face_quality"), 0),
                       num(it.get("age"), 0),
                       *[labels[a].get(attrs[a], attrs[a]) if a in attrs else "" for a in FILTER_ATTRS],
                       it.get("domain") or "", it.get("person_id") or "", it.get("image_id") or ""])

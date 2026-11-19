@@ -276,8 +276,11 @@ def _analysis_config() -> Any:
 EXPORT_NAME = re.compile(r"^faces-export-[0-9]{8}-[0-9]{6}\.zip$")
 
 
-def export_search(db: Database, params: dict[str, Any], ctx: Any) -> tuple[int, Any]:
-    """«Выгрузить найденное»: zip ровно с найденными лицами (как ``export --zip``)."""
+def export_search(db: Database, params: dict[str, Any], ctx: Any,
+                  options: Optional[dict[str, Any]] = None) -> tuple[int, Any]:
+    """«Выгрузить найденное»: zip ровно с найденными лицами любого раздела «Лиц» и с любыми фильтрами
+    (как ``export --zip``). ``options``: ``originals`` — и исходные фото целиком, ``xlsx`` — таблица
+    Excel, ``sensitive`` — с тоном кожи и этнической группой."""
     from ..analysis import search
     from ..analysis.export_zip import ExportFilters, export_zip
     from ..analysis.lock import AnalysisLockedError
@@ -288,14 +291,18 @@ def export_search(db: Database, params: dict[str, Any], ctx: Any) -> tuple[int, 
     if not ids:
         return 400, {"error": "ничего не найдено — выгружать нечего"}
     try:
-        result = export_zip(cfg, filters=ExportFilters(face_ids=ids), analysis_db=ctx.analysis_path,
-                            collector_db=ctx.db_path, data_dir=ctx.data_dir, log=lambda _m: None)
+        opts = options or {}
+        result = export_zip(cfg, filters=ExportFilters(face_ids=ids, include_sensitive=bool(opts.get("sensitive"))),
+                            analysis_db=ctx.analysis_path, collector_db=ctx.db_path, data_dir=ctx.data_dir,
+                            include_originals=bool(opts.get("originals")), xlsx=bool(opts.get("xlsx")),
+                            log=lambda _m: None)
     except AnalysisLockedError:
         return 409, {"error": "другая выгрузка ещё идёт — повторите позже"}
     if result.get("error"):
         return 500, {"error": result["error"]}
     name = os.path.basename(result["path"])
-    return 200, {"faces": result["faces"], "crops": result.get("crops"), "path": result["path"],
+    return 200, {"faces": result["faces"], "crops": result.get("crops"), "originals": result.get("originals"),
+                 "path": result["path"],
                  "bytes": result["bytes"], "download": f"/export/{name}" if EXPORT_NAME.match(name) else None}
 
 
@@ -361,7 +368,7 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
     try:
         route = path[len("/api/review/"):]
         if route == "search/export":
-            return export_search(db, body.get("params") or {}, ctx)
+            return export_search(db, body.get("params") or {}, ctx, body.get("options") or {})
         if route == "label":
             return 200, review.set_label(db, int(body["face_id"]), body["attribute"], body.get("value"),
                                          reviewer=who, now=now, note=body.get("note"))

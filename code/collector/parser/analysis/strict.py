@@ -2,8 +2,10 @@
 
 Правила поверх прежних фильтров (детекция, «анфас», размытие, качество):
 
-* **размер** — высота лица от линии роста волос до низа подбородка (``quality.face_size_px``,
-  ``face_height``, D-078), не меньше ``min_face_height_px`` (400 px): ``too_small``;
+* **размер** — высота кадра лица на исходном фото (кадр кропа «как на документы», ``frame.py``;
+  ``quality.frame_size_px``, D-084), не меньше ``min_face_frame_px`` (400 px): ``too_small``. Высота
+  самого лица (линия роста волос — подбородок, ``face_height``, D-078; ``min_face_height_px``) по
+  умолчанию не отбор, а фильтр «Высота лица»;
 * **паспортное соответствие** — грубые нарушения ICAO / ISO/IEC 29794-5 (``analysis/passport``):
   ``passport``; мягкие — только предупреждения в карточке лица;
 * **живое лицо** — CLIP по кропу лица (``face_realness``): вероятность «рисунок, статуя, маска,
@@ -188,12 +190,14 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
     from .multimodel import close_face_flags
     from .detectors import Detection
 
-    out = {"too_small": 0, "returned": 0, "requeued": 0}
+    out = {"too_small": 0, "returned": 0, "requeued": 0, "frames": 0}
     rows = db.query_all(
         "SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, f.detector, f.face_height_px, "
-        "a.width, a.height, q.inter_eye_px FROM faces f "
+        "f.frame_height_px, a.width, a.height, q.inter_eye_px FROM faces f "
         "JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected' "
         "LEFT JOIN face_quality q ON q.face_id = f.face_id ORDER BY f.face_id")
+    frames = frame_heights(db, rows, cfg)
+    out["frames"] = len(frames["changed"])
     manual = manual_selections(db, [int(r["face_id"]) for r in rows])
     stale: set[str] = set()
     for r in rows:
@@ -202,7 +206,8 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
             continue
         det = Detection(x=float(r["x"] or 0), y=float(r["y"] or 0), w=float(r["w"] or 0), h=float(r["h"] or 0),
                         score=float(r["det_score"] or 0),
-                        face_height_px=None if r["face_height_px"] is None else float(r["face_height_px"]))
+                        face_height_px=None if r["face_height_px"] is None else float(r["face_height_px"]),
+                        frame_height_px=frames["height"].get(face_id))
         small = size_reason(cfg, det, r["width"], r["height"]) is not None or (
             cfg.min_inter_eye_px > 0 and r["inter_eye_px"] is not None
             and float(r["inter_eye_px"]) < cfg.min_inter_eye_px)
@@ -248,6 +253,38 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
     return out
 
 
+def frame_heights(db: Database, rows: list[Any], cfg: AnalysisConfig) -> dict[str, Any]:
+    """Высота кадра кропа (D-084) каждого лица ``rows`` по рамкам всех детекторов — и в базу, где её нет
+    или она другая (сменились настройки кропа: запас, пропорция). → {"height": {face_id: px}, "changed": [...]}."""
+    from .folders import frame_height
+    from .frame import attach_boxes
+
+    faces = [{"face_id": int(r["face_id"]), "x": float(r["x"] or 0), "y": float(r["y"] or 0),
+              "w": float(r["w"] or 0), "h": float(r["h"] or 0)} for r in rows]
+    attach_boxes(db.query_all, faces)
+    stored = {int(r["face_id"]): r["frame_height_px"] for r in rows}
+    height: dict[int, float] = {}
+    changed: list[tuple[float, int]] = []
+    for f in faces:
+        value = round(frame_height(f, cfg), 1)
+        height[f["face_id"]] = value
+        old = stored.get(f["face_id"])
+        if old is None or abs(float(old) - value) > 0.5:
+            changed.append((value, f["face_id"]))
+    if changed:
+        with db.transaction():
+            for value, face_id in changed:
+                db.execute("UPDATE faces SET frame_height_px = ? WHERE face_id = ?", (value, face_id))
+    return {"height": height, "changed": [face_id for _, face_id in changed]}
+
+
+def frame_text(height: Optional[float], cfg: AnalysisConfig) -> str:
+    """«мелкий кадр лица: 312 px по высоте, нужно от 400 px» — для «почему отклонено» (D-084)."""
+    if height is None:
+        return "мелкий кадр лица"
+    return f"мелкий кадр лица: {height:.0f} px по высоте, нужно от {cfg.min_face_frame_px} px"
+
+
 def size_text(height: Optional[float], cfg: AnalysisConfig) -> str:
     """«мелкое лицо: 312 px по высоте, нужно от 400 px» — для «почему отклонено» (высота — D-078)."""
     if height is None:
@@ -256,4 +293,4 @@ def size_text(height: Optional[float], cfg: AnalysisConfig) -> str:
 
 
 __all__ = ["ACCEPT", "REJECT", "SELECTION", "final_reason", "manual_selection", "set_selection",
-           "not_live_score", "strict_reasons", "refilter", "face_size_px", "size_text"]
+           "not_live_score", "strict_reasons", "refilter", "face_size_px", "size_text", "frame_text", "frame_heights"]

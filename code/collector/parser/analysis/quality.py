@@ -772,14 +772,33 @@ def face_size_px(det: Detection) -> float:
     return float(size_of(det.face_height_px, det.h))
 
 
+def frame_size_px(det: Detection, cfg: AnalysisConfig) -> float:
+    """Высота кадра кропа лица (D-084): посчитанная по рамкам всех детекторов (``frame_height_px``),
+    иначе — по одной рамке лица с теми же настройками кропа."""
+    if det.frame_height_px is not None:
+        return float(det.frame_height_px)
+    from .folders import frame_height
+
+    return frame_height({"x": det.x, "y": det.y, "w": det.w, "h": det.h}, cfg)
+
+
+def frame_too_small(cfg: AnalysisConfig, det: Detection) -> bool:
+    """Кадр лица ниже ``min_face_frame_px`` (D-084); порог 0 — не проверять."""
+    limit = float(getattr(cfg, "min_face_frame_px", 0) or 0)
+    return limit > 0 and frame_size_px(det, cfg) < limit
+
+
 def size_reason(cfg: AnalysisConfig, det: Detection, image_w: Optional[float] = None,
                 image_h: Optional[float] = None) -> Optional[str]:
-    """``too_small``: лицо ниже ``min_face_height_px`` по высоте лица (``face_size_px``), или меньшая
-    сторона рамки меньше ``min_face_px`` / доли ``min_face_fraction`` кадра (размер кадра неизвестен — без доли)."""
+    """``too_small``: кадр лица ниже ``min_face_frame_px`` (D-084), лицо ниже ``min_face_height_px`` по
+    высоте лица (``face_size_px``; по умолчанию не проверяется), или меньшая сторона рамки меньше
+    ``min_face_px`` / доли ``min_face_fraction`` кадра (размер кадра неизвестен — без доли)."""
     min_side = float(cfg.min_face_px)
     if image_w and image_h:
         min_side = max(min_side, cfg.min_face_fraction * min(float(image_w), float(image_h)))
     if min(det.w, det.h) < min_side:
+        return REASON_TOO_SMALL
+    if frame_too_small(cfg, det):
         return REASON_TOO_SMALL
     if cfg.min_face_height_px > 0 and face_size_px(det) < cfg.min_face_height_px:
         return REASON_TOO_SMALL
@@ -794,6 +813,8 @@ def quality_reject_reason(quality: FaceQuality, det: Detection, cfg: AnalysisCon
     if cfg.min_inter_eye_px > 0 and quality.inter_eye_px < cfg.min_inter_eye_px:
         reasons.append(REASON_TOO_SMALL)
     if cfg.min_face_height_px > 0 and face_size_px(det) < cfg.min_face_height_px:
+        reasons.append(REASON_TOO_SMALL)
+    if det.frame_height_px is not None and frame_too_small(cfg, det):
         reasons.append(REASON_TOO_SMALL)
     if (quality.yaw is not None and abs(quality.yaw) > cfg.max_yaw) or (
         quality.pitch is not None and abs(quality.pitch) > cfg.max_pitch

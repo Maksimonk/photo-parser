@@ -1083,6 +1083,14 @@ def _026_face_height(db: Database) -> None:
             db.execute("ALTER TABLE faces ADD COLUMN face_height_src TEXT")
 
 
+# --- 027: высота кадра кропа лица (D-084, folders.frame_height) — отбор по размеру ----------------------
+# NULL — не посчитана (лица до D-084 и добавленные вручную досчитывает strict.refilter в начале прохода).
+def _027_frame_height(db: Database) -> None:
+    with db.transaction():
+        if "frame_height_px" not in _columns(db, "faces"):
+            db.execute("ALTER TABLE faces ADD COLUMN frame_height_px REAL")
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. Сводка по картинке для дашборда — v_image_summary (020).
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -1124,6 +1132,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(22, "022_analysis_state", _STATE_SCHEMA),
     Migration(25, "025_photo_dups", run=_025_photo_dups),
     Migration(26, "026_face_height", run=_026_face_height),
+    Migration(27, "027_frame_height", run=_027_frame_height),
 )
 
 

@@ -375,7 +375,7 @@ def test_dashboard_collect_queue_checkbox_and_per_site():
 
     kind = KINDS["collect"]
     names = [p.name for p in kind.params]
-    assert names.index("workers") < names.index("mode") < names.index("per_site")  # D-079: режим между ними
+    assert names.index("browsers") < names.index("workers") < names.index("per_site")
     shown = {p["name"]: p for k in catalog()["kinds"] if k["id"] == "collect" for p in k["params"]}
     assert shown["old_queue"]["default"] is True  # по умолчанию — как раньше
     assert "нагрузка на сайт выше" in shown["per_site"]["help"]
@@ -394,6 +394,9 @@ def test_dashboard_collect_queue_checkbox_and_per_site():
         validate(kind, {**base, "workers": 12})
     many = build_steps(kind, validate(kind, {**base, "workers": 12, "browsers": 3, "confirm_many": True}))
     assert "--browsers" in many[0] and "3" in many[0] and "12" in many[0]
+    # выбора «вкладки или окна» в форме нет: браузеров × вкладок — всегда вкладки (окна — N браузеров по 1)
+    assert "mode" not in shown and many[0][many[0].index("--mode") + 1] == "tabs"
+    assert many[0].index("--mode") < many[0].index("--")  # флаги — до ссылок
     # много ссылок без прежней очереди — один run по файлу (та же пачка), не import + run
     values = validate(kind, {**base, "old_queue": False})
     values["urls"] = [f"https://ru.wikipedia.org/wiki/{i}" for i in range(400)]

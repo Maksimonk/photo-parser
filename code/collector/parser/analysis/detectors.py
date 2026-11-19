@@ -64,6 +64,9 @@ class Detection:
     # высота лица (D-078, analysis/face_height): от линии роста волос до низа подбородка, px;
     # None — не измерена (тогда размер лица — рамка × поправка, ``face_height.from_box``)
     face_height_px: Optional[float] = None
+    # высота кадра кропа лица (D-084, folders.frame_height): общая рамка детекторов + запас, 3:4, px;
+    # None — не посчитана (тогда — по одной рамке лица)
+    frame_height_px: Optional[float] = None
 
     def scaled(self, factor: float) -> "Detection":
         """Координаты, умноженные на ``factor`` (обратно к исходному размеру)."""
@@ -78,6 +81,7 @@ class Detection:
             score=self.score,
             landmarks=points,
             face_height_px=None if self.face_height_px is None else self.face_height_px * factor,
+            frame_height_px=None if self.frame_height_px is None else self.frame_height_px * factor,
         )
 
     def has_full_landmarks(self) -> bool:

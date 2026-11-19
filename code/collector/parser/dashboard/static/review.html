@@ -153,6 +153,7 @@
     .dlg .box { background: var(--paper); margin-top: 12vh; max-width: 520px; width: calc(100% - 32px); padding: 16px; }
     .dlg .box h3 { margin: 0 0 8px; font-size: 15px; }
     .dlg input { width: 100%; padding: 4px 6px; margin: 6px 0; }
+    .dlg input[type=checkbox] { width: auto; padding: 0; margin: 0 4px 0 0; vertical-align: middle; }
     .help .box { max-width: 860px; margin-top: 4vh; max-height: 90vh; overflow: auto; }
     .help table { width: 100%; font-family: inherit; margin-bottom: 10px; }
     .hide-dev .devcol { display: none; }
@@ -226,7 +227,7 @@
       <span class="fattrs" id="fAttrs"></span>
       <label title="Итоговый возраст (ваша метка, иначе модель MiVOLO), включительно; пусто — без границы">Возраст <input type="number" id="fAgeMin" min="0" max="110" placeholder="от" style="width:56px"> – <input type="number" id="fAgeMax" min="0" max="110" placeholder="до" style="width:56px"> лет</label>
       <label title="Выберите из списка или впишите часть адреса сайта; пусто — все сайты">Сайт <input id="fDomain" list="fDomainList" placeholder="все" autocomplete="off" style="width:170px"><datalist id="fDomainList"></datalist></label>
-      <label>Порядок <select id="fSort"><option value="date" selected>сначала новые</option><option value="quality">сначала лучшее качество</option><option value="frontal">сначала самые прямые</option><option value="size">сначала крупные</option><option value="age">сначала младшие</option><option value="age_desc">сначала старшие</option><option value="sharp">сначала резкие</option><option value="blurry">сначала размытые</option></select></label>
+      <label>Порядок <select id="fSort"><option value="date" selected>сначала новые</option><option value="quality">сначала лучшее качество</option><option value="frontal">сначала самые прямые</option><option value="frame">сначала крупные кадры</option><option value="size">сначала крупные лица</option><option value="age">сначала младшие</option><option value="age_desc">сначала старшие</option><option value="sharp">сначала резкие</option><option value="blurry">сначала размытые</option></select></label>
       <details id="fMoreBox"><summary>Ещё фильтры</summary><div>
         <span class="fattrs" id="fAttrsMore"></span>
         <label title="Тон кожи, ITA° (ваша метка, иначе оценка по фото): больше — светлее; пусто — без границы">Тон кожи, ITA° <input type="number" id="fItaMin" min="-90" max="90" placeholder="от" style="width:56px"> – <input type="number" id="fItaMax" min="-90" max="90" placeholder="до" style="width:56px"></label>
@@ -239,7 +240,7 @@
       <span class="groups" id="fView" style="margin:0"><button class="btn active" data-v="grid">Плитки</button><button class="btn" data-v="table" title="Все параметры лица в одной строке: поворот головы по осям, качество, признаки, сайт">Таблица</button></span>
       <span class="hint" id="fHint">Клик по лицу — карточка. «Не анфас» / «Это анфас» — поправить фильтр (сразу, без анализа; <kbd>Z</kbd> — отменить).</span>
       <a class="btn" id="fCsv" style="margin-left:auto;text-decoration:none;color:inherit" href="#" title="Вся найденная выборка таблицей — открывается в Excel">Таблица в Excel</a>
-      <button class="btn primary" id="fExport">Выгрузить найденное (zip)</button>
+      <button class="btn primary" id="fExport" title="Ровно найденные лица этого раздела со всеми фильтрами: кропы, таблицы, по желанию — исходные фото целиком">Выгрузить найденное (zip)</button>
     </div>
     <div class="grid" id="fGrid"></div>
     <div class="actions"><button class="btn" id="fNext">Ещё →</button></div>
@@ -670,12 +671,13 @@ function turnWords(it) {
 function foundTable(items) {
   const STATUS = {good: "годно", near: "почти анфас", rejected: "не годно", pending: "ожидает анализа"};
   const head = ["", "№", "статус / почему", "поворот от камеры", "влево/вправо", "вверх/вниз", "наклон набок",
-    "высота лица, px", "качество", "размытость", "возраст, лет", ...(window.visHead ? visHead() : []), ...F_ATTRS.filter((a) => attrSpec(a)).map((a) => aru(a)), "сайт", "человек"];
+    "высота кадра, px", "высота лица, px", "качество", "размытость", "возраст, лет", ...(window.visHead ? visHead() : []), ...F_ATTRS.filter((a) => attrSpec(a)).map((a) => aru(a)), "сайт", "человек"];
   const rows = items.map((it) => {
     const a = it.attributes || {}, t = turnWords(it);
     return `<tr data-id="${it.face_id}"><td><img loading="lazy" src="/face/${it.face_id}.jpg" alt=""></td><td>${it.face_id}</td>
       <td class="why ${it.status === "near" ? "near" : ""}">${it.status === "good" ? '<span class="ok">годно</span>' : esc(`${STATUS[it.status] || ""}: ${it.why || ""}`)}</td>
       <td class="num"><b>${it.cone != null ? Math.round(it.cone) + "°" : "—"}</b></td><td>${t.yaw}</td><td>${t.pitch}</td><td class="num">${t.roll}</td>
+      <td class="num">${it.frame_px != null ? Math.round(it.frame_px) : "—"}</td>
       <td class="num">${it.size_px != null ? Math.round(it.size_px) : "—"}</td>
       <td>${esc(qualityWord(it.quality) || "—")}${it.face_quality != null ? ` <span class="muted">${Math.round(it.face_quality)}/100</span>` : ""}</td>
       <td class="num">${it.blur != null ? it.blur : "—"}</td>
@@ -767,16 +769,31 @@ $("#fGrid").addEventListener("click", async (e) => {
 $("#fNext").addEventListener("click", () => loadFound(false));
 $("#fExport").addEventListener("click", async () => {
   const total = F.data ? F.data.total : 0;
+  const params = foundParams();
+  // что выбрано: раздел и каждый заданный фильтр — ровно это и уйдёт в архив
+  const section = {good: "годные", rejected: "отклонённые", all: "все лица"}[F.status] || F.status;
+  const chosen = Object.keys(params).filter((k) => k !== "status").length;
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("exportOpts") || "{}"); } catch (e) { saved = {}; }
+  const box = (id, key, text, hint) => `<label style="display:block;margin:4px 0"><input type="checkbox" id="${id}"${saved[key] ? " checked" : ""}> ${text}` +
+    (hint ? ` <span class="hint">${hint}</span>` : "") + "</label>";
   const ok = await dialog({title: `Выгрузить ${total} лиц в zip?`,
-    html: `Кропы «как на документы» и таблицы (откуда снимок, признаки, качество, поворот) — как <code>scraper export --zip</code>.<br>
+    html: `Раздел «${esc(section)}»${chosen ? `, фильтров задано: ${chosen}` : ", без фильтров"} — в архив уйдут ровно найденные лица.<br>
+      Всегда: кропы «как на документы» (вся рамка с лицом) и таблицы — откуда снимок, признаки, качество, поворот.
+      <div style="margin:8px 0">${box("xOrig", "originals", "исходные фото целиком", "(папка originals/, по одному файлу на снимок)")}
+      ${box("xXlsx", "xlsx", "таблица Excel (faces.xlsx)", "")}
+      ${box("xSens", "sensitive", "тон кожи и этническая группа", "(по умолчанию не выгружаются)")}</div>
       <span class="hint">Архив ляжет в папку export/ проекта; ссылка на скачивание появится здесь. Большая выгрузка — до нескольких минут.</span>`,
     ok: "Выгрузить"});
   if (!ok) return;
+  const options = {originals: $("#xOrig").checked, xlsx: $("#xXlsx").checked, sensitive: $("#xSens").checked};
+  try { localStorage.setItem("exportOpts", JSON.stringify(options)); } catch (e) { /* без памяти браузера — не страшно */ }
   $("#fExport").disabled = true; $("#fExport").textContent = "Собираю архив…";
   try {
-    const r = await post("search/export", {params: foundParams()});
+    const r = await post("search/export", {params, options});
     const mb = (r.bytes / 1e6).toFixed(1);
-    await dialog({title: "Архив готов", html: `Лиц: <b>${r.faces}</b>, ${mb} МБ.<br><code>${esc(r.path)}</code>` +
+    await dialog({title: "Архив готов", html: `Лиц: <b>${r.faces}</b>` + (options.originals ? `, исходных фото: <b>${r.originals || 0}</b>` : "") +
+      `, ${mb} МБ.<br><code>${esc(r.path)}</code>` +
       (r.download ? `<br><a href="${esc(r.download)}" download>Скачать архив</a>` : ""), ok: "Закрыть", cancel: null});
   } catch (err) { toast("Выгрузка: " + err.message, true); }
   finally { $("#fExport").disabled = false; $("#fExport").textContent = "Выгрузить найденное (zip)"; }

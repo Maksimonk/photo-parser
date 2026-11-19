@@ -135,6 +135,15 @@ def _frame_for(face: dict[str, Any], s: CropSettings, angle: float) -> fr.Frame:
                        max_margin=s.max_margin)
 
 
+def frame_height(face: dict[str, Any], cfg: AnalysisConfig) -> float:
+    """Высота кадра кропа лица на исходном фото, px (D-084): тот же кадр, что в папке лиц и рамкой на фото.
+
+    ``face`` — x, y, w, h и (по возможности) ``boxes`` — рамки детекторов (``frame.attach_boxes``).
+    Наклон головы размер кадра не меняет (кадр только поворачивается) — считается без него.
+    """
+    return float(_frame_for(face, CropSettings.from_config(cfg), 0.0).size[1])
+
+
 def crop_box(x: float, y: float, w: float, h: float, s: CropSettings) -> tuple[int, int, int, int]:
     """Рамка кропа без поворота по одной рамке лица (может выходить за кадр): (x0, y0, x1, y1)."""
     frame = _frame_for({"x": x, "y": y, "w": w, "h": h}, s, 0.0)

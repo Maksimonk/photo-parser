@@ -17,7 +17,7 @@ from parser.browsers import pin as _pin_browsers  # noqa: E402
 use_local_browsers()
 _pin_browsers()
 
-# Строгий порог размера лица (400 px по высоте лица, D-057, D-078) — правило владельца для настоящих
+# Строгие пороги размера (кадр лица 400 px, D-084; высота лица, D-078) — правило владельца для настоящих
 # снимков. Тестовые картинки мелкие, и многие модули тестов создают настройки при импорте, поэтому
 # правило выключено на весь сеанс заранее (до сбора тестов); свои тесты — test_strict, с явным порогом.
 # Автоудаление фото без лиц (D-078) — так же: тесты с картинками без лиц не должны терять файлы;
@@ -25,6 +25,7 @@ _pin_browsers()
 import parser.analysis.config as _analysis_config  # noqa: E402
 
 _analysis_config.MIN_FACE_HEIGHT_PX = 0
+_analysis_config.MIN_FACE_FRAME_PX = 0
 _analysis_config.AUTO_DELETE_NO_FACE = False
 
 

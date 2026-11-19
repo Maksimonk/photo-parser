@@ -264,3 +264,12 @@ def test_pose_columns_and_angle_filters(world):
     assert {r["face_id"] for r in _csv(zf, "faces.csv")} == {"1"}
     _, zf = _run(world, filters=ez.ExportFilters(face_ids=[3, 4]))  # вкладка «Найдено»: ровно эти лица
     assert {r["face_id"] for r in _csv(zf, "faces.csv")} == {"3", "4"}
+
+
+def test_found_faces_export_keeps_any_section_with_originals(world):
+    """«Выгрузить найденное» из любого раздела «Лиц» (D-084): ровно выбранные лица, даже ложные, и исходники."""
+    _, zf = _run(world, filters=ez.ExportFilters(face_ids=[4, 5]), include_originals=True)
+    assert {r["face_id"] for r in _csv(zf, "faces.csv")} == {"4", "5"}  # 5 — low_confidence, но выбран человеком
+    assert [n for n in zf.namelist() if n.startswith("originals/")] == ["originals/s2.jpg"]
+    _, zf = _run(world)  # без списка ложные лица по-прежнему не выгружаются
+    assert "5" not in {r["face_id"] for r in _csv(zf, "faces.csv")}
