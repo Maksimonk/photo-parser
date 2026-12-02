@@ -1917,7 +1917,8 @@ def run_analysis(
                 try:
                     summary["folders"] = folders.sync(
                         db, data_dir=dataset_root, collector_path=collector_path, out_dir=photos_dir(),
-                        crop=folders.CropSettings.from_config(cfg), log=log)
+                        crop=folders.CropSettings.from_config(cfg), log=log,
+                        bg=_bg_settings(cfg))
                     log(f"[+] папки {photos_dir()}: {summary['folders']}")
                 except Exception as exc:  # noqa: BLE001 — папки не роняют анализ
                     note(f"папки фото не обновлены: {type(exc).__name__}: {exc}")
@@ -1970,6 +1971,13 @@ def _photo_dups_recheck(db: Database, queue: JobQueue, data_dir: str, now: Calla
     except Exception as exc:  # noqa: BLE001 — проверка дублей не роняет анализ
         log(f"[!] дубли фото: проверка прежних почти-дублей не удалась: {type(exc).__name__}: {exc}")
         return 0
+
+
+def _bg_settings(cfg: AnalysisConfig) -> Any:
+    """Фон «как на паспорт» для папок (D-091); в тестах выключен (PHOTO_PARSER_FACE_BG=0)."""
+    from .background import BgSettings
+
+    return BgSettings.from_config(cfg)
 
 
 def _criteria_pass(db: Database, cfg: AnalysisConfig, collector_path: str, data_dir: str,

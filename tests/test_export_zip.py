@@ -273,3 +273,29 @@ def test_found_faces_export_keeps_any_section_with_originals(world):
     assert [n for n in zf.namelist() if n.startswith("originals/")] == ["originals/s2.jpg"]
     _, zf = _run(world)  # без списка ложные лица по-прежнему не выгружаются
     assert "5" not in {r["face_id"] for r in _csv(zf, "faces.csv")}
+
+
+def test_passport_background_version_next_to_crops(world, monkeypatch):
+    """Фон «как на паспорт» (D-091): в архиве faces/ и faces_bg/ с теми же именами, замеры — в faces.csv."""
+    from parser.analysis import background as bgm
+
+    class Fake:
+        def person(self, bgr):
+            m = np.zeros(bgr.shape[:2], np.float32)
+            m[bgr.shape[0] // 4:, bgr.shape[1] // 4: 3 * bgr.shape[1] // 4] = 1
+            return m
+
+        def face_points(self, bgr):
+            return None
+
+    monkeypatch.setenv("PHOTO_PARSER_FACE_BG", "1")
+    monkeypatch.setattr(bgm.Tools, "get", classmethod(lambda cls, log=None: Fake()))
+    result, zf = _run(world, filters=ez.ExportFilters(face_ids=[1, 3]))
+    names = zf.namelist()
+    plain = sorted(n[len("faces/"):] for n in names if n.startswith("faces/") and n.endswith(".jpg"))
+    with_bg = sorted(n[len("faces_bg/"):] for n in names if n.startswith("faces_bg/"))
+    assert plain and plain == with_bg and result["counts"]["faces_bg/"] == 2
+    rows = {r["face_id"]: r for r in _csv(zf, "faces.csv")}
+    assert rows["1"]["crop_bg_file"].startswith("faces_bg/") and float(rows["1"]["bg_light"]) > 90
+    manifest = json.loads(zf.read("manifest.json"))
+    assert manifest["passport_background"]["folder"] == "faces_bg/"

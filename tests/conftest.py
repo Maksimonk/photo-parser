@@ -13,6 +13,8 @@ import pytest
 os.environ["PHOTO_PARSER_MIN_IMAGE_SIZE"] = "0x0"
 # запрет сна на время сбора (D-087) — не в тестах: свои тесты — test_keepawake
 os.environ["PHOTO_PARSER_KEEP_AWAKE"] = "0"
+# фон «как на паспорт» (D-091) — вторая версия кропов, нужны модели MediaPipe: свои тесты — test_background
+os.environ["PHOTO_PARSER_FACE_BG"] = "0"
 
 from parser.db import Database, ImageRepository, RunRepository, initialize_database
 

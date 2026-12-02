@@ -358,6 +358,8 @@ const fmt = (v, d = 2) => (v === null || v === undefined || v === "") ? "—" : 
 let SUMMARY = null;
 // настройки вида в этом браузере (может не быть: приватный режим)
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+// блок «Фон как на паспорт» в карточке: открыт / свёрнут — запоминается
+document.addEventListener("toggle", (e) => { if (e.target.classList && e.target.classList.contains("bgcmp")) lsSet("bgcmp", e.target.open ? "1" : "0"); }, true);
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* без хранилища — только на этот раз */ } };
 const undoStack = [];  // «Быстрая проверка»: {face_id, attribute} или {batch: ключ отмены}
 
@@ -1590,6 +1592,12 @@ async function openFace(faceId, ids) {
       <div>${d.found && d.found.cone != null ? `поворот головы: <b>${Math.round(d.found.cone)}°</b>${d.found.direction ? ` (${esc(d.found.direction)})` : ""} при пороге ${d.found.max_cone}° · ` : ""}${d.level && d.level.measured != null ? `наклон набок ${d.level.measured > 0 ? "+" : ""}${d.level.measured.toFixed(1)}°${d.level.rotated ? " — кроп выпрямлен" : ""} · ` : ""}качество: <b>${esc(qualityWord(d.quality) || "ещё не посчитано")}</b> ·${d.found && d.found.blur != null ? ` размытость: <b>${d.found.blur}</b>/100 ·` : ""}
         ${d.found && d.found.status !== "good" ? `<span class="bad">не в годных: ${esc(d.found.why || rej || "")}</span>` : rej ? `<span class="bad">отбраковано: ${esc(rej)}</span>` : "годное лицо"}</div>
       ${window.strictCard ? strictCard(d) : ""}
+      <details class="bgcmp" ${lsGet("bgcmp") === "0" ? "" : "open"}><summary>Фон «как на паспорт»: до / после</summary>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+          <figure style="margin:0"><img src="/face/${d.face_id}.jpg" style="height:220px" alt=""><figcaption class="hint">кроп как есть</figcaption></figure>
+          <figure style="margin:0"><img src="/face_bg/${d.face_id}.jpg?mode=blur_white" style="height:220px" alt="" onerror="this.closest('figure').innerHTML='<span class=hint>нет модели сегментации: python -m scraper models download mp_selfie</span>'"><figcaption class="hint">сильно размыт и осветлён</figcaption></figure>
+          <figure style="margin:0"><img src="/face_bg/${d.face_id}.jpg?mode=white" style="height:220px" alt="" onerror="this.closest('figure').remove()"><figcaption class="hint">однотонный</figcaption></figure>
+        </div><div class="hint">Линия лица по точкам не трогается. Включить / выключить версию с фоном, режим, силу размытия и осветления, цвет — «Управление → Настройки анализа → Фон «как на паспорт»».</div></details>
       ${window.visCard ? visCard(d) : ""}
       ${d.flags.length ? `<div><b>Вопросы по лицу</b>${flagsTable(d.flags)}</div>` : ""}
       ${d.detector === "manual" && d.reject_reason !== "manual_removed" ? '<div class="actions"><button class="btn" id="removeManual">Убрать это лицо (добавлено вручную)</button></div>' : ""}</div>

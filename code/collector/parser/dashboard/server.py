@@ -1379,6 +1379,20 @@ def _make_handler(ctx: _DashboardContext):
                 self._send_stream("application/zip", chunks(), {
                     "Content-Disposition": f'attachment; filename="{os.path.basename(archive)}"'})
                 return
+            if path.startswith("/face_bg/") and path.endswith(".jpg"):  # фон «как на паспорт» (D-091)
+                from . import review_api
+
+                try:
+                    face_id = int(path[len("/face_bg/"):-len(".jpg")])
+                except ValueError:
+                    self._send_error(404, "not found")
+                    return
+                body = review_api.face_bg_preview(face_id, ctx, (query.get("mode") or [None])[0])
+                if body is None:
+                    self._send_error(404, "нет кропа или модели сегментации (python -m scraper models download mp_selfie)")
+                    return
+                self._send(200, "image/jpeg", body)
+                return
             if path.startswith("/face/") and path.endswith(".jpg"):
                 from . import review_api
 

@@ -137,6 +137,18 @@ def register(subparsers: Any) -> None:
     samples.add_argument("--profile", choices=("fast", "balanced", "max"), default=None)
     samples.set_defaults(func=cmd_samples)
 
+    bg_report = subparsers.add_parser(
+        "bg-report",
+        help="PDF «фон как на паспорт»: до / после на годных лицах (D-091) → export/background-report-….pdf",
+        description=("Годные лица (по очереди с разных сайтов): исходный кроп, сильное размытие и осветление, "
+                     "однотонный фон, маска с линией лица; анализ границ — сохранность линии лица, однородность "
+                     "и светлота фона. Исходники и базы не меняются."),
+    )
+    bg_report.add_argument("--limit", type=int, default=40, help="сколько лиц (по умолчанию 40)")
+    bg_report.add_argument("--domain", default=None, help="только с этого сайта")
+    bg_report.add_argument("--out", default=None, metavar="FILE.pdf", help="куда (по умолчанию export/)")
+    bg_report.set_defaults(func=cmd_bg_report)
+
     photos = subparsers.add_parser(
         "photos",
         help="папки для человека: все фото, каждое лицо отдельно, фото с рамками → data/photos",
@@ -545,6 +557,29 @@ def cmd_export(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
     if result.get("error"):
         out(f"[!] export: {result['error']}")
         return 1
+    return 0
+
+
+def cmd_bg_report(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
+    """PDF «фон как на паспорт» (D-091)."""
+    import time
+
+    from .. import config as base_config
+    from .background_report import build
+    from .config import export_dir, load_config
+
+    cfg = load_config(warn=out)
+    collector_db, analysis_db = db_paths(args)
+    target = args.out or os.path.join(export_dir(), f"background-report-{time.strftime('%Y%m%d-%H%M%S')}.pdf")
+    try:
+        res = build(cfg, analysis_path=analysis_db or base_config.analysis_db_path(),
+                    collector_path=collector_db or base_config.db_path(), data_dir=base_config.data_dir(),
+                    out_path=target, limit=max(1, int(args.limit)), domain=args.domain, log=out)
+    except RuntimeError as exc:
+        out(f"[!] отчёт по фону: {exc}")
+        return 1
+    out(f"[+] отчёт по фону: {res['path']} — лиц {res['faces']}, страниц {res['pages']}; линия лица: "
+        f"среднее {res['face_line_mean']}, минимум {res['face_line_min']}")
     return 0
 
 

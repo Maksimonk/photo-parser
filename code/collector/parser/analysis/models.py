@@ -220,6 +220,19 @@ REGISTRY: dict[str, ModelSpec] = {
         task="landmarks",
         license="Apache-2.0",
     ),
+    # сегментация человека (D-091): фон кропа — светлый / белый, человек целиком (волосы, плечи, одежда);
+    # sha256 закреплён по загрузке 2026-12-03 (Google публикует только файл, версия 1 = latest)
+    "mp_selfie": ModelSpec(
+        name="mp_selfie",
+        url=("https://storage.googleapis.com/mediapipe-models/image_segmenter/"
+             "selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite"),
+        sha256="c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0",
+        filename="selfie_multiclass_256x256.tflite",
+        size=16_371_837,
+        description="MediaPipe Image Segmenter selfie_multiclass: фон, волосы, кожа, лицо, одежда, аксессуары",
+        task="segment",
+        license="Apache-2.0",
+    ),
     "parsing_r18": ModelSpec(
         name="parsing_r18",
         url="https://github.com/yakhyo/face-parsing/releases/download/v0.0.1/resnet18.onnx",

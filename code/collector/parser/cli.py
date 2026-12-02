@@ -56,7 +56,7 @@ EXIT_PROBLEMS = 1
 # все команды анализа: если пакет анализа не грузится, они всё равно есть и объясняют, что ставить
 ANALYSIS_COMMANDS = ("analyze", "reanalyze", "export", "photos", "compare-models", "calibrate",
                      "models", "datasets", "identity", "attributes", "quality", "dups", "train", "pose", "samples",
-                     "analysis", "dedup")
+                     "analysis", "dedup", "bg-report")
 # при запуске сверяют окружение с кодом (D-077); долгоживущие serve и watch — потоком upkeep
 SHORT_SYNC_COMMANDS = ("run", "resume", "analyze", "reanalyze")
 

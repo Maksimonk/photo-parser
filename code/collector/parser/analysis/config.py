@@ -223,6 +223,16 @@ class AnalysisConfig:
     face_crop_others: str = "blur"
     # прежний ключ (D-055): false — как face_crop_others = off
     face_crop_blur_others: bool = True
+    # фон «как на паспорт» (D-091, analysis/background.py): вторая версия каждого кропа — человек как есть
+    # (линия лица по точкам не трогается), фон светлый однородный; исходный кроп остаётся рядом.
+    # face_bg_enabled — делать ли вторую версию; face_bg_mode: blur_white — сильное размытие по Гауссу
+    # и осветление, white — однотонный фон; face_bg_blur — сила размытия (σ = доля × 25 % высоты
+    # кадра); face_bg_lighten — 0 размытый фон как есть … 1 цвет face_bg_color
+    face_bg_enabled: bool = True
+    face_bg_mode: str = "blur_white"
+    face_bg_blur: float = 0.6
+    face_bg_lighten: float = 0.9
+    face_bg_color: str = "#FFFFFF"
     # перед моделями (поворот головы, атрибуты, возраст/пол…) соседние лица закрываются серым:
     # модель с запасом вокруг лица анализирует только своё лицо (D-063); ответы таких лиц
     # пишутся с версией «+iso» и пересчитываются сами
@@ -394,6 +404,8 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
             raise ValueError(f"{name}: ожидался список")
         return [str(item).strip() for item in items if str(item).strip()]
     choices = {"face_crop_mode": ("id", "tight"), "face_crop_others": ("blur", "trim", "cover", "off"),
+               "face_bg_mode": ("blur_white", "white"),
+               "face_bg_color": ("#FFFFFF", "#F5F5F5", "#EBEBEB", "#E6EEF7"),
                "face_crop_padding": ("replicate", "white"),
                "pose_uncertain": ("reject", "ask")}
     if name in choices:

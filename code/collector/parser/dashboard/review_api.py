@@ -576,6 +576,84 @@ def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
     return data
 
 
+BG_PREVIEW_SIZE = 512  # превью «до / после» в карточке лица
+
+
+def face_bg_preview(face_id: int, ctx: Any, mode: Optional[str] = None) -> Optional[bytes]:
+    """Кроп с фоном «как на паспорт» (D-091), JPEG ≤ 512 px, кэш рядом с превью; ``mode`` — сравнить режим."""
+    import dataclasses
+
+    from ..analysis import frame as fr
+    from ..analysis.background import MODES, BgSettings, Tools, neighbour_boxes, passport_version
+    from ..analysis.folders import crop_frame, face_crop
+
+    crop = _crop_settings()
+    db = _db(ctx.analysis_path)
+    if db is None or crop is None:
+        if db is not None:
+            db.close()
+        return None
+    try:
+        row = db.query_one("SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.landmarks_json, a.path FROM faces f "
+                           "JOIN analysis_images a ON a.sha256 = f.sha256 WHERE f.face_id = ?", (face_id,))
+        face = dict(row) if row is not None else None
+        if face is not None:
+            from ..analysis.pose import level as lv
+            from ..analysis.quality import NOT_REAL_FACES
+
+            lv.attach(db.query_all, [face])
+            fr.attach_boxes(db.query_all, [face])
+            fr.attach_others(db.query_all, [face], skip=NOT_REAL_FACES)
+    finally:
+        db.close()
+    if face is None or not face["path"]:
+        return None
+    bg = BgSettings.from_config(_analysis_config())
+    if mode in MODES:
+        bg = dataclasses.replace(bg, mode=mode)
+    frame = crop_frame(face, crop)[0]
+    cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), THUMBS_DIR, "bg")
+    hidden = fr.others_key(frame, face.get("others") or [], face)
+    tag = hashlib.sha1(f"{crop.key()}:{bg.key()}:{hidden}:{frame.x0},{frame.y0},{frame.x1},{frame.y1},"
+                       f"{frame.angle:.1f}".encode()).hexdigest()[:12]
+    cached = os.path.join(cache_dir, f"{face_id}-{tag}.jpg")
+    if os.path.isfile(cached):
+        with open(cached, "rb") as fh:
+            return fh.read()
+    tools = Tools.get()
+    if tools is None:
+        return None
+    import cv2
+
+    from ..analysis.decode import decode, read_bytes, to_bgr
+
+    try:
+        bgr = to_bgr(decode(read_bytes(os.path.join(ctx.data_dir, face["path"]))).rgb)
+    except Exception:  # noqa: BLE001 — файла нет / битый
+        return None
+    image = face_crop(bgr, face, crop)[0]
+    scale = min(1.0, BG_PREVIEW_SIZE / max(image.shape[:2]))
+    boxes = neighbour_boxes(frame, face, face.get("others") or [])
+    if scale < 1.0:  # сегментация и точки — на уменьшенном кропе (быстрее, превью и так меньше)
+        image = cv2.resize(image, (max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale))),
+                           interpolation=cv2.INTER_AREA)
+        boxes = [tuple(v * scale for v in b) for b in boxes]
+    out, _info = passport_version(image, bg, tools, boxes)
+    ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        return None
+    data = buf.tobytes()
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = f"{cached}.tmp-{os.getpid()}"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, cached)
+    except OSError:
+        pass
+    return data
+
+
 def person_face_id(person_id: int, ctx: Any) -> Optional[int]:
     """Лицо, которым показывать человека: выбранное вручную, иначе лучшее, иначе любое."""
     db = _db(ctx.analysis_path)

@@ -439,7 +439,12 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
     for f in selected:
         by_sha.setdefault(f["sha256"], []).append(f)
     crop_info: dict[int, dict[str, Any]] = {}
-    crops = errors = 0
+    crops = errors = bg_crops = 0
+    # фон «как на паспорт» (D-091): рядом с каждым кропом — faces_bg/<то же имя>
+    from .background import BgSettings, Tools, neighbour_boxes, passport_version
+
+    bg = BgSettings.from_config(cfg)
+    bg_tools = Tools.get(log=log) if bg.enabled else None
     for sha, faces in by_sha.items():
         rel = fresh.get(sha) or faces[0]["a_path"] or ""
         bgr, alpha_png = None, False
@@ -469,9 +474,26 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                                             "blurred_others": int(f.get("blurred_others") or 0),
                                             "rotated": round(rotated, 2), "level_note": note}
             crops += 1
+            if bg_tools is not None:
+                try:
+                    from .folders import crop_frame
+
+                    frame = crop_frame(f, crop)[0]
+                    bg_image, bg_info = passport_version(image, bg, bg_tools,
+                                                         neighbour_boxes(frame, f, f.get("others") or []))
+                    bg_entry = "faces_bg/" + entry[len("faces/"):].rsplit(".", 1)[0] + ".jpg"
+                    archive.put(bg_entry, jpeg_bytes(bg_image, cfg.export_jpeg_quality), stored=True)
+                    crop_info[int(f["face_id"])].update(bg_file=bg_entry, bg_face_line=bg_info.get("face_line"),
+                                                        bg_light=bg_info.get("bg_light_after"),
+                                                        bg_std=bg_info.get("bg_std_after"))
+                    bg_crops += 1
+                except Exception as exc:  # noqa: BLE001 — одно лицо не роняет выгрузку
+                    crop_info[int(f["face_id"])]["bg_error"] = f"{type(exc).__name__}: {exc}"
         if len(crop_info) % 2000 < len(faces):
             log(f"[*] export --zip: кропов {crops}/{len(ids)}")
     counts["faces/"] = crops
+    if bg_tools is not None:
+        counts["faces_bg/"] = bg_crops
 
     # 3) атрибуты: список столбцов (без чувствительных, если не просили)
     attrs = sorted({r[0] for r in conn.execute(
@@ -483,7 +505,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                  "person_id", "is_best",
                  "accepted", "excluded", "open_flags", "crop_file", "crop_black_fill", "crop_blurred_faces", "crop_error",
                  "head_tilt", "crop_rotated", "crop_rotation_note",
-                 "alpha_share", "cutout"]
+                 "alpha_share", "cutout", "crop_bg_file", "bg_face_line", "bg_light", "bg_std"]
     for a in attrs:
         face_cols += [a, f"{a}__source", f"{a}__confidence"]
     xlsx_rows: Optional[list[list[Any]]] = [] if xlsx and len(ids) <= XLSX_MAX_ROWS else None
@@ -513,7 +535,8 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                        accepted, int(bool(f["excluded"])), int(f["open_flags"] or 0), ci.get("file"),
                        ci.get("black_fill"), ci.get("blurred_others"), ci.get("error"),
                        f["level"].measured if f.get("level") else None, ci.get("rotated"), ci.get("level_note"), _r(alpha_of.get(f["sha256"])),
-                       int(is_cutout.get(f["sha256"], False))]
+                       int(is_cutout.get(f["sha256"], False)), ci.get("bg_file"), ci.get("bg_face_line"),
+                       ci.get("bg_light"), ci.get("bg_std")]
                 for a in attrs:
                     e = eff.get(fid, {}).get(a)
                     if e is None:
@@ -692,6 +715,16 @@ def _git_commit() -> Optional[str]:
     return out.stdout.strip() or None if out.returncode == 0 else None
 
 
+def _bg_manifest(cfg: AnalysisConfig) -> dict[str, Any]:
+    """Версия кропов с фоном «как на паспорт» (D-091): обработанная, не исходный снимок."""
+    from .background import BG_CODE_VERSION, MODE_LABELS, BgSettings
+
+    bg = BgSettings.from_config(cfg)
+    return {**asdict(bg), "key": bg.key(), "code_version": BG_CODE_VERSION, "mode_label": MODE_LABELS.get(bg.mode),
+            "folder": "faces_bg/",
+            "note": "фон заменён (сегментация MediaPipe + овал лица по точкам); человек и линия лица — как на исходнике"}
+
+
 def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig, filters: ExportFilters,
               crop: Any, crop_code: int, counts: dict[str, int], files: dict[str, dict[str, Any]],
               hidden: set[str], sensitive: frozenset[str], analysis_path: str, collector_path: str,
@@ -732,6 +765,7 @@ def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig
         "verified_definition": "текущая ручная метка со значением или ручное решение keep/drop по дублю",
         "crop": {**asdict(crop), "key": crop.key(), "code_version": crop_code,
                  "jpeg_quality": cfg.export_jpeg_quality, "alpha_fill": ALPHA_FILL_TAG, "keep_alpha": keep_alpha},
+        "passport_background": _bg_manifest(cfg),
         "cutout_definition": f"доля пикселей с альфой < 128 не меньше {cfg.cutout_min_share:g} (фон удалён)",
         "profile": cfg.profile,
         "models": {name: sorted(v) for name, v in sorted(models.items())},
