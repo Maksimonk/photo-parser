@@ -261,6 +261,14 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
 
 def _found_count(db: Database) -> int:
     """Годные лица — как вкладка «Найдено» по умолчанию (значок «Лица» на дашборде)."""
+    from ..analysis.criteria import custom_good
+
+    if custom_good():  # «Критерии годных» владельца (D-088)
+        row = db.query_one(
+            "SELECT COUNT(*) AS n FROM face_verdicts v JOIN faces f ON f.face_id = v.face_id "
+            "JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected' "
+            "WHERE v.good = 1 AND f.face_id NOT IN (SELECT face_id FROM excluded_faces)")
+        return int(row["n"]) if row else 0
     row = db.query_one(
         "SELECT COUNT(*) AS n FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected' "
         "WHERE f.reject_reason IS NULL AND f.face_id NOT IN (SELECT face_id FROM excluded_faces)")

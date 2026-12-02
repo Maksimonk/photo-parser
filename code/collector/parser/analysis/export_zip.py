@@ -247,7 +247,12 @@ def _where(filters: ExportFilters, cfg: Optional[AnalysisConfig] = None) -> tupl
         where.append(f"f.face_id IN ({sql})")
         params += angle_params
     elif filters.accepted_only:
-        where += ["f.reject_reason IS NULL", "ex.face_id IS NULL"]
+        from .criteria import custom_good
+
+        if custom_good():  # «Критерии годных» владельца (D-088): годные — по их вердикту
+            where += ["f.face_id IN (SELECT face_id FROM face_verdicts WHERE good = 1)", "ex.face_id IS NULL"]
+        else:
+            where += ["f.reject_reason IS NULL", "ex.face_id IS NULL"]
     if filters.face_ids:
         where.append("f.face_id IN (SELECT value FROM json_each(?))")
         params.append(json.dumps([int(i) for i in filters.face_ids]))

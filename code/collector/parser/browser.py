@@ -2416,12 +2416,7 @@ def _capture_page(
         else:
             if attach:
                 capture.attach(page)
-            if getattr(page.context, "_parser_shared", None) is None:
-                # во вкладках общего браузера (D-079) фокус не выхватываем: он у человека / капчи
-                try:
-                    page.bring_to_front()
-                except Exception:  # noqa: BLE001
-                    pass
+            # вперёд не выводим (D-087): окно сбора не всплывает поверх других программ
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as e:  # noqa: BLE001
         report(
@@ -2958,6 +2953,7 @@ def _browser_session_body(
                     launch_args.append("--remote-debugging-port=0")
                     context_kwargs.update(handle_sigint=False, handle_sigterm=False, handle_sighup=False)
                 context = p.chromium.launch_persistent_context(user_data_dir, **context_kwargs)
+                context._parser_persistent = True  # свои вкладки — в фоне (tabs._background_page, D-087)
                 close_context = True
                 ensure_guard()  # убьёт браузер, если этот процесс умрёт, не закрыв его
                 if not remote_debugging:

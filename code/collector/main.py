@@ -943,6 +943,10 @@ def _run_capture_locked(args, images, runs, links) -> int:
 
     # номер прогона — атомарно: воркеры стартуют одновременно
     run_no = runs.allocate() if runs is not None else next_run_number(runs=runs)
+    # окна сбора не всплывают поверх других программ (D-087); при капче — только с настройкой
+    from parser.captcha.assist import set_raise_window
+
+    set_raise_window(bool(getattr(args, "captcha_bring_to_front", False)))
     store = ImageStore(
         run_no=run_no,
         images=images,

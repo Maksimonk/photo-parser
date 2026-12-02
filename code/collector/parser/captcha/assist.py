@@ -25,6 +25,15 @@ class CaptchaSession:
 
 
 _session: Optional[CaptchaSession] = None
+# выводить ли окно браузера вперёд при капче (настройка captcha_bring_to_front, по умолчанию нет):
+# владелец — «страница появлялась поверх всего», окна сбора не всплывают никогда; капча ждёт вас
+# в окне браузера там, где оно есть, без отдельного окна (в режиме без окна — домен в карантин)
+_raise_window = False
+
+
+def set_raise_window(value: bool) -> None:
+    global _raise_window
+    _raise_window = bool(value)
 
 
 def bind_session(*, playwright: Any, headed: bool, channel: str = "chromium",
@@ -84,6 +93,8 @@ class FrontTurn:
 
 
 def _front(page) -> None:
+    if not _raise_window:
+        return  # вкладка становится первой в очереди капч, но окно поверх других программ не выходит
     try:
         page.bring_to_front()
     except Exception:  # noqa: BLE001
@@ -270,8 +281,13 @@ def handle_if_captcha(
         with pause_keys(), user_control(page, "капча"):
             if is_headed:
                 wait_for_captcha_clear(page, timeout_seconds=wait_s, turn=turn)
-            else:
+            elif _raise_window:
                 _open_headed_solver(page, timeout_seconds=wait_s)
+            else:
+                # без окна отдельное окно Chrome не открывается (оно всплыло бы поверх всего):
+                # страница отложится, домен — в карантин; пройти капчу — «Управление → Карантин»
+                print("[*] Капча в режиме без окна: окно не открываю — домен уйдёт в карантин; пройти капчу — "
+                      "«Управление → Карантин (капча) → Продолжить сейчас» с галкой «я у компьютера»")
     finally:
         turn.release()
     still = page_captcha_reason(page)

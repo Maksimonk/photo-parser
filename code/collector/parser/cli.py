@@ -1445,6 +1445,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .upkeep import ensure_environment
 
         ensure_environment()
+    awake = None
+    if getattr(ns, "command", "") in ("run", "resume", "watch", "monitor") and getattr(ns, "slot", None) is None:
+        # сбор идёт — компьютер не засыпает (D-087); воркеры живут под координатором, им не нужно
+        from .keepawake import start as keep_awake
+
+        awake = keep_awake()
     try:
         return int(ns.func(ns) or 0)
     except SchemaTooNew as exc:
@@ -1453,6 +1459,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SchemaHistoryMismatch as exc:
         print(f"[!] {exc}")
         return EXIT_PROBLEMS
+    finally:
+        if awake is not None:
+            from .keepawake import stop as release_awake
+
+            release_awake(awake)
 
 
 if __name__ == "__main__":

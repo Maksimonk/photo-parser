@@ -411,8 +411,12 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     # --- лица и рамки: по картинкам анализа -----------------------------------------
     faces_by_sha: dict[str, list[dict[str, Any]]] = {}
     from . import alpha
-    from .layout import bucket_for_reason
+    from .criteria import CRITERIA_REASON, RELAXED, custom_good
+    from .layout import ACCEPTED, bucket_for_reason, face_bucket
     from .pose import store as pose_store
+
+    verdicts = ({int(r["face_id"]): bool(r["good"]) for r in adb.query_all("SELECT face_id, good FROM face_verdicts")}
+                if custom_good() else None)
 
     # прозрачность у картинок, разобранных до её замера: их кропы были на чёрном — пересобрать
     alpha.backfill(adb, data_dir, log=log)
@@ -429,6 +433,10 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         # «под вопросом» — итог фильтра позы (ручная метка «поворот головы» сильнее)
         face["decision"] = pose_store.effective(adb, int(face["face_id"]))[0] if face["reject_reason"] is None else "reject"
         face["bucket"] = bucket_for_reason(face["reject_reason"], face["decision"])
+        if verdicts is not None and int(face["face_id"]) in verdicts and (
+                face["reject_reason"] is None or face["reject_reason"] in RELAXED):
+            # «Критерии годных» владельца (D-088): годное — в accepted, не прошедшее — rejected/criteria
+            face["bucket"] = ACCEPTED if verdicts[int(face["face_id"])] else face_bucket("reject", CRITERIA_REASON)
         faces_by_sha.setdefault(r["sha256"], []).append(face)
     from .pose import level as lv
 

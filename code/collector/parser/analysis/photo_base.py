@@ -217,12 +217,6 @@ def delete_no_face(db: Database, collector_path: str, image_ids: list[int], *, d
     остальные номера пропускаются. ``auto`` — ещё и условия автоудаления (``_AUTO_ONLY``). Пока
     идёт сбор — отказ (в базу сбора пишет он). Вернуть — ``restore_deleted`` (``scraper restore-deleted``).
     """
-    import datetime as _dt
-    import json
-    import shutil
-
-    from .. import config as base_config
-    from ..db import ImageRepository
     from ..locks import any_collecting
 
     if any_collecting():
@@ -241,6 +235,25 @@ def delete_no_face(db: Database, collector_path: str, image_ids: list[int], *, d
     shas = sorted({r["sha256"] for r in rows if r["sha256"]})
     if not shas:
         return {"deleted": 0, "skipped": len(ids), "files": 0, "photos": 0}
+    res = quarantine_photos(collector_path, shas, data_dir=data_dir, now=now, tag="no-face" if auto else "",
+                            reason=AUTO_REASON if auto else MANUAL_REASON, quarantine_root=quarantine_root)
+    return {**res, "skipped": len(ids) - len(rows)}
+
+
+def quarantine_photos(collector_path: str, shas: list[str], *, data_dir: str, now: float, tag: str, reason: str,
+                      quarantine_root: Optional[str] = None) -> dict[str, Any]:
+    """Файлы снимков ``shas`` — в карантин ``collector/deleted/<время>[-tag]/`` (``manifest.json``: что
+    откуда), строки сбора — ``deleted``. Вернуть — ``restore_deleted``. Пока идёт сбор — отказ."""
+    import datetime as _dt
+    import json
+    import shutil
+
+    from .. import config as base_config
+    from ..db import ImageRepository
+    from ..locks import any_collecting
+
+    if any_collecting():
+        raise RuntimeError("идёт сбор — удалять можно, когда он закончится")
     cdb = Database(collector_path)
     try:
         # файл один на содержимое: все строки с этим sha (повторы картинки) уходят вместе
@@ -253,7 +266,7 @@ def delete_no_face(db: Database, collector_path: str, image_ids: list[int], *, d
                 "AND download_status IN ('downloaded', 'duplicate')", chunk)
         stamp = _dt.datetime.fromtimestamp(now).strftime("%Y%m%d-%H%M%S")
         root = quarantine_root or os.path.join(base_config.collector_dir(), DELETED_DIRNAME)
-        quarantine = os.path.join(root, stamp + ("-no-face" if auto else ""))
+        quarantine = os.path.join(root, stamp + (f"-{tag}" if tag else ""))
         moved, manifest = 0, []
         for path in sorted({r["path"] for r in files}):
             src = os.path.join(data_dir, path)
@@ -268,13 +281,11 @@ def delete_no_face(db: Database, collector_path: str, image_ids: list[int], *, d
         if manifest:
             os.makedirs(quarantine, exist_ok=True)
             with open(os.path.join(quarantine, "manifest.json"), "w", encoding="utf-8") as fh:
-                json.dump({"deleted_at": now, "reason": AUTO_REASON if auto else MANUAL_REASON, "files": manifest},
-                          fh, ensure_ascii=False, indent=1)
+                json.dump({"deleted_at": now, "reason": reason, "files": manifest}, fh, ensure_ascii=False, indent=1)
         touched = ImageRepository(cdb).mark_files_deleted({r["path"] for r in files})
     finally:
         cdb.close()
-    return {"deleted": touched, "skipped": len(ids) - len(rows), "files": moved, "photos": len(shas),
-            "quarantine": quarantine if manifest else None}
+    return {"deleted": touched, "files": moved, "photos": len(set(shas)), "quarantine": quarantine if manifest else None}
 
 
 def auto_delete_no_face(db: Database, collector_path: str, *, data_dir: str, now: float,

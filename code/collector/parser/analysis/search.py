@@ -39,6 +39,7 @@ STATUSES = ("good", "rejected", "all")
 # варианты в интерфейсе: (значение, подпись); «» — порог анализа (15°)
 ANGLES = (("8", "до 8°"), ("", "до {max}°"), ("any", "все"),
           ("gt8", "больше 8°"), ("gt15", "больше 15°"))
+CRITERIA = "criteria"  # псевдо-причина: не прошло «Критерии годных» владельца (D-088)
 DUP_HIDDEN = "dup_hidden"  # псевдо-причина: скрыто как дубль (решение по дублям), а не отказ фильтра
 USER_DROPPED = "user_dropped"  # псевдо-причина: человек сказал «не выгружать» вне группы дублей
 POSE_UNCERTAIN = "pose_uncertain"  # отказ «поворот неясен» — в faces.reject_reason это pose_not_frontal
@@ -145,12 +146,18 @@ def _attach(db: Database, collector_path: Optional[str]) -> bool:
     return True
 
 
-def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
+def _inner_sql(cfg: AnalysisConfig, joined: bool, *, base: bool = False) -> tuple[str, list[Any]]:
     """Все лица (кроме лиц на отбракованных картинках) с позой, качеством и статусом поиска.
 
     ``st``: good — годно и не скрыто дублем; near — отклонено только поворотом (наклон и
     резкость и оценка качества в норме, ручной метки «не анфас» нет); rejected — остальное.
+    «Критерии годных» владельца включены (D-088, ``criteria``) — good / rejected по их вердикту
+    (``face_verdicts``), причина отказа — ``criteria``; ``base`` — статус по правилам анализа (для
+    самих критериев).
     """
+    from . import criteria as crit
+
+    custom = not base and crit.custom_good()
     from .quality_bench import threshold as quality_threshold
 
     roll = cfg.pose_max_roll
@@ -168,13 +175,25 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
     age = (f"(CASE WHEN mage.value IS NOT NULL THEN (CASE WHEN mage.value = '{UNABLE}' THEN NULL "
            f"ELSE CAST(mage.value AS REAL) END) ELSE eage.value_num END)")
     age_group = _AGE_GROUP_SQL.format(a=age)
+    relaxed = ", ".join(f"'{r}'" for r in crit.RELAXED)
+    if custom:
+        # вердикт критериев: годно — good; не прошло (а причина анализа — из тех, что критерии заменяют) — отказ
+        status = f"""
+                 WHEN fv.good = 1 THEN 'good'
+                 WHEN fv.good = 0 AND (f.reject_reason IS NULL OR f.reject_reason IN ({relaxed})) THEN 'rejected'"""
+        crit_cols = (f"CASE WHEN fv.good = 0 AND (f.reject_reason IS NULL OR f.reject_reason IN ({relaxed})) "
+                     "THEN 1 ELSE 0 END AS crit_failed, fv.why AS crit_why,")
+        crit_join = "LEFT JOIN face_verdicts fv ON fv.face_id = f.face_id"
+    else:
+        status, crit_cols, crit_join = "", "0 AS crit_failed, NULL AS crit_why,", ""
     sql = f"""
         SELECT f.face_id, f.sha256, f.image_id, f.w, f.h, {size_sql('f')} AS size_px, f.face_height_src AS size_src,
+               {crit_cols}
                f.frame_height_px AS frame_px,
                f.det_score, f.reject_reason, f.detector,
                q.total AS quality, q.sharpness, q.inter_eye_px, fq.value_num AS face_quality,
                d.cone, d.yaw, d.pitch, d.roll, d.spread, d.reason AS pose_reason, d.fallback AS pose_fallback,
-               d.used AS pose_used,
+               d.used AS pose_used, d.decision AS pose_decision,
                ml.value AS manual_pose, (ex.face_id IS NOT NULL) AS dup_hidden, sel.value AS selection,
                EXISTS (SELECT 1 FROM face_dup_face_decisions fd WHERE fd.face_id = f.face_id
                         AND fd.superseded_by IS NULL AND fd.decision = 'drop' AND fd.group_key IS NULL
@@ -190,7 +209,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
                  -- поворот ещё не посчитан, а задание анализа ждёт: не «годно», а «ожидает анализа»
                  WHEN f.reject_reason IS NULL AND d.face_id IS NULL AND EXISTS (
                       SELECT 1 FROM analysis_jobs j WHERE j.sha256 = f.sha256 AND j.stage IN ('pose', 'attributes')
-                         AND j.status NOT IN ('done', 'skipped', 'failed')) THEN 'pending'
+                         AND j.status NOT IN ('done', 'skipped', 'failed')) THEN 'pending'{status}
                  WHEN f.reject_reason IS NULL THEN 'good'
                  WHEN f.reject_reason = '{REASON_POSE_NOT_FRONTAL}' AND d.cone IS NOT NULL AND {roll_ok}
                       AND (q.sharpness IS NULL OR q.sharpness >= ?) AND {fq_ok}
@@ -207,6 +226,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
           LEFT JOIN (SELECT face_id, value FROM manual_labels
                       WHERE attribute = 'selection' AND superseded_by IS NULL) sel ON sel.face_id = f.face_id
           LEFT JOIN (SELECT DISTINCT face_id FROM excluded_faces) ex ON ex.face_id = f.face_id
+          {crit_join}
           LEFT JOIN face_person fp ON fp.face_id = f.face_id
           LEFT JOIN face_attribute_ensemble eage ON eage.face_id = f.face_id AND eage.attribute = 'age_estimate'
           LEFT JOIN face_attribute_ensemble egrp ON egrp.face_id = f.face_id AND egrp.attribute = 'age_group'
@@ -222,6 +242,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool) -> tuple[str, list[Any]]:
 def _reason_expr() -> str:
     """Причина для фильтра «почему отклонено»: скрыто дублем / «не уверен» / reject_reason."""
     return (f"CASE WHEN user_dropped THEN '{USER_DROPPED}' WHEN dup_hidden THEN '{DUP_HIDDEN}' "
+            f"WHEN crit_failed = 1 THEN '{CRITERIA}' "
             f"WHEN reject_reason = '{REASON_POSE_NOT_FRONTAL}' AND pose_reason IN ('{POSE_UNCERTAIN}', '{POSE_UNKNOWN}') "
             f"THEN '{POSE_UNCERTAIN}' ELSE reject_reason END")
 
@@ -595,6 +616,8 @@ def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
         return "вы убрали: не выгружать (файл остаётся)"
     if row.get("dup_hidden"):
         return "скрыто как дубль: у человека есть лицо лучше"
+    if row.get("crit_failed"):
+        return "не по вашим критериям: " + (row.get("crit_why") or "не прошло")
     reason = row.get("reject_reason")
     if reason == REASON_MANUAL_REJECTED or (row.get("selection") == "reject" and reason):
         base = "вы подтвердили отказ"

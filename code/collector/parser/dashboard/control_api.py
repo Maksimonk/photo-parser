@@ -154,7 +154,7 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
         # числами — «окна» то же, что N браузеров по одной вкладке; форма всегда запускает --mode tabs
         out.append(Param("workers", "int", "Вкладок в каждом браузере (страниц параллельно)",
                          "сколько страниц разбирается сразу в одном браузере; вкладки работают в фоне, капча "
-                         "сама выйдет вперёд; одну ссылку двое не откроют. Нужны отдельные окна — браузеров "
+                         "ждёт вас в своей вкладке; одну ссылку двое не откроют. Нужны отдельные окна — браузеров "
                          "N, вкладок 1. Больше 8 — может подвисать",
                          flag="--workers", minimum=1, maximum=64))
         out.append(Param("per_site", "int", "Страниц одного сайта одновременно",
@@ -1716,6 +1716,146 @@ def _offset(query: dict[str, list[str]]) -> Optional[int]:
         return None
 
 
+# --- внешние базы ссылок (D-089) ---------------------------------------------------------------------
+
+EXTERNAL_UPLOAD_LIMIT = 200 * 1024 * 1024  # файл внешней базы, загруженный из браузера
+
+
+def external_view() -> dict[str, Any]:
+    from .. import external_links as ext
+
+    return {"kinds": [{"id": k, "label": ext.KIND_LABELS[k]} for k in ext.KINDS], "sources": ext.status(),
+            "path": ext.sources_path(), "index": ext.index_path(), "upload_dir": _external_dir()}
+
+
+def _external_dir() -> str:
+    return os.path.join(config.database_dir(), "external")
+
+
+def _with_saved_password(src: dict[str, Any]) -> dict[str, Any]:
+    """Форма не присылает сохранённый пароль обратно: пустое поле — прежний пароль."""
+    from .. import external_links as ext
+
+    if src.get("password") or not src.get("id"):
+        return src
+    old = {s["id"]: s for s in ext.load_sources()}.get(str(src["id"]))
+    return {**src, "password": old["password"]} if old and old.get("password") and not src.get("clear_password") else src
+
+
+def external_save(body: dict[str, Any]) -> dict[str, Any]:
+    from .. import external_links as ext
+
+    raw = body.get("sources")
+    if not isinstance(raw, list):
+        raise ApiError(400, "sources — список источников")
+    try:
+        ext.save_sources([_with_saved_password(s) for s in raw if isinstance(s, dict)])
+        results = ext.sync()  # изменившиеся и новые — сразу; выключенные и удалённые уходят из индекса
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from None
+    return {**external_view(), "synced": results}
+
+
+def external_check(body: dict[str, Any]) -> dict[str, Any]:
+    from .. import external_links as ext
+
+    try:
+        src = ext.clean_source(_with_saved_password(body.get("source") or {}))
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from None
+    return ext.describe(src)
+
+
+def external_sync(body: dict[str, Any]) -> dict[str, Any]:
+    from .. import external_links as ext
+
+    results = ext.sync(source_id=str(body.get("id") or "") or None, force=True)
+    return {**external_view(), "synced": results}
+
+
+def external_upload(body: dict[str, Any]) -> dict[str, Any]:
+    """Файл внешней базы из браузера → ``<database>/external/<имя>`` (путь подставляется в источник)."""
+    name = os.path.basename(str(body.get("name") or "")).strip()
+    if not name or name.startswith("."):
+        raise ApiError(400, "нужно имя файла")
+    try:
+        data = base64.b64decode(str(body.get("data") or ""), validate=True)
+    except ValueError:
+        raise ApiError(400, "файл: не base64") from None
+    if len(data) > EXTERNAL_UPLOAD_LIMIT:
+        raise ApiError(413, "файл больше 200 МБ — укажите путь к нему на диске")
+    os.makedirs(_external_dir(), exist_ok=True)
+    target = os.path.join(_external_dir(), name)
+    tmp = f"{target}.part"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, target)
+    return {"path": target, "bytes": len(data)}
+
+
+# --- критерии владельца: годные и удаление из базы (D-088) -----------------------------------------
+
+
+def _analysis_db(ctx: Any, *, write: bool = False):
+    from ..db.connection import Database
+
+    path = getattr(ctx, "analysis_path", None)
+    if not path or not os.path.isfile(path):
+        return None
+    return Database(path, read_only=not write)
+
+
+def criteria_view(ctx: Any) -> dict[str, Any]:
+    from ..analysis import criteria
+
+    db = _analysis_db(ctx)
+    try:
+        return criteria.view(db, getattr(ctx, "db_path", None))
+    finally:
+        if db is not None:
+            db.close()
+
+
+def criteria_save(body: dict[str, Any], ctx: Any) -> dict[str, Any]:
+    """Сохранить критерии и сразу пересчитать вердикты лиц (без нового анализа)."""
+    from ..analysis import criteria
+    from ..analysis.config import load_config
+
+    try:
+        criteria.save({"good": body.get("good") or {}, "drop": body.get("drop") or {}, "reset": bool(body.get("reset"))})
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from None
+    db = _analysis_db(ctx, write=True)
+    result = None
+    if db is not None:
+        try:
+            result = criteria.recompute(db, load_config(warn=lambda _m: None), collector_path=ctx.db_path, force=True)
+        finally:
+            db.close()
+    from ..activity import log as activity_log
+
+    activity_log("criteria_saved", "selection_criteria", json.dumps(result or {}, ensure_ascii=False)[:300], level="ok")
+    return {**criteria_view(ctx), "recomputed": result}
+
+
+def criteria_drop_now(ctx: Any) -> dict[str, Any]:
+    from ..analysis import criteria
+
+    db = _analysis_db(ctx, write=True)
+    if db is None:
+        raise ApiError(409, "анализ ещё не запускался — удалять нечего")
+    try:
+        if not criteria.load()["drop"]["enabled"]:
+            raise ApiError(400, "«Удаление из базы» выключено — включите и сохраните")
+        try:
+            res = criteria.drop_now(db, ctx.db_path, data_dir=ctx.data_dir)
+        except RuntimeError as exc:
+            raise ApiError(409, str(exc)) from None
+    finally:
+        db.close()
+    return {**criteria_view(ctx), "dropped": res}
+
+
 # --- карантин доменов после капчи (D-086) ----------------------------------------------------
 
 
@@ -1829,6 +1969,10 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, link_categories.view()
         if route == "quarantine":  # карантин доменов после капчи (D-086)
             return 200, quarantine_view(ctx)
+        if route == "criteria":  # критерии годных и удаления из базы (D-088)
+            return 200, criteria_view(ctx)
+        if route == "external":  # внешние базы ссылок (D-089)
+            return 200, external_view()
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}
@@ -1861,6 +2005,18 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
             return 200, completeness_check(body)
         if route == "env/sync":
             return 200, env_sync_now(body)
+        if route == "external":
+            return 200, external_save(body)
+        if route == "external/check":
+            return 200, external_check(body)
+        if route == "external/sync":
+            return 200, external_sync(body)
+        if route == "external/upload":
+            return 200, external_upload(body)
+        if route == "criteria":
+            return 200, criteria_save(body, ctx)
+        if route == "criteria/drop":
+            return 200, criteria_drop_now(ctx)
         if route == "quarantine/resume":
             return 200, quarantine_resume(body.get("domain"), ctx, wait_captcha=body.get("wait_captcha") is not False)
         if route in ("categories", "categories/assign"):

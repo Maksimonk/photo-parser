@@ -110,7 +110,46 @@ def owned_new_page(context):
     if shared is not None:
         return shared.new_tab()  # вкладка в фоне общего браузера
     allow_owned_page(context)
-    return context.new_page()
+    page = _background_page(context)
+    return page if page is not None else context.new_page()
+
+
+def _background_page(context):
+    """Своя вкладка в фоне (D-087): CDP ``Target.createTarget`` с ``background`` — окно не выходит вперёд
+    и не всплывает поверх других программ (``context.new_page()`` открывает вкладку на переднем плане).
+
+    Только постоянный профиль (метка ``_parser_persistent`` из ``browser_session``): там набор вкладок
+    браузера и есть наш, и новая вкладка попадает в него. У ``browser.new_context()`` вкладка ушла бы в чужой набор, и ожидание
+    её стоило бы секунд на каждой странице. Не вышло хоть раз — до конца сбора обычные вкладки.
+    """
+    import os
+
+    if getattr(context, "_parser_bg_off", False):
+        return None
+    try:
+        if not getattr(context, "_parser_persistent", False) or not context.pages:
+            context._parser_bg_off = True
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    for _attempt in range(2):  # сессия устарела (её страница закрыта) — одна попытка с новой
+        try:
+            cdp = getattr(context, "_parser_bg_cdp", None)
+            if cdp is None:
+                browser = context.browser
+                cdp = (browser.new_browser_cdp_session() if browser is not None
+                       else context.new_cdp_session(context.pages[-1]))
+                context._parser_bg_cdp = cdp
+            serial = int(getattr(context, "_parser_bg_serial", 0) or 0) + 1
+            context._parser_bg_serial = serial
+            marker = f"about:blank#photo-parser-bg-{os.getpid()}-{serial}"
+            with context.expect_page(lambda pg, marker=marker: pg.url == marker, timeout=5000) as info:
+                cdp.send("Target.createTarget", {"url": marker, "background": True})
+            return info.value
+        except Exception:  # noqa: BLE001 — не вышло (сессия закрыта, старая сборка): ещё раз / обычная вкладка
+            context._parser_bg_cdp = None
+    context._parser_bg_off = True
+    return None
 
 
 def open_url_in_new_tab(

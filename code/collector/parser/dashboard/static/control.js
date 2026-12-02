@@ -55,17 +55,235 @@
     state.tab = tab;
     for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("active", b.dataset.tab === tab);
     for (const s of document.querySelectorAll("main .panel")) s.classList.toggle("active", s.id === tab);
-    $("layout").classList.toggle("full", tab === "asettings" || tab === "csettings");
+    $("layout").classList.toggle("full", ["asettings", "csettings", "criteria", "quarantine", "external"].includes(tab));
     const hash = `#tab=${tab}` + Object.entries(extra || {}).map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join("");
     if (location.hash !== hash) history.replaceState(null, "", hash);
     if ((tab === "asettings" || tab === "csettings") && !state.settings) loadSettings();
     if (tab === "history") loadTasks();
     if (tab === "categories") loadCategories();
     if (tab === "quarantine") loadQuarantine();
+    if (tab === "criteria") loadCriteria();
+    if (tab === "external") loadExternal();
   }
   $("tabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-tab]");
     if (b) setTab(b.dataset.tab);
+  });
+
+  // --- внешние базы ссылок (D-089) -------------------------------------------------------
+  const exState = { data: null };
+  const EX_FIELDS = {
+    jsonl: [["path", "Файл"], ["field", "Поле (путь через точку: url, data.link); пусто — любое"]],
+    csv: [["path", "Файл"], ["column", "Столбец (имя, буква или номер); пусто — любой"], ["delimiter", "Разделитель (пусто — сам; \\t — табуляция)"],
+      ["encoding", "Кодировка (пусто — сама: UTF-8 / Windows-1251)"], ["header_row", "Строка шапки (1)"]],
+    xlsx: [["path", "Файл"], ["sheet", "Лист (имя или номер; пусто — все)"], ["column", "Столбец (имя, буква или номер); пусто — любой"], ["header_row", "Строка шапки (1)"]],
+    sqlite: [["path", "Файл базы"], ["table", "Таблица"], ["column", "Столбец"], ["where", "Условие (WHERE …), необязательно"], ["query", "или свой запрос SELECT (первый столбец)"]],
+    postgres: [["dsn", "Строка подключения (postgresql://user@host:5432/db) — или поля ниже"], ["host", "Хост"], ["port", "Порт"], ["database", "База"], ["user", "Пользователь"],
+      ["password", "Пароль (хранится в файле настроек, права 600)"], ["password_env", "или пароль из переменной .env (имя)"], ["table", "Таблица (схема.таблица)"], ["column", "Столбец"],
+      ["where", "Условие (WHERE …), необязательно"], ["query", "или свой запрос SELECT (первый столбец)"], ["refresh_minutes", "Обновлять раз в, мин (60)"]],
+  };
+  EX_FIELDS.xls = EX_FIELDS.xlsx; EX_FIELDS.ods = EX_FIELDS.xlsx;
+  EX_FIELDS.mysql = EX_FIELDS.postgres.map(([k, t]) => [k, k === "dsn" ? "Строка подключения (mysql://user@host:3306/db) — или поля ниже" : t]);
+  const FILE_KINDS = ["jsonl", "csv", "xlsx", "xls", "ods", "sqlite"];
+  function exCard(src) {
+    const kinds = exState.data.kinds.map((k) => `<option value="${k.id}" ${k.id === src.kind ? "selected" : ""}>${esc(k.label)}</option>`).join("");
+    const fields = (EX_FIELDS[src.kind] || []).map(([k, t]) => {
+      const val = k === "password" ? "" : (src[k] == null ? "" : src[k]);
+      const ph = k === "password" && src.has_password ? "сохранён — пусто: оставить" : "";
+      const input = k === "query" || k === "where"
+        ? `<textarea rows="2" data-x="${k}" style="width:100%" spellcheck="false">${esc(val)}</textarea>`
+        : `<input type="${k === "password" ? "password" : "text"}" data-x="${k}" value="${esc(val)}" placeholder="${esc(ph)}" style="width:100%">`;
+      return `<label class="small" style="display:block;margin:4px 0">${esc(t)}${input}</label>`
+        + (k === "path" ? `<label class="small"><input type="file" data-xup style="font-size:12px"> загрузить файл с компьютера (в ${esc(exState.data.upload_dir)})</label>` : "");
+    }).join("");
+    const st = src.synced_at ? `прочитано ${new Date(src.synced_at * 1000).toLocaleString("ru-RU")}: ссылок ${fmt(src.urls)}, доменов ${fmt(src.domains)}${src.seconds != null ? ` за ${src.seconds} с` : ""}`
+      : "ещё не прочитан";
+    return `<div class="card" data-src="${esc(src.id || "")}">
+      <div class="actions" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
+        <input type="text" data-x="name" value="${esc(src.name || "")}" placeholder="Название" style="font-weight:600;min-width:220px">
+        <select data-x="kind">${kinds}</select>
+        <select data-x="match"><option value="auto" ${src.match === "auto" ? "selected" : ""}>сравнение: авто</option>
+          <option value="url" ${src.match === "url" ? "selected" : ""}>только точные страницы</option>
+          <option value="domain" ${src.match === "domain" ? "selected" : ""}>домены целиком</option></select>
+        <label class="small"><input type="checkbox" data-x="enabled" ${src.enabled !== false ? "checked" : ""}> включён</label></div>
+      ${fields}
+      <div class="small ${src.error ? "err" : "muted"}">${esc(src.error ? "ошибка: " + src.error : st)}</div>
+      <div class="small" data-xinfo></div>
+      <div class="actions small"><button class="btn" data-xgo="check">Проверить</button>
+        <button class="btn" data-xgo="sync" ${src.id ? "" : "disabled"} title="Перечитать сейчас (после «Сохранить»)">Обновить сейчас</button>
+        <button class="btn" data-xgo="del">Удалить</button></div></div>`;
+  }
+  function exRead(card) {
+    const src = { id: card.dataset.src || undefined };
+    for (const el of card.querySelectorAll("[data-x]")) src[el.dataset.x] = el.type === "checkbox" ? el.checked : el.value.trim();
+    return src;
+  }
+  function renderExternal(d) {
+    exState.data = d;
+    $("exPath").textContent = d.path || "";
+    $("exList").innerHTML = d.sources.length ? d.sources.map(exCard).join("")
+      : '<div class="card muted">внешних баз нет — «Добавить источник»</div>';
+    $("exSave").disabled = true;
+  }
+  async function loadExternal() {
+    try { renderExternal(await api("/api/control/external")); }
+    catch (e) { $("exList").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
+  }
+  const exDirty = () => { $("exSave").disabled = false; $("exMsg").textContent = "есть несохранённые правки"; };
+  const exAll = () => [...document.querySelectorAll("#exList [data-src]")].map(exRead);
+  $("exList").addEventListener("input", exDirty);
+  $("exList").addEventListener("change", async (e) => {
+    exDirty();
+    const card = e.target.closest("[data-src]");
+    if (e.target.dataset.x === "kind" && card) {  // другой тип — другие поля
+      const cur = exAll();
+      renderExternal({ ...exState.data, sources: cur.map((s, i) => ({ ...(exState.data.sources[i] || {}), ...s })) });
+      exDirty();
+    }
+    if (e.target.matches("[data-xup]") && e.target.files[0]) {
+      const file = e.target.files[0];
+      $("exMsg").textContent = `загружаю ${file.name}…`;
+      try {
+        const data = await new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1]); r.onerror = bad; r.readAsDataURL(file); });
+        const res = await api("/api/control/external/upload", { name: file.name, data });
+        card.querySelector('[data-x="path"]').value = res.path;
+        $("exMsg").textContent = `загружено: ${res.path} — «Сохранить»`;
+      } catch (err) { $("exMsg").textContent = err.message; }
+    }
+  });
+  $("exList").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-xgo]");
+    const card = e.target.closest("[data-src]");
+    if (!b || !card) return;
+    const info = card.querySelector("[data-xinfo]");
+    if (b.dataset.xgo === "del") {
+      if (confirm("Убрать источник? Его ссылки перестанут мешать сбору после «Сохранить».")) { card.remove(); exDirty(); }
+      return;
+    }
+    if (b.dataset.xgo === "sync") {
+      info.textContent = "читаю…";
+      try { const r = await api("/api/control/external/sync", { id: card.dataset.src }); renderExternal(r); $("exMsg").textContent = "обновлено"; }
+      catch (err) { info.textContent = err.message; }
+      return;
+    }
+    info.textContent = "проверяю…";
+    try {
+      const r = await api("/api/control/external/check", { source: exRead(card) });
+      const parts = [];
+      if (r.error) parts.push(`<span class="err">${esc(r.error)}</span>`);
+      if (r.sheets) parts.push("листы: " + r.sheets.map((s) => `<b>${esc(s.name)}</b> (${fmt(s.rows)} строк; шапка: ${esc(s.header.join(", ") || "—")})`).join("; "));
+      if (r.tables) parts.push("таблицы: " + r.tables.map((t) => `<b>${esc(t.name)}</b> (${esc(t.columns.join(", "))})`).join("; "));
+      if (r.first_value !== undefined) parts.push(`первая запись: <code>${esc(JSON.stringify(r.first_value).slice(0, 300))}</code>`);
+      if (r.found !== undefined) parts.push(`найдено ссылок и доменов: <b>${fmt(r.found)}</b>` + (r.sample && r.sample.length ? `: ${esc(r.sample.join(", "))}` : ""));
+      info.innerHTML = parts.join("<br>");
+    } catch (err) { info.textContent = err.message; }
+  });
+  $("exAdd").addEventListener("click", () => {
+    const cur = exAll();
+    cur.push({ name: `База ${cur.length + 1}`, kind: "xlsx", match: "auto", enabled: true });
+    renderExternal({ ...(exState.data || { kinds: [] }), sources: cur });
+    exDirty();
+  });
+  $("exSave").addEventListener("click", async () => {
+    $("exSave").disabled = true; $("exMsg").textContent = "сохраняю и читаю изменившиеся…";
+    try {
+      const r = await api("/api/control/external", { sources: exAll() });
+      renderExternal(r);
+      const bad = (r.synced || []).filter((x) => x.error);
+      $("exMsg").textContent = "сохранено" + ((r.synced || []).length ? `; прочитано источников: ${r.synced.length}` : "") + (bad.length ? `; с ошибкой: ${bad.length}` : "");
+    } catch (err) { $("exMsg").textContent = err.message; $("exSave").disabled = false; }
+  });
+  $("exSyncAll").addEventListener("click", async () => {
+    $("exMsg").textContent = "читаю все…";
+    try { const r = await api("/api/control/external/sync", {}); renderExternal(r); $("exMsg").textContent = `обновлено источников: ${(r.synced || []).length}`; }
+    catch (err) { $("exMsg").textContent = err.message; }
+  });
+
+  // --- критерии годных и удаления из базы (D-088) ----------------------------------------
+  const crit = { data: null };
+  const crNum = (v) => (v == null ? "" : String(v));
+  function crCell(part, f, vals) {
+    const n = (k) => `data-p="${part}" data-k="${k}"`;
+    if (f.kind === "range") {
+      return `<input type="number" step="${f.step || 1}" ${n(f.key + "_min")} value="${esc(crNum(vals[f.key + "_min"]))}" placeholder="от" style="width:72px">
+        – <input type="number" step="${f.step || 1}" ${n(f.key + "_max")} value="${esc(crNum(vals[f.key + "_max"]))}" placeholder="до" style="width:72px">`;
+    }
+    if (f.kind === "flag") {
+      const v = vals[f.key] || "";
+      return `<select ${n(f.key)}><option value="">любое</option><option value="yes" ${v === "yes" ? "selected" : ""}>да</option>
+        <option value="no" ${v === "no" ? "selected" : ""}>нет</option></select>`;
+    }
+    if (f.kind === "domains") {
+      return `<textarea rows="2" ${n("domains_include")} placeholder="только эти сайты" style="width:180px">${esc((vals.domains_include || []).join("\n"))}</textarea>
+        <textarea rows="2" ${n("domains_exclude")} placeholder="кроме этих" style="width:180px">${esc((vals.domains_exclude || []).join("\n"))}</textarea>`;
+    }
+    const chosen = vals.attrs || {};
+    return crit.data.attrs.map((a) => {
+      const on = chosen[a.name] || [];
+      return `<details><summary>${esc(a.label)}${on.length ? `: <b>${on.length}</b>` : ""}</summary>`
+        + Object.entries(a.values || {}).map(([v, t]) => `<label style="display:inline-block;margin-right:8px">
+          <input type="checkbox" data-p="${part}" data-attr="${esc(a.name)}" value="${esc(v)}" ${on.includes(v) ? "checked" : ""}> ${esc(t)}</label>`).join("")
+        + "</details>";
+    }).join("");
+  }
+  function renderCriteria(d) {
+    crit.data = d;
+    $("crPath").textContent = d.path || "";
+    let group = "";
+    $("crTable").innerHTML = `<thead><tr><th>Параметр</th><th>Годные: в пределах</th><th>Удаление из базы: если всё совпало</th></tr></thead><tbody>`
+      + d.fields.map((f) => {
+        const head = f.group !== group ? `<tr><th colspan="3" style="text-align:left;padding-top:8px">${esc(group = f.group)}</th></tr>` : "";
+        return head + `<tr><td title="${esc(f.help || "")}">${esc(f.label)}${f.unit ? `, <span class="muted">${esc(f.unit)}</span>` : ""}</td>
+          <td>${crCell("good", f, d.good.values)}</td><td>${crCell("drop", f, d.drop.values)}</td></tr>`;
+      }).join("") + "</tbody>";
+    $("crGoodOn").checked = !!d.good.enabled; $("crDropOn").checked = !!d.drop.enabled; $("crDropAuto").checked = !!d.drop.auto;
+    const st = d.stats;
+    $("crStats").innerHTML = st ? `Сейчас: лиц ${fmt(st.faces)}, годных ${d.good.enabled ? "по критериям" : "по правилам анализа"} — <b>${fmt(st.good)}</b>`
+      + (d.drop.enabled ? ` · под удаление: лиц ${fmt(st.drop_faces)}, снимков <b>${fmt(st.drop_photos)}</b>` : "")
+      + (st.fresh ? "" : ' · <span class="muted">вердикты обновятся после «Сохранить» или следующего анализа</span>')
+      : '<span class="muted">анализ ещё не запускался</span>';
+    $("crDrop").disabled = !(d.drop.enabled && st && st.drop_photos);
+    $("crSave").disabled = true;
+  }
+  function readCriteria() {
+    const out = { good: { enabled: $("crGoodOn").checked, values: {} }, drop: { enabled: $("crDropOn").checked, auto: $("crDropAuto").checked, values: {} } };
+    for (const el of document.querySelectorAll("#crTable [data-p]")) {
+      const vals = out[el.dataset.p].values;
+      if (el.dataset.attr) {
+        if (el.checked) ((vals.attrs = vals.attrs || {})[el.dataset.attr] = vals.attrs[el.dataset.attr] || []).push(el.value);
+      } else if (el.value !== "") vals[el.dataset.k] = el.tagName === "TEXTAREA" ? el.value.split("\n") : el.value;
+    }
+    return out;
+  }
+  async function loadCriteria() {
+    try { renderCriteria(await api("/api/control/criteria")); }
+    catch (e) { $("crTable").innerHTML = `<tr><td class="err">${esc(e.message)}</td></tr>`; }
+  }
+  const crDirty = () => { $("crSave").disabled = false; $("crMsg").textContent = "есть несохранённые правки"; };
+  $("crTable").addEventListener("input", crDirty);
+  $("crTable").addEventListener("change", crDirty);
+  for (const id of ["crGoodOn", "crDropOn", "crDropAuto"]) $(id).addEventListener("change", crDirty);
+  $("crSave").addEventListener("click", async () => {
+    $("crSave").disabled = true; $("crMsg").textContent = "сохраняю и пересчитываю…";
+    try {
+      const r = await api("/api/control/criteria", readCriteria());
+      renderCriteria(r);
+      $("crMsg").textContent = r.recomputed ? `сохранено; пересчитано лиц: ${fmt(r.recomputed.faces)} за ${r.recomputed.seconds} с` : "сохранено";
+    } catch (e) { $("crMsg").textContent = e.message; $("crSave").disabled = false; }
+  });
+  $("crDefaults").addEventListener("click", async () => {
+    if (!confirm("Вернуть: годные — по правилам анализа (пороги из «Настроек анализа»), удаление из базы — выключено и пусто?")) return;
+    try { renderCriteria(await api("/api/control/criteria", { reset: true })); $("crMsg").textContent = "годные — как правила анализа, удаление выключено"; }
+    catch (e) { $("crMsg").textContent = e.message; }
+  });
+  $("crDrop").addEventListener("click", async () => {
+    const n = crit.data && crit.data.stats ? crit.data.stats.drop_photos : 0;
+    if (!confirm(`Убрать ${n} снимков в карантин collector/deleted/ по критериям удаления? Вернуть можно: python -m scraper restore-deleted`)) return;
+    try {
+      const r = await api("/api/control/criteria/drop", {});
+      renderCriteria(r);
+      $("crMsg").textContent = `в карантин: снимков ${fmt(r.dropped.photos)}, файлов ${fmt(r.dropped.files)}`;
+    } catch (e) { $("crMsg").textContent = e.message; }
   });
 
   // --- карантин доменов после капчи (D-086) ----------------------------------------------

@@ -160,6 +160,8 @@
   <button data-tab="tasks">Задачи<span class="badge" id="runBadge"></span></button>
   <button data-tab="history">Журнал задач</button>
   <button data-tab="categories" title="Свои списки ссылок по категориям: новости, госсайты, мероприятия…">Ссылки по категориям</button>
+  <button data-tab="external" title="Ссылки из других баз (JSONL, Excel, CSV, SQLite, PostgreSQL, MySQL) рабочая база не берёт">Внешние базы ссылок</button>
+  <button data-tab="criteria" title="Какие лица годные (выгрузка) и какие снимки удалять из базы — по любым параметрам">Критерии годных и удаления</button>
   <button data-tab="quarantine" title="Домены, где сайт показал капчу: ждут, потом продолжаются сами или по кнопке">Карантин (капча)<span class="badge" id="qBadge"></span></button>
   <button data-tab="asettings">Настройки анализа</button>
   <button data-tab="csettings">Настройки сбора</button>
@@ -231,6 +233,48 @@
         <div class="savebar"><button class="btn" id="catAdd">Добавить категорию</button>
           <button class="btn primary" id="catSave" disabled>Сохранить</button><span id="catMsg" class="small"></span></div>
         <div class="card" id="catLoose"></div>
+      </section>
+      <section class="panel" id="external">
+        <div class="card">
+          <h2>Внешние базы ссылок</h2>
+          <p class="small muted" style="margin:0">Ссылки, которые уже есть в других базах, сбор не берёт: такая страница не открывается,
+            её статус — «запрещено» с пометкой, в какой базе нашлась. Источник — файл (JSONL / JSON, CSV / TSV / TXT, Excel XLSX / XLSM / XLS,
+            ODS) или база (SQLite, PostgreSQL, MySQL / MariaDB); источник только читается. Где ссылки: лист и столбец (имя из шапки, буква
+            или номер), поле JSON (путь через точку), таблица и столбец SQL (+ условие) или свой запрос SELECT; не указано — ссылки и
+            домены ищутся в любой ячейке. «Проверить» показывает листы, таблицы, столбцы и первые найденные ссылки.
+            Сравнение: «авто» — адрес со страницей — эта страница, голый домен — весь сайт; «точные страницы»; «домены целиком».
+            Файлы перечитываются, когда изменились; SQL — раз в «обновлять раз в, мин» (при запуске сбора) или кнопкой. Пароль базы
+            лучше задать переменной в <code>.env</code> (поле «пароль из переменной»). Файл настроек <code id="exPath"></code>.</p>
+        </div>
+        <div id="exList"><div class="card muted">загрузка…</div></div>
+        <div class="savebar"><button class="btn" id="exAdd">Добавить источник</button>
+          <button class="btn primary" id="exSave" disabled>Сохранить</button>
+          <button class="btn" id="exSyncAll" title="Перечитать все включённые источники сейчас">Обновить все сейчас</button>
+          <span id="exMsg" class="small"></span></div>
+      </section>
+      <section class="panel" id="criteria">
+        <div class="card">
+          <h2>Критерии годных и удаления из базы</h2>
+          <p class="small muted" style="margin:0">Параметры — то, что анализ уже посчитал; пустое поле — не проверяется. Новые
+            пороги действуют сразу, без нового анализа. <b>Годные</b> (включите галку): годно лицо, у которого все
+            заполненные параметры в пределах — по этому «Лица → Годные», выгрузка zip и папка годных; выключено — годные по
+            правилам анализа. Не отменяются: не лицо, повтор картинки, удалённый файл, ваши «не годно» / «не выгружать».
+            Не посчитанный параметр (например, признаки у лица, отсеянного до моделей) — не пройден.
+            <b>Удаление из базы</b>: снимок уходит в карантин <code>collector/deleted/…-criteria/</code> (вернуть —
+            <code>python -m scraper restore-deleted</code>), если <i>каждое</i> его лицо подходит под <i>все</i>
+            заполненные параметры; не посчитано — не удаляется; ничего не заполнено — не удаляется ничего; снимки с вашими
+            метками не трогаются. Файл <code id="crPath"></code>.</p>
+          <p class="small" id="crStats"></p>
+        </div>
+        <div class="card" style="overflow-x:auto"><table id="crTable" class="small"></table></div>
+        <div class="savebar">
+          <label class="small"><input type="checkbox" id="crGoodOn"> Годные — по этим критериям</label>
+          <label class="small"><input type="checkbox" id="crDropOn"> Удаление из базы включено</label>
+          <label class="small"><input type="checkbox" id="crDropAuto"> удалять само после каждого анализа</label>
+          <button class="btn primary" id="crSave" disabled>Сохранить и пересчитать</button>
+          <button class="btn" id="crDefaults" title="Годные — как нынешние правила анализа; удаление — пусто">Как в анализе</button>
+          <button class="btn bad" id="crDrop" disabled title="Сохранённые критерии удаления: снимки — в карантин">Удалить сейчас</button>
+          <span id="crMsg" class="small"></span></div>
       </section>
       <section class="panel" id="quarantine">
         <div class="card">

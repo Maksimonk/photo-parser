@@ -1858,6 +1858,10 @@ def run_analysis(
             if cfg.auto_delete_no_face and limit is None and not reanalyze:
                 # фото без лиц (D-078): анализ закончен, лиц не нашёл — в карантин; идёт сбор — позже
                 summary["no_face_deleted"] = _auto_delete_no_face(db, collector_path, dataset_root, now, log)
+            if limit is None:
+                # «Критерии годных» и «Удаление из базы» владельца (D-088): вердикты по свежим замерам
+                summary["criteria"] = _criteria_pass(db, cfg, collector_path, dataset_root, now, log,
+                                                     drop=not reanalyze)
             if STAGE_CLUSTER in stage_list or do_recluster:
                 from .face_dups import PairSettings, update_pairs
 
@@ -1966,6 +1970,30 @@ def _photo_dups_recheck(db: Database, queue: JobQueue, data_dir: str, now: Calla
     except Exception as exc:  # noqa: BLE001 — проверка дублей не роняет анализ
         log(f"[!] дубли фото: проверка прежних почти-дублей не удалась: {type(exc).__name__}: {exc}")
         return 0
+
+
+def _criteria_pass(db: Database, cfg: AnalysisConfig, collector_path: str, data_dir: str,
+                   now: Callable[[], float], log: Callable[[str], None], *, drop: bool) -> dict[str, Any]:
+    """Пересчитать вердикты критериев; «Удаление из базы» с галкой «само» — снимки в карантин (идёт сбор — позже)."""
+    from . import criteria
+
+    try:
+        out: dict[str, Any] = criteria.recompute(db, cfg, collector_path=collector_path, now=now())
+        settings = criteria.load()
+        if drop and settings["drop"]["enabled"] and settings["drop"]["auto"] and settings["drop"]["values"]:
+            from ..locks import any_collecting
+
+            if any_collecting():
+                n = len(criteria.drop_candidates(db, collector_path))
+                if n:
+                    log(f"[*] удаление из базы по критериям: {n} снимков ждут — идёт сбор, удалю после него")
+                out["drop_deferred"] = n
+            else:
+                out["dropped"] = criteria.drop_now(db, collector_path, data_dir=data_dir, now=now(), log=log)
+        return out
+    except Exception as exc:  # noqa: BLE001 — критерии не роняют проход анализа
+        log(f"[!] критерии владельца: {type(exc).__name__}: {exc}")
+        return {"error": str(exc)}
 
 
 def _auto_delete_no_face(db: Database, collector_path: str, data_dir: str, now: Callable[[], float],

@@ -1091,6 +1091,18 @@ def _027_frame_height(db: Database) -> None:
             db.execute("ALTER TABLE faces ADD COLUMN frame_height_px REAL")
 
 
+# --- 028: вердикты лиц по критериям владельца (D-088, analysis/criteria.py) --------------------------------
+# good — годно по «Критериям годных»; why — что не прошло; drop — подходит под «Удаление из базы».
+# Пересчитываются целиком при смене критериев и после прохода анализа (criteria_key — какие действовали).
+def _028_face_verdicts(db: Database) -> None:
+    with db.transaction():
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS face_verdicts ("
+            " face_id INTEGER PRIMARY KEY REFERENCES faces(face_id) ON DELETE CASCADE,"
+            " good INTEGER NOT NULL, why TEXT, drop_match INTEGER NOT NULL DEFAULT 0,"
+            " criteria_key TEXT NOT NULL, computed_at REAL NOT NULL)")
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. Сводка по картинке для дашборда — v_image_summary (020).
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -1133,6 +1145,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(25, "025_photo_dups", run=_025_photo_dups),
     Migration(26, "026_face_height", run=_026_face_height),
     Migration(27, "027_frame_height", run=_027_frame_height),
+    Migration(28, "028_face_verdicts", run=_028_face_verdicts),
 )
 
 

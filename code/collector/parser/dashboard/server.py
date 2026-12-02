@@ -1139,7 +1139,8 @@ def _make_handler(ctx: _DashboardContext):
             if "application/json" not in (self.headers.get("Content-Type") or ""):
                 self._send_json({"error": "нужен application/json"}, status=415)
                 return
-            limit = (control_api.UPLOAD_LIMIT * 4 // 3 + 4096) if path.startswith("/api/control/") else 1 << 20
+            limit = (control_api.EXTERNAL_UPLOAD_LIMIT * 4 // 3 + 4096) if path == "/api/control/external/upload" \
+                else (control_api.UPLOAD_LIMIT * 4 // 3 + 4096) if path.startswith("/api/control/") else 1 << 20
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length > limit:

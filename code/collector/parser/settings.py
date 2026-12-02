@@ -215,6 +215,27 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         minimum=0, group="captcha", default="300",
     ),
     SettingSpec(
+        "prevent_sleep", "prevent_sleep", "bool",
+        "Пока идёт сбор, компьютер не засыпает (macOS — caffeinate, Ubuntu — systemd-inhibit, Windows — "
+        "SetThreadExecutionState). Системные настройки не меняются: сбор кончился или процесс убит — запрет "
+        "снимается сам, дальше — как было. None = включено.",
+        group="robust", default="true",
+    ),
+    SettingSpec(
+        "prevent_lock", "prevent_lock", "bool",
+        "Пока идёт сбор, экран не гаснет и не блокируется сам по бездействию: при заблокированном экране "
+        "браузер перестаёт отрисовывать страницы, и прокрутка ленты идёт вхолостую. Ручная блокировка — "
+        "по-прежнему ваша. Системные настройки не меняются: после сбора — как было. None = включено.",
+        group="robust", default="true",
+    ),
+    SettingSpec(
+        "captcha_bring_to_front", "captcha_bring_to_front", "bool",
+        "Выводить окно браузера поверх других программ при капче (и открывать отдельное окно для капчи "
+        "в режиме без окна). По умолчанию нет: окна сбора не всплывают никогда — капча ждёт вас в окне "
+        "браузера, где оно есть; без окна — домен уходит в карантин. None = нет.",
+        group="captcha", default="false",
+    ),
+    SettingSpec(
         "captcha_quarantine_minutes", "captcha_quarantine_minutes", "int",
         "Карантин домена после капчи, мин: столько программа не открывает его страницы (капчу не "
         "проходит сама — только вы в окне браузера). Капча снова подряд — вдвое дольше, до суток. "
@@ -425,6 +446,9 @@ class RunSettings:
     captcha_assist: Optional[bool] = None
     captcha_timeout: Optional[int] = None
     captcha_quarantine_minutes: Optional[int] = None
+    captcha_bring_to_front: Optional[bool] = None
+    prevent_sleep: Optional[bool] = None
+    prevent_lock: Optional[bool] = None
     captcha_auto_resume: Optional[bool] = None
     video_mode: Optional[str] = None
     parallel_mode: Optional[str] = None
@@ -540,7 +564,7 @@ class RunSettings:
         if self.log_known_links is not None:
             args.log_known_links = self.log_known_links
         for name in ("unattended", "max_attempts", "min_image_side", "min_image_width", "min_image_height",
-                     "max_image_mb", "captcha_quarantine_minutes",
+                     "max_image_mb", "captcha_quarantine_minutes", "captcha_bring_to_front",
                      "min_free_disk_mb", "page_deadline_seconds", "respect_robots",
                      "min_domain_delay"):
             value = getattr(self, name)
