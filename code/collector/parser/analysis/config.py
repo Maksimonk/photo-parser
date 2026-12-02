@@ -229,7 +229,18 @@ class AnalysisConfig:
     # и осветление, white — однотонный фон; face_bg_blur — сила размытия (σ = доля × 25 % высоты
     # кадра); face_bg_lighten — 0 размытый фон как есть … 1 цвет face_bg_color
     face_bg_enabled: bool = True
-    face_bg_mode: str = "blur_white"
+    face_bg_mode: str = "white"  # владелец: «однотонный под паспорт норм»
+    # второе мнение BiSeNet к маске (тёмные волосы на тёмном фоне MediaPipe теряет — лицо 28247)
+    face_bg_parsing: bool = True
+    # проверка выреза на адекватность (голова над лбом, симметрия, прямой разрез, согласие моделей) и что
+    # делать с сомнительным: keep — сохранить и отметить, skip — версию с фоном не делать
+    face_bg_check: bool = True
+    face_bg_suspicious: str = "keep"
+    # чёрные поля кадра за краем фото — всегда фон; лишнее вне силуэта «голова + плечи» по точкам лица (если
+    # BiSeNet не считает это волосами) — фон; край без цвета старого фона (иначе цветная кайма вокруг головы)
+    face_bg_fill: bool = True
+    face_bg_trim: bool = True
+    face_bg_decontaminate: bool = True
     face_bg_blur: float = 0.6
     face_bg_lighten: float = 0.9
     face_bg_color: str = "#FFFFFF"
@@ -405,6 +416,7 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
         return [str(item).strip() for item in items if str(item).strip()]
     choices = {"face_crop_mode": ("id", "tight"), "face_crop_others": ("blur", "trim", "cover", "off"),
                "face_bg_mode": ("blur_white", "white"),
+               "face_bg_suspicious": ("keep", "skip"),
                "face_bg_color": ("#FFFFFF", "#F5F5F5", "#EBEBEB", "#E6EEF7"),
                "face_crop_padding": ("replicate", "white"),
                "pose_uncertain": ("reject", "ask")}

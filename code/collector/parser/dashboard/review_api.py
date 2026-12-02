@@ -584,7 +584,7 @@ def face_bg_preview(face_id: int, ctx: Any, mode: Optional[str] = None) -> Optio
     import dataclasses
 
     from ..analysis import frame as fr
-    from ..analysis.background import MODES, BgSettings, Tools, neighbour_boxes, passport_version
+    from ..analysis.background import MODES, BgSettings, Tools, frame_outside, neighbour_boxes, passport_version
     from ..analysis.folders import crop_frame, face_crop
 
     crop = _crop_settings()
@@ -634,11 +634,13 @@ def face_bg_preview(face_id: int, ctx: Any, mode: Optional[str] = None) -> Optio
     image = face_crop(bgr, face, crop)[0]
     scale = min(1.0, BG_PREVIEW_SIZE / max(image.shape[:2]))
     boxes = neighbour_boxes(frame, face, face.get("others") or [])
+    outside = frame_outside(frame, bgr.shape)
     if scale < 1.0:  # сегментация и точки — на уменьшенном кропе (быстрее, превью и так меньше)
-        image = cv2.resize(image, (max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale))),
-                           interpolation=cv2.INTER_AREA)
+        size = (max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale)))
+        image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+        outside = cv2.resize(outside, size, interpolation=cv2.INTER_NEAREST)
         boxes = [tuple(v * scale for v in b) for b in boxes]
-    out, _info = passport_version(image, bg, tools, boxes)
+    out, _info = passport_version(image, bg, tools, boxes, outside=outside)
     ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
         return None

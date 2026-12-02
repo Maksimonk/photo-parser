@@ -441,7 +441,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
     crop_info: dict[int, dict[str, Any]] = {}
     crops = errors = bg_crops = 0
     # фон «как на паспорт» (D-091): рядом с каждым кропом — faces_bg/<то же имя>
-    from .background import BgSettings, Tools, neighbour_boxes, passport_version
+    from .background import BgSettings, Tools, acceptable, frame_outside, neighbour_boxes, passport_version
 
     bg = BgSettings.from_config(cfg)
     bg_tools = Tools.get(log=log) if bg.enabled else None
@@ -480,13 +480,19 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
 
                     frame = crop_frame(f, crop)[0]
                     bg_image, bg_info = passport_version(image, bg, bg_tools,
-                                                         neighbour_boxes(frame, f, f.get("others") or []))
-                    bg_entry = "faces_bg/" + entry[len("faces/"):].rsplit(".", 1)[0] + ".jpg"
-                    archive.put(bg_entry, jpeg_bytes(bg_image, cfg.export_jpeg_quality), stored=True)
-                    crop_info[int(f["face_id"])].update(bg_file=bg_entry, bg_face_line=bg_info.get("face_line"),
+                                                         neighbour_boxes(frame, f, f.get("others") or []),
+                                                         outside=frame_outside(frame, bgr.shape))
+                    check = bg_info.get("check") or {}
+                    crop_info[int(f["face_id"])].update(bg_face_line=bg_info.get("face_line"),
                                                         bg_light=bg_info.get("bg_light_after"),
-                                                        bg_std=bg_info.get("bg_std_after"))
-                    bg_crops += 1
+                                                        bg_std=bg_info.get("bg_std_after"),
+                                                        bg_check="" if not check else ("ok" if check.get("ok") else
+                                                                                       "; ".join(check["reasons"])))
+                    if acceptable(bg_info, bg):
+                        bg_entry = "faces_bg/" + entry[len("faces/"):].rsplit(".", 1)[0] + ".jpg"
+                        archive.put(bg_entry, jpeg_bytes(bg_image, cfg.export_jpeg_quality), stored=True)
+                        crop_info[int(f["face_id"])]["bg_file"] = bg_entry
+                        bg_crops += 1
                 except Exception as exc:  # noqa: BLE001 — одно лицо не роняет выгрузку
                     crop_info[int(f["face_id"])]["bg_error"] = f"{type(exc).__name__}: {exc}"
         if len(crop_info) % 2000 < len(faces):
@@ -505,7 +511,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                  "person_id", "is_best",
                  "accepted", "excluded", "open_flags", "crop_file", "crop_black_fill", "crop_blurred_faces", "crop_error",
                  "head_tilt", "crop_rotated", "crop_rotation_note",
-                 "alpha_share", "cutout", "crop_bg_file", "bg_face_line", "bg_light", "bg_std"]
+                 "alpha_share", "cutout", "crop_bg_file", "bg_face_line", "bg_light", "bg_std", "bg_check"]
     for a in attrs:
         face_cols += [a, f"{a}__source", f"{a}__confidence"]
     xlsx_rows: Optional[list[list[Any]]] = [] if xlsx and len(ids) <= XLSX_MAX_ROWS else None
@@ -536,7 +542,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                        ci.get("black_fill"), ci.get("blurred_others"), ci.get("error"),
                        f["level"].measured if f.get("level") else None, ci.get("rotated"), ci.get("level_note"), _r(alpha_of.get(f["sha256"])),
                        int(is_cutout.get(f["sha256"], False)), ci.get("bg_file"), ci.get("bg_face_line"),
-                       ci.get("bg_light"), ci.get("bg_std")]
+                       ci.get("bg_light"), ci.get("bg_std"), ci.get("bg_check")]
                 for a in attrs:
                     e = eff.get(fid, {}).get(a)
                     if e is None:

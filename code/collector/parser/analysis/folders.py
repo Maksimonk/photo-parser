@@ -530,7 +530,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
             face_man.files[rel] = face_rels[rel]
             stats["faces"] += 1
             if rel in need_bg:
-                _write_bg(bg_root, rel, image, face, crop, bg, bg_tools, bg_man, want_bg, stats, log)
+                _write_bg(bg_root, rel, image, face, crop, bg, bg_tools, bg_man, want_bg, stats, log, bgr.shape)
                 need_bg.remove(rel)
             cropped.append(int(face["face_id"]))
             rotated, note = face["level_done"]
@@ -539,7 +539,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         for rel in need_bg:  # кроп не менялся, а версии с фоном нет (включили / сменили параметры фона)
             face = by_rel[rel]
             image, _ = face_crop(bgr, face, crop)
-            _write_bg(bg_root, rel, image, face, crop, bg, bg_tools, bg_man, want_bg, stats, log)
+            _write_bg(bg_root, rel, image, face, crop, bg, bg_tools, bg_man, want_bg, stats, log, bgr.shape)
     if bg_man is not None:
         stats["removed"] += _drop_stale(bg_root, bg_man, want_bg)
         bg_man.save(f"{crop_key}:bg={bg_key}")
@@ -557,16 +557,27 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
 
 
 def _write_bg(bg_root: str, rel: str, image: Any, face: dict[str, Any], crop: CropSettings, bg: Any, tools: Any,
-              man: "_Manifest", wanted: dict[str, str], stats: dict[str, int], log: Callable[[str], None]) -> None:
+              man: "_Manifest", wanted: dict[str, str], stats: dict[str, int], log: Callable[[str], None],
+              photo_shape: Optional[tuple[int, ...]] = None) -> None:
     """Версия кропа с фоном «как на паспорт» (D-091): ``faces_bg/<то же имя>``."""
-    from .background import neighbour_boxes, passport_version
+    from .background import acceptable, frame_outside, neighbour_boxes, passport_version
 
     try:
         frame = crop_frame(face, crop)[0]
-        out, _info = passport_version(image, bg, tools, neighbour_boxes(frame, face, face.get("others") or []))
+        outside = frame_outside(frame, photo_shape) if photo_shape is not None else None
+        out, info = passport_version(image, bg, tools, neighbour_boxes(frame, face, face.get("others") or []),
+                                     outside=outside)
     except Exception as exc:  # noqa: BLE001 — одно лицо не роняет папки
         stats["errors"] += 1
         log(f"[!] photos/faces_bg: {rel}: {type(exc).__name__}: {exc}")
+        return
+    if not (info.get("check") or {}).get("ok", True):
+        stats["bg_suspicious"] = stats.get("bg_suspicious", 0) + 1
+    if not acceptable(info, bg):  # сомнительный вырез при «не делать»: версии с фоном нет
+        man.files[rel] = wanted[rel]  # решение принято — не пересчитывать каждый проход
+        dst = os.path.join(bg_root, rel)
+        if os.path.isfile(dst):
+            os.remove(dst)  # своя прежняя версия (манифест)
         return
     dst = os.path.join(bg_root, rel)
     os.makedirs(os.path.dirname(dst), exist_ok=True)

@@ -60,18 +60,30 @@ def _wrap(draw: Any, text: str, font: Any, width: int) -> list[str]:
     return out
 
 
-def pick_faces(db: Any, cfg: Any, *, collector_path: Optional[str], limit: int,
-               domain: Optional[str] = None) -> list[dict[str, Any]]:
-    """Годные лица по очереди с разных сайтов, лучшие по качеству."""
-    from . import search
+BAD_BACKGROUND = 60.0  # однородность фона ICAO ниже — фон «не под паспорт» (пёстрый, предметы, люди)
 
-    params: dict[str, Any] = {"status": "good"}
-    if domain:
-        params["domain"] = domain
-    res = search.search(db, search.Query.from_params(params), cfg, sort="quality", limit=max(limit * 20, 200),
-                        collector_path=collector_path)
+
+def _domains(collector_path: Optional[str], image_ids: list[int]) -> dict[int, str]:
+    import sqlite3
+
+    if not collector_path or not os.path.isfile(collector_path) or not image_ids:
+        return {}
+    conn = sqlite3.connect(f"file:{collector_path}?mode=ro", uri=True)
+    try:
+        out = {}
+        for i in range(0, len(image_ids), 900):
+            part = image_ids[i:i + 900]
+            for image_id, dom in conn.execute(f"SELECT image_id, domain FROM images WHERE image_id IN "
+                                              f"({', '.join('?' * len(part))})", part):
+                out[int(image_id)] = (dom or "?").removeprefix("www.")
+        return out
+    finally:
+        conn.close()
+
+
+def _interleave(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
     by_site: dict[str, list[dict[str, Any]]] = {}
-    for it in res["items"]:
+    for it in items:
         by_site.setdefault(it.get("domain") or "?", []).append(it)
     out: list[dict[str, Any]] = []
     while len(out) < limit and any(by_site.values()):
@@ -79,6 +91,39 @@ def pick_faces(db: Any, cfg: Any, *, collector_path: Optional[str], limit: int,
             if by_site[site] and len(out) < limit:
                 out.append(by_site[site].pop(0))
     return out
+
+
+def pick_faces(db: Any, cfg: Any, *, collector_path: Optional[str], limit: int,
+               domain: Optional[str] = None, bad_share: float = 0.75) -> list[dict[str, Any]]:
+    """Лица для отчёта: ¾ — с изначально неподходящим фоном (однородность ICAO < 60: пёстрый, предметы,
+    люди; голова в анфас по фильтру поворота), остальное — годные лучшего качества; по очереди с разных сайтов."""
+    from . import search
+    from .quality import NOT_REAL_FACES
+
+    false = sorted(NOT_REAL_FACES)
+    rows = db.query_all(
+        f"""SELECT f.face_id, f.image_id, MIN(p.value_num) AS bg FROM face_attribute_predictions p
+              JOIN faces f ON f.face_id = p.face_id
+              JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected'
+              JOIN face_pose_decision d ON d.face_id = f.face_id AND d.decision = 'keep'
+             WHERE p.attribute = 'icao_background'
+               AND COALESCE(f.reject_reason, '') NOT IN ({', '.join('?' * (len(false) + 2))})
+             GROUP BY f.face_id HAVING bg < ? ORDER BY bg LIMIT ?""",
+        (*false, "duplicate", "source_deleted", BAD_BACKGROUND, max(limit * 20, 400)))
+    doms = _domains(collector_path, [int(r["image_id"]) for r in rows if r["image_id"] is not None])
+    bad = [{"face_id": int(r["face_id"]), "domain": doms.get(int(r["image_id"] or 0), "?"), "bad_background": True}
+           for r in rows]
+    if domain:
+        bad = [b for b in bad if domain in b["domain"]]
+    out = _interleave(bad, int(round(limit * bad_share)))
+    params: dict[str, Any] = {"status": "good"}
+    if domain:
+        params["domain"] = domain
+    res = search.search(db, search.Query.from_params(params), cfg, sort="quality", limit=max(limit * 20, 200),
+                        collector_path=collector_path)
+    taken = {o["face_id"] for o in out}
+    good = [it for it in res["items"] if int(it["face_id"]) not in taken]
+    return out + _interleave(good, limit - len(out))
 
 
 def _crop_for(db: Any, face_id: int, crop: Any, data_dir: str) -> Optional[tuple[np.ndarray, Any, dict[str, Any]]]:
@@ -100,7 +145,10 @@ def _crop_for(db: Any, face_id: int, crop: Any, data_dir: str) -> Optional[tuple
         bgr = to_bgr(decode(read_bytes(os.path.join(data_dir, face["path"]))).rgb)
     except Exception:  # noqa: BLE001 — файла нет / битый
         return None
-    return face_crop(bgr, face, crop)[0], crop_frame(face, crop)[0], face
+    from .background import frame_outside
+
+    frame = crop_frame(face, crop)[0]
+    return face_crop(bgr, face, crop)[0], frame, {**face, "_outside": frame_outside(frame, bgr.shape)}
 
 
 def _overlay(bgr: np.ndarray, alpha: np.ndarray, oval: np.ndarray) -> np.ndarray:
@@ -119,7 +167,7 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
     from PIL import Image, ImageDraw
 
     from ..db.connection import Database
-    from .background import MODE_LABELS, BgSettings, Tools, compose, metrics, neighbour_boxes, person_alpha
+    from .background import MODE_LABELS, BgSettings, Tools, check_cut, compose, metrics, neighbour_boxes, person_alpha
     from .folders import CropSettings
 
     tools = Tools.get(log=log)
@@ -136,15 +184,23 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
             if got is None:
                 continue
             image, frame, face = got
+            outside = face["_outside"]
             k = min(1.0, 900 / max(image.shape[:2]))
             if k < 1.0:
-                image = cv2.resize(image, (int(image.shape[1] * k), int(image.shape[0] * k)), interpolation=cv2.INTER_AREA)
+                size = (int(image.shape[1] * k), int(image.shape[0] * k))
+                image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+                outside = cv2.resize(outside, size, interpolation=cv2.INTER_NEAREST)
             boxes = [tuple(v * k for v in b) for b in neighbour_boxes(frame, face, face.get("others") or [])]
             points = tools.face_points(image)
-            alpha, oval = person_alpha(image, tools.person(image), points, boxes)
+            first = tools.person(image)
+            second = tools.parse_person(image) if base.parsing else None
+            alpha, oval = person_alpha(image, first, points, boxes, second=second,
+                                       outside=outside if base.fill else None, trim=base.trim)
+            check = check_cut(alpha, points, first=first, second=second) if base.check else {}
             outs = {m: compose(image, alpha, s) for m, s in modes.items()}
-            rows.append({"face_id": it["face_id"], "domain": it.get("domain") or "?", "images": [
-                image, outs["blur_white"], outs["white"], _overlay(image, alpha, oval)],
+            rows.append({"face_id": it["face_id"], "domain": it.get("domain") or "?", "check": check,
+                         "bad": bool(it.get("bad_background")), "images": [
+                image, outs["white"], outs["blur_white"], _overlay(image, alpha, oval)],
                 "m": metrics(image, outs["blur_white"], alpha, oval),
                 "m_white": metrics(image, outs["white"], alpha, oval), "points": points is not None})
             if len(rows) % 10 == 0:
@@ -170,14 +226,27 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
     y = MARGIN
     draw.text((MARGIN, y), "Фон «как на паспорт»: до / после", font=title, fill="black")
     y += 60
+    bad_n = sum(1 for r in rows if r.get("bad"))
+    doubtful = [r for r in rows if r.get("check") and not r["check"].get("ok")]
     text = [
-        f"Лиц: {len(rows)} (годные, по очереди с разных сайтов, лучшие по качеству). {time.strftime('%d.%m.%Y %H:%M')}.",
+        f"Лиц: {len(rows)}: {bad_n} — с изначально неподходящим фоном (пёстрый, предметы, люди; однородность ICAO "
+        f"< {BAD_BACKGROUND:g}), остальные — годные лучшего качества; по очереди с разных сайтов. "
+        f"{time.strftime('%d.%m.%Y %H:%M')}.",
         "",
-        "Как устроено: маска человека — сегментация MediaPipe (волосы, лицо, кожа, одежда); овал лица",
-        "по 478 точкам MediaPipe закрашен в маску целиком — внутри линии лица ничего не меняется;",
-        "остаётся только этот человек (головы соседей — фон); край маски выровнен управляемым фильтром",
-        "по самому снимку. Фон: сильное размытие по Гауссу (без цветов человека) и осветление — или",
-        "однотонный цвет.",
+        "Каждая строка — одно лицо, четыре картинки: 1 — исходный кроп (как в папке faces), 2 — фон однотонный "
+        "(белый) — версия для паспорта, по умолчанию; 3 — тот же вырез, фон сильно размыт и осветлён (второй "
+        "режим, для сравнения); 4 — маска: затемнено то, что стало фоном, зелёная линия — контур лица по точкам.",
+        "",
+        "Как устроено: маска человека — две модели: сегментация MediaPipe и разбор лица BiSeNet (волосы, кожа, "
+        "шея, одежда; ловит тёмные волосы на тёмном фоне). Овал лица по 478 точкам закрашен в маску целиком — "
+        "внутри линии лица ничего не меняется. Чёрные поля за краем фото — фон. Соседи: пиксель — тому, к чьему "
+        "лицу ближе (тело — под своей головой). Лишнее вне силуэта «голова + плечи» — фон. Край маски выровнен по "
+        "снимку, цвет края — без примеси старого фона. Однотонный режим не размывает ничего: человек вырезан, "
+        "фон просто белый.",
+        "",
+        "Проверка выреза: голова над лбом, симметрия головы, прямые разрезы, кто-то ещё в кадре, согласие моделей. "
+        f"Сомнительных: {len(doubtful)} из {len(rows)}"
+        + (" — " + ", ".join(f"№{r['face_id']}" for r in doubtful[:20]) if doubtful else "") + ".",
         "",
         f"Настройки сейчас: режим — {MODE_LABELS.get(base.mode)}; размытие {base.blur:g} (σ = {base.blur * 25:g} % высоты",
         f"кадра); осветление {base.lighten:g}; цвет {base.color}.",
@@ -192,8 +261,6 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
         f"• светлота фона (L*, 100 — белый): до {mean('bg_light_before'):.0f} → размытие {mean('bg_light_after'):.0f} · "
         f"однотонный {mean('bg_light_after', 'm_white'):.0f}" if mean("bg_light_before") is not None else "",
         "",
-        "Колонки на страницах: исходный кроп · сильное размытие и осветление · однотонный · маска",
-        "(затемнено — фон, зелёная линия — контур лица по точкам).",
         "Включить / выключить, режим, сила размытия и осветления, цвет — «Управление → Настройки анализа →",
         "Фон «как на паспорт»». Исходные кропы остаются: photos/faces и photos/faces_bg, в zip — faces/ и faces_bg/.",
     ]
@@ -204,25 +271,33 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
     pages.append(first)
 
     cell_w = (PAGE[0] - 2 * MARGIN - 3 * 12) // 4
-    row_h = (PAGE[1] - 2 * MARGIN) // ROWS
+    head = 40
+    row_h = (PAGE[1] - 2 * MARGIN - head) // ROWS
     img_h = row_h - 70
+    titles = ("1. исходный кроп", "2. однотонный — для паспорта", "3. размытие и осветление", "4. маска и линия лица")
     for start in range(0, len(rows), ROWS):
         pg, draw = page()
+        for j, title_text in enumerate(titles):
+            draw.text((MARGIN + j * (cell_w + 12), MARGIN), title_text, font=small, fill=(60, 60, 60))
         for i, r in enumerate(rows[start:start + ROWS]):
-            top = MARGIN + i * row_h
+            top = MARGIN + head + i * row_h
             for j, im in enumerate(r["images"]):
                 pil = Image.fromarray(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))
                 pil.thumbnail((cell_w, img_h))
                 pg.paste(pil, (MARGIN + j * (cell_w + 12) + (cell_w - pil.width) // 2, top))
             m, mw = r["m"], r["m_white"]
-            caption = (f"лицо №{r['face_id']} · {r['domain']} · линия лица "
-                       f"{m.get('face_line') if m.get('face_line') is not None else 'нет точек'}")
+            chk = r.get("check") or {}
+            verdict = "" if not chk else (" · вырез в порядке" if chk.get("ok") else
+                                          " · СОМНИТЕЛЬНЫЙ: " + "; ".join(chk.get("reasons") or []))
+            caption = (f"лицо №{r['face_id']} · {r['domain']}{' · фон не под паспорт' if r.get('bad') else ''} · "
+                       f"линия лица {m.get('face_line') if m.get('face_line') is not None else 'нет точек'}{verdict}")
             if m.get("bg_std_before") is not None:
                 caption2 = (f"фон: разброс {m['bg_std_before']:.1f} → {m['bg_std_after']:.1f} (одноцв. {mw.get('bg_std_after', 0):.1f}); "
                             f"светлота {m['bg_light_before']:.0f} → {m['bg_light_after']:.0f}; доля фона {m['bg_share']:.0%}")
             else:
                 caption2 = "фона на кропе почти нет"
-            draw.text((MARGIN, top + img_h + 8), caption, font=small, fill="black")
+            draw.text((MARGIN, top + img_h + 8), caption[:150], font=small,
+                      fill=(200, 0, 0) if chk and not chk.get("ok") else "black")
             draw.text((MARGIN, top + img_h + 32), caption2, font=small, fill=(90, 90, 90))
         pages.append(pg)
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)

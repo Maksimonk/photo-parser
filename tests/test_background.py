@@ -19,8 +19,8 @@ def _scene(h=400, w=300):
     rng = np.random.default_rng(3)
     img = rng.integers(0, 255, (h, w, 3), dtype=np.uint8)
     person = np.zeros((h, w), np.float32)
-    cv2.ellipse(person, (w // 2, int(h * 0.42)), (int(w * 0.28), int(h * 0.3)), 0, 0, 360, 1.0, -1)
-    cv2.rectangle(person, (int(w * 0.1), int(h * 0.75)), (int(w * 0.9), h), 1.0, -1)
+    cv2.ellipse(person, (w // 2, int(h * 0.40)), (int(w * 0.36), int(h * 0.34)), 0, 0, 360, 1.0, -1)  # с волосами
+    cv2.rectangle(person, (int(w * 0.1), int(h * 0.68)), (int(w * 0.9), h), 1.0, -1)  # плечи — от шеи
     img[person > 0] = (140, 160, 200)
     points = np.zeros((478, 2))
     t = np.linspace(0, 2 * np.pi, len(bgm.FACE_OVAL), endpoint=False)
@@ -30,11 +30,14 @@ def _scene(h=400, w=300):
 
 
 class FakeTools:
-    def __init__(self, person, points):
-        self._person, self._points = person, points
+    def __init__(self, person, points, second=None):
+        self._person, self._points, self._second = person, points, second
 
     def person(self, bgr):
         return cv2.resize(self._person, (bgr.shape[1], bgr.shape[0]))
+
+    def parse_person(self, bgr):
+        return None if self._second is None else cv2.resize(self._second, (bgr.shape[1], bgr.shape[0]))
 
     def face_points(self, bgr):
         return self._points
@@ -42,8 +45,9 @@ class FakeTools:
 
 def test_settings_from_config_and_key():
     s = bgm.BgSettings.from_config(AnalysisConfig())
-    assert s.mode == "blur_white" and s.color == "#FFFFFF" and 0 < s.blur <= 1 and 0 < s.lighten <= 1
-    assert s.key() != dataclasses.replace(s, mode="white").key()
+    assert s.mode == "white" and s.color == "#FFFFFF" and 0 < s.blur <= 1 and 0 < s.lighten <= 1
+    assert s.parsing and s.check and s.fill and s.trim and s.decontaminate and s.suspicious == "keep"
+    assert s.key() != dataclasses.replace(s, mode="blur_white").key()
     assert bgm.parse_color("eee") == "#EEEEEE" and bgm.parse_color("мусор") == "#FFFFFF"
     os.environ["PHOTO_PARSER_FACE_BG"] = "0"  # как в conftest: в тестах выключено
     assert not bgm.BgSettings.from_config(AnalysisConfig()).enabled
@@ -76,8 +80,12 @@ def test_neighbour_head_and_stray_blobs_become_background():
     blob[10:60, 10:60] = 1.0  # отдельное пятно «человека» (сосед, мусор) — не связано с лицом
     alpha, _ = bgm.person_alpha(img, blob, points)
     assert alpha[20:50, 20:50].mean() < 0.1
-    alpha2, _ = bgm.person_alpha(img, person, points, exclude=[(0, 300, 60, 400)])  # голова соседа у плеча
-    assert alpha2[320:390, 5:55].mean() < 0.2
+    # сосед слева на уровне головы (его лицо — рамка сбоку): его пиксели — фон, своё тело под головой — своё
+    side = person.copy()
+    side[100:300, 0:40] = 1.0
+    alpha2, oval = bgm.person_alpha(img, side, points, exclude=[(-80, 120, 20, 240)], trim=False)
+    assert alpha2[150:250, 0:15].mean() < 0.2
+    assert alpha2[350:400, 120:180].mean() > 0.9 and (alpha2[oval > 0] >= 0.999).all()
 
 
 def test_no_points_still_works_without_face_line_metric():
@@ -123,7 +131,7 @@ def test_folders_write_both_versions(dataset, tmp_path, monkeypatch):
                for d, _, fs in os.walk(os.path.join(out, "faces_bg")) for f in fs if f.endswith(".jpg")]
     assert plain == with_bg  # те же имена в двух папках
     assert sync(s)["faces_bg"] == 0  # ничего не менялось — не пересобирается
-    assert sync(dataclasses.replace(s, mode="white"))["faces_bg"] == 1  # сменили режим — только версия с фоном
+    assert sync(dataclasses.replace(s, mode="blur_white"))["faces_bg"] == 1  # сменили режим — только версия с фоном
     assert "faces_bg" not in sync(dataclasses.replace(s, enabled=False))  # выключено — не трогается
     assert os.path.isfile(os.path.join(out, "faces_bg", with_bg[0]))
     adb.close()
@@ -139,3 +147,50 @@ def test_real_models_load(monkeypatch):
     assert tools is not None
     img, _, _ = _scene()
     assert tools.person(img).shape == img.shape[:2]
+
+
+def test_second_opinion_restores_lost_hair():
+    """Тёмные волосы на тёмном фоне MediaPipe потерял (лицо 28247) — BiSeNet их видит: волосы остаются."""
+    img, person, points = _scene()
+    lost = person.copy()
+    lost[60:200, 170:240] = 0  # «срезанный» бок головы у MediaPipe
+    second = person.copy()
+    without, _ = bgm.person_alpha(img, lost, points, trim=False)
+    with_hair, _ = bgm.person_alpha(img, lost, points, second=second, trim=False)
+    assert without[100:160, 200:230].mean() < 0.2 and with_hair[100:160, 200:230].mean() > 0.8
+
+
+def test_outside_photo_is_background_by_geometry_not_colour():
+    """Поле за краем фото — фон; чёрная одежда (тоже 0,0,0) — нет (лицо 737)."""
+    from parser.analysis import frame as fr
+
+    img, person, points = _scene()
+    img[350:, :] = 0  # чёрный костюм
+    frame = fr.Frame(-60, 0, 240, 400)  # кадр левее снимка шириной 300: 60 px поля слева
+    outside = bgm.frame_outside(frame, (400, 300, 3))
+    assert outside[:, :55].all() and not outside[:, 70:].any()
+    alpha, _ = bgm.person_alpha(img, np.maximum(person, (np.arange(300) < 60)[None, :] * 1.0), points,
+                                outside=np.pad(outside, ((0, 0), (0, 60)))[:, :300], trim=False)
+    assert alpha[:, :50].max() < 0.05  # поле — фон
+    assert alpha[360:, 120:180].mean() > 0.9  # костюм — человек
+
+
+def test_check_cut_flags_straight_cut_and_missing_crown():
+    img, person, points = _scene()
+    ok = bgm.check_cut(bgm.person_alpha(img, person, points, trim=False)[0], points)
+    assert ok["ok"], ok
+    cut = person.copy()
+    cut[:, 235:] = 0  # бок головы (волосы) срезан прямой, вне овала лица
+    bad = bgm.check_cut(bgm.person_alpha(img, cut, points, trim=False)[0], points)
+    assert not bad["ok"] and any("несимметрична" in r or "прямой" in r for r in bad["reasons"])
+    bald = person.copy()
+    bald[:int(points[10][1]) - 3, :] = 0  # над лбом пусто
+    top = bgm.check_cut(np.maximum(bald, bgm.oval_mask(bald.shape, points)), points)
+    assert any("над лбом" in r for r in top["reasons"])
+
+
+def test_skip_suspicious_cut():
+    s = dataclasses.replace(bgm.BgSettings(), suspicious="skip")
+    assert not bgm.acceptable({"check": {"ok": False, "reasons": ["x"]}}, s)
+    assert bgm.acceptable({"check": {"ok": True}}, s)
+    assert bgm.acceptable({"check": {"ok": False}}, dataclasses.replace(s, suspicious="keep"))
