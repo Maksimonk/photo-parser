@@ -241,8 +241,16 @@ def _strong_blur(color: np.ndarray, sigma: float) -> np.ndarray:
     import cv2
 
     h, w = color.shape[:2]
-    f = max(1.0, sigma / 8.0)
-    if f > 1.0 and min(h, w) / f >= 4:
+    if sigma >= 2.0 * max(h, w):
+        # размытие шире самого куска — это уже ровный средний цвет (а ядро такой ширины считалось бы минутами)
+        mean = color.reshape(-1, 1 if color.ndim == 2 else color.shape[2]).mean(axis=0)
+        out = np.empty(color.shape, color.dtype)
+        out[...] = np.round(mean).astype(color.dtype) if color.ndim == 3 else np.round(mean[0]).astype(color.dtype)
+        return out if out.ndim == 3 else out[:, :, None]
+    # большая сигма — на уменьшенной копии; узкий кусок уменьшается, насколько позволяет меньшая сторона
+    # (раньше узкий кусок с огромной сигмой размывался в полном размере — минуты на одно лицо)
+    f = min(max(1.0, sigma / 8.0), max(1.0, min(h, w) / 4.0))
+    if f > 1.0:
         small = cv2.resize(color, (max(1, int(round(w / f))), max(1, int(round(h / f)))), interpolation=cv2.INTER_AREA)
         small = cv2.GaussianBlur(small, (0, 0), sigma / f)
         out = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
