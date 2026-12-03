@@ -13,6 +13,7 @@ import os
 import re
 import signal
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -414,9 +415,19 @@ def _reclaim_previous(preferred: int) -> None:
         time.sleep(0.15)
 
 
+# браузер сам закрыл соединение: вкладку закрыли, картинку перестали грузить при прокрутке, простаивавшее
+# keep-alive соединение сброшено. Это не ошибка дашборда — без трассировки в терминале.
+CLIENT_GONE = (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
+
+
 class _DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(sys.exc_info()[1], CLIENT_GONE):
+            return
+        super().handle_error(request, client_address)
 
 
 class _DashboardServer6(_DashboardServer):
@@ -1464,7 +1475,7 @@ def _make_handler(ctx: _DashboardContext):
                     if chunk:
                         self.wfile.write(b"%X\r\n%s\r\n" % (len(chunk), chunk))
                 self.wfile.write(b"0\r\n\r\n")
-            except (BrokenPipeError, ConnectionResetError):
+            except CLIENT_GONE:
                 self.close_connection = True
             finally:
                 close = getattr(chunks, "close", None)

@@ -220,10 +220,21 @@ def serve(cfg: Optional[Config] = None, *, engine: Any = None, log=print) -> Non
         httpd.server_close()
 
 
+CLIENT_GONE = (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # клиент сам закрыл соединение (оборвал запрос, сбросил keep-alive) — не ошибка сервиса
+        if isinstance(sys.exc_info()[1], CLIENT_GONE):
+            return
+        super().handle_error(request, client_address)
+
+
 def make_server(service: Service, host: str, port: int, *, log=print) -> ThreadingHTTPServer:
-    httpd = ThreadingHTTPServer((host, port), handler_for(service, log))
-    httpd.daemon_threads = True
-    return httpd
+    return _Server((host, port), handler_for(service, log))
 
 
 __all__ = ["Config", "Service", "serve", "make_server", "key_id"]
