@@ -186,6 +186,26 @@ def test_models_step_replaces_broken_weights(tmp_path, monkeypatch):
     assert fetched == [("yunet", True)] and "битых 1" in text
 
 
+def test_repeated_update_downloads_nothing_already_present(monkeypatch):
+    """Повторное обновление: веса на месте и sha256 сходится, наборы готовы — ничего не качается заново."""
+    pytest.importorskip("cv2")
+    from parser.analysis import datasets, models
+
+    def no_download(*_a, **_k):
+        raise AssertionError("скачивание при всё на месте")
+
+    monkeypatch.setattr(models, "is_available", lambda _name, *_a: True)
+    monkeypatch.setattr(models, "verify_model", lambda _name, *_a: True)
+    monkeypatch.setattr(models, "download_model", no_download)
+    monkeypatch.setattr(datasets, "is_ready", lambda _name: True)
+    monkeypatch.setattr(datasets, "download_dataset", no_download)
+    out = []
+    status, text = upgrade.update_models(upgrade.Report(log_path=None, out=out.append))
+    assert status == "ok" and "скачано 0" in text and "все на месте" in text
+    status, text = upgrade.update_datasets(upgrade.Report(log_path=None, out=out.append))
+    assert status == "ok" and "скачано 0" in text
+
+
 def test_browser_step_retries_with_long_timeout(monkeypatch, tmp_path):
     runs = []
 
