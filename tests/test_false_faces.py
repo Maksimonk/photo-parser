@@ -33,6 +33,7 @@ from parser.analysis.jobs import JobQueue  # noqa: E402
 from parser.analysis.quality import (  # noqa: E402
     CLUSTER_EXCLUDED,
     REASON_NOT_FACE,
+    REASON_NOT_PHOTO,
     false_face_reason,
     implausible_landmarks,
     most_severe,
@@ -212,6 +213,31 @@ def test_refilter_stored_faces_by_saved_parsing(env):
         face = adb.query_one("SELECT reject_reason FROM faces WHERE face_id = ?", (face_id,))
         assert face["reject_reason"] == REASON_NOT_FACE
         assert adb.query_one("SELECT person_id FROM face_person WHERE face_id = ?", (face_id,)) is None
+    finally:
+        adb.close()
+
+
+def test_logo_with_lone_unsure_detector_is_not_a_face(env):
+    """Лицо 54993 (D-098): логотип — «не фото», но его нашёл один детектор из трёх без уверенности.
+    Это не лицо вовсе: и при разборе, и у старых строк (reject_reason = not_photo) при повторном проходе."""
+    assert most_severe(REASON_NOT_PHOTO, REASON_NOT_FACE) == REASON_NOT_FACE
+    assert most_severe(REASON_NOT_PHOTO, "low_confidence") == "low_confidence"
+    add_photo(env, "good", (320, 240), 1, [FakeFace(GOOD_BOX, 0, score=0.95)])
+    run(env, {"fake_attr": FakeAttr()})
+    adb = initialize_analysis_database()
+    try:
+        face_id = int(adb.query_one("SELECT face_id FROM faces")["face_id"])
+        adb.execute("UPDATE faces SET reject_reason = ?, detector = 'consensus', "
+                    "detector_version = 'yunet+scrfd+mp_detector_full' WHERE face_id = ?", (REASON_NOT_PHOTO, face_id))
+        adb.execute("DELETE FROM face_detections WHERE face_id = ?", (face_id,))
+        adb.execute("INSERT INTO face_detections (sha256, face_id, model_name, model_version, x, y, w, h, score, "
+                    "computed_at) SELECT sha256, face_id, 'mp_detector_full', 'v', x, y, w, h, 0.52, 0 FROM faces "
+                    "WHERE face_id = ?", (face_id,))
+        pipeline = Pipeline(adb, AnalysisConfig(), JobQueue(adb), data_dir=".", log=lambda _m: None)
+        assert pipeline.refilter_false_faces() == 1
+        assert adb.query_one("SELECT reject_reason FROM faces WHERE face_id = ?", (face_id,))["reject_reason"] \
+            == REASON_NOT_FACE
+        assert pipeline.refilter_false_faces() == 0
     finally:
         adb.close()
 

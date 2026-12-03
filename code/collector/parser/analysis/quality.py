@@ -65,12 +65,14 @@ REASON_MANUAL_REJECTED = "manual_rejected"
 # файл исчез из коллектора (строки стали deleted): лицо выходит из персон
 REASON_SOURCE_DELETED = "source_deleted"
 
-# от самой тяжёлой к самой лёгкой: в faces.reject_reason попадает первая
+# от самой тяжёлой к самой лёгкой: в faces.reject_reason попадает первая.
+# «не лицо» и «детектор не уверен» — выше «не фото»: логотип, который один детектор из трёх неуверенно
+# принял за лицо, — не лицо на рисунке, а не лицо вовсе (лицо 54993, D-098)
 REJECT_SEVERITY = (
     REASON_DUPLICATE,
-    REASON_NOT_PHOTO,
     REASON_NOT_FACE,
     REASON_LOW_CONFIDENCE,
+    REASON_NOT_PHOTO,
     REASON_NOT_LIVE,
     REASON_TOO_SMALL,
     REASON_EXTREME_POSE,

@@ -70,6 +70,7 @@ from .quality import (
     REASON_PASSPORT,
     REASON_NOT_FACE,
     NOT_REAL_FACES,
+    REJECT_SEVERITY,
     assess_face,
     false_face_reason,
     looks_not_photo,
@@ -999,15 +1000,26 @@ class Pipeline:
         """
         now = self.now()
         changed = 0
+        # и отбракованные по причине легче «не лица» (не фото, мелкое, поворот…): до D-098 «не фото» было
+        # тяжелее «не лица», и логотип оставался «лицом на рисунке». Дубль и ручные решения — не трогаются
+        lighter = [r for r in REJECT_SEVERITY[REJECT_SEVERITY.index(REASON_NOT_FACE) + 1:]
+                   if r not in (REASON_LOW_CONFIDENCE, REASON_MANUAL_REJECTED)]
+        marks = ",".join("?" * len(lighter))
         rows = self.db.query_all(
-            "SELECT face_id, sha256 FROM faces WHERE reject_reason IS NULL ORDER BY face_id")
+            f"SELECT face_id, sha256, reject_reason, det_score, detector FROM faces "
+            f"WHERE reject_reason IS NULL OR reject_reason IN ({marks}) ORDER BY face_id", tuple(lighter))
         for r in rows:
             face_id = int(r["face_id"])
-            if multimodel.stored_false_face(self.db, face_id, self.cfg) != REASON_NOT_FACE:
+            reason = None
+            if multimodel.stored_false_face(self.db, face_id, self.cfg) == REASON_NOT_FACE:
+                reason = REASON_NOT_FACE
+            elif (r["reject_reason"] is not None and r["detector"] != "manual" and r["det_score"] is not None
+                  and float(r["det_score"]) < self.cfg.min_det_score):
+                reason = REASON_LOW_CONFIDENCE  # уже отбраковано легче, а детектор не уверен
+            if reason is None:
                 continue
             with self.db.transaction():
-                self.db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?",
-                                (REASON_NOT_FACE, face_id))
+                self.db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (reason, face_id))
                 clustering.detach_faces(self.db, [face_id], now, model=self.primary)
                 multimodel.close_face_flags(self.db, face_id, now)
                 # число людей на снимке и лучший кадр — пересчитает этап качества
