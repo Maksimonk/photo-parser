@@ -382,7 +382,7 @@ def check_cut(alpha: np.ndarray, points: Optional[np.ndarray], *, first: Optiona
     edge[:3, :] = edge[-3:, :] = 0
     edge[int(chin[1] + 0.15 * face_h):, :] = 0  # плечи и одежда бывают прямыми — не в счёт
     lines = cv2.HoughLinesP(edge, 1, np.pi / 180, threshold=40, minLineLength=int(0.3 * h), maxLineGap=4)
-    if lines is not None:
+    if lines is not None and len(lines):  # OpenCV на Linux без линий отдаёт пустой массив, а не None
         longest = max(float(np.hypot(x2 - x1_, y2 - y1_)) for x1_, y1_, x2, y2 in np.asarray(lines).reshape(-1, 4))
         out["straight"] = round(longest / h, 3)
         out["reasons"].append(f"прямой разрез по силуэту ({longest / h:.0%} высоты кадра)")

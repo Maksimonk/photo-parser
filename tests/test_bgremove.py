@@ -94,6 +94,20 @@ def test_neighbour_already_separated_keeps_own_hair():
     assert split[150:250, 285:].mean() < 0.2 and (split[cutout.oval_mask(p.shape, points) > 0] == 1).all()
 
 
+def test_upside_down_face_gets_a_mask():
+    """Перевёрнутый снимок: эллипс головы получал отрицательную высоту, OpenCV падал — версии на белом не было."""
+    img, prob, points = _scene()
+    flipped = points.copy()
+    flipped[:, 1] = img.shape[0] - flipped[:, 1]  # подбородок выше лба
+    assert not cutout.upright(flipped) and cutout.upright(points)
+    neighbour = (10.0, 10.0, 60.0, 60.0)
+    p = prob[::-1].copy()
+    p[10:60, 10:60] = 0.95  # сосед слит с человеком — нужен эллипс своей головы
+    mask = cutout.person_mask(p, flipped, neighbours=[neighbour], trim=True)[0]
+    oval = cutout.oval_mask(p.shape, flipped)
+    assert (mask[oval > 0] == 1).all() and 0 < mask.mean() < 1
+
+
 def test_protocol_roundtrip_is_lossless():
     img, _, _ = _scene()
     assert np.array_equal(protocol.decode_image(protocol.png(img)), img)

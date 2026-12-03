@@ -41,6 +41,17 @@ def face_geometry(points: np.ndarray) -> dict[str, float]:
             "cx": float((left[0] + right[0]) / 2), "top_y": float(top[1]), "chin_y": float(chin[1])}
 
 
+def upright(points: Optional[np.ndarray]) -> bool:
+    """Лицо стоит головой вверх: подбородок ниже лба хотя бы на половину высоты лица.
+
+    Перевёрнутый снимок (или кроп без выравнивания) давал эллипсу головы отрицательную высоту — OpenCV
+    падал, и у лица не было версии на белом."""
+    if not has_points(points):
+        return False
+    g = face_geometry(points)
+    return g["chin_y"] - g["top_y"] >= 0.5 * g["face_h"] > 0 and g["face_w"] > 0
+
+
 def oval_mask(shape: tuple[int, int], points: Optional[np.ndarray]) -> np.ndarray:
     """Овал лица по точкам контура (1 — внутри линии лица)."""
     import cv2
@@ -56,7 +67,7 @@ def head_zone(shape: tuple[int, int], points: Optional[np.ndarray]) -> np.ndarra
     import cv2
 
     out = np.zeros(shape, np.uint8)
-    if not has_points(points):
+    if not upright(points):  # нет точек или лицо лежит / вниз головой — «макушка над лбом» не определена
         return out
     g = face_geometry(points)
     crown = g["top_y"] - 0.45 * g["face_h"]
@@ -70,7 +81,7 @@ def silhouette(shape: tuple[int, int], points: Optional[np.ndarray]) -> np.ndarr
     import cv2
 
     h, w = shape
-    if not has_points(points):
+    if not upright(points):  # лицо лежит / вниз головой: силуэт «голова над плечами» не строится — не обрезать
         return np.ones(shape, np.uint8)
     g = face_geometry(points)
     out = np.zeros(shape, np.uint8)

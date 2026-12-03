@@ -657,7 +657,9 @@ def _face_bg_compute(face: dict[str, Any], crop: Any, bg: Any, frame: Any, ctx: 
         boxes = [tuple(v * scale for v in b) for b in boxes]
     try:
         cut = passport_version(image, bg, tools, boxes, outside=outside)
-    except Exception:  # noqa: BLE001 — сервис недоступен / нет моделей
+    except Exception as exc:  # noqa: BLE001 — сервис недоступен / нет моделей
+        # не молча: иначе в карточке просто нет «после», и не понять почему
+        print(f"[!] карточка лица {face_id}: фон не отделён ({type(exc).__name__}: {str(exc)[:200]})", flush=True)
         return None
     os.makedirs(cache_dir, exist_ok=True)
     out = None

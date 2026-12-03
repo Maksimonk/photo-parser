@@ -28,7 +28,7 @@
 ```bash
 cd code/bgremove
 cp .env.example .env          # вписать свои ключи: BGREMOVE_API_KEYS=ключ1,ключ2
-docker compose up -d --build  # первый старт скачивает веса (≈ 1 ГБ)
+docker compose up -d --build  # первый старт скачивает веса (≈ 1 ГБ); после git pull — то же самое: пересобрать
 curl http://127.0.0.1:8080/health
 ```
 
