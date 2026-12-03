@@ -129,6 +129,9 @@ class SharedBrowserHost:
         self._stack = None
         self._closed = False
         self.released = False  # браузер закрыт намеренно (вкладки закончили / остановка)
+        self.started = time.time()
+        self.first_run = last_run_id(config.db_path())  # прогоны воркеров — с номерами больше
+        self._board_at = 0.0
 
     def open(self) -> str:
         from contextlib import ExitStack
@@ -166,20 +169,31 @@ class SharedBrowserHost:
         return endpoint
 
     def _show_home(self) -> None:
-        """Первая вкладка — табличка: что происходит; вкладки воркеров открываются рядом, в фоне."""
-        html = (
-            "<!doctype html><meta charset='utf-8'><title>photo-parser</title>"
-            "<body style='font:16px/1.5 -apple-system,system-ui,sans-serif;margin:48px;color:#222'>"
-            f"<h2>photo-parser: вкладок параллельно — {int(self.tabs)}</h2>"
-            "<p>Каждая вкладка справа разбирает свою страницу из общей очереди. Вкладки открываются "
-            "в фоне и фокус не забирают.</p><p>Капча — её вкладка ждёт вас здесь (окно поверх других программ "
-            "не выходит; терминал и дашборд скажут, где капча); "
-            "остальные вкладки продолжают работу.</p><p>Остановить: дашборд → «Остановить сбор» или "
-            "<code>python -m scraper stop</code>. Это окно закроется само.</p></body>"
-        )
+        """Первая вкладка — живая сводка прогона; вкладки воркеров открываются рядом, в фоне.
+
+        Убрать её нельзя: без своей вкладки окно браузера закрылось бы вместе с последней
+        вкладкой воркера. Числа обновляет ``refresh_board`` (раз в BOARD_REFRESH_SECONDS).
+        """
         try:
-            self.page.set_content(html)
+            self.page.set_content(board_html(int(self.tabs)))
         except Exception:  # noqa: BLE001 — табличка не обязательна
+            pass
+        self._board_at = 0.0
+        self.refresh_board(force=True)
+
+    def refresh_board(self, *, force: bool = False) -> None:
+        """Обновить числа сводки (из базы сбора, только чтение); ошибки не мешают сбору."""
+        if self.page is None or self._closed:
+            return
+        now = time.monotonic()
+        if not force and now - self._board_at < BOARD_REFRESH_SECONDS:
+            return
+        self._board_at = now
+        stats = board_stats(config.db_path(), self.first_run, self.started)
+        stats["tabs_open"] = self.worker_tabs()
+        try:
+            self.page.evaluate("s => window.render && window.render(s)", stats)
+        except Exception:  # noqa: BLE001
             pass
 
     def pump(self, seconds: float) -> bool:
@@ -248,6 +262,110 @@ class SharedBrowserHost:
     def close(self) -> None:
         self._drop_endpoint()
         self._close_session()
+
+
+# --- сводка на первой вкладке ---------------------------------------------------------------
+
+BOARD_REFRESH_SECONDS = 3.0
+BOARD_ACTIVE_LIMIT = 12
+
+
+def _read_only(db_path: str):
+    import sqlite3
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def last_run_id(db_path: str) -> int:
+    try:
+        conn = _read_only(db_path)
+    except Exception:  # noqa: BLE001 — базы ещё нет
+        return 0
+    try:
+        row = conn.execute("SELECT COALESCE(MAX(run_id), 0) AS n FROM runs").fetchone()
+        return int(row["n"] or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+    finally:
+        conn.close()
+
+
+def board_stats(db_path: str, first_run: int, started: float) -> dict[str, Any]:
+    """Сводка прогона вкладок: прогоны воркеров — run_id больше ``first_run``.
+
+    Время в ``runs``/``links`` — текст «дд.мм.гггг», по нему не сравнить; поэтому граница — номер прогона.
+    """
+    stats: dict[str, Any] = {"elapsed": max(0, int(time.time() - started)), "ok": False}
+    try:
+        conn = _read_only(db_path)
+    except Exception:  # noqa: BLE001
+        return stats
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS runs, COALESCE(SUM(saved), 0) AS saved, "
+            "COALESCE(SUM(skipped_duplicates), 0) AS dups, COALESCE(SUM(capture_errors), 0) AS errors "
+            "FROM runs WHERE run_id > ?", (first_run,)).fetchone()
+        stats.update(runs=int(row["runs"]), saved=int(row["saved"]), dups=int(row["dups"]),
+                     errors=int(row["errors"]))
+        pages = {r["status"]: int(r["n"]) for r in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM links WHERE last_run_id > ? "
+            "AND status IN ('parsed', 'failed', 'captcha', 'blocked', 'robots', 'gone', 'dead') "
+            "GROUP BY status", (first_run,))}
+        stats["parsed"] = pages.pop("parsed", 0)
+        stats["failed"] = sum(pages.values())
+        stats["queue"] = int(conn.execute(
+            "SELECT COUNT(*) FROM links WHERE status IS NULL").fetchone()[0])
+        stats["active"] = [str(r["url"]) for r in conn.execute(
+            "SELECT url FROM links WHERE status = 'parsing' AND lease_expires_at > ? "
+            "ORDER BY last_attempt_at DESC LIMIT ?", (time.time(), BOARD_ACTIVE_LIMIT))]
+        stats["ok"] = True
+    except Exception:  # noqa: BLE001 — база занята/старая схема: покажем, что есть
+        pass
+    finally:
+        conn.close()
+    return stats
+
+
+def board_html(tabs: int) -> str:
+    """Страница сводки: разметка + ``window.render(stats)``; адреса — только текстом (textContent)."""
+    return (
+        "<!doctype html><meta charset='utf-8'><title>photo-parser: сбор</title>"
+        "<style>body{font:15px/1.5 -apple-system,system-ui,sans-serif;margin:40px;color:#222}"
+        "h2{margin:0 0 4px}.sub{color:#777;margin-bottom:24px}"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;max-width:900px}"
+        ".card{border:1px solid #e3e3e3;border-radius:10px;padding:12px 14px}"
+        ".n{font-size:26px;font-weight:600}.l{color:#666;font-size:13px}"
+        "ol{max-width:900px;padding-left:20px;color:#444}li{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+        ".hint{color:#888;font-size:13px;margin-top:28px;max-width:900px}</style>"
+        f"<h2>photo-parser: сбор, вкладок параллельно — {int(tabs)}</h2>"
+        "<div class='sub' id='sub'>запуск…</div>"
+        "<div class='grid'>"
+        "<div class='card'><div class='n' id='saved'>—</div><div class='l'>новых картинок</div></div>"
+        "<div class='card'><div class='n' id='parsed'>—</div><div class='l'>страниц разобрано</div></div>"
+        "<div class='card'><div class='n' id='queue'>—</div><div class='l'>ссылок в очереди</div></div>"
+        "<div class='card'><div class='n' id='dups'>—</div><div class='l'>повторов пропущено</div></div>"
+        "<div class='card'><div class='n' id='failed'>—</div><div class='l'>страниц не вышло</div></div>"
+        "<div class='card'><div class='n' id='errors'>—</div><div class='l'>картинок с ошибкой</div></div>"
+        "</div><h3>Сейчас разбираются</h3><ol id='active'></ol>"
+        "<div class='hint'>Вкладки справа открываются в фоне и фокус не забирают. Капча — её вкладка ждёт "
+        "вас (терминал и дашборд скажут, где). Остановить: дашборд → «Остановить сбор» или "
+        "<code>python -m scraper stop</code>. Окно закроется само.</div>"
+        "<script>"
+        "function fmt(n){return (n==null)?'—':Number(n).toLocaleString('ru-RU')}"
+        "function dur(s){var h=Math.floor(s/3600),m=Math.floor(s%3600/60),c=s%60;"
+        "return (h?h+' ч ':'')+(h||m?m+' мин ':'')+c+' с'}"
+        "window.render=function(s){"
+        "['saved','parsed','queue','dups','failed','errors'].forEach(function(k){"
+        "document.getElementById(k).textContent=fmt(s[k])});"
+        "document.getElementById('sub').textContent='идёт '+dur(s.elapsed||0)+"
+        "' · открыто вкладок: '+(s.tabs_open||0)+(s.ok?'':' · база занята, числа обновятся');"
+        "var ol=document.getElementById('active');ol.textContent='';"
+        "(s.active||[]).forEach(function(u){var li=document.createElement('li');li.textContent=u;ol.appendChild(li)});"
+        "if(!(s.active||[]).length){var li=document.createElement('li');li.textContent='—';ol.appendChild(li)}"
+        "};</script>"
+    )
 
 
 # --- воркер: своя вкладка в общем браузере ----------------------------------------------

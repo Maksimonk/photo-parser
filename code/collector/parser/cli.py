@@ -543,6 +543,7 @@ def _supervise_tabs(procs, host, stopping: dict, forward) -> list[int]:
                 forward(signal.SIGTERM, None)
             seen_tabs, idle_since = False, None
             continue
+        host.refresh_board()  # сводка на первой вкладке (раз в несколько секунд)
         if host.worker_tabs():
             seen_tabs, idle_since = True, None
         elif seen_tabs:
