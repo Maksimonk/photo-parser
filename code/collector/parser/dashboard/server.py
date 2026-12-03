@@ -1379,19 +1379,22 @@ def _make_handler(ctx: _DashboardContext):
                 self._send_stream("application/zip", chunks(), {
                     "Content-Disposition": f'attachment; filename="{os.path.basename(archive)}"'})
                 return
-            if path.startswith("/face_bg/") and path.endswith(".jpg"):  # фон «как на паспорт» (D-091)
+            if path.startswith(("/face_bg/", "/face_mask/")) and path.endswith((".png", ".jpg")):
+                # белый фон и маска выреза (D-091, D-093); PNG — без потерь (.jpg — прежний адрес)
                 from . import review_api
 
+                prefix = "/face_mask/" if path.startswith("/face_mask/") else "/face_bg/"
                 try:
-                    face_id = int(path[len("/face_bg/"):-len(".jpg")])
+                    face_id = int(path[len(prefix):-4])
                 except ValueError:
                     self._send_error(404, "not found")
                     return
-                body = review_api.face_bg_preview(face_id, ctx, (query.get("mode") or [None])[0])
+                body = review_api.face_bg_preview(face_id, ctx, mask=prefix == "/face_mask/")
                 if body is None:
-                    self._send_error(404, "нет кропа или модели сегментации (python -m scraper models download mp_selfie)")
+                    self._send_error(404, "нет кропа или модели отделения фона "
+                                          "(python -m scraper models download birefnet_portrait)")
                     return
-                self._send(200, "image/jpeg", body)
+                self._send(200, "image/png", body)
                 return
             if path.startswith("/face/") and path.endswith(".jpg"):
                 from . import review_api

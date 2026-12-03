@@ -223,26 +223,27 @@ class AnalysisConfig:
     face_crop_others: str = "blur"
     # прежний ключ (D-055): false — как face_crop_others = off
     face_crop_blur_others: bool = True
-    # фон «как на паспорт» (D-091, analysis/background.py): вторая версия каждого кропа — человек как есть
-    # (линия лица по точкам не трогается), фон светлый однородный; исходный кроп остаётся рядом.
-    # face_bg_enabled — делать ли вторую версию; face_bg_mode: blur_white — сильное размытие по Гауссу
-    # и осветление, white — однотонный фон; face_bg_blur — сила размытия (σ = доля × 25 % высоты
-    # кадра); face_bg_lighten — 0 размытый фон как есть … 1 цвет face_bg_color
+    # фон «как на паспорт» (D-091, D-093, analysis/background.py): вторая версия каждого кропа — человек
+    # пиксель в пиксель как на кропе, фон целиком face_bg_color (белый); граница чёткая, без размытия.
+    # Исходный кроп остаётся рядом; маска выреза (чёрно-белый PNG) — третьей версией (face_bg_mask).
     face_bg_enabled: bool = True
-    face_bg_mode: str = "white"  # владелец: «однотонный под паспорт норм»
-    # второе мнение BiSeNet к маске (тёмные волосы на тёмном фоне MediaPipe теряет — лицо 28247)
+    # чем отделять фон: auto — сервис bgremove (если задан face_bg_service), иначе BiRefNet-portrait на этой
+    # машине (если скачан), иначе MediaPipe + BiSeNet; birefnet / mediapipe — только это
+    face_bg_engine: str = "auto"
+    # адрес сервиса bgremove (Docker, code/bgremove), например http://127.0.0.1:8080; пусто — без сервиса.
+    # Ключ — face_bg_service_key или переменная окружения PHOTO_PARSER_BGREMOVE_KEY
+    face_bg_service: str = ""
+    face_bg_service_key: str = ""
+    face_bg_mask: bool = True  # хранить маску выреза: photos/faces_mask/, faces_mask/ в выгрузке
+    # второе мнение BiSeNet к маске MediaPipe (только движок mediapipe: тёмные волосы на тёмном фоне)
     face_bg_parsing: bool = True
     # проверка выреза на адекватность (голова над лбом, симметрия, прямой разрез, согласие моделей) и что
     # делать с сомнительным: keep — сохранить и отметить, skip — версию с фоном не делать
     face_bg_check: bool = True
     face_bg_suspicious: str = "keep"
-    # чёрные поля кадра за краем фото — всегда фон; лишнее вне силуэта «голова + плечи» по точкам лица (если
-    # BiSeNet не считает это волосами) — фон; край без цвета старого фона (иначе цветная кайма вокруг головы)
+    # чёрные поля кадра за краем фото — всегда фон; лишнее вне силуэта «голова + плечи» по точкам лица — фон
     face_bg_fill: bool = True
     face_bg_trim: bool = True
-    face_bg_decontaminate: bool = True
-    face_bg_blur: float = 0.6
-    face_bg_lighten: float = 0.9
     face_bg_color: str = "#FFFFFF"
     # перед моделями (поворот головы, атрибуты, возраст/пол…) соседние лица закрываются серым:
     # модель с запасом вокруг лица анализирует только своё лицо (D-063); ответы таких лиц
@@ -415,7 +416,7 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
             raise ValueError(f"{name}: ожидался список")
         return [str(item).strip() for item in items if str(item).strip()]
     choices = {"face_crop_mode": ("id", "tight"), "face_crop_others": ("blur", "trim", "cover", "off"),
-               "face_bg_mode": ("blur_white", "white"),
+               "face_bg_engine": ("auto", "birefnet", "mediapipe"),
                "face_bg_suspicious": ("keep", "skip"),
                "face_bg_color": ("#FFFFFF", "#F5F5F5", "#EBEBEB", "#E6EEF7"),
                "face_crop_padding": ("replicate", "white"),
@@ -426,6 +427,15 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
         return str(value)
     if name == "pose_backend":
         return str(value).strip() or "auto"
+    if name == "face_bg_service":  # адрес сервиса bgremove: http(s)://хост[:порт]
+        import re
+
+        text = str(value or "").strip().rstrip("/")
+        if text and not re.fullmatch(r"https?://[^\s/?#]+(/[^\s?#]*)?", text):
+            raise ValueError(f"{name}: нужен адрес вида http://127.0.0.1:8080")
+        return text
+    if name == "face_bg_service_key":
+        return str(value or "").strip()
     if name == "profile":
         from .zoo.registry import PROFILES
 
@@ -443,6 +453,11 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
     return value
 
 
+# прежние настройки, которых больше нет (в сохранённых файлах остаются — молча пропускаются):
+# размытие и осветление фона, пересчёт цвета края, режим фона (D-093: только однотонный, граница чёткая)
+RETIRED_KEYS = frozenset({"face_bg_mode", "face_bg_blur", "face_bg_lighten", "face_bg_decontaminate"})
+
+
 def config_from_dict(
     data: dict[str, Any],
     *,
@@ -452,6 +467,8 @@ def config_from_dict(
     cfg = AnalysisConfig()
     known = {f.name for f in dataclasses.fields(AnalysisConfig)}
     for key, value in data.items():
+        if key in RETIRED_KEYS:
+            continue
         if key not in known:
             if warn:
                 warn(f"analysis_settings: неизвестный ключ {key!r} пропущен")

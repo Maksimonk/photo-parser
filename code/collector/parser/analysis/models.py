@@ -233,6 +233,18 @@ REGISTRY: dict[str, ModelSpec] = {
         task="segment",
         license="Apache-2.0",
     ),
+    # отделение фона (D-093): то же, что в сервисе code/bgremove (bgremove.models.BIREFNET_PORTRAIT —
+    # сверяется тестом); файл — в подпапке bgremove/, как его ищет пакет bgremove
+    "birefnet_portrait": ModelSpec(
+        name="birefnet_portrait",
+        url="https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/BiRefNet-portrait-epoch_150.onnx",
+        sha256="1ba1c8ff5a7bbfadc8d8d13fb11d7be793f91f23d9d466549e37a854f6668f99",
+        filename="bgremove/BiRefNet-portrait-epoch_150.onnx",
+        size=972_666_916,
+        description="BiRefNet-portrait: отделение человека от фона для белого фона кропов (волосы, плечи), 1024×1024",
+        task="segment",
+        license="MIT",
+    ),
     "parsing_r18": ModelSpec(
         name="parsing_r18",
         url="https://github.com/yakhyo/face-parsing/releases/download/v0.0.1/resnet18.onnx",

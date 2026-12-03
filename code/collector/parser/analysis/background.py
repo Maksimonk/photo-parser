@@ -1,34 +1,29 @@
-"""Фон кропа «как на паспорт» (D-091): светлый однородный фон за человеком, линия лица не теряется.
+"""Фон кропа «как на паспорт» (D-091, D-093): человек как есть, фон белый, граница чёткая.
 
-Владелец (2026-12-03): «чтобы фон сзади лица размывался по Гауссу и становился осветлённым — привести
-фото к паспорту»; «важно, чтобы не была потеряна линия лица; размытие сильное, фон однородный и
-светлый, в идеале белый; два режима; кнопка включения и выключения; храни две версии — с обработкой и
-без».
+Владелец (2026-12-03): «граница должна быть чёткой и верной… размытие по Гауссу иногда уходило на остаток
+лица, это теперь не нужно»; «самое главное: ни в каких участках кода не должны происходить модификации лиц
+внутри маски — мне нужно настоящее лицо».
 
-Как устроено (на кропе, том же кадре, что в папке лиц и выгрузке):
+Поэтому (D-093): каждый пиксель кропа — либо человек (ровно как на кропе, бит в бит), либо фон (цвет
+``face_bg_color``, по умолчанию белый). Ни размытия, ни осветления, ни пересчёта цвета края, ни мягкой маски.
 
-1. **Маска человека** — MediaPipe Image Segmenter ``selfie_multiclass`` (модель ``mp_selfie``): уверенность
-   «не фон» = волосы + кожа + лицо + одежда + аксессуары. Резче: плавный порог 0,35…0,65.
-2. **Линия лица** — 478 точек MediaPipe Face Landmarker на этом же кропе (модель ``mp_landmarker``):
-   овал лица (36 точек контура ``FACE_OVAL``) закрашивается в маску целиком. Что бы ни решила
-   сегментация, внутри линии лица ничего не размывается и не осветляется — контур подбородка, скул и
-   лба остаётся как на исходнике.
-3. **Только этот человек** — из маски остаются куски, которые касаются овала его лица; головы соседей
-   в кадре (``isolate.head_box``) вычитаются (вне своего овала).
-4. **Край** — управляемый фильтр (He et al., 2010) по яркости самого снимка: край маски ложится на
-   настоящий край волос и плеч, без «вырезанности» и ореола; овал лица после фильтра — снова 1.
-5. **Фон**:
-   * ``blur_white`` — сильное размытие по Гауссу (σ = ``face_bg_blur`` × 25 % высоты кадра; по
-     умолчанию 0,6 → 15 %) с нормировкой по фону (цвет человека не растекается в фон), затем к цвету
-     ``face_bg_color`` (по умолчанию белый) с силой ``face_bg_lighten`` (0,9);
-   * ``white`` — фон однотонный ``face_bg_color`` (белый).
-   Человек — как на исходнике; переход — по мягкой маске.
+Как устроено:
 
-**Анализ границ** (``metrics``): сохранность линии лица — доля пикселей контура овала, где маска ≥ 0,99
-(должна быть 1,0); однородность фона — разброс яркости фона до и после; светлота фона L* после.
+1. **Точки лица** — 478 точек MediaPipe Face Landmarker на этом кропе (модель ``mp_landmarker``).
+2. **Отделение фона** (``face_bg_engine``) — отдельный компонент ``code/bgremove``:
+   * сервис bgremove (Docker; ``face_bg_service``) — по HTTP уходят кроп, точки, соседи, поле за краем
+     снимка; назад — только маска;
+   * без сервиса — тот же пакет bgremove здесь же (BiRefNet-portrait, ``birefnet_portrait``);
+   * нет весов BiRefNet — MediaPipe ``selfie_multiclass`` + BiSeNet, порог 0,5.
+   Маска (``bgremove.cutout.person_mask``): порог 0,5 → овал лица по точкам всегда человек → соседи по
+   расстоянию до лиц → поле за краем снимка — фон → лишнее вне силуэта — фон → только куски, связанные
+   с овалом своего лица.
+3. **Фон** — ``bgremove.cutout.compose``: ``np.where(маска, кроп, белый)``; пиксели человека не меняются.
+4. **Проверка** (``check_cut``) — голова над лбом, симметрия, прямой разрез, кто-то у края, согласие с
+   другой моделью (MediaPipe).
 
-Исходный кроп не меняется: обработанный — отдельная версия рядом (``photos/faces_bg/``, ``faces_bg/`` в
-выгрузке, «до / после» в карточке лица). Анализ, проверки ICAO и критерии — по исходникам.
+Хранится: исходный кроп (``photos/faces``), кроп на белом (``photos/faces_bg``, PNG без потерь), маска
+выреза (``photos/faces_mask``, чёрно-белый PNG: белое — человек). Анализ, ICAO и критерии — по исходникам.
 """
 
 from __future__ import annotations
@@ -36,58 +31,85 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import re
+import sys
 import threading
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional
 
 import numpy as np
 
-# контур лица MediaPipe (36 точек по часовой от середины лба)
-FACE_OVAL = (10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152,
-             148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109)
-MODES = ("blur_white", "white")
-MODE_LABELS = {"blur_white": "сильное размытие и осветление", "white": "однотонный (белый)"}
-BG_CODE_VERSION = 3  # 3: чёрные поля, силуэт, край без старого фона, деление между лицами; 2: BiSeNet, проверка
-
-
+MODES = ("white",)
+MODE_LABELS = {"white": "белый фон, чёткая граница"}
+BG_CODE_VERSION = 4  # 4: чёткая маска (BiRefNet / сервис bgremove), без размытия и смешивания; 3: поля, силуэт
 CHECK_ACTIONS = ("keep", "skip")
+ENGINES = ("auto", "birefnet", "mediapipe")
+KEY_ENV = "PHOTO_PARSER_BGREMOVE_KEY"
+
+
+def _bgremove():
+    """Пакет ``code/bgremove`` (сервис отделения фона) — тот же код здесь, без копий."""
+    try:
+        import bgremove  # noqa: F401
+    except ImportError:
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "bgremove")
+        sys.path.insert(0, os.path.normpath(root))
+    from bgremove import cutout
+
+    return cutout
+
+
+cutout = _bgremove()
+FACE_OVAL = cutout.FACE_OVAL
+oval_mask = cutout.oval_mask
+head_zone = cutout.head_zone
+silhouette = cutout.silhouette
 
 
 @dataclasses.dataclass(frozen=True)
 class BgSettings:
     enabled: bool = True
-    mode: str = "white"  # владелец: «однотонный под паспорт норм» (D-091)
-    blur: float = 0.6  # σ = blur × 25 % высоты кадра
-    lighten: float = 0.9  # 0 — размытый фон как есть, 1 — цвет face_bg_color
+    mode: str = "white"
     color: str = "#FFFFFF"
-    parsing: bool = True  # второе мнение BiSeNet (волосы, кожа, шея, одежда) — к маске MediaPipe
-    check: bool = True  # проверка выреза на адекватность (голова над лбом, симметрия, прямые разрезы)
+    engine: str = "auto"  # auto | birefnet | mediapipe
+    service: str = ""  # адрес сервиса bgremove; пусто — без сервиса
+    mask: bool = True  # хранить маску выреза
+    parsing: bool = True  # второе мнение BiSeNet (только движок mediapipe)
+    check: bool = True  # проверка выреза на адекватность
     suspicious: str = "keep"  # сомнительный вырез: keep — сохранить и отметить, skip — версию с фоном не делать
-    fill: bool = True  # чёрные поля за краем фото (кадр шире снимка / повёрнут) — всегда фон
-    trim: bool = True  # лишнее вне силуэта «голова + плечи» по точкам (если BiSeNet не считает это волосами)
-    decontaminate: bool = True  # край без цвета старого фона (иначе цветная кайма вокруг головы)
+    fill: bool = True  # поле за краем исходного снимка — всегда фон
+    trim: bool = True  # лишнее вне силуэта «голова + плечи» по точкам — фон
+    service_key: str = dataclasses.field(default="", repr=False, compare=False)  # не в отпечаток и не в выгрузку
 
     @classmethod
     def from_config(cls, cfg: Any) -> "BgSettings":
-        import os
-
-        mode = str(getattr(cfg, "face_bg_mode", "white"))
         enabled = bool(getattr(cfg, "face_bg_enabled", True)) and os.environ.get("PHOTO_PARSER_FACE_BG") != "0"
         action = str(getattr(cfg, "face_bg_suspicious", "keep"))
+        engine = str(getattr(cfg, "face_bg_engine", "auto"))
         return cls(enabled=enabled,
-                   mode=mode if mode in MODES else "white",
+                   engine=engine if engine in ENGINES else "auto",
+                   service=str(getattr(cfg, "face_bg_service", "") or "").strip().rstrip("/"),
+                   service_key=str(getattr(cfg, "face_bg_service_key", "") or "").strip()
+                   or os.environ.get(KEY_ENV, "").strip(),
+                   mask=bool(getattr(cfg, "face_bg_mask", True)),
                    parsing=bool(getattr(cfg, "face_bg_parsing", True)),
                    check=bool(getattr(cfg, "face_bg_check", True)),
                    suspicious=action if action in CHECK_ACTIONS else "keep",
                    fill=bool(getattr(cfg, "face_bg_fill", True)),
                    trim=bool(getattr(cfg, "face_bg_trim", True)),
-                   decontaminate=bool(getattr(cfg, "face_bg_decontaminate", True)),
-                   blur=min(max(float(getattr(cfg, "face_bg_blur", 0.6)), 0.0), 1.0),
-                   lighten=min(max(float(getattr(cfg, "face_bg_lighten", 0.9)), 0.0), 1.0),
                    color=parse_color(getattr(cfg, "face_bg_color", "#FFFFFF")))
 
-    def key(self) -> str:
-        data = {**dataclasses.asdict(self), "code": BG_CODE_VERSION}
+    def public(self) -> dict[str, Any]:
+        """Настройки без ключа сервиса (для выгрузки и отпечатка)."""
+        out = dataclasses.asdict(self)
+        out.pop("service_key", None)
+        return out
+
+    def key(self, engine: str = "") -> str:
+        """Отпечаток настроек (и движка, которым считали): сменился — версии с фоном пересчитываются."""
+        data = {**self.public(), "code": BG_CODE_VERSION, "used": engine}
+        data.pop("service", None)  # тот же движок на другом адресе — тот же результат
+        data.pop("mask", None)  # хранить ли маску — на вырез не влияет
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
 
     def bgr(self) -> tuple[int, int, int]:
@@ -109,13 +131,17 @@ def parse_color(value: Any) -> str:
 
 
 class Tools:
-    """Сегментация человека и точки лица (MediaPipe), по одному экземпляру на процесс."""
+    """Точки лица и запасная сегментация (MediaPipe, BiSeNet), по одному экземпляру на процесс.
+
+    Сегментатор MediaPipe необязателен, если фон отделяет BiRefNet (сервис или эта машина): тогда он — только
+    второе мнение для проверки выреза."""
 
     _lock = threading.Lock()
     _shared: Optional["Tools"] = None
     _failed: Optional[str] = None
 
-    def __init__(self, segmenter_path: str, landmarker_path: Optional[str], parsing_path: Optional[str] = None):
+    def __init__(self, segmenter_path: Optional[str], landmarker_path: Optional[str],
+                 parsing_path: Optional[str] = None):
         from mediapipe.tasks.python import BaseOptions, vision
 
         self.parser = None
@@ -131,13 +157,13 @@ class Tools:
         with quiet_native_stderr():
             self.segmenter = vision.ImageSegmenter.create_from_options(vision.ImageSegmenterOptions(
                 base_options=BaseOptions(model_asset_path=segmenter_path),
-                output_confidence_masks=True, output_category_mask=False))
+                output_confidence_masks=True, output_category_mask=False)) if segmenter_path else None
             self.landmarker = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
                 base_options=BaseOptions(model_asset_path=landmarker_path), num_faces=4)) if landmarker_path else None
         self.lock = threading.Lock()  # графы MediaPipe не потокобезопасны
 
     @classmethod
-    def get(cls, log=lambda _m: None) -> Optional["Tools"]:
+    def get(cls, log=lambda _m: None, *, service: bool = False) -> Optional["Tools"]:
         """Общие модели; нет весов / mediapipe — None (и одна строка в журнал)."""
         with cls._lock:
             if cls._shared is not None:
@@ -147,14 +173,16 @@ class Tools:
             from . import models
 
             try:
-                if not models.is_available("mp_selfie"):
+                selfie = models.is_available("mp_selfie")
+                if not selfie and not models.is_available("birefnet_portrait") and not service:
                     cls._failed = "нет весов"
-                    log("[!] фон «как на паспорт»: нет модели сегментации — python -m scraper models download mp_selfie")
+                    log("[!] фон «как на паспорт»: нет модели сегментации — python -m scraper models download "
+                        "birefnet_portrait (или mp_selfie), либо адрес сервиса bgremove")
                     return None
                 landmarker = models.model_path("mp_landmarker") if models.is_available("mp_landmarker") else None
                 parsing = next((models.model_path(n) for n in ("parsing_r34", "parsing_r18") if models.is_available(n)),
                                None)
-                cls._shared = cls(models.model_path("mp_selfie"), landmarker, parsing)
+                cls._shared = cls(models.model_path("mp_selfie") if selfie else None, landmarker, parsing)
             except Exception as exc:  # noqa: BLE001 — нет mediapipe / модель не грузится
                 cls._failed = f"{type(exc).__name__}: {exc}"
                 log(f"[!] фон «как на паспорт»: модели не загрузились ({cls._failed})")
@@ -214,75 +242,74 @@ class Tools:
         return np.array([[p.x * w, p.y * h] for p in best], dtype=np.float64)
 
 
-# --- маска ----------------------------------------------------------------------------------------
+# --- отделение фона: сервис / BiRefNet здесь / MediaPipe ---------------------------------------------
 
 
-def oval_mask(shape: tuple[int, int], points: Optional[np.ndarray]) -> np.ndarray:
-    """Овал лица по точкам контура (1 — внутри линии лица)."""
-    import cv2
+class _Service:
+    """Сервис bgremove по HTTP: туда кроп, точки, соседи, поле за краем; назад — маска."""
 
-    out = np.zeros(shape, np.uint8)
-    if points is not None and len(points) > max(FACE_OVAL):
-        cv2.fillPoly(out, [np.round(points[list(FACE_OVAL)]).astype(np.int32)], 1)
-    return out
+    def __init__(self, url: str, key: str):
+        _bgremove()
+        from bgremove.client import Client
 
+        self.client = Client(url, key)
+        self.name = "birefnet"
+        self.where = url
 
-def _closer_to_others(shape: tuple[int, int], points: Optional[np.ndarray],
-                      others: Sequence[tuple[float, float, float, float]]) -> np.ndarray:
-    """1 — пиксель ближе к лицу соседа (рамка x0, y0, x1, y1 в осях кропа), чем к своему; в размерах лиц."""
-    h, w = shape
-    if points is not None and len(points) > 454:
-        own_c = (points[234] + points[454]) / 2
-        own_s = max(1.0, float(np.hypot(*(points[152] - points[10]))))
-    else:
-        own_c, own_s = np.array([w / 2, h * 0.45]), h * 0.35
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-
-    def dist(cx: float, cy: float, size: float) -> np.ndarray:
-        # тело растёт вниз от головы: ниже лица вертикаль «короче» — что прямо под лицом, то его (лицо 737:
-        # костюм ниже подбородка уходил соседу сбоку)
-        dy = yy - cy
-        dy = np.where(dy > 0, dy * 0.35, dy)
-        return np.hypot(xx - cx, dy) / size
-
-    mine = dist(float(own_c[0]), float(own_c[1]), own_s)
-    theirs = np.full((h, w), np.inf, np.float32)
-    for x0, y0, x1, y1 in others:
-        theirs = np.minimum(theirs, dist((x0 + x1) / 2, (y0 + y1) / 2, max(1.0, float(y1 - y0))))
-    return (theirs < mine).astype(np.float32)
+    def mask(self, bgr, points, neighbours, outside, trim):
+        mask, _info = self.client.mask(bgr, points, neighbours=neighbours, outside=outside, trim=trim)
+        return mask
 
 
-def head_zone(shape: tuple[int, int], points: Optional[np.ndarray]) -> np.ndarray:
-    """Своя голова по точкам лица (эллипс: от макушки ≈ 0,45 высоты лица над лбом до подбородка, шириной
-    1,5 ширины лица) — её не вычитают ни соседи, ни «куски не того человека». Нет точек — пусто."""
-    import cv2
+class _Local:
+    """Тот же пакет bgremove в этом процессе (BiRefNet-portrait, веса ``birefnet_portrait``)."""
 
-    out = np.zeros(shape, np.uint8)
-    if points is None or len(points) <= 454:
-        return out
-    top, chin, left, right = points[10], points[152], points[234], points[454]
-    face_h = float(np.hypot(*(chin - top)))
-    face_w = float(abs(right[0] - left[0]))
-    cy = (float(top[1]) - 0.45 * face_h + float(chin[1])) / 2
-    cx = float((left[0] + right[0]) / 2)
-    axes = (int(0.75 * face_w), int((float(chin[1]) - (float(top[1]) - 0.45 * face_h)) / 2))
-    cv2.ellipse(out, (int(cx), int(cy)), axes, 0, 0, 360, 1, -1)
-    return out
+    def __init__(self, weights: str):
+        _bgremove()
+        from bgremove.engine import Segmenter
+
+        self.segmenter = Segmenter(weights)
+        self.name = "birefnet"
+        self.where = "local"
+
+    def mask(self, bgr, points, neighbours, outside, trim):
+        prob = self.segmenter.prob(bgr)
+        return cutout.person_mask(prob, points, neighbours=neighbours, outside=outside, trim=trim)[0]
 
 
-def guided_filter(guide: np.ndarray, src: np.ndarray, radius: int, eps: float) -> np.ndarray:
-    """Управляемый фильтр (He, Sun, Tang 2010): ``src`` сглаживается, но края берёт у ``guide``."""
-    import cv2
+_cutters: dict[tuple[str, str, str], Any] = {}
+_cutters_lock = threading.Lock()
 
-    def mean(x: np.ndarray) -> np.ndarray:
-        return cv2.boxFilter(x, -1, (2 * radius + 1, 2 * radius + 1))
 
-    mi, mp_ = mean(guide), mean(src)
-    cov = mean(guide * src) - mi * mp_
-    var = mean(guide * guide) - mi * mi
-    a = cov / (var + eps)
-    b = mp_ - a * mi
-    return mean(a) * guide + mean(b)
+def cutter_for(s: BgSettings, log=lambda _m: None) -> Optional[Any]:
+    """Чем отделять фон по настройкам; None — MediaPipe + BiSeNet (``Tools``)."""
+    if s.engine == "mediapipe":
+        return None
+    want = (s.engine, s.service, s.service_key)
+    with _cutters_lock:
+        if want in _cutters:
+            return _cutters[want]
+        cut = None
+        if s.service:
+            cut = _Service(s.service, s.service_key)
+            log(f"[*] фон «как на паспорт»: сервис bgremove {s.service}")
+        else:
+            from . import models
+
+            if models.is_available("birefnet_portrait"):
+                try:
+                    cut = _Local(models.model_path("birefnet_portrait"))
+                    log("[*] фон «как на паспорт»: BiRefNet-portrait на этой машине")
+                except Exception as exc:  # noqa: BLE001 — нет onnxruntime / файл битый
+                    log(f"[!] фон «как на паспорт»: BiRefNet не загрузился ({type(exc).__name__}: {exc})")
+            elif s.engine == "birefnet":
+                log("[!] фон «как на паспорт»: нет BiRefNet — python -m scraper models download birefnet_portrait "
+                    "(или адрес сервиса bgremove); пока — MediaPipe")
+        _cutters[want] = cut
+        return cut
+
+
+# --- маска и фон ------------------------------------------------------------------------------------
 
 
 def frame_outside(frame: Any, image_shape: tuple[int, ...]) -> np.ndarray:
@@ -293,95 +320,6 @@ def frame_outside(frame: Any, image_shape: tuple[int, ...]) -> np.ndarray:
     костюм на маленьком снимке бывает ровно (0, 0, 0) (лицо 737)."""
     inside = frame.cut(np.full(image_shape[:2], 255, np.uint8))
     return (inside < 128).astype(np.uint8)
-
-
-def silhouette(shape: tuple[int, int], points: Optional[np.ndarray]) -> np.ndarray:
-    """Где может быть этот человек: голова (эллипс шире лица, с запасом на пышные волосы) и плечи ниже
-    подбородка (расширяются вниз). Нет точек — весь кадр."""
-    import cv2
-
-    h, w = shape
-    if points is None or len(points) <= 454:
-        return np.ones(shape, np.uint8)
-    out = np.zeros(shape, np.uint8)
-    top, chin, left, right = points[10], points[152], points[234], points[454]
-    face_h = float(np.hypot(*(chin - top)))
-    face_w = float(abs(right[0] - left[0]))
-    cx = float((left[0] + right[0]) / 2)
-    crown = float(top[1]) - 0.6 * face_h
-    cy = (crown + float(chin[1])) / 2
-    cv2.ellipse(out, (int(cx), int(cy)), (int(1.1 * face_w), int((float(chin[1]) - crown) / 2 + 0.1 * face_h)),
-                0, 0, 360, 1, -1)
-    y_neck = float(chin[1]) - 0.15 * face_h
-    body = np.array([[cx - 0.9 * face_w, y_neck], [cx + 0.9 * face_w, y_neck],
-                     [cx + 2.2 * face_w, y_neck + 1.6 * face_h], [cx + 2.2 * face_w, h + face_h],
-                     [cx - 2.2 * face_w, h + face_h], [cx - 2.2 * face_w, y_neck + 1.6 * face_h]], np.int32)
-    cv2.fillPoly(out, [body], 1)
-    return out
-
-
-def decontaminate(bgr: np.ndarray, alpha: np.ndarray) -> np.ndarray:
-    """Цвет человека на краю без примеси старого фона: F = (I − (1 − α)·B) / α, B — фон рядом (нормированное
-    размытие по фону). Иначе фиолетовый / синий фон просвечивает каймой вокруг головы на белом."""
-    import cv2
-
-    h = bgr.shape[0]
-    src = bgr.astype(np.float32)
-    weight = np.clip(1.0 - alpha * 2.0, 0.0, 1.0) ** 2  # уверенный фон
-    sigma = max(2.0, 0.02 * h)
-    num = cv2.GaussianBlur(src * weight[..., None], (0, 0), sigma)
-    den = cv2.GaussianBlur(weight, (0, 0), sigma)[..., None]
-    back = np.where(den > 1e-3, num / np.maximum(den, 1e-3), src)
-    a = np.clip(alpha, 0.05, 1.0)[..., None]
-    fore = np.clip((src - (1.0 - a) * back) / a, 0, 255)
-    edge = ((alpha > 0.02) & (alpha < 0.98))[..., None]
-    return np.where(edge, fore, src)
-
-
-def person_alpha(bgr: np.ndarray, person: np.ndarray, points: Optional[np.ndarray],
-                 exclude: Sequence[tuple[float, float, float, float]] = (),
-                 second: Optional[np.ndarray] = None, *, outside: Optional[np.ndarray] = None,
-                 trim: bool = True) -> tuple[np.ndarray, np.ndarray]:
-    """Мягкая маска этого человека (0…1) и овал его лица. ``exclude`` — головы соседей (x0, y0, x1, y1);
-    ``second`` — второе мнение (BiSeNet): что хоть одна модель уверенно считает человеком — человек."""
-    import cv2
-
-    h, w = bgr.shape[:2]
-    oval = oval_mask((h, w), points)
-    hard = np.clip((person - 0.35) / 0.3, 0.0, 1.0)
-    if second is not None:
-        # тёмные волосы на тёмном фоне MediaPipe теряет (лицо 28247) — BiSeNet учили на волосах
-        hard = np.maximum(hard, np.clip((second - 0.45) / 0.3, 0.0, 1.0))
-    if exclude:
-        # соседи: пиксель «человека» — тому, к чьему лицу он ближе (расстояние в размерах лица). Прямоугольник
-        # головы соседа с запасом накрывал и свою голову, и шею (коллаж из двух снимков — лица 28247 / 28248)
-        own = head_zone((h, w), points)
-        hard *= np.maximum(1 - _closer_to_others((h, w), points, exclude), np.maximum(oval, own))
-    if outside is None or outside.shape != (h, w):
-        outside = np.zeros((h, w), np.uint8)
-    if outside.any():
-        hard *= 1 - outside
-    if trim and points is not None:
-        # вне силуэта «голова + плечи» — не этот человек (чужая голова в углу, рука соседа, предмет), если
-        # только BiSeNet не уверен, что это волосы / кожа (пышные волосы шире силуэта остаются)
-        allowed = silhouette((h, w), points).astype(np.float32)
-        if second is not None:
-            allowed = np.maximum(allowed, (second >= 0.6).astype(np.float32))
-        hard *= allowed
-    seed = oval if oval.any() else _center_seed(h, w)
-    count, labels = cv2.connectedComponents((hard > 0.5).astype(np.uint8))
-    keep = set(np.unique(labels[seed > 0]).tolist()) - {0}
-    if count > 1 and keep:
-        hard = hard * np.isin(labels, sorted(keep))
-    alpha = np.maximum(hard, oval.astype(np.float32))
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    alpha = np.clip(guided_filter(gray, alpha, max(2, int(round(0.012 * h))), 1e-3), 0.0, 1.0)
-    # короткий переход вместо длинного «хвоста» в фон: хвост давал светлый / цветной ореол вокруг головы
-    alpha = np.clip((alpha - 0.2) / 0.6, 0.0, 1.0)
-    alpha = alpha * alpha * (3.0 - 2.0 * alpha)
-    if outside.any():
-        alpha *= 1 - outside  # и после фильтра: чёрное поле — ровно фон
-    return np.maximum(alpha, oval.astype(np.float32)), oval
 
 
 def check_cut(alpha: np.ndarray, points: Optional[np.ndarray], *, first: Optional[np.ndarray] = None,
@@ -474,74 +412,79 @@ def check_cut(alpha: np.ndarray, points: Optional[np.ndarray], *, first: Optiona
     return out
 
 
-def _center_seed(h: int, w: int) -> np.ndarray:
-    seed = np.zeros((h, w), np.uint8)
-    seed[int(h * 0.35):int(h * 0.55), int(w * 0.4):int(w * 0.6)] = 1
-    return seed
+def compose(bgr: np.ndarray, mask: np.ndarray, s: BgSettings) -> np.ndarray:
+    """Человек — пиксель в пиксель как на кропе, всё остальное — цвет фона. Ничего не смешивается."""
+    return cutout.compose(bgr, mask, s.bgr())
 
 
-# --- фон ------------------------------------------------------------------------------------------
-
-
-def compose(bgr: np.ndarray, alpha: np.ndarray, s: BgSettings) -> np.ndarray:
-    """Человек — как на исходнике, фон — сильно размыт и осветлён / однотонный."""
+def metrics(before: np.ndarray, after: np.ndarray, mask: np.ndarray, oval: np.ndarray) -> dict[str, Any]:
+    """Анализ границ: человек и лицо не тронуты (бит в бит), линия лица в маске, фон до / после."""
     import cv2
 
-    h = bgr.shape[0]
-    color = np.array(s.bgr(), np.float32)
-    src = decontaminate(bgr, alpha) if s.decontaminate else bgr.astype(np.float32)
-    if s.mode == "white":
-        background = np.broadcast_to(color, src.shape)
-    else:
-        weight = (1.0 - alpha) ** 2  # фон: пиксели человека в размытие не идут
-        sigma = max(1.0, s.blur * 0.25 * h)
-        num = cv2.GaussianBlur(bgr.astype(np.float32) * weight[..., None], (0, 0), sigma)
-        den = cv2.GaussianBlur(weight, (0, 0), sigma)[..., None]
-        blurred = np.where(den > 1e-3, num / np.maximum(den, 1e-3), color)
-        background = blurred * (1.0 - s.lighten) + color * s.lighten
-    a = alpha[..., None]
-    return np.clip(src * a + background * (1.0 - a), 0, 255).astype(np.uint8)
-
-
-def metrics(before: np.ndarray, after: np.ndarray, alpha: np.ndarray, oval: np.ndarray) -> dict[str, Any]:
-    """Анализ границ: сохранность линии лица, однородность и светлота фона до / после."""
-    import cv2
-
-    out: dict[str, Any] = {}
-    if oval.any():
-        edge = cv2.morphologyEx(oval, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) & oval
-        out["face_line"] = round(float((alpha[edge > 0] >= 0.99).mean()), 4) if edge.any() else None
-        out["face_untouched"] = bool(np.array_equal(before[oval > 0], after[oval > 0]))
-    else:
-        out["face_line"] = None
-    bg = alpha < 0.05
-    out["bg_share"] = round(float(bg.mean()), 3)
+    out = cutout.metrics(before, after, mask, oval)
+    out["face_untouched"] = bool(np.array_equal(before[..., :3][oval > 0], after[oval > 0])) if oval.any() else None
+    bg = mask == 0
     if bg.sum() >= 50:
-        lb = cv2.cvtColor(before, cv2.COLOR_BGR2LAB)[..., 0][bg].astype(np.float32) * (100 / 255)
+        lb = cv2.cvtColor(before[..., :3], cv2.COLOR_BGR2LAB)[..., 0][bg].astype(np.float32) * (100 / 255)
         la = cv2.cvtColor(after, cv2.COLOR_BGR2LAB)[..., 0][bg].astype(np.float32) * (100 / 255)
         out.update(bg_std_before=round(float(lb.std()), 2), bg_std_after=round(float(la.std()), 2),
                    bg_light_before=round(float(lb.mean()), 1), bg_light_after=round(float(la.mean()), 1))
     return out
 
 
-def passport_version(bgr: np.ndarray, s: BgSettings, tools: Tools,
+@dataclasses.dataclass
+class Cut:
+    image: np.ndarray  # кроп на белом (BGR)
+    mask: np.ndarray  # uint8 0/1: 1 — человек
+    info: dict[str, Any]
+
+    def mask_image(self) -> np.ndarray:
+        """Чёрно-белая маска для хранения: 255 — человек, 0 — фон."""
+        return (self.mask > 0).astype(np.uint8) * 255
+
+
+def passport_version(bgr: np.ndarray, s: BgSettings, tools: Optional["Tools"],
                      exclude: Iterable[tuple[float, float, float, float]] = (),
-                     outside: Optional[np.ndarray] = None) -> tuple[np.ndarray, dict[str, Any]]:
-    """Кроп → версия с фоном «как на паспорт» и анализ границ. Прозрачный кроп (BGRA) — по цветной части."""
+                     outside: Optional[np.ndarray] = None, *, cutter: Any = "auto") -> Cut:
+    """Кроп → версия на белом фоне, маска выреза и анализ границ. Прозрачный кроп (BGRA) — по цветной части."""
     if bgr.ndim == 3 and bgr.shape[2] == 4:
         bgr = bgr[..., :3].copy()
-    points = tools.face_points(bgr)
-    first = tools.person(bgr)
-    second = tools.parse_person(bgr) if s.parsing and hasattr(tools, "parse_person") else None
-    alpha, oval = person_alpha(bgr, first, points, list(exclude), second=second,
-                               outside=outside if s.fill else None, trim=s.trim)
-    out = compose(bgr, alpha, s)
-    info = metrics(bgr, out, alpha, oval)
+    h, w = bgr.shape[:2]
+    neighbours = list(exclude)
+    outside = outside if s.fill and outside is not None and outside.shape == (h, w) else None
+    points = tools.face_points(bgr) if tools is not None else None
+    cut = cutter_for(s) if cutter == "auto" else cutter
+    other = None  # маска другой модели — для проверки согласия
+    if cut is not None:
+        mask = cut.mask(bgr, points, neighbours, outside, s.trim)
+        engine = f"{cut.name}@{cut.where}"
+        if s.check and _can_segment(tools):
+            other = (tools.person(bgr) >= 0.5).astype(np.uint8)
+    else:
+        if not _can_segment(tools):
+            raise RuntimeError("нет модели сегментации — python -m scraper models download birefnet_portrait "
+                               "(или mp_selfie), либо адрес сервиса bgremove")
+        first = tools.person(bgr)
+        second = tools.parse_person(bgr) if s.parsing and hasattr(tools, "parse_person") else None
+        prob = first if second is None else np.maximum(first, second)
+        mask = cutout.person_mask(prob, points, neighbours=neighbours, outside=outside, trim=s.trim)[0]
+        engine = "mediapipe" + ("+bisenet" if second is not None else "")
+        if second is not None:
+            other = (first >= 0.5).astype(np.uint8)
+    oval = oval_mask((h, w), points)
+    mask = np.maximum(mask.astype(np.uint8), oval)  # линия лица — всегда человек, кто бы ни считал маску
+    out = compose(bgr, mask, s)
+    info = metrics(bgr, out, mask, oval)
     info["face_points"] = points is not None
-    info["second_opinion"] = second is not None
+    info["engine"] = engine
     if s.check:
-        info["check"] = check_cut(alpha, points, first=first, second=second)
-    return out, info
+        info["check"] = check_cut(mask, points, first=mask if other is not None else None, second=other)
+    return Cut(out, mask, info)
+
+
+def _can_segment(tools: Any) -> bool:
+    """Есть ли сегментатор MediaPipe (он необязателен, когда фон отделяет BiRefNet)."""
+    return tools is not None and hasattr(tools, "person") and getattr(tools, "segmenter", True) is not None
 
 
 def acceptable(info: dict[str, Any], s: BgSettings) -> bool:
@@ -576,6 +519,6 @@ def _box_in_crop(frame: Any, box: tuple[float, float, float, float]) -> Optional
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-__all__ = ["frame_outside", "BgSettings", "MODES", "MODE_LABELS", "Tools", "person_alpha", "compose", "metrics", "passport_version",
-           "check_cut", "acceptable", "CHECK_ACTIONS",
-           "neighbour_boxes", "parse_color", "guided_filter", "oval_mask"]
+__all__ = ["frame_outside", "BgSettings", "MODES", "MODE_LABELS", "Tools", "compose", "metrics", "passport_version",
+           "check_cut", "acceptable", "CHECK_ACTIONS", "ENGINES", "Cut", "cutter_for", "neighbour_boxes", "parse_color",
+           "oval_mask", "head_zone", "silhouette", "FACE_OVAL", "BG_CODE_VERSION"]

@@ -1,0 +1,3 @@
+# зависимости сервиса bgremove (D-093); GPU — onnxruntime-gpu[cuda,cudnn] вместо onnxruntime (см. Dockerfile)
+numpy>=1.26,<3
+opencv-python-headless>=4.9,<6

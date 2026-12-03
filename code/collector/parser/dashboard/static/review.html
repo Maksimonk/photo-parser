@@ -1595,9 +1595,9 @@ async function openFace(faceId, ids) {
       <details class="bgcmp" ${lsGet("bgcmp") === "0" ? "" : "open"}><summary>Фон «как на паспорт»: до / после</summary>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
           <figure style="margin:0"><img src="/face/${d.face_id}.jpg" style="height:220px" alt=""><figcaption class="hint">кроп как есть</figcaption></figure>
-          <figure style="margin:0"><img src="/face_bg/${d.face_id}.jpg?mode=blur_white" style="height:220px" alt="" onerror="this.closest('figure').innerHTML='<span class=hint>нет модели сегментации: python -m scraper models download mp_selfie</span>'"><figcaption class="hint">сильно размыт и осветлён</figcaption></figure>
-          <figure style="margin:0"><img src="/face_bg/${d.face_id}.jpg?mode=white" style="height:220px" alt="" onerror="this.closest('figure').remove()"><figcaption class="hint">однотонный</figcaption></figure>
-        </div><div class="hint">Линия лица по точкам не трогается. Включить / выключить версию с фоном, режим, силу размытия и осветления, цвет — «Управление → Настройки анализа → Фон «как на паспорт»».</div></details>
+          <figure style="margin:0"><img src="/face_bg/${d.face_id}.png" style="height:220px" alt="" onerror="this.closest('figure').innerHTML='<span class=hint>нет модели отделения фона: python -m scraper models download birefnet_portrait (или адрес сервиса bgremove в настройках)</span>'"><figcaption class="hint">белый фон</figcaption></figure>
+          <figure style="margin:0"><img src="/face_mask/${d.face_id}.png" style="height:220px;background:#000" alt="" onerror="this.closest('figure').remove()"><figcaption class="hint">маска выреза</figcaption></figure>
+        </div><div class="hint">Человек — пиксель в пиксель как на кропе, граница чёткая, без размытия. Включить / выключить, движок (сервис bgremove), маску, цвет — «Управление → Настройки анализа → Фон «как на паспорт»».</div></details>
       ${window.visCard ? visCard(d) : ""}
       ${d.flags.length ? `<div><b>Вопросы по лицу</b>${flagsTable(d.flags)}</div>` : ""}
       ${d.detector === "manual" && d.reject_reason !== "manual_removed" ? '<div class="actions"><button class="btn" id="removeManual">Убрать это лицо (добавлено вручную)</button></div>' : ""}</div>

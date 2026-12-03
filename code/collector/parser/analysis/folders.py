@@ -379,16 +379,18 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
          rebuild: bool = False, log: Callable[[str], None] = print, bg: Any = None) -> dict[str, int]:
     """Досчитать папки; ``rebuild`` — переписать всё своё заново.
 
-    ``bg`` (``background.BgSettings``, включено) — ещё ``faces_bg/``: те же кропы с фоном «как на паспорт»
-    (D-091), рядом с исходными; выключено — ``faces_bg/`` не трогается (что было — остаётся)."""
+    ``bg`` (``background.BgSettings``, включено) — ещё ``faces_bg/``: те же кропы на белом фоне (D-091, D-093;
+    PNG без потерь — пиксели человека как на кропе) и ``faces_mask/`` — маски выреза (чёрно-белый PNG: белое —
+    человек); выключено — эти папки не трогаются (что было — остаётся)."""
     collector = _collector_rows(collector_path)
     stats = {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "leveled": 0}
     bg_tools = None
     if bg is not None and bg.enabled:
         from .background import Tools
 
-        bg_tools = Tools.get(log=log)
+        bg_tools = Tools.get(log=log, service=bool(bg.service))
         stats["faces_bg"] = 0
+        stats["faces_mask"] = 0
     os.makedirs(out_dir, exist_ok=True)
 
     # --- raw: все скачанные фото, по одному файлу на содержимое ---------------------
@@ -456,10 +458,12 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     leveled: list[tuple[int, Any, float, str]] = []
     face_root, ann_root = os.path.join(out_dir, "faces"), os.path.join(out_dir, "annotated")
     face_man, ann_man = _Manifest(face_root), _Manifest(ann_root)
-    bg_root = os.path.join(out_dir, "faces_bg")
+    bg_root, mask_root = os.path.join(out_dir, "faces_bg"), os.path.join(out_dir, "faces_mask")
     bg_man = _Manifest(bg_root) if bg_tools is not None else None
-    bg_key = bg.key() if bg_tools is not None else ""
+    mask_man = _Manifest(mask_root) if bg_tools is not None and bg.mask else None
+    bg_key = bg_settings_key(bg) if bg_tools is not None else ""
     want_bg: dict[str, str] = {}
+    want_mask: dict[str, str] = {}
     crop_key = crop.key()
     redo_faces = rebuild or face_man.params != crop_key
     redo_ann = rebuild or ann_man.params != ANNOTATE_VERSION  # сменился вид рамок — перерисовать
@@ -500,12 +504,17 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
                                    or not os.path.isfile(os.path.join(ann_root, ann_rel)))
         need_faces = [rel for rel, sig in face_rels.items()
                       if redo_faces or face_man.files.get(rel) != sig or not os.path.isfile(os.path.join(face_root, rel))]
-        need_bg: list[str] = []
+        need_bg: list[str] = []  # имена кропов (faces/…jpg), для которых пересчитать белый фон / маску
         if bg_man is not None:
-            bg_rels = {rel: f"{sig}:bg={bg_key}" for rel, sig in face_rels.items()}
+            bg_rels = {png_name(rel): f"{sig}:bg={bg_key}" for rel, sig in face_rels.items()}
             want_bg.update(bg_rels)
-            need_bg = [rel for rel, sig in bg_rels.items()
-                       if rebuild or bg_man.files.get(rel) != sig or not os.path.isfile(os.path.join(bg_root, rel))]
+            if mask_man is not None:
+                want_mask.update(bg_rels)
+            need_bg = [rel for rel in face_rels
+                       if rebuild or bg_man.files.get(png_name(rel)) != bg_rels[png_name(rel)]
+                       or not os.path.isfile(os.path.join(bg_root, png_name(rel)))
+                       or (mask_man is not None and (mask_man.files.get(png_name(rel)) != bg_rels[png_name(rel)]
+                                                     or not os.path.isfile(os.path.join(mask_root, png_name(rel)))))]
         if not need_ann and not need_faces and not need_bg:
             continue
         try:
@@ -530,7 +539,8 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
             face_man.files[rel] = face_rels[rel]
             stats["faces"] += 1
             if rel in need_bg:
-                _write_bg(bg_root, rel, image, face, crop, bg, bg_tools, bg_man, want_bg, stats, log, bgr.shape)
+                _write_bg(bg_root, mask_root, rel, image, face, crop, bg, bg_tools, bg_man, mask_man, want_bg,
+                          stats, log, bgr.shape)
                 need_bg.remove(rel)
             cropped.append(int(face["face_id"]))
             rotated, note = face["level_done"]
@@ -539,10 +549,14 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         for rel in need_bg:  # кроп не менялся, а версии с фоном нет (включили / сменили параметры фона)
             face = by_rel[rel]
             image, _ = face_crop(bgr, face, crop)
-            _write_bg(bg_root, rel, image, face, crop, bg, bg_tools, bg_man, want_bg, stats, log, bgr.shape)
+            _write_bg(bg_root, mask_root, rel, image, face, crop, bg, bg_tools, bg_man, mask_man, want_bg,
+                      stats, log, bgr.shape)
     if bg_man is not None:
         stats["removed"] += _drop_stale(bg_root, bg_man, want_bg)
         bg_man.save(f"{crop_key}:bg={bg_key}")
+    if mask_man is not None:
+        stats["removed"] += _drop_stale(mask_root, mask_man, want_mask)
+        mask_man.save(f"{crop_key}:bg={bg_key}")
     _close_crop_flags(adb, cropped)
     if leveled:
         import time
@@ -556,34 +570,59 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     return stats
 
 
-def _write_bg(bg_root: str, rel: str, image: Any, face: dict[str, Any], crop: CropSettings, bg: Any, tools: Any,
-              man: "_Manifest", wanted: dict[str, str], stats: dict[str, int], log: Callable[[str], None],
-              photo_shape: Optional[tuple[int, ...]] = None) -> None:
-    """Версия кропа с фоном «как на паспорт» (D-091): ``faces_bg/<то же имя>``."""
+def png_name(rel: str) -> str:
+    """faces/…/имя.jpg → то же имя .png (белый фон и маска — без потерь)."""
+    return os.path.splitext(rel)[0] + ".png"
+
+
+def bg_settings_key(bg: Any) -> str:
+    """Отпечаток белого фона с движком, которым он считается сейчас (сменили движок — пересчитать)."""
+    from .background import cutter_for
+
+    cut = cutter_for(bg) if bg.enabled else None
+    return bg.key(cut.name if cut is not None else "mediapipe")
+
+
+def _write_bg(bg_root: str, mask_root: str, rel: str, image: Any, face: dict[str, Any], crop: CropSettings, bg: Any,
+              tools: Any, man: "_Manifest", mask_man: Optional["_Manifest"], wanted: dict[str, str],
+              stats: dict[str, int], log: Callable[[str], None], photo_shape: Optional[tuple[int, ...]] = None) -> None:
+    """Кроп на белом фоне (D-091, D-093): ``faces_bg/<то же имя>.png`` и маска ``faces_mask/<то же имя>.png``."""
     from .background import acceptable, frame_outside, neighbour_boxes, passport_version
 
+    name = png_name(rel)
     try:
         frame = crop_frame(face, crop)[0]
         outside = frame_outside(frame, photo_shape) if photo_shape is not None else None
-        out, info = passport_version(image, bg, tools, neighbour_boxes(frame, face, face.get("others") or []),
-                                     outside=outside)
+        cut = passport_version(image, bg, tools, neighbour_boxes(frame, face, face.get("others") or []),
+                               outside=outside)
     except Exception as exc:  # noqa: BLE001 — одно лицо не роняет папки
         stats["errors"] += 1
         log(f"[!] photos/faces_bg: {rel}: {type(exc).__name__}: {exc}")
         return
-    if not (info.get("check") or {}).get("ok", True):
+    if not (cut.info.get("check") or {}).get("ok", True):
         stats["bg_suspicious"] = stats.get("bg_suspicious", 0) + 1
-    if not acceptable(info, bg):  # сомнительный вырез при «не делать»: версии с фоном нет
-        man.files[rel] = wanted[rel]  # решение принято — не пересчитывать каждый проход
-        dst = os.path.join(bg_root, rel)
+    if mask_man is not None:  # маска — всегда (и у сомнительного выреза: по ней видно, что не так)
+        _write_png(os.path.join(mask_root, name), cut.mask_image())
+        mask_man.files[name] = wanted[name]
+        stats["faces_mask"] += 1
+    if not acceptable(cut.info, bg):  # сомнительный вырез при «не делать»: версии с фоном нет
+        man.files[name] = wanted[name]  # решение принято — не пересчитывать каждый проход
+        dst = os.path.join(bg_root, name)
         if os.path.isfile(dst):
             os.remove(dst)  # своя прежняя версия (манифест)
         return
-    dst = os.path.join(bg_root, rel)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    _write_jpeg(dst, out)
-    man.files[rel] = wanted[rel]
+    _write_png(os.path.join(bg_root, name), cut.image)
+    man.files[name] = wanted[name]
     stats["faces_bg"] += 1
+
+
+def _write_png(path: str, image: np.ndarray) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = png_bytes(image)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
 
 
 def _close_crop_flags(adb: Database, face_ids: list[int]) -> None:

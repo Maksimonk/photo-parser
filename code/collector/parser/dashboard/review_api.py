@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import re
 import time
 from typing import Any, Optional
@@ -577,15 +578,17 @@ def face_thumbnail(face_id: int, ctx: Any) -> Optional[bytes]:
 
 
 BG_PREVIEW_SIZE = 512  # превью «до / после» в карточке лица
+_BG_LOCKS: dict[str, Any] = {}
+_BG_LOCKS_GUARD = threading.Lock()
 
 
-def face_bg_preview(face_id: int, ctx: Any, mode: Optional[str] = None) -> Optional[bytes]:
-    """Кроп с фоном «как на паспорт» (D-091), JPEG ≤ 512 px, кэш рядом с превью; ``mode`` — сравнить режим."""
-    import dataclasses
+def face_bg_preview(face_id: int, ctx: Any, *, mask: bool = False) -> Optional[bytes]:
+    """Кроп на белом фоне (D-091, D-093) или его маска выреза — PNG ≤ 512 px, кэш рядом с превью.
 
+    Превью уменьшено для карточки; полноразмерные версии — photos/faces_bg и photos/faces_mask."""
     from ..analysis import frame as fr
-    from ..analysis.background import MODES, BgSettings, Tools, frame_outside, neighbour_boxes, passport_version
-    from ..analysis.folders import crop_frame, face_crop
+    from ..analysis.background import BgSettings
+    from ..analysis.folders import bg_settings_key, crop_frame
 
     crop = _crop_settings()
     db = _db(ctx.analysis_path)
@@ -609,18 +612,30 @@ def face_bg_preview(face_id: int, ctx: Any, mode: Optional[str] = None) -> Optio
     if face is None or not face["path"]:
         return None
     bg = BgSettings.from_config(_analysis_config())
-    if mode in MODES:
-        bg = dataclasses.replace(bg, mode=mode)
     frame = crop_frame(face, crop)[0]
     cache_dir = os.path.join(os.path.dirname(ctx.analysis_path), THUMBS_DIR, "bg")
     hidden = fr.others_key(frame, face.get("others") or [], face)
-    tag = hashlib.sha1(f"{crop.key()}:{bg.key()}:{hidden}:{frame.x0},{frame.y0},{frame.x1},{frame.y1},"
+    tag = hashlib.sha1(f"{crop.key()}:{bg_settings_key(bg)}:{hidden}:{frame.x0},{frame.y0},{frame.x1},{frame.y1},"
                        f"{frame.angle:.1f}".encode()).hexdigest()[:12]
-    cached = os.path.join(cache_dir, f"{face_id}-{tag}.jpg")
+    cached = os.path.join(cache_dir, f"{face_id}-{tag}{'-mask' if mask else ''}.png")
     if os.path.isfile(cached):
         with open(cached, "rb") as fh:
             return fh.read()
-    tools = Tools.get()
+    with _BG_LOCKS_GUARD:  # карточка просит фон и маску сразу — считать один раз
+        lock = _BG_LOCKS.setdefault(f"{face_id}-{tag}", threading.Lock())
+    with lock:
+        if os.path.isfile(cached):
+            with open(cached, "rb") as fh:
+                return fh.read()
+        return _face_bg_compute(face, crop, bg, frame, ctx, cache_dir, face_id, tag, mask)
+
+
+def _face_bg_compute(face: dict[str, Any], crop: Any, bg: Any, frame: Any, ctx: Any, cache_dir: str, face_id: int,
+                     tag: str, mask: bool) -> Optional[bytes]:
+    from ..analysis.background import Tools, frame_outside, neighbour_boxes, passport_version
+    from ..analysis.folders import face_crop, png_bytes
+
+    tools = Tools.get(service=bool(bg.service))
     if tools is None:
         return None
     import cv2
@@ -635,25 +650,29 @@ def face_bg_preview(face_id: int, ctx: Any, mode: Optional[str] = None) -> Optio
     scale = min(1.0, BG_PREVIEW_SIZE / max(image.shape[:2]))
     boxes = neighbour_boxes(frame, face, face.get("others") or [])
     outside = frame_outside(frame, bgr.shape)
-    if scale < 1.0:  # сегментация и точки — на уменьшенном кропе (быстрее, превью и так меньше)
+    if scale < 1.0:  # превью: вырез — на уменьшенном кропе (быстрее, показывается и так меньше)
         size = (max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale)))
         image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
         outside = cv2.resize(outside, size, interpolation=cv2.INTER_NEAREST)
         boxes = [tuple(v * scale for v in b) for b in boxes]
-    out, _info = passport_version(image, bg, tools, boxes, outside=outside)
-    ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 90])
-    if not ok:
-        return None
-    data = buf.tobytes()
     try:
-        os.makedirs(cache_dir, exist_ok=True)
-        tmp = f"{cached}.tmp-{os.getpid()}"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, cached)
-    except OSError:
-        pass
-    return data
+        cut = passport_version(image, bg, tools, boxes, outside=outside)
+    except Exception:  # noqa: BLE001 — сервис недоступен / нет моделей
+        return None
+    os.makedirs(cache_dir, exist_ok=True)
+    out = None
+    for is_mask, data in ((False, png_bytes(cut.image)), (True, png_bytes(cut.mask_image()))):
+        target = os.path.join(cache_dir, f"{face_id}-{tag}{'-mask' if is_mask else ''}.png")
+        try:
+            tmp = f"{target}.tmp-{os.getpid()}"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, target)
+        except OSError:
+            pass
+        if is_mask == mask:
+            out = data
+    return out
 
 
 def person_face_id(person_id: int, ctx: Any) -> Optional[int]:

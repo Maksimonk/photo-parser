@@ -37,7 +37,8 @@ python -m scraper models list          # что скачано
 | `landmark3d68` | поза (3D-68) | InsightFace `buffalo_l`, `1k3d68.onnx` | `df5c06b8` | 144 МБ | **некоммерч.** | 37 |
 | `landmark2d106` | глаза, рот (2D-106) | InsightFace `buffalo_l`, `2d106det.onnx` | `f001b856` | 5 МБ | **некоммерч.** | 3 |
 | `mp_landmarker` | 478 точек, радужка, blendshapes, поза | MediaPipe Face Landmarker float16 v1 | `64184e22` | 3,8 МБ | Apache-2.0 | 17 |
-| `mp_selfie` | маска человека для фона «как на паспорт» (D-091): фон, волосы, кожа, лицо, одежда | MediaPipe Image Segmenter selfie_multiclass 256×256 float32 v1 | `c6748b12` | 16,4 МБ | Apache-2.0 | — |
+| `mp_selfie` | маска человека для фона «как на паспорт» (D-091; с D-093 — запасная и для проверки выреза): фон, волосы, кожа, лицо, одежда | MediaPipe Image Segmenter selfie_multiclass 256×256 float32 v1 | `c6748b12` | 16,4 МБ | Apache-2.0 | — |
+| `birefnet_portrait` | отделение человека от фона — белый фон кропов (D-093), сервис `code/bgremove` | BiRefNet-portrait epoch 150, ONNX из релиза автора (ZhengPeng7/BiRefNet v1), вход 1024×1024 | `1ba1c8ff` | 973 МБ | MIT | — |
 | `parsing_r18` | разбор лица (19 классов) | yakhyo/face-parsing v0.0.1, BiSeNet ResNet18 | `0d9bd318` | 53 МБ | MIT код, CelebAMask-HQ **некоммерч.** | 74 |
 | `parsing_r34` | разбор лица | то же, ResNet34 | `5b805bba` | 94 МБ | то же | 103 |
 | `fairface` | пол, возраст | FairFace ResNet34 `res34_fair_align_multi_7_20190809.pt` | `37f2e74c` | 85 МБ | CC BY 4.0 (датасет), веса — исследоват. | 28 |

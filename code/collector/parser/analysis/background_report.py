@@ -1,10 +1,10 @@
-"""PDF-отчёт «фон как на паспорт» (D-091): до / после на реальных лицах базы — чтобы решить, какой режим брать.
+"""PDF-отчёт «фон как на паспорт» (D-091, D-093): до / после на реальных лицах базы.
 
 ``python -m scraper bg-report`` (или задача «Отчёт по фону (PDF)» в «Управлении») → ``export/background-
 report-<время>.pdf``: первая страница — как устроено, настройки и сводка анализа границ; дальше по 4 лица на
-странице: исходный кроп · сильное размытие и осветление · однотонный · маска с линией лица (зелёная — по
-точкам, её обработка не трогает), под ними — сайт, номер лица и числа: сохранность линии лица, разброс
-яркости фона до → после, светлота фона после.
+странице: исходный кроп · белый фон · маска выреза (чёрно-белая, как хранится) · маска поверх снимка с линией
+лица (зелёная — по точкам), под ними — сайт, номер лица, движок и числа: человек не тронут, линия лица,
+доля фона, проверка выреза.
 
 Лица — годные (как «Лица → Годные»), по очереди с разных сайтов, лучшие по качеству. Исходники и базы не
 меняются; файлы не пишутся никуда, кроме самого отчёта.
@@ -12,7 +12,6 @@ report-<время>.pdf``: первая страница — как устрое
 
 from __future__ import annotations
 
-import dataclasses
 import os
 import time
 from typing import Any, Callable, Optional
@@ -151,11 +150,11 @@ def _crop_for(db: Any, face_id: int, crop: Any, data_dir: str) -> Optional[tuple
     return face_crop(bgr, face, crop)[0], frame, {**face, "_outside": frame_outside(frame, bgr.shape)}
 
 
-def _overlay(bgr: np.ndarray, alpha: np.ndarray, oval: np.ndarray) -> np.ndarray:
+def _overlay(bgr: np.ndarray, mask: np.ndarray, oval: np.ndarray) -> np.ndarray:
     """Маска поверх снимка: фон затемнён, линия лица — зелёным."""
     import cv2
 
-    shade = (bgr.astype(np.float32) * (0.25 + 0.75 * alpha[..., None])).astype(np.uint8)
+    shade = (bgr.astype(np.float32) * (0.25 + 0.75 * (mask > 0)[..., None])).astype(np.uint8)
     contours, _ = cv2.findContours(oval.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     cv2.drawContours(shade, contours, -1, (60, 220, 60), max(1, bgr.shape[0] // 250))
     return shade
@@ -167,14 +166,13 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
     from PIL import Image, ImageDraw
 
     from ..db.connection import Database
-    from .background import MODE_LABELS, BgSettings, Tools, check_cut, compose, metrics, neighbour_boxes, person_alpha
+    from .background import BgSettings, Tools, neighbour_boxes, oval_mask, passport_version
     from .folders import CropSettings
 
-    tools = Tools.get(log=log)
-    if tools is None:
-        raise RuntimeError("нет модели сегментации — python -m scraper models download mp_selfie")
     base = BgSettings.from_config(cfg)
-    modes = {m: dataclasses.replace(base, mode=m) for m in ("blur_white", "white")}
+    tools = Tools.get(log=log, service=bool(base.service))
+    if tools is None:
+        raise RuntimeError("нет модели сегментации — python -m scraper models download birefnet_portrait")
     crop = CropSettings.from_config(cfg)
     db = Database(analysis_path, read_only=True)
     rows: list[dict[str, Any]] = []
@@ -191,18 +189,14 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
                 image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
                 outside = cv2.resize(outside, size, interpolation=cv2.INTER_NEAREST)
             boxes = [tuple(v * k for v in b) for b in neighbour_boxes(frame, face, face.get("others") or [])]
+            cut = passport_version(image, base, tools, boxes, outside=outside)
             points = tools.face_points(image)
-            first = tools.person(image)
-            second = tools.parse_person(image) if base.parsing else None
-            alpha, oval = person_alpha(image, first, points, boxes, second=second,
-                                       outside=outside if base.fill else None, trim=base.trim)
-            check = check_cut(alpha, points, first=first, second=second) if base.check else {}
-            outs = {m: compose(image, alpha, s) for m, s in modes.items()}
-            rows.append({"face_id": it["face_id"], "domain": it.get("domain") or "?", "check": check,
-                         "bad": bool(it.get("bad_background")), "images": [
-                image, outs["white"], outs["blur_white"], _overlay(image, alpha, oval)],
-                "m": metrics(image, outs["blur_white"], alpha, oval),
-                "m_white": metrics(image, outs["white"], alpha, oval), "points": points is not None})
+            oval = oval_mask(image.shape[:2], points)
+            mask_bgr = cv2.cvtColor(cut.mask_image(), cv2.COLOR_GRAY2BGR)
+            rows.append({"face_id": it["face_id"], "domain": it.get("domain") or "?",
+                         "check": cut.info.get("check") or {}, "bad": bool(it.get("bad_background")),
+                         "images": [image, cut.image, mask_bgr, _overlay(image, cut.mask, oval)],
+                         "m": cut.info, "points": cut.info.get("face_points")})
             if len(rows) % 10 == 0:
                 log(f"[*] отчёт по фону: {len(rows)} лиц")
     finally:
@@ -222,47 +216,46 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
         return float(np.mean(vals)) if vals else None
 
     lines = [vals for vals in [r["m"].get("face_line") for r in rows] if vals is not None]
+    engines = sorted({str(r["m"].get("engine")) for r in rows})
     first, draw = page()
     y = MARGIN
     draw.text((MARGIN, y), "Фон «как на паспорт»: до / после", font=title, fill="black")
     y += 60
     bad_n = sum(1 for r in rows if r.get("bad"))
     doubtful = [r for r in rows if r.get("check") and not r["check"].get("ok")]
+    untouched = sum(1 for r in rows if r["m"].get("person_untouched"))
     text = [
         f"Лиц: {len(rows)}: {bad_n} — с изначально неподходящим фоном (пёстрый, предметы, люди; однородность ICAO "
         f"< {BAD_BACKGROUND:g}), остальные — годные лучшего качества; по очереди с разных сайтов. "
         f"{time.strftime('%d.%m.%Y %H:%M')}.",
         "",
-        "Каждая строка — одно лицо, четыре картинки: 1 — исходный кроп (как в папке faces), 2 — фон однотонный "
-        "(белый) — версия для паспорта, по умолчанию; 3 — тот же вырез, фон сильно размыт и осветлён (второй "
-        "режим, для сравнения); 4 — маска: затемнено то, что стало фоном, зелёная линия — контур лица по точкам.",
+        "Каждая строка — одно лицо, четыре картинки: 1 — исходный кроп (как в папке faces); 2 — белый фон (папка "
+        "faces_bg); 3 — маска выреза, как она хранится (папка faces_mask): белое — человек, чёрное — фон; 4 — маска "
+        "поверх снимка: затемнено то, что стало фоном, зелёная линия — контур лица по точкам.",
         "",
-        "Как устроено: маска человека — две модели: сегментация MediaPipe и разбор лица BiSeNet (волосы, кожа, "
-        "шея, одежда; ловит тёмные волосы на тёмном фоне). Овал лица по 478 точкам закрашен в маску целиком — "
-        "внутри линии лица ничего не меняется. Чёрные поля за краем фото — фон. Соседи: пиксель — тому, к чьему "
-        "лицу ближе (тело — под своей головой). Лишнее вне силуэта «голова + плечи» — фон. Край маски выровнен по "
-        "снимку, цвет края — без примеси старого фона. Однотонный режим не размывает ничего: человек вырезан, "
-        "фон просто белый.",
+        "Как устроено: каждый пиксель — либо человек (ровно как на кропе, бит в бит), либо фон (белый). Ни "
+        "размытия, ни осветления, ни смешивания на краю — граница чёткая. Маска — BiRefNet-portrait (сервис "
+        "bgremove или эта машина; без весов — MediaPipe + BiSeNet), порог 0,5. Овал лица по 478 точкам — всегда "
+        "человек. Чёрные поля за краем фото — фон. Соседи: пиксель — тому, к чьему лицу ближе (тело — под своей "
+        "головой). Лишнее вне силуэта «голова + плечи» — фон. Остаются только куски, связанные со своим лицом.",
         "",
-        "Проверка выреза: голова над лбом, симметрия головы, прямые разрезы, кто-то ещё в кадре, согласие моделей. "
-        f"Сомнительных: {len(doubtful)} из {len(rows)}"
+        "Проверка выреза: голова над лбом, симметрия головы, прямые разрезы, кто-то ещё в кадре, согласие с "
+        f"MediaPipe. Сомнительных: {len(doubtful)} из {len(rows)}"
         + (" — " + ", ".join(f"№{r['face_id']}" for r in doubtful[:20]) if doubtful else "") + ".",
         "",
-        f"Настройки сейчас: режим — {MODE_LABELS.get(base.mode)}; размытие {base.blur:g} (σ = {base.blur * 25:g} % высоты",
-        f"кадра); осветление {base.lighten:g}; цвет {base.color}.",
+        f"Движок: {', '.join(engines)}. Цвет фона {base.color}.",
         "",
         "Анализ границ:",
-        f"• линия лица сохранена (доля контура овала с маской ≥ 0,99): среднее {np.mean(lines):.3f}, "
-        f"минимум {min(lines):.3f} — по {len(lines)} лицам с точками" if lines else "• точки лица не нашлись",
-        f"• пиксели внутри линии лица не изменились: {sum(1 for r in rows if r['m'].get('face_untouched'))} из {len(rows)}",
-        f"• разброс яркости фона (L*, стандартное отклонение): до {mean('bg_std_before'):.1f} → размытие "
-        f"{mean('bg_std_after'):.1f} · однотонный {mean('bg_std_after', 'm_white'):.1f}"
+        f"• пиксели человека не изменились (бит в бит): {untouched} из {len(rows)}",
+        f"• линия лица в маске (доля контура овала): среднее {np.mean(lines):.3f}, минимум {min(lines):.3f} — по "
+        f"{len(lines)} лицам с точками" if lines else "• точки лица не нашлись",
+        f"• доля фона на кропе: в среднем {mean('bg_share'):.0%}" if mean("bg_share") is not None else "",
+        f"• разброс яркости фона (L*): до {mean('bg_std_before'):.1f} → после {mean('bg_std_after'):.1f}"
         if mean("bg_std_before") is not None else "• фона почти нет на кропах",
-        f"• светлота фона (L*, 100 — белый): до {mean('bg_light_before'):.0f} → размытие {mean('bg_light_after'):.0f} · "
-        f"однотонный {mean('bg_light_after', 'm_white'):.0f}" if mean("bg_light_before") is not None else "",
         "",
-        "Включить / выключить, режим, сила размытия и осветления, цвет — «Управление → Настройки анализа →",
-        "Фон «как на паспорт»». Исходные кропы остаются: photos/faces и photos/faces_bg, в zip — faces/ и faces_bg/.",
+        "Включить / выключить, движок, адрес сервиса, маска, цвет — «Управление → Настройки анализа → Фон «как на "
+        "паспорт»». Исходные кропы остаются: photos/faces, photos/faces_bg, photos/faces_mask; в zip — faces/, "
+        "faces_bg/, faces_mask/.",
     ]
     for line in text:
         for part in _wrap(draw, line, body, PAGE[0] - 2 * MARGIN):
@@ -274,7 +267,7 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
     head = 40
     row_h = (PAGE[1] - 2 * MARGIN - head) // ROWS
     img_h = row_h - 70
-    titles = ("1. исходный кроп", "2. однотонный — для паспорта", "3. размытие и осветление", "4. маска и линия лица")
+    titles = ("1. исходный кроп", "2. белый фон", "3. маска выреза", "4. маска поверх, линия лица")
     for start in range(0, len(rows), ROWS):
         pg, draw = page()
         for j, title_text in enumerate(titles):
@@ -285,17 +278,14 @@ def build(cfg: Any, *, analysis_path: str, collector_path: Optional[str], data_d
                 pil = Image.fromarray(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))
                 pil.thumbnail((cell_w, img_h))
                 pg.paste(pil, (MARGIN + j * (cell_w + 12) + (cell_w - pil.width) // 2, top))
-            m, mw = r["m"], r["m_white"]
+            m = r["m"]
             chk = r.get("check") or {}
             verdict = "" if not chk else (" · вырез в порядке" if chk.get("ok") else
                                           " · СОМНИТЕЛЬНЫЙ: " + "; ".join(chk.get("reasons") or []))
             caption = (f"лицо №{r['face_id']} · {r['domain']}{' · фон не под паспорт' if r.get('bad') else ''} · "
                        f"линия лица {m.get('face_line') if m.get('face_line') is not None else 'нет точек'}{verdict}")
-            if m.get("bg_std_before") is not None:
-                caption2 = (f"фон: разброс {m['bg_std_before']:.1f} → {m['bg_std_after']:.1f} (одноцв. {mw.get('bg_std_after', 0):.1f}); "
-                            f"светлота {m['bg_light_before']:.0f} → {m['bg_light_after']:.0f}; доля фона {m['bg_share']:.0%}")
-            else:
-                caption2 = "фона на кропе почти нет"
+            caption2 = (f"{m.get('engine')} · человек не тронут: {'да' if m.get('person_untouched') else 'НЕТ'} · "
+                        f"доля фона {m.get('bg_share', 0):.0%}")
             draw.text((MARGIN, top + img_h + 8), caption[:150], font=small,
                       fill=(200, 0, 0) if chk and not chk.get("ok") else "black")
             draw.text((MARGIN, top + img_h + 32), caption2, font=small, fill=(90, 90, 90))

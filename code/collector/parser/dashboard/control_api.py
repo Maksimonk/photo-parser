@@ -285,8 +285,8 @@ KIND_LIST: tuple[Kind, ...] = (
          ("photos",), params=(Param("rebuild", "flag", "Переписать всё заново", flag="--rebuild"),),
          conflict="analysis"),
     Kind("bg_report", "analysis", "Отчёт по фону «как на паспорт» (PDF)",
-         "До / после на годных лицах с разных сайтов: исходный кроп, сильное размытие и осветление, однотонный фон, "
-         "маска с линией лица; анализ границ числами. → export/background-report-….pdf (python -m scraper bg-report).",
+         "До / после на годных лицах с разных сайтов: исходный кроп, белый фон, маска выреза, маска поверх снимка с "
+         "линией лица; проверка выреза. → export/background-report-….pdf (python -m scraper bg-report).",
          ("bg-report",), params=(
              Param("limit", "int", "Сколько лиц", flag="--limit", minimum=1, maximum=500, placeholder="40"),
              Param("domain", "text", "Только с сайта", flag="--domain", pattern=_DOMAIN_RE)),
@@ -1328,7 +1328,7 @@ def _xlsx_lines(data: bytes) -> list[str]:
 class SettingField:
     key: str
     group: str
-    kind: str  # bool | int | float | optfloat | choice | text
+    kind: str  # bool | int | float | optfloat | choice | text | secret (не показывается)
     label: str
     help: str = ""
     minimum: Optional[float] = None
@@ -1365,40 +1365,44 @@ ANALYSIS_FIELDS: tuple[SettingField, ...] = (
        "голова соседа закрывается серым; off — не трогать. Кропы и превью пересоберутся сами.",
        choices=(("blur", "blur — размыть"), ("trim", "trim — подрезать"), ("cover", "cover — закрыть"),
                 ("off", "off — не трогать"))),
-    _A("face_bg_enabled", "Фон «как на паспорт»", "bool", "Делать версию с обработанным фоном",
-       "Рядом с каждым кропом — вторая версия: человек как есть (линия лица по точкам не трогается никогда), "
-       "фон светлый однородный. Исходный кроп остаётся: папки photos/faces и photos/faces_bg, в выгрузке zip — "
-       "faces/ и faces_bg/, в карточке лица — «до / после». Анализ и критерии — по исходникам."),
-    _A("face_bg_mode", "Фон «как на паспорт»", "choice", "Режим фона",
-       "Размыть и осветлить — сильное размытие по Гауссу, затем к выбранному цвету (сила — ниже); однотонный — "
-       "фон целиком выбранного цвета.",
-       choices=(("white", "однотонный (как на паспорт)"), ("blur_white", "сильно размыть и осветлить"))),
+    _A("face_bg_enabled", "Фон «как на паспорт»", "bool", "Делать версию с белым фоном",
+       "Рядом с каждым кропом — вторая версия: человек пиксель в пиксель как на кропе (лицо не меняется никогда), "
+       "фон целиком выбранного цвета, граница чёткая — без размытия. Исходный кроп остаётся: папки photos/faces и "
+       "photos/faces_bg (PNG, без потерь), в выгрузке zip — faces/ и faces_bg/, в карточке лица — «до / после». "
+       "Анализ и критерии — по исходникам."),
+    _A("face_bg_mask", "Фон «как на паспорт»", "bool", "Хранить маску выреза",
+       "Чёрно-белый PNG того же размера, что кроп: белое — человек, чёрное — фон. Папка photos/faces_mask, в выгрузке "
+       "zip — faces_mask/. По маске вырез можно повторить или наложить другой фон."),
+    _A("face_bg_engine", "Фон «как на паспорт»", "choice", "Чем отделять фон",
+       "auto — сервис bgremove, если задан адрес ниже; иначе BiRefNet-portrait на этой машине, если скачан "
+       "(python -m scraper models download birefnet_portrait); иначе MediaPipe + BiSeNet. BiRefNet точнее по волосам, "
+       "но на процессоре ≈ 5–8 с на кроп; на видеокарте (сервис в Docker с GPU) — доли секунды.",
+       choices=(("auto", "auto — лучшее доступное"), ("birefnet", "BiRefNet-portrait (сервис или эта машина)"),
+                ("mediapipe", "MediaPipe + BiSeNet (быстро, грубее)"))),
+    _A("face_bg_service", "Фон «как на паспорт»", "text", "Адрес сервиса bgremove",
+       "Отдельный сервис отделения фона (Docker, code/bgremove): например http://127.0.0.1:8080 или адрес сервера "
+       "с видеокартой. Пусто — без сервиса. Сервис отдаёт только маску; белый фон накладывается здесь, поэтому "
+       "пиксели человека не меняются."),
+    _A("face_bg_service_key", "Фон «как на паспорт»", "secret", "Ключ сервиса bgremove",
+       "Один из ключей BGREMOVE_API_KEYS сервиса. Не показывается; пусто — оставить как есть. Можно вместо этого "
+       "задать переменную окружения PHOTO_PARSER_BGREMOVE_KEY."),
     _A("face_bg_parsing", "Фон «как на паспорт»", "bool", "Второе мнение по волосам (BiSeNet)",
-       "К маске человека MediaPipe добавляется разбор лица BiSeNet (обучен на лицах с волосами): тёмные волосы на "
-       "тёмном фоне MediaPipe теряет, BiSeNet — нет. Медленнее примерно вдвое."),
+       "Только для MediaPipe: к маске добавляется разбор лица BiSeNet (обучен на лицах с волосами) — тёмные волосы "
+       "на тёмном фоне MediaPipe теряет, BiSeNet — нет."),
     _A("face_bg_fill", "Фон «как на паспорт»", "bool", "Чёрные поля за краем фото — в фон",
        "Если лицо у края снимка или кадр повёрнут, часть кадра — чёрное поле; сегментация принимает его за тёмные "
-       "волосы. Включено — такие поля всегда становятся фоном."),
+       "волосы. Включено — такие поля всегда становятся фоном (по геометрии кадра, не по цвету)."),
     _A("face_bg_trim", "Фон «как на паспорт»", "bool", "Убирать лишнее вне силуэта",
-       "Силуэт «голова + плечи» по точкам лица: что вне его (чужая голова в углу, рука соседа, предмет у края) — фон. "
-       "Пышные волосы шире силуэта остаются, если их подтверждает BiSeNet."),
-    _A("face_bg_decontaminate", "Фон «как на паспорт»", "bool", "Край без цвета старого фона",
-       "Пиксели на краю волос и плеч — смесь человека и фона: старый фон (фиолетовый, синий) просвечивает каймой. "
-       "Включено — цвет края пересчитывается без примеси фона."),
+       "Силуэт «голова + плечи» по точкам лица (с запасом на пышные волосы): что вне его (чужая голова в углу, рука "
+       "соседа, предмет у края) — фон."),
     _A("face_bg_check", "Фон «как на паспорт»", "bool", "Проверять вырез на адекватность",
        "По точкам лица: есть ли голова над лбом, симметрична ли голова относительно оси лица, нет ли длинного "
        "прямого разреза по силуэту, согласны ли две модели. Итог — в таблице выгрузки и в PDF-отчёте."),
     _A("face_bg_suspicious", "Фон «как на паспорт»", "choice", "Сомнительный вырез",
        "Что делать, если проверка нашла проблему.",
        choices=(("keep", "сохранить и отметить"), ("skip", "не делать версию с фоном"))),
-    _A("face_bg_blur", "Фон «как на паспорт»", "float", "Сила размытия",
-       "0…1: σ = доля × 25 % высоты кадра. 0.6 (по умолчанию) — σ 15 %: фон превращается в пятна цвета.",
-       0, 1, step=0.05),
-    _A("face_bg_lighten", "Фон «как на паспорт»", "float", "Сила осветления",
-       "0 — размытый фон как есть, 1 — ровно выбранный цвет. 0.9 — почти белый с лёгким оттенком исходного фона.",
-       0, 1, step=0.05),
     _A("face_bg_color", "Фон «как на паспорт»", "choice", "Цвет фона",
-       "К этому цвету осветляется фон (и им залит однотонный режим).",
+       "Им залит весь фон.",
        choices=(("#FFFFFF", "белый"), ("#F5F5F5", "почти белый"), ("#EBEBEB", "светло-серый"),
                 ("#E6EEF7", "светло-голубой"))),
     _A("face_isolate_models", "Модели", "bool", "Закрывать соседние лица перед моделями",
@@ -1546,7 +1550,9 @@ def settings_view() -> dict[str, Any]:
     defaults = AnalysisConfig()
     analysis = [{"key": f.key, "group": f.group, "kind": f.kind, "label": f.label, "help": f.help, "min": f.minimum,
                  "max": f.maximum, "step": f.step, "choices": [list(c) for c in f.choices],
-                 "in_file": f.key in raw, "value": _jsonable(getattr(effective, f.key)),
+                 "in_file": f.key in raw,
+                 "value": ("" if f.kind == "secret" else _jsonable(getattr(effective, f.key))),
+                 "is_set": bool(getattr(effective, f.key)) if f.kind == "secret" else None,
                  "default": _jsonable(getattr(defaults, f.key))} for f in ANALYSIS_FIELDS]
     other = sorted(k for k in raw if k not in ANALYSIS_BY_KEY)
     try:
@@ -1607,6 +1613,10 @@ def _analysis_value(f: SettingField, value: Any) -> Any:
     elif f.kind == "choice":
         if value not in {c[0] for c in f.choices}:
             raise ValueError(f"{f.label}: выберите из списка")
+    elif f.kind in ("text", "secret"):
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{f.label}: нужен текст")
+        value = (value or "").strip()
     try:  # те же правила, что при чтении файла анализом (config.py)
         return _coerce(f.key, getattr(AnalysisConfig(), f.key), value)
     except (TypeError, ValueError) as exc:
@@ -1650,7 +1660,8 @@ def save_analysis_settings(body: dict[str, Any]) -> dict[str, Any]:
         _atomic_json(path, data)
     from ..activity import log as activity_log
 
-    activity_log("settings_change", path, json.dumps({"set": clean, "reset": reset}, ensure_ascii=False)[:500],
+    shown = {k: ("***" if ANALYSIS_BY_KEY[k].kind == "secret" else v) for k, v in clean.items()}  # ключи — не в журнал
+    activity_log("settings_change", path, json.dumps({"set": shown, "reset": reset}, ensure_ascii=False)[:500],
                  level="ok")
     return {"saved": True, "path": path, "backup": backup, "settings": settings_view()}
 

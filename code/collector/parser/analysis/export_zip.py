@@ -439,12 +439,13 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
     for f in selected:
         by_sha.setdefault(f["sha256"], []).append(f)
     crop_info: dict[int, dict[str, Any]] = {}
-    crops = errors = bg_crops = 0
-    # фон «как на паспорт» (D-091): рядом с каждым кропом — faces_bg/<то же имя>
+    crops = errors = bg_crops = mask_crops = 0
+    # фон «как на паспорт» (D-091, D-093): рядом с каждым кропом — faces_bg/<то же имя>.png (белый фон, без
+    # потерь) и faces_mask/<то же имя>.png (маска выреза: белое — человек)
     from .background import BgSettings, Tools, acceptable, frame_outside, neighbour_boxes, passport_version
 
     bg = BgSettings.from_config(cfg)
-    bg_tools = Tools.get(log=log) if bg.enabled else None
+    bg_tools = Tools.get(log=log, service=bool(bg.service)) if bg.enabled else None
     for sha, faces in by_sha.items():
         rel = fresh.get(sha) or faces[0]["a_path"] or ""
         bgr, alpha_png = None, False
@@ -479,19 +480,24 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                     from .folders import crop_frame
 
                     frame = crop_frame(f, crop)[0]
-                    bg_image, bg_info = passport_version(image, bg, bg_tools,
-                                                         neighbour_boxes(frame, f, f.get("others") or []),
-                                                         outside=frame_outside(frame, bgr.shape))
+                    cut = passport_version(image, bg, bg_tools, neighbour_boxes(frame, f, f.get("others") or []),
+                                           outside=frame_outside(frame, bgr.shape))
+                    bg_info = cut.info
                     check = bg_info.get("check") or {}
                     crop_info[int(f["face_id"])].update(bg_face_line=bg_info.get("face_line"),
                                                         bg_light=bg_info.get("bg_light_after"),
                                                         bg_std=bg_info.get("bg_std_after"),
+                                                        bg_engine=bg_info.get("engine"),
                                                         bg_check="" if not check else ("ok" if check.get("ok") else
                                                                                        "; ".join(check["reasons"])))
+                    stem = entry[len("faces/"):].rsplit(".", 1)[0] + ".png"
+                    if bg.mask:
+                        archive.put("faces_mask/" + stem, png_bytes(cut.mask_image()), stored=True)
+                        crop_info[int(f["face_id"])]["mask_file"] = "faces_mask/" + stem
+                        mask_crops += 1
                     if acceptable(bg_info, bg):
-                        bg_entry = "faces_bg/" + entry[len("faces/"):].rsplit(".", 1)[0] + ".jpg"
-                        archive.put(bg_entry, jpeg_bytes(bg_image, cfg.export_jpeg_quality), stored=True)
-                        crop_info[int(f["face_id"])]["bg_file"] = bg_entry
+                        archive.put("faces_bg/" + stem, png_bytes(cut.image), stored=True)
+                        crop_info[int(f["face_id"])]["bg_file"] = "faces_bg/" + stem
                         bg_crops += 1
                 except Exception as exc:  # noqa: BLE001 — одно лицо не роняет выгрузку
                     crop_info[int(f["face_id"])]["bg_error"] = f"{type(exc).__name__}: {exc}"
@@ -500,6 +506,8 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
     counts["faces/"] = crops
     if bg_tools is not None:
         counts["faces_bg/"] = bg_crops
+        if bg.mask:
+            counts["faces_mask/"] = mask_crops
 
     # 3) атрибуты: список столбцов (без чувствительных, если не просили)
     attrs = sorted({r[0] for r in conn.execute(
@@ -511,7 +519,8 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                  "person_id", "is_best",
                  "accepted", "excluded", "open_flags", "crop_file", "crop_black_fill", "crop_blurred_faces", "crop_error",
                  "head_tilt", "crop_rotated", "crop_rotation_note",
-                 "alpha_share", "cutout", "crop_bg_file", "bg_face_line", "bg_light", "bg_std", "bg_check"]
+                 "alpha_share", "cutout", "crop_bg_file", "bg_face_line", "bg_light", "bg_std", "bg_check",
+                 "crop_mask_file", "bg_engine"]
     for a in attrs:
         face_cols += [a, f"{a}__source", f"{a}__confidence"]
     xlsx_rows: Optional[list[list[Any]]] = [] if xlsx and len(ids) <= XLSX_MAX_ROWS else None
@@ -542,7 +551,8 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                        ci.get("black_fill"), ci.get("blurred_others"), ci.get("error"),
                        f["level"].measured if f.get("level") else None, ci.get("rotated"), ci.get("level_note"), _r(alpha_of.get(f["sha256"])),
                        int(is_cutout.get(f["sha256"], False)), ci.get("bg_file"), ci.get("bg_face_line"),
-                       ci.get("bg_light"), ci.get("bg_std"), ci.get("bg_check")]
+                       ci.get("bg_light"), ci.get("bg_std"), ci.get("bg_check"), ci.get("mask_file"),
+                       ci.get("bg_engine")]
                 for a in attrs:
                     e = eff.get(fid, {}).get(a)
                     if e is None:
@@ -722,13 +732,16 @@ def _git_commit() -> Optional[str]:
 
 
 def _bg_manifest(cfg: AnalysisConfig) -> dict[str, Any]:
-    """Версия кропов с фоном «как на паспорт» (D-091): обработанная, не исходный снимок."""
+    """Версия кропов с фоном «как на паспорт» (D-091, D-093): обработанная, не исходный снимок."""
     from .background import BG_CODE_VERSION, MODE_LABELS, BgSettings
 
     bg = BgSettings.from_config(cfg)
-    return {**asdict(bg), "key": bg.key(), "code_version": BG_CODE_VERSION, "mode_label": MODE_LABELS.get(bg.mode),
-            "folder": "faces_bg/",
-            "note": "фон заменён (сегментация MediaPipe + овал лица по точкам); человек и линия лица — как на исходнике"}
+    public = {k: v for k, v in bg.public().items() if k != "service"}  # адрес сервиса — не в выгрузку
+    return {**public, "key": bg.key(), "code_version": BG_CODE_VERSION, "mode_label": MODE_LABELS.get(bg.mode),
+            "folder": "faces_bg/", "mask_folder": "faces_mask/" if bg.mask else None,
+            "mask_note": "маска выреза: PNG того же размера, 255 — человек, 0 — фон",
+            "note": "фон заменён цветом; человек (и линия лица по точкам) — пиксель в пиксель как на кропе, граница "
+                    "чёткая; движок — столбец bg_engine в faces.csv (BiRefNet-portrait или MediaPipe)"}
 
 
 def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig, filters: ExportFilters,

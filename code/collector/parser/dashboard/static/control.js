@@ -1075,6 +1075,9 @@
       return `<select id="${id}">${tri ? `<option value="" ${value == null ? "selected" : ""}>не задано</option>` : ""}`
         + f.choices.map(([v, l]) => `<option value="${esc(v)}" ${String(value) === v ? "selected" : ""}>${esc(l)}</option>`).join("") + `</select>`;
     }
+    if (f.kind === "secret") {
+      return `<input type="password" id="${id}" value="" autocomplete="off" placeholder="${f.is_set ? "задан — пусто: оставить как есть" : "не задан"}">`;
+    }
     if (f.kind === "int" || f.kind === "float" || f.kind === "optfloat") {
       const lim = [f.min != null ? `min="${f.min}"` : "", f.max != null ? `max="${f.max}"` : ""].join(" ");
       return `<input type="number" id="${id}" ${lim} step="${f.kind === "int" ? 1 : f.step || "any"}" value="${value == null ? "" : esc(value)}"`
@@ -1087,6 +1090,7 @@
     const node = $(`${prefix}-${f.key}`);
     if (!node) return undefined;
     if (f.kind === "bool" && !tri) return node.checked;
+    if (f.kind === "secret") return node.value === "" ? undefined : node.value;  // пусто — не менять
     if (f.kind === "bool") return node.value === "" ? null : node.value === "true";
     if (node.tagName === "SELECT") return node.value === "" ? null : node.value;
     if (f.kind === "int" || f.kind === "float" || f.kind === "optfloat") return node.value === "" ? null : Number(node.value);
@@ -1122,8 +1126,9 @@
     const set = {};
     for (const f of state.settings.analysis.fields) {
       if (state.aReset.has(f.key)) continue;
-      const v = readInput(f, "a", false);
+      let v = readInput(f, "a", false);
       if (v === undefined) continue;
+      if (f.kind === "text" && v == null) v = "";
       const same = f.kind === "int" || f.kind === "float" || f.kind === "optfloat" ? (v == null ? f.value == null : f.value != null && Math.abs(v - f.value) < 1e-9) : v === f.value;
       if (!same) set[f.key] = v;
     }

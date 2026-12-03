@@ -1,0 +1,33 @@
+# bgremove (D-093): docker compose -f code/bgremove/docker-compose.yml up -d
+# ключи — в code/bgremove/.env (не в git): BGREMOVE_API_KEYS=ключ1,ключ2
+services:
+  bgremove:
+    build:
+      context: .
+      args:
+        ORT_PACKAGE: ${BGREMOVE_ORT_PACKAGE:-onnxruntime}
+    image: bgremove:${BGREMOVE_TAG:-cpu}
+    restart: unless-stopped
+    ports:
+      - "${BGREMOVE_BIND:-127.0.0.1}:${BGREMOVE_PUBLISH_PORT:-8080}:8080"
+    environment:
+      BGREMOVE_API_KEYS: ${BGREMOVE_API_KEYS:?задайте BGREMOVE_API_KEYS в .env}
+      BGREMOVE_WORKERS: ${BGREMOVE_WORKERS:-1}
+      BGREMOVE_DEVICE: ${BGREMOVE_DEVICE:-auto}
+      BGREMOVE_THREADS: ${BGREMOVE_THREADS:-0}
+      BGREMOVE_QUEUE_TIMEOUT: ${BGREMOVE_QUEUE_TIMEOUT:-180}
+    volumes:
+      - bgremove-models:/models
+    # ≈ 7,5 ГБ на каждый одновременный снимок (BGREMOVE_WORKERS) + 1,5 ГБ
+    mem_limit: ${BGREMOVE_MEM_LIMIT:-10g}
+    # GPU: раскомментировать (и собрать с BGREMOVE_ORT_PACKAGE="onnxruntime-gpu[cuda,cudnn]")
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+volumes:
+  bgremove-models:

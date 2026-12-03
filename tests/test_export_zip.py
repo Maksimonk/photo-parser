@@ -276,7 +276,10 @@ def test_found_faces_export_keeps_any_section_with_originals(world):
 
 
 def test_passport_background_version_next_to_crops(world, monkeypatch):
-    """Фон «как на паспорт» (D-091): в архиве faces/ и faces_bg/ с теми же именами, замеры — в faces.csv."""
+    """Белый фон (D-091, D-093): в архиве faces/, faces_bg/ и faces_mask/ с теми же именами (PNG без потерь),
+    замеры и движок — в faces.csv; ключ сервиса — не в выгрузке."""
+    import cv2
+
     from parser.analysis import background as bgm
 
     class Fake:
@@ -289,13 +292,23 @@ def test_passport_background_version_next_to_crops(world, monkeypatch):
             return None
 
     monkeypatch.setenv("PHOTO_PARSER_FACE_BG", "1")
-    monkeypatch.setattr(bgm.Tools, "get", classmethod(lambda cls, log=None: Fake()))
+    monkeypatch.setenv("PHOTO_PARSER_BGREMOVE_KEY", "secret-key-1")
+    monkeypatch.setattr(bgm.Tools, "get", classmethod(lambda cls, log=None, **kw: Fake()))
+    monkeypatch.setattr(bgm, "cutter_for", lambda s, log=None: None)
     result, zf = _run(world, filters=ez.ExportFilters(face_ids=[1, 3]))
     names = zf.namelist()
-    plain = sorted(n[len("faces/"):] for n in names if n.startswith("faces/") and n.endswith(".jpg"))
-    with_bg = sorted(n[len("faces_bg/"):] for n in names if n.startswith("faces_bg/"))
-    assert plain and plain == with_bg and result["counts"]["faces_bg/"] == 2
+    plain = sorted(n[len("faces/"):].rsplit(".", 1)[0] for n in names if n.startswith("faces/") and n.endswith(".jpg"))
+    with_bg = sorted(n[len("faces_bg/"):].rsplit(".", 1)[0] for n in names if n.startswith("faces_bg/"))
+    masks = sorted(n[len("faces_mask/"):].rsplit(".", 1)[0] for n in names if n.startswith("faces_mask/"))
+    assert plain and plain == with_bg == masks and result["counts"]["faces_bg/"] == 2
+    assert all(n.endswith(".png") for n in names if n.startswith(("faces_bg/", "faces_mask/")))
+    mask = cv2.imdecode(np.frombuffer(zf.read([n for n in names if n.startswith("faces_mask/")][0]), np.uint8),
+                        cv2.IMREAD_GRAYSCALE)
+    assert set(np.unique(mask)) <= {0, 255}
     rows = {r["face_id"]: r for r in _csv(zf, "faces.csv")}
-    assert rows["1"]["crop_bg_file"].startswith("faces_bg/") and float(rows["1"]["bg_light"]) > 90
+    assert rows["1"]["crop_bg_file"].startswith("faces_bg/") and float(rows["1"]["bg_light"]) > 99
+    assert rows["1"]["crop_mask_file"].startswith("faces_mask/") and rows["1"]["bg_engine"].startswith("mediapipe")
     manifest = json.loads(zf.read("manifest.json"))
     assert manifest["passport_background"]["folder"] == "faces_bg/"
+    assert manifest["passport_background"]["mask_folder"] == "faces_mask/"
+    assert all(b"secret-key-1" not in zf.read(n) for n in names if n.endswith((".json", ".csv")))
