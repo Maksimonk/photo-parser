@@ -468,6 +468,27 @@ def renumber_files(report: Report) -> tuple[str, str]:
                   else "все файлы уже по номерам")
 
 
+def site_categories_step(report: Report) -> tuple[str, str]:
+    """Категории сайтов (D-099): прежние списки вкладки → база (один раз), правила по адресу — сайтам без
+    категории. Модель здесь не запускается (долго) — задача «Разметить категории сайтов»."""
+    from . import config
+    from . import site_categories as sc
+    from .db.connection import Database
+
+    path = config.db_path()
+    if not os.path.isfile(path):
+        return "skip", "базы сбора ещё нет"
+    db = Database(path)
+    try:
+        if not sc._has_tables(db):
+            return "warn", "таблиц категорий нет — миграции не прошли"
+        moved = sc.import_legacy(db)
+        ruled = sc.apply_rules(db)
+    finally:
+        db.close()
+    return "ok", f"из прежних списков: {moved}, по правилам адреса: {ruled}"
+
+
 def _migration_names(path: str) -> list[str]:
     if not os.path.isfile(path):
         return []
@@ -760,6 +781,7 @@ def finish(args: argparse.Namespace, report: Report) -> int:
         report.steps.append(Step(name, status, detail, float(seconds)))
     report.run("6. Миграции баз", lambda: migrate(report))
     report.run("6б. Сырые файлы по номерам", lambda: renumber_files(report))
+    report.run("6в. Категории сайтов", lambda: site_categories_step(report))
     if args.skip_models:
         report.steps.append(Step("7. Модели анализа", "skip", "--skip-models"))
     else:

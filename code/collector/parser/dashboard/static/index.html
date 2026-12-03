@@ -67,6 +67,10 @@
     .kpi-s { color: var(--muted); font-size: 12px; margin-top: 2px; }
     .kpi.warn .kpi-n { color: var(--bad); }
     .grid2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 8px; margin-top: 8px; }
+    .add-links textarea { width: 100%; box-sizing: border-box; font: 12px/1.4 ui-monospace, Menlo, monospace; resize: vertical; }
+    .add-links .ql-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+    .add-links .ql-msg { margin-top: 6px; font-size: 12px; min-height: 1.4em; }
+    .add-links .ql-msg.err { color: #b42318; }
     .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }
     @media (max-width: 900px) {
       .grid2, .grid3 { grid-template-columns: 1fr; }
@@ -224,19 +228,34 @@
     <section id="overview" class="panel active">
       <div class="kpis" id="kpis"></div>
       <div class="grid2">
-        <div class="card">
-          <h2>Статусы скачивания</h2>
-          <div class="bar" id="img-bar"></div>
-          <div class="legend" id="img-legend"></div>
-          <h2 style="margin-top:16px">Очередь ссылок</h2>
-          <div class="bar" id="link-bar"></div>
-          <div class="legend" id="link-legend"></div>
+        <div>
+          <div class="card">
+            <h2>Статусы скачивания</h2>
+            <div class="bar" id="img-bar"></div>
+            <div class="legend" id="img-legend"></div>
+            <h2 style="margin-top:16px">Очередь ссылок</h2>
+            <div class="bar" id="link-bar"></div>
+            <div class="legend" id="link-legend"></div>
+          </div>
+          <div class="card" style="margin-top:8px">
+            <h2>Текущий прогон</h2>
+            <div id="current-run" class="runline">нет прогонов</div>
+            <h2 style="margin-top:16px">Домены</h2>
+            <div id="domains" class="legend"></div>
+          </div>
         </div>
-        <div class="card">
-          <h2>Текущий прогон</h2>
-          <div id="current-run" class="runline">нет прогонов</div>
-          <h2 style="margin-top:16px">Домены</h2>
-          <div id="domains" class="legend"></div>
+        <div class="card add-links">
+          <h2>Добавить ссылки</h2>
+          <textarea id="ql-lines" rows="8" spellcheck="false"
+            placeholder="https://site.ru/news&#10;https://ria.ru #3&#10;по одной на строку; #N — категория сайта"></textarea>
+          <div class="ql-row">
+            <label>Категория <select id="ql-cat"><option value="">— без категории —</option></select></label>
+          </div>
+          <div class="ql-row toolbar-actions">
+            <button type="button" id="ql-forever" title="Сайты — в список бесконечного парсинга: головная страница опрашивается раз в 15 минут, новые страницы домена разбираются, старые — раз в час. Идущий парсинг подхватит список на ходу; не идёт — запустится">Бесконечный парсинг</button>
+            <button type="button" id="ql-once" title="Задача «Собрать по ссылкам»: эти ссылки разбираются один раз (с настройками сбора по умолчанию); тонкие настройки — «Управление» → «Собрать по ссылкам»">Разовый парсинг</button>
+          </div>
+          <div id="ql-msg" class="ql-msg"></div>
         </div>
       </div>
       <div class="card" style="margin-top:8px">
@@ -1094,6 +1113,40 @@ async function refreshReviewBadge() {
   } catch (e) { /* анализ ещё не запускался */ }
 }
 refreshReviewBadge(); setInterval(refreshReviewBadge, 30000);
+
+    // --- «Добавить ссылки» (D-100): разовый или бесконечный парсинг ---
+    (function quickLinks() {
+      const msg = document.getElementById("ql-msg");
+      const say = (text, bad) => { msg.textContent = text; msg.className = "ql-msg" + (bad ? " err" : ""); };
+      getJSON("/api/control/catalog").then((d) => {
+        const kind = (d.kinds || []).find((k) => k.id === "collect");
+        const p = kind && (kind.params || []).find((x) => x.name === "category");
+        const sel = document.getElementById("ql-cat");
+        for (const [value, label] of (p && p.choices) || []) {
+          if (!value) continue;
+          const o = document.createElement("option"); o.value = value; o.textContent = label; sel.appendChild(o);
+        }
+      }).catch(() => {});
+      async function send(mode, btn) {
+        const lines = document.getElementById("ql-lines").value;
+        if (!lines.trim()) { say("вставьте ссылки — по одной на строку", true); return; }
+        btn.disabled = true;
+        try {
+          const r = await fetch("/api/control/quick-links", { method: "POST", cache: "no-store",
+            headers: { "Content-Type": "application/json", "X-Photo-Parser": "1" },
+            body: JSON.stringify({ mode, lines, category: document.getElementById("ql-cat").value || null }) });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) { say(d.error || `HTTP ${r.status}`, true); return; }
+          if (mode === "once") say(`разовый парсинг запущен: ссылок ${d.count} — журнал в «Управлении» → «Сейчас»`);
+          else say(`в бесконечном парсинге сайтов: ${d.total} (добавлено ${d.added})` + (d.started ? " — парсинг запущен" : " — идущий подхватит на ходу")
+            + (d.bad && d.bad.length ? `; не понял: ${d.bad.slice(0, 3).join(", ")}` : ""));
+          document.getElementById("ql-lines").value = "";
+        } catch (e) { say(String(e), true); }
+        finally { btn.disabled = false; }
+      }
+      document.getElementById("ql-once").addEventListener("click", (e) => send("once", e.currentTarget));
+      document.getElementById("ql-forever").addEventListener("click", (e) => send("forever", e.currentTarget));
+    })();
 </script>
 </body>
 </html>

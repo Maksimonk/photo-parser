@@ -159,7 +159,7 @@
   <button class="active" data-tab="now">Сейчас</button>
   <button data-tab="tasks">Задачи<span class="badge" id="runBadge"></span></button>
   <button data-tab="history">Журнал задач</button>
-  <button data-tab="categories" title="Свои списки ссылок по категориям: новости, госсайты, мероприятия…">Ссылки по категориям</button>
+  <button data-tab="categories" title="Категория каждого сайта (10 категорий): вручную, меткой ссылки, правилом или локальной моделью">Категории сайтов</button>
   <button data-tab="external" title="Ссылки из других баз (JSONL, Excel, CSV, SQLite, PostgreSQL, MySQL) рабочая база не берёт">Внешние базы ссылок</button>
   <button data-tab="criteria" title="Какие лица годные (выгрузка) и какие снимки удалять из базы — по любым параметрам">Критерии годных и удаления</button>
   <button data-tab="quarantine" title="Домены, где сайт показал капчу: ждут, потом продолжаются сами или по кнопке">Карантин (капча)<span class="badge" id="qBadge"></span></button>
@@ -223,16 +223,42 @@
       </section>
       <section class="panel" id="categories">
         <div class="card">
-          <h2>Ссылки по категориям</h2>
-          <p class="small muted" style="margin:0">Свои списки ссылок или доменов (по одной на строку), разложенные по
-            категориям: новостные сайты, госсайты, мероприятия — любые свои. «Собрать» открывает задачу «Собрать по ссылкам»
-            с этим списком, «Бесконечный парсинг» — список сайтов для опроса. Сводка — из базы сбора.
-            Файл <code id="catPath"></code> (прежний — рядом, <code>.bak</code>).</p>
+          <h2>Категории сайтов</h2>
+          <p class="small muted" style="margin:0">У каждого сайта (домена) — одна из 10 категорий; фото относится к категории сайта своей
+            страницы. Откуда категория: <b>вручную</b> (здесь) → <b>метка ссылки</b> (<code>https://ria.ru #3</code> в «Собрать по ссылкам»,
+            бесконечном парсинге, <code>queue.txt</code>, <code>run</code>; в Excel — столбец категории в той же строке) → <b>модель</b>
+            (локальная, по заголовкам страниц — «Разметить моделью») → <b>правило</b> по адресу (<code>.gov.ru</code>, <code>youtube.com</code>…).
+            Младший источник старший не перезаписывает. Метка — номер, код (<code>#news</code>) или начало имени.</p>
+          <div id="catChips" class="actions small" style="margin-top:8px"></div>
         </div>
-        <div id="catList"><div class="card muted">загрузка…</div></div>
-        <div class="savebar"><button class="btn" id="catAdd">Добавить категорию</button>
-          <button class="btn primary" id="catSave" disabled>Сохранить</button><span id="catMsg" class="small"></span></div>
-        <div class="card" id="catLoose"></div>
+        <div class="card">
+          <div class="actions small">
+            <select id="catFilter" style="width:auto;max-width:420px"></select>
+            <input type="search" id="catQ" placeholder="часть домена" style="min-width:180px">
+            <button class="btn" id="catModel" title="Задача «Разметить категории сайтов»: правила, затем локальная модель">Разметить моделью…</button>
+            <button class="btn" id="catCollect" title="Сайты выбранного фильтра — в задачу «Собрать по ссылкам» с меткой категории">Собрать эти сайты</button>
+            <button class="btn" id="catMonitor" title="Сайты выбранного фильтра — в бесконечный парсинг (опрос раз в 15 мин)">Бесконечный парсинг</button>
+            <span id="catInfo" class="muted"></span>
+          </div>
+          <div class="actions small" style="margin-top:6px">
+            <span>Отмеченным:</span><select id="catBulk" style="width:auto"></select>
+            <button class="btn" id="catBulkGo" disabled>Поставить</button>
+            <span id="catMsg"></span>
+          </div>
+          <table style="margin-top:6px">
+            <thead><tr><th><input type="checkbox" id="catAll" title="отметить все показанные"></th><th>Сайт</th><th>Фото</th><th>Страниц</th>
+              <th>Категория</th><th>Откуда</th><th>Уверенность</th><th>Пояснение</th></tr></thead>
+            <tbody id="catBody"><tr><td colspan="8" class="muted">загрузка…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h2>Пометить ссылки</h2>
+          <p class="small muted" style="margin:0">По строке: <code>адрес #N</code> — метка ссылки и категория её сайта (ручную не меняет).
+            Строки без метки получат категорию из списка справа. В сбор ссылки не ставятся.</p>
+          <textarea id="catLines" rows="4" spellcheck="false" style="width:100%;margin-top:6px" placeholder="https://ria.ru #3&#10;https://mos.ru #gov"></textarea>
+          <div class="actions small"><span>Без метки:</span><select id="catLinesDefault" style="width:auto"></select>
+            <button class="btn primary" id="catLinesGo">Записать метки</button><span id="catLinesMsg"></span></div>
+        </div>
       </section>
       <section class="panel" id="external">
         <div class="card">

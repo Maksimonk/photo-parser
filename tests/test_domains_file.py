@@ -68,7 +68,7 @@ def test_sync_creates_checks_and_repairs_without_touching_the_database(tmp_path,
     assert path.endswith(os.path.join("Excel", "domains.xlsx"))
     res = domains_file.sync(db)
     assert res["changed"] and res["added"] == ["a.ru", "b.ru", "e.ru", "f.ru", "i.ru"]
-    assert domains_file.read(path) == [[("", d) for d in ["a.ru", "b.ru", "e.ru", "f.ru", "i.ru"]]]
+    assert domains_file.read(path) == [[(f"A{i}", d) for i, d in enumerate(["a.ru", "b.ru", "e.ru", "f.ru", "i.ru"], start=1)]]
     assert not domains_file.sync(db)["checked"]  # ничего не менялось — файл не перечитывается
     # коллега сохранил файл в Excel: тот же список (общие строки, адреса A1…) — это не расхождение
     _shared_strings_xlsx(path, [[d] for d in ["a.ru", "b.ru", "e.ru", "f.ru", "i.ru"]])

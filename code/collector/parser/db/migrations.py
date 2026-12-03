@@ -488,6 +488,42 @@ _007_FEED_PAGES = (
 )
 
 
+# Категории сайтов (D-099): категория домена и откуда она, метки ссылок, заголовки страниц для модели.
+# Только новые таблицы — старые строки не меняются; прежний список вкладки (link_categories.json)
+# переносится шагом upgrade / при первом открытии вкладки (site_categories.import_legacy).
+_008_SITE_CATEGORIES = (
+    """
+    CREATE TABLE site_categories (
+        domain      TEXT    PRIMARY KEY,
+        category    INTEGER NOT NULL CHECK (category BETWEEN 1 AND 10),
+        source      TEXT    NOT NULL,
+        confidence  REAL,
+        reason      TEXT,
+        model       TEXT,
+        updated_at  TEXT    NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE link_labels (
+        url_key     TEXT    PRIMARY KEY,
+        url         TEXT    NOT NULL,
+        domain      TEXT,
+        category    INTEGER NOT NULL CHECK (category BETWEEN 1 AND 10),
+        source      TEXT    NOT NULL DEFAULT 'link',
+        updated_at  TEXT    NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_link_labels_domain ON link_labels(domain)",
+    """
+    CREATE TABLE site_titles (
+        domain   TEXT NOT NULL,
+        title    TEXT NOT NULL,
+        seen_at  TEXT NOT NULL,
+        PRIMARY KEY (domain, title)
+    )
+    """,
+)
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
@@ -497,6 +533,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(5, "005_drop_dead_columns", run=_005_drop_dead_columns),
     Migration(6, "006_batch_shared_pace", _006_BATCH_SHARED_PACE),
     Migration(7, "007_feed_pages", _007_FEED_PAGES),
+    Migration(8, "008_site_categories", _008_SITE_CATEGORIES),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

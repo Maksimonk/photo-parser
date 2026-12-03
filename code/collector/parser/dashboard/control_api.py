@@ -178,6 +178,7 @@ def _collect_steps(values: dict[str, Any]) -> list[list[str]]:
     """«Собрать по ссылкам»: до 300 ссылок — ``run … -- URL…``; больше — файл: ``import`` и ``run``,
     а без прежней очереди — ``run --only-given --urls-file`` (ссылки той же пачки)."""
     links = values.pop("urls")
+    values.pop("category", None)  # уже в строках ссылок (start_task): «адрес #N»
     flags = _flag_args(KINDS["collect"], values)
     if len(links) <= MAX_URLS_IN_ARGV:
         return [["run", *flags, "--", *links]]
@@ -195,6 +196,13 @@ _FEATURE_LABELS = (("dedup", "почти-дубли"), ("detect", "поиск л
 _PROFILE = Param("profile", "choice", "Профиль моделей", "пусто — как в настройках анализа", flag="--profile",
                  choices=(("", "как в настройках"), ("fast", "fast — быстро"), ("balanced", "balanced"),
                           ("max", "max — все модели")))
+def _category_choices() -> tuple[tuple[str, str], ...]:
+    from ..site_categories import CATEGORIES
+
+    return (("", "не ставить"), *((str(c.code), f"{c.code}. {c.name}") for c in CATEGORIES))
+
+
+_CATEGORY_CHOICES = _category_choices()
 _DOMAIN_RE = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+"
 
 KIND_LIST: tuple[Kind, ...] = (
@@ -205,7 +213,13 @@ KIND_LIST: tuple[Kind, ...] = (
          "только эти ссылки и найденное от них (run --only-given). Несколько браузеров делят одну очередь: "
          "первый открывает стартовую, остальные ждут найденных ссылок и разбирают их в своих окнах.",
          ("run",), params=(Param("urls", "urls", "Ссылки или домены", "по одной на строку; можно загрузить "
-                                 ".txt / .csv / .xlsx", required=True),
+                                 ".txt / .csv / .xlsx. Метка категории — через пробел после адреса: "
+                                 "«https://ria.ru #3» (номер 1–10 или код: gov, edu, news, social, video, "
+                                 "stock, biz, culture, events, other); в .xlsx — столбец категории в той же "
+                                 "строке", required=True),
+                           Param("category", "choice", "Категория для всех ссылок",
+                                 "ссылкам без своей метки «#N»; пусто — не ставить (разметит модель или вы во "
+                                 "вкладке «Категории»)", choices=_CATEGORY_CHOICES),
                            *_crawl_params(workers=True, force=True, old_queue=True)),
          conflict="collector", soft_stop="collector", build=_collect_steps, long=True),
     Kind("queue", "collect", "Разобрать очередь",
@@ -262,6 +276,18 @@ KIND_LIST: tuple[Kind, ...] = (
     Kind("domains_sync", "collect", "Сверить Excel/domains.xlsx",
          "Привести учёт доменов к базе (python -m scraper domains); дашборд и так сверяет раз в 5 минут",
          ("domains",)),
+    Kind("categorize", "collect", "Разметить категории сайтов",
+         "Сайты без категории: правила по адресу, затем локальная модель Qwen3-Embedding-0.6B по заголовкам "
+         "страниц (python -m scraper categorize). Ручные метки и метки ссылок не трогаются; сомнительные — "
+         "фильтр во вкладке «Категории». Процесс модели перезапускается каждые 300 сайтов — память не копится.",
+         ("categorize",), params=(
+             Param("workers", "int", "Процессов модели", "каждый ≈ 2,4 ГБ памяти; пусто — 1", flag="--workers",
+                   minimum=1, maximum=8, placeholder="1"),
+             Param("limit", "int", "Не больше сайтов", "пусто — 5000", flag="--limit", minimum=1,
+                   maximum=1_000_000),
+             Param("redo", "flag", "Переразметить и размеченное моделью", flag="--redo"),
+             Param("no_model", "flag", "Только правила по адресу", "без модели — за секунды", flag="--no-model")),
+         long=True),
     # --- анализ ---
     Kind("analyze", "analysis", "Анализ лиц — разово",
          "Пройти по всем ещё не разобранным фото (python -m scraper analyze). Можно остановить и "
@@ -457,17 +483,21 @@ def catalog() -> dict[str, Any]:
 
 
 def normalize_links(lines: list[str]) -> tuple[list[str], list[str]]:
-    """Строки → (ссылки для сбора, пропущенные). Правила — как у ``scraper add``."""
+    """Строки → (ссылки для сбора, пропущенные). Правила — как у ``scraper add``.
+
+    Метка категории в строке (``адрес #3``, D-099) сохраняется: ссылка уходит в сбор как ``адрес #3``."""
     from ..crawl import _SKIP_SCHEMES, is_followable
+    from ..site_categories import split_label, with_label
     from ..urls import page_url_key, stored_http_url
 
     good: list[str] = []
     skipped: list[str] = []
     seen: set[str] = set()
     for raw in lines:
-        text = str(raw or "").strip().strip("﻿")
+        text = str(raw or "").strip().strip("\ufeff")
         if not text or text.startswith("#"):
             continue
+        text, category = split_label(text)
         if len(text) > 2048 or any(ch.isspace() for ch in text) or text.startswith("-"):
             skipped.append(text[:200])
             continue
@@ -492,7 +522,7 @@ def normalize_links(lines: list[str]) -> tuple[list[str], list[str]]:
         if key in seen:
             continue
         seen.add(key)
-        good.append(url)
+        good.append(with_label(url, category))
     return good, skipped
 
 
@@ -864,6 +894,11 @@ def start_task(kind_id: str, raw_params: Any, ctx: Any) -> dict[str, Any]:
         task_id = _new_id()
         base = os.path.join(tasks_dir(), task_id)
         links = values.get("urls")
+        if links and values.get("category"):  # «Категория для всех» — ссылкам без своей метки (D-099)
+            from ..site_categories import split_label, with_label
+
+            links = values["urls"] = [line if split_label(line)[1] else with_label(line, int(values["category"]))
+                                      for line in links]
         if links and len(links) > MAX_URLS_IN_ARGV:
             with open(base + ".urls.txt", "w", encoding="utf-8") as fh:
                 fh.write("# ссылки задачи из «Управления»\n" + "\n".join(links) + "\n")
@@ -1318,7 +1353,25 @@ def _xlsx_lines(data: bytes) -> list[str]:
     sheets = domains_file.read(io.BytesIO(data))  # type: ignore[arg-type] — ZipFile понимает и поток
     if sheets is None:
         raise ApiError(400, "xlsx не читается")
-    return [text for sheet in sheets for _, text in sheet]
+    from ..site_categories import parse_label
+
+    out: list[str] = []
+    for sheet in sheets:
+        rows: dict[str, list[str]] = {}
+        for ref, text in sheet:
+            m = re.fullmatch(r"[A-Z]+(\d+)", ref or "")
+            if not m:  # ячейка без адреса — строкой как есть
+                out.append(text)
+                continue
+            rows.setdefault(m.group(1), []).append(text)
+        for cells in rows.values():
+            # столбец категории в той же строке (номер, код или имя из таблицы категорий) — метка «#N»
+            codes = [None if "/" in c or re.search(r"\w\.[a-z]{2,}", c) else parse_label(c) for c in cells]
+            code = next((c for c in codes if c), None)
+            for text, c in zip(cells, codes, strict=True):
+                if c is None:
+                    out.append(f"{text} #{code}" if code else text)
+    return out
 
 
 # --- настройки -----------------------------------------------------------------------------
@@ -1914,6 +1967,250 @@ def criteria_drop_now(ctx: Any) -> dict[str, Any]:
     return {**criteria_view(ctx), "dropped": res}
 
 
+# --- «Обновить» в шапке: мягко остановить всё, затем шаги update (D-100) ---------------------------
+
+UPDATE_WAIT_SECONDS = 45 * 60  # дольше процессы не останавливаются — обновление не начинается
+_update_lock = threading.Lock()
+_update: dict[str, Any] = {"phase": "idle"}  # idle | stopping | upgrading | failed
+
+
+def _busy_now() -> list[str]:
+    """Что ещё идёт и мешает обновлению (задачи, сборы и анализ из терминала, бесконечный парсинг)."""
+    from .. import monitor
+    from ..locks import locked_holder_pid
+
+    busy = [t["title"] for t in running_tasks() if t.get("kind") != "upgrade"]
+    holder = _collecting_holder()
+    if holder:
+        busy.append(f"сбор (pid {holder.get('pid', '?')})")
+    for name, path in (("фоновый анализ", _follow_lock_path()), ("анализ лиц", _analysis_lock_path()),
+                       ("бесконечный парсинг", monitor.lock_path())):
+        pid = locked_holder_pid(path)
+        if pid:
+            busy.append(f"{name} (pid {pid})")
+    return list(dict.fromkeys(busy))
+
+
+def _ask_everything_to_stop(ctx: Any, asked: set[str]) -> None:
+    """Мягко: задачи — как кнопка «Остановить» (сбор дособирает начатые страницы, новые не берёт); сборы и
+    анализ из терминала — как ``scraper stop`` / SIGTERM. Уже попрошенные — второй раз не просим."""
+    from .. import monitor
+    from ..locks import locked_holder_pid
+
+    for t in running_tasks():
+        if t["id"] in asked or t.get("kind") == "upgrade" or not t.get("stoppable", True):
+            continue
+        try:
+            stop_task(t["id"], "soft")
+            asked.add(t["id"])
+        except ApiError:
+            pass  # задача ещё запускается — попросим в следующий проход
+    if _collecting_holder() and "collector" not in asked:
+        try:
+            start_task("stop_collector", {}, ctx)
+            asked.add("collector")
+        except ApiError:
+            pass
+    if "follow" not in asked and locked_holder_pid(_follow_lock_path()):
+        stop_background_analysis()
+        asked.add("follow")
+    for key, path in (("monitor", monitor.lock_path()), ("analysis", _analysis_lock_path())):
+        pid = locked_holder_pid(path)
+        if pid and f"{key}:{pid}" not in asked:
+            try:
+                os.kill(pid, signal.SIGTERM)  # оба ловят SIGTERM: сделанное сохраняется
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            asked.add(f"{key}:{pid}")
+
+
+def _update_worker(ctx: Any, wait_seconds: float, tick: float = 3.0) -> None:
+    from ..activity import log as activity_log
+
+    asked: set[str] = set()
+    deadline = time.monotonic() + wait_seconds
+    try:
+        while True:
+            _ask_everything_to_stop(ctx, asked)
+            busy = _busy_now()
+            with _update_lock:
+                _update["waiting"] = busy
+            if not busy:
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError("не остановились за отведённое время: " + ", ".join(busy))
+            time.sleep(tick)
+        task = start_task("upgrade", {"_confirm": KINDS["upgrade"].confirm}, ctx)
+        with _update_lock:
+            _update.update(phase="upgrading", task_id=task["id"], waiting=[])
+        activity_log("dashboard_update", "upgrade", f"task={task['id']}", level="ok")
+    except Exception as exc:  # noqa: BLE001 — показать в шапке, а не уронить дашборд
+        msg = exc.message if isinstance(exc, ApiError) else str(exc)
+        with _update_lock:
+            _update.update(phase="failed", error=msg)
+        activity_log("dashboard_update", "upgrade", msg[:300], level="error")
+
+
+def update_view() -> dict[str, Any]:
+    with _update_lock:
+        if _update.get("phase") in ("done", "failed") and time.time() - float(_update.get("started_at") or 0) > 3 * 3600:
+            _update.clear()
+            _update["phase"] = "idle"  # итог старше трёх часов в шапке не висит
+        view = dict(_update)
+    task_id = view.get("task_id")
+    if view.get("phase") == "upgrading" and task_id:
+        state = task_state(task_id)
+        if state is not None:
+            view["task"] = {k: state.get(k) for k in ("id", "status", "running", "exit_code", "title")}
+            if not state.get("running"):
+                view["phase"] = "done" if state.get("status") in ("done", "warn") else "failed"
+    return view
+
+
+def update_start(body: dict[str, Any], ctx: Any, *, wait_seconds: Optional[float] = None) -> dict[str, Any]:
+    """Кнопка «Обновить»: мягкая остановка всего, затем задача «Обновить программу» (шаги update)."""
+    if body.get("confirm") is not True:
+        raise ApiError(400, "подтвердите обновление")
+    with _update_lock:
+        if _update.get("phase") == "stopping":
+            raise ApiError(409, "обновление уже готовится — процессы останавливаются")
+        if any(t.get("kind") == "upgrade" for t in running_tasks()):
+            raise ApiError(409, "обновление уже идёт — журнал в «Управлении»")
+        _update.clear()
+        _update.update(phase="stopping", started_at=time.time(), waiting=_busy_now())
+    from ..activity import log as activity_log
+
+    activity_log("dashboard_update", "stop_all", ", ".join(_update.get("waiting") or [])[:300], level="info")
+    threading.Thread(target=_update_worker, args=(ctx, UPDATE_WAIT_SECONDS if wait_seconds is None else wait_seconds),
+                     name="dashboard-update", daemon=True).start()
+    return update_view()
+
+
+# --- главная страница: «Добавить ссылки» — разовый или бесконечный парсинг (D-100) ---------------
+
+
+def quick_links(body: dict[str, Any], ctx: Any) -> dict[str, Any]:
+    """``mode=once`` — задача «Собрать по ссылкам» с этими ссылками; ``mode=forever`` — сайты в список
+    бесконечного парсинга (идущий подхватит на ходу, не идёт — запускается). Метки «#N» и ``category`` — как в
+    форме сбора (D-099)."""
+    from .. import monitor
+    from ..locks import locked_holder_pid
+    from ..site_categories import parse_label, split_label, with_label
+
+    text = str(body.get("lines") or "")
+    lines = [x.strip() for x in text.splitlines() if x.strip() and not x.strip().startswith("#")]
+    if not lines:
+        raise ApiError(400, "вставьте ссылки — по одной на строку")
+    raw_cat = body.get("category")
+    category = parse_label(raw_cat) if raw_cat not in (None, "") else None
+    if raw_cat not in (None, "") and category is None:
+        raise ApiError(400, f"нет такой категории: {raw_cat}")
+    mode = str(body.get("mode") or "")
+    if mode == "once":
+        params: dict[str, Any] = {"urls": "\n".join(lines)}
+        if category:
+            params["category"] = str(category)
+        task = start_task("collect", params, ctx)
+        return {"mode": mode, "task": task, "count": len(lines)}
+    if mode != "forever":
+        raise ApiError(400, "mode: once | forever")
+    marked = []
+    for line in lines:
+        url, code = split_label(line)
+        marked.append(with_label(url, code or category))
+    new, bad = monitor.parse_lines("\n".join(marked))
+    if not new:
+        raise ApiError(400, "ни одной понятной ссылки: " + "; ".join(bad[:3]))
+    have = monitor.load_sites()
+    fresh = {s.domain for s in new}
+    sites = [s for s in have if s.domain not in fresh] + new
+    monitor.save_sites(sites)
+    monitor.record_categories(new)
+    running = locked_holder_pid(monitor.lock_path()) or any(t.get("kind") == "monitor" for t in running_tasks())
+    task = None
+    if not running:
+        task = start_task("monitor", {"sites": monitor.format_lines(sites)}, ctx)
+    return {"mode": mode, "added": len(new), "total": len(sites), "bad": bad, "started": task is not None,
+            "task": task}
+
+
+# --- категории сайтов (D-099) ------------------------------------------------------------------
+
+
+def _categories_db(ctx: Any):
+    """База сбора для вкладки; таблиц категорий нет (база до обновления) — ApiError 409."""
+    from ..db.connection import Database
+    from .. import site_categories as sc
+
+    if not ctx.db_path or not os.path.isfile(ctx.db_path):
+        raise ApiError(409, "базы сбора ещё нет — сначала соберите что-нибудь")
+    db = Database(ctx.db_path)
+    if not sc._has_tables(db):
+        db.close()
+        raise ApiError(409, "база ещё не переведена на новую схему — запустите обновление или сбор")
+    return db
+
+
+def categories_view(ctx: Any, category: str = "", query: str = "") -> dict[str, Any]:
+    from .. import site_categories as sc
+
+    db = _categories_db(ctx)
+    try:
+        sc.import_legacy(db)  # прежние списки вкладки (D-083) — один раз
+        return {**sc.view(db, category=category or None, query=query), "doubt_below": sc.DOUBT_BELOW}
+    finally:
+        db.close()
+
+
+def categories_set(body: dict[str, Any], ctx: Any) -> dict[str, Any]:
+    """Ручная категория доменов: ``{"domains": [...], "category": N | null}`` (null — снять)."""
+    from .. import site_categories as sc
+
+    domains = body.get("domains")
+    if isinstance(domains, str):
+        domains = [domains]
+    if not isinstance(domains, list) or not domains or len(domains) > 5000:
+        raise ApiError(400, "нужен список доменов (до 5000)")
+    code = body.get("category")
+    code = None if code in (None, "", 0, "0") else sc.parse_label(code)
+    if body.get("category") not in (None, "", 0, "0") and code is None:
+        raise ApiError(400, f"нет такой категории: {body.get('category')}")
+    db = _categories_db(ctx)
+    try:
+        with db.transaction():
+            n = sum(bool(sc.set_site(db, str(d), code, "manual", reason="вручную во вкладке")) for d in domains)
+    finally:
+        db.close()
+    return {"changed": n}
+
+
+def categories_add(body: dict[str, Any], ctx: Any) -> dict[str, Any]:
+    """Строки «адрес #N» (или адреса и общая ``category``) → метки ссылок и категории их доменов."""
+    from .. import site_categories as sc
+
+    default = sc.parse_label(body.get("category")) if body.get("category") not in (None, "") else None
+    lines = [x.strip() for x in str(body.get("lines") or "").splitlines() if x.strip() and not x.strip().startswith("#")]
+    if not lines:
+        raise ApiError(400, "нет строк со ссылками")
+    if len(lines) > 20_000:
+        raise ApiError(400, "больше 20 000 строк — разбейте на части")
+    labelled, missing = [], 0
+    for line in lines:
+        url, code = sc.split_label(line)
+        code = code or default
+        if code is None:
+            missing += 1
+            continue
+        labelled.append((url, code))
+    db = _categories_db(ctx)
+    try:
+        with db.transaction():
+            n = sc.record_labels(db, labelled)
+    finally:
+        db.close()
+    return {"labelled": n, "without_category": missing}
+
+
 # --- карантин доменов после капчи (D-086) ----------------------------------------------------
 
 
@@ -2021,10 +2318,10 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, completeness_view()
         if route == "env":
             return 200, env_view()
-        if route == "categories":  # ссылки по категориям (D-083)
-            from .. import link_categories
-
-            return 200, link_categories.view()
+        if route == "update":  # кнопка «Обновить» в шапке (D-100)
+            return 200, update_view()
+        if route == "categories":  # категории сайтов (D-099)
+            return 200, categories_view(ctx, _one(query, "category") or "", _one(query, "q") or "")
         if route == "quarantine":  # карантин доменов после капчи (D-086)
             return 200, quarantine_view(ctx)
         if route == "criteria":  # критерии годных и удаления из базы (D-088)
@@ -2077,16 +2374,14 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
             return 200, criteria_drop_now(ctx)
         if route == "quarantine/resume":
             return 200, quarantine_resume(body.get("domain"), ctx, wait_captcha=body.get("wait_captcha") is not False)
-        if route in ("categories", "categories/assign"):
-            from .. import link_categories
-
-            if route == "categories/assign":
-                return 200, {**link_categories.assign_suggested(), **link_categories.view()}
-            try:
-                link_categories.save(body.get("categories"))
-            except ValueError as exc:
-                return 400, {"error": str(exc)}
-            return 200, link_categories.view()
+        if route == "update":
+            return 200, update_start(body, ctx)
+        if route == "quick-links":
+            return 200, quick_links(body, ctx)
+        if route == "categories/set":
+            return 200, categories_set(body, ctx)
+        if route == "categories/add":
+            return 200, categories_add(body, ctx)
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}

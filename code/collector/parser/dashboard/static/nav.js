@@ -26,6 +26,10 @@ html{scroll-padding-top:var(--pp-appbar-h,0px)}
 #pp-appbar .pp-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#6e7681;margin-right:5px;vertical-align:1px}
 #pp-appbar .pp-live .pp-dot{background:#3fb950;animation:pp-pulse 1.6s ease-in-out infinite}
 #pp-appbar .pp-warn .pp-dot{background:#d29922}
+#pp-appbar button.pp-update{font:inherit;color:#d8dee4;background:none;border:0;padding:8px 9px;cursor:pointer}
+#pp-appbar button.pp-update:hover{background:#2d333b;color:#fff}
+#pp-appbar button.pp-update:disabled{cursor:default;opacity:.8}
+#pp-appbar .pp-upd-msg{padding:0 6px;color:#e3b341;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @keyframes pp-pulse{50%{opacity:.35}}
 @media (prefers-reduced-motion: reduce){#pp-appbar .pp-live .pp-dot{animation:none}}`;
 
@@ -48,6 +52,13 @@ html{scroll-padding-top:var(--pp-appbar-h,0px)}
       if (here === href) a.classList.add("pp-on");
       bar.appendChild(a);
     }
+    // «Обновить» (D-100): мягко остановить всё (начатые страницы доделываются, новые не берутся), затем шаги update
+    const upd = el("button", { class: "pp-update", id: "pp-update", type: "button",
+      title: "Обновить программу: мягко остановить сбор, бесконечный парсинг, анализ и задачи, затем шаги update " +
+        "(копия баз → git pull → библиотеки → миграции → модели → самопроверка)" }, "Обновить");
+    upd.addEventListener("click", startUpdate);
+    bar.appendChild(upd);
+    bar.appendChild(el("span", { class: "pp-upd-msg", id: "pp-upd-msg" }));
     const chips = el("span", { class: "pp-chips", id: "pp-chips" });
     bar.appendChild(chips);
     document.body.insertBefore(bar, document.body.firstChild);
@@ -105,6 +116,43 @@ html{scroll-padding-top:var(--pp-appbar-h,0px)}
     }
   }
 
+  // --- обновление программы ---
+  let updTimer = null;
+  function showUpdate(u) {
+    const btn = document.getElementById("pp-update"), msg = document.getElementById("pp-upd-msg");
+    if (!btn || !msg || !u) return;
+    const phase = u.phase || "idle";
+    btn.disabled = phase === "stopping" || phase === "upgrading";
+    const waiting = (u.waiting || []).join(", ");
+    msg.title = "";
+    if (phase === "stopping") msg.textContent = waiting ? `обновление: жду остановки — ${waiting}` : "обновление: останавливаю…";
+    else if (phase === "upgrading") msg.textContent = "обновление идёт — журнал в «Управлении»";
+    else if (phase === "done") msg.textContent = "обновлено — дашборд перезапустится на новый код; сбор запустите снова";
+    else if (phase === "failed") { msg.textContent = `обновление не прошло: ${u.error || "см. журнал задачи"}`; msg.title = msg.textContent; }
+    else msg.textContent = "";
+    clearTimeout(updTimer);
+    if (phase === "stopping" || phase === "upgrading") updTimer = setTimeout(pollUpdate, 3000);
+  }
+  async function pollUpdate() {
+    try {
+      const r = await fetch("/api/control/update", { cache: "no-store" });
+      if (r.ok) showUpdate(await r.json());
+      else updTimer = setTimeout(pollUpdate, 5000);
+    } catch (_e) { updTimer = setTimeout(pollUpdate, 5000); } // дашборд перезапускается
+  }
+  async function startUpdate() {
+    if (!confirm("Обновить программу?\n\nСначала всё мягко остановится: сбор доделает начатые страницы и не возьмёт " +
+      "новые ссылки, бесконечный парсинг, анализ и задачи завершатся с сохранением сделанного. Затем — шаги update: " +
+      "копия баз → git pull → библиотеки → миграции → модели → самопроверка. Сбор после обновления запустите снова.")) return;
+    try {
+      const r = await fetch("/api/control/update", { method: "POST", cache: "no-store",
+        headers: { "Content-Type": "application/json", "X-Photo-Parser": "1" }, body: JSON.stringify({ confirm: true }) });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { showUpdate({ phase: "failed", error: data.error || `HTTP ${r.status}` }); return; }
+      showUpdate(data);
+    } catch (e) { showUpdate({ phase: "failed", error: String(e) }); }
+  }
+
   let timer = null;
   async function poll() {
     try {
@@ -123,6 +171,7 @@ html{scroll-padding-top:var(--pp-appbar-h,0px)}
 
   function start() {
     mount();
+    pollUpdate();
     if (!window.PP_CONTROL_PAGE) poll();
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);

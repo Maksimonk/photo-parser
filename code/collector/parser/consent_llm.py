@@ -51,10 +51,14 @@ FEW_SHOT = (
 
 # простаивающая модель (~3,4 ГБ в fp32) выгружается: окна согласия бывают в начале визита сайта
 IDLE_UNLOAD_SECONDS = 300
+# и после стольких вызовов подряд (D-099): контекст между окнами не хранится, но память процесса от
+# прогонов torch фрагментируется — выгрузка с возвратом памяти в ОС, при следующем окне модель
+# загрузится заново (~3 с)
+RELOAD_AFTER_CALLS = 40
 
 _lock = threading.Lock()
 _state: dict[str, Any] = {"chooser": None, "problem": None, "logged": False, "settings": None,
-                          "used": 0.0}
+                          "used": 0.0, "calls": 0}
 _decisions: dict[tuple[str, str], Optional[str]] = {}
 _calls: dict[str, int] = {}
 _override: Optional[Chooser] = None
@@ -285,11 +289,34 @@ def release_if_idle(now: Optional[float] = None) -> bool:
         if _state["chooser"] is None or now - _state["used"] < IDLE_UNLOAD_SECONDS:
             return False
         _state["chooser"] = None
+    _return_memory()
+    activity_log("consent_llm_unload", "", f"idle>{IDLE_UNLOAD_SECONDS}s", level="info")
+    return True
+
+
+def _after_call() -> None:
+    """Счёт вызовов: после ``RELOAD_AFTER_CALLS`` модель выгружается (следующее окно загрузит заново)."""
+    with _lock:
+        _state["calls"] = int(_state.get("calls") or 0) + 1
+        if _override is not None or _state["chooser"] is None or _state["calls"] < RELOAD_AFTER_CALLS:
+            return
+        _state["chooser"] = None
+        _state["calls"] = 0
+    _return_memory()
+    activity_log("consent_llm_unload", "", f"calls>={RELOAD_AFTER_CALLS}", level="info")
+
+
+def _return_memory() -> None:
+    """Сборка мусора и (Linux, glibc) возврат свободной памяти кучи в ОС."""
     import gc
 
     gc.collect()
-    activity_log("consent_llm_unload", "", f"idle>{IDLE_UNLOAD_SECONDS}s", level="info")
-    return True
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # не Linux / не glibc
 
 
 def _short(text: str, limit: int = 140) -> str:
@@ -353,6 +380,7 @@ def try_overlay(page, *, host: str, url: str) -> Optional[str]:
             activity_log("consent_llm_error", url, f"{type(exc).__name__}: {exc}"[:300], level="warn")
         took = time.monotonic() - started
         _state["used"] = time.monotonic()
+        _after_call()
         choice = labels[index] if index is not None and 0 <= index < len(labels) else None
         with _lock:
             _decisions[key] = choice

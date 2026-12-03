@@ -247,6 +247,34 @@ _COLLECTOR: dict[str, dict[str, Any]] = {
         "visits": _c("Сколько раз лента разбиралась"),
         "updated_at": _c("Последний разбор", E),
     },
+    "site_categories": {
+        "_": "Категория сайта (D-099): одна из 10 категорий владельца и откуда она взялась.",
+        "domain": _c("Домен (как links.domain)"),
+        "category": _c("Номер категории 1–10", note="1 гос, 2 образование и наука, 3 СМИ, 4 соцсети и форумы, "
+                       "5 видео, 6 фотостоки, 7 коммерция, 8 кино/музыка/театр/спорт, 9 энциклопедии и "
+                       "мероприятия, 10 иное"),
+        "source": _c("Откуда: manual — вручную, link — метка ссылки, model — локальная модель, rules — правило",
+                     note="младший источник старший не перезаписывает: manual > link > model > rules"),
+        "confidence": _c("Уверенность модели 0–1 (у model)"),
+        "reason": _c("Пояснение: правило, ссылка с меткой, ответ модели"),
+        "model": _c("Модель, которая разметила"),
+        "updated_at": _c("Когда поставлена", S),
+    },
+    "link_labels": {
+        "_": "Метка категории у ссылки — как её поставили в сбор («адрес #3»).",
+        "url_key": _c("Ключ страницы (как links.url_key)"),
+        "url": _c("Адрес"),
+        "domain": _c("Домен"),
+        "category": _c("Номер категории 1–10"),
+        "source": _c("Откуда метка (link — строка ввода)"),
+        "updated_at": _c("Когда поставлена", S),
+    },
+    "site_titles": {
+        "_": "Заголовки страниц домена (до 8) — по ним модель определяет категорию сайта.",
+        "domain": _c("Домен"),
+        "title": _c("Заголовок страницы"),
+        "seen_at": _c("Когда встречен", S),
+    },
     "collector_meta": {
         "_": "Служебные отметки базы сбора: например, версия алгоритма разбора страниц (crawl_algo, D-097).",
         "key": _c("Имя отметки"),
@@ -879,7 +907,8 @@ TIME_COLUMNS: dict[str, dict[str, str]] = {
         "runs": "started_at", "blocked_attempts": "attempted_at", "images": "created_at",
         "links": "discovered_at", "image_files": "first_seen_at", "downloads": "updated_at",
         "sites": "updated_at", "image_occurrences": "first_seen_at", "videos": "created_at",
-        "feed_pages": "updated_at",
+        "feed_pages": "updated_at", "site_categories": "updated_at", "link_labels": "updated_at",
+        "site_titles": "seen_at",
         "schema_migrations": "applied_at",
     },
     ANALYSIS: {

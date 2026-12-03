@@ -25,7 +25,7 @@ import re
 import threading
 import time
 import zipfile
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 from xml.etree import ElementTree
 
 from . import config
@@ -87,6 +87,24 @@ def build(domains: list[str]) -> bytes:
     return build_xlsx(None, ([d] for d in domains), sheet_name="domains")
 
 
+def _column(index: int) -> str:
+    name = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        name = chr(65 + rest) + name
+    return name
+
+
+def _cells_with_refs(root: Any) -> Iterator[tuple[Any, str]]:
+    """Ячейки листа с адресом (``B3``): адрес можно не писать (так пишут иные генераторы) — тогда он
+    восстанавливается по порядку строк и ячеек: строки .xlsx сопоставляются по номеру (столбец категории)."""
+    for row_no, row in enumerate(root.iter(f"{{{_NS['m']}}}row"), start=1):
+        number = row.get("r") or str(row_no)
+        for col_no, c in enumerate(row.findall("m:c", _NS)):
+            yield c, c.get("r") or f"{_column(col_no)}{number}"
+
+
 def read(path: str) -> Optional[list[list[tuple[str, str]]]]:
     """Непустые ячейки файла по листам: ``[[(адрес ячейки, текст), …], …]``; не читается — None.
 
@@ -106,7 +124,7 @@ def read(path: str) -> Optional[list[list[tuple[str, str]]]]:
             for name in sheets:
                 root = ElementTree.fromstring(zf.read(name))
                 cells = []
-                for c in root.iter(f"{{{_NS['m']}}}c"):
+                for c, ref in _cells_with_refs(root):
                     v = c.find("m:v", _NS)
                     if c.get("t") == "s":
                         i = int(v.text) if v is not None and (v.text or "").isdigit() else -1
@@ -116,7 +134,7 @@ def read(path: str) -> Optional[list[list[tuple[str, str]]]]:
                     else:
                         text = v.text if v is not None and v.text else ""
                     if text.strip():
-                        cells.append((c.get("r") or "", text.strip()))
+                        cells.append((ref, text.strip()))
                 out.append(cells)
             return out
     except (OSError, zipfile.BadZipFile, ElementTree.ParseError, KeyError, ValueError):

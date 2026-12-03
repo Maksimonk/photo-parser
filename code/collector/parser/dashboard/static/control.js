@@ -55,7 +55,7 @@
     state.tab = tab;
     for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("active", b.dataset.tab === tab);
     for (const s of document.querySelectorAll("main .panel")) s.classList.toggle("active", s.id === tab);
-    $("layout").classList.toggle("full", ["asettings", "csettings", "criteria", "quarantine", "external"].includes(tab));
+    $("layout").classList.toggle("full", ["asettings", "csettings", "criteria", "quarantine", "external", "categories"].includes(tab));
     const hash = `#tab=${tab}` + Object.entries(extra || {}).map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join("");
     if (location.hash !== hash) history.replaceState(null, "", hash);
     if ((tab === "asettings" || tab === "csettings") && !state.settings) loadSettings();
@@ -323,84 +323,108 @@
   });
   setInterval(() => { if (state.tab === "quarantine") loadQuarantine(); }, 30000);
 
-  // --- ссылки по категориям (D-083) -------------------------------------------------------
-  const cat = { data: null, dirty: false };
-  function catRead() {
-    return [...document.querySelectorAll("#catList [data-cat]")].map((n) => ({
-      id: n.dataset.cat, name: n.querySelector("[data-cname]").value.trim(),
-      urls: n.querySelector("[data-curls]").value.split("\n").map((x) => x.trim()).filter(Boolean) }));
+  // --- категории сайтов (D-099) ----------------------------------------------------------
+  const cat = { data: null, filter: "", q: "", timer: null };
+  const catName = (code) => { const c = ((cat.data && cat.data.categories) || []).find((x) => x.code === code); return c ? c.name : ""; };
+  function catOptions(withNone, selected) {
+    const cats = (cat.data && cat.data.categories) || [];
+    return (withNone ? `<option value="">${esc(withNone)}</option>` : "")
+      + cats.map((c) => `<option value="${c.code}" ${c.code === selected ? "selected" : ""}>${c.code}. ${esc(c.name)}</option>`).join("");
   }
-  function catDirty(on) { cat.dirty = on; $("catSave").disabled = !on; if (on) $("catMsg").textContent = "есть несохранённые правки"; }
   function renderCategories(d) {
     cat.data = d;
-    $("catPath").textContent = d.path || "";
-    $("catList").innerHTML = d.categories.map((c) => {
-      const st = c.stats || {};
-      return `<div class="card" data-cat="${esc(c.id)}">
-        <div class="actions" style="justify-content: space-between">
-          <input type="text" data-cname value="${esc(c.name)}" style="font-weight:600;min-width:240px" maxlength="80">
-          <span class="small muted">доменов: ${fmt(st.domains)} · в базе: ${fmt(st.in_db)} · страниц: ${fmt(st.pages)} · картинок: ${fmt(st.images)}</span>
-        </div>
-        <textarea data-curls rows="5" spellcheck="false" style="width:100%;margin-top:6px" placeholder="https://site.ru/news\nsite.gov.ru">${esc((c.urls || []).join("\n"))}</textarea>
-        <div class="actions small"><button class="btn" data-cgo="collect">Собрать</button>
-          <button class="btn" data-cgo="monitor" title="Каждый сайт — опрос раз в 15 мин, старые страницы — раз в час (правится в задаче)">Бесконечный парсинг</button>
-          <button class="btn" data-cdel title="Убрать категорию (после «Сохранить»)">Удалить</button></div></div>`;
-    }).join("") || '<div class="card muted">категорий нет — «Добавить категорию»</div>';
-    const names = Object.fromEntries(d.categories.map((c) => [c.id, c.name]));
-    const loose = d.unassigned || [];
-    const hinted = loose.filter((x) => x.suggest).length;
-    $("catLoose").innerHTML = `<h2>Домены базы без категории: ${fmt(d.unassigned_total)}</h2>`
-      + (loose.length ? `<div class="actions small" style="margin-bottom:6px"><button class="btn" id="catAssign" ${hinted ? "" : "disabled"}
-          title="Добавить в категории домены, для которых по адресу есть подсказка (.gov, news, afisha…)">Разложить по подсказке (${fmt(hinted)})</button></div>
-        <table><thead><tr><th>Домен</th><th>Страниц</th><th>Картинок</th><th>Подсказка</th></tr></thead><tbody>`
-        + loose.slice(0, 200).map((x) => `<tr><td>${esc(x.domain)}</td><td>${fmt(x.pages)}</td><td>${fmt(x.images)}</td>
-          <td>${x.suggest ? esc(names[x.suggest] || x.suggest) : '<span class="muted">—</span>'}</td></tr>`).join("") + "</tbody></table>"
-        : '<p class="small muted">все домены базы разложены</p>');
-    catDirty(false);
-    $("catMsg").textContent = "";
+    $("catChips").innerHTML = d.categories.map((c) => `<button class="btn" data-cchip="${c.code}" title="${esc(c.description)}">
+        ${c.code}. ${esc(c.name)} <span class="muted">· сайтов ${fmt(c.stats.domains)} · фото ${fmt(c.stats.images)}</span></button>`).join("");
+    const f = $("catFilter");
+    f.innerHTML = `<option value="">все сайты (${fmt(d.total)})</option><option value="none">без категории (${fmt(d.unlabelled)})</option>`
+      + `<option value="doubt">сомнительные — модель не уверена (${fmt(d.doubtful)})</option>`
+      + d.categories.map((c) => `<option value="${c.code}">${c.code}. ${esc(c.name)} (${fmt(c.stats.domains)})</option>`).join("");
+    f.value = cat.filter;
+    if (!$("catBulk").options.length) {
+      $("catBulk").innerHTML = catOptions("— снять ручную категорию —");
+      $("catLinesDefault").innerHTML = catOptions("— пропустить строку —");
+    }
+    const src = d.sources || {};
+    $("catInfo").textContent = `показано ${fmt(d.shown)} из ${fmt(d.matched)} · меток ссылок ${fmt(d.link_labels)}`;
+    $("catBody").innerHTML = d.sites.map((s) => {
+      const conf = s.confidence == null ? "" : `${Math.round(s.confidence * 100)}%`;
+      const doubt = s.source === "model" && s.confidence != null && s.confidence < (d.doubt_below || 0.6);
+      const hint = s.category == null && s.suggest ? `подсказка: ${s.suggest}. ${esc(catName(s.suggest))}` : "";
+      return `<tr data-cdom="${esc(s.domain)}"><td><input type="checkbox" data-cpick></td><td>${esc(s.domain)}</td>
+        <td>${fmt(s.images)}</td><td>${fmt(s.pages)}</td>
+        <td><select data-cset style="width:auto;min-width:220px">${catOptions("—", s.category)}</select></td>
+        <td>${s.source ? esc(src[s.source] || s.source) : '<span class="muted">—</span>'}</td>
+        <td class="${doubt ? "err" : ""}">${conf}</td><td class="small muted">${esc(s.reason || hint)}</td></tr>`;
+    }).join("") || '<tr><td colspan="8" class="muted">сайтов нет</td></tr>';
+    $("catAll").checked = false;
+    $("catBulkGo").disabled = true;
   }
   async function loadCategories() {
-    try { renderCategories(await api("/api/control/categories")); }
-    catch (e) { $("catList").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
+    const qs = new URLSearchParams({ category: cat.filter, q: cat.q });
+    try { renderCategories(await api(`/api/control/categories?${qs}`)); }
+    catch (e) { $("catBody").innerHTML = `<tr><td colspan="8" class="err">${esc(e.message)}</td></tr>`; }
   }
-  async function saveCategories() {
-    try { renderCategories(await api("/api/control/categories", { categories: catRead() })); $("catMsg").textContent = "сохранено"; }
-    catch (e) { $("catMsg").textContent = e.message; }
+  async function catSet(domains, category, msg) {
+    try {
+      const r = await api("/api/control/categories/set", { domains, category: category || null });
+      $("catMsg").textContent = msg || `изменено: ${fmt(r.changed)}`;
+      loadCategories();
+    } catch (e) { $("catMsg").textContent = e.message; }
   }
-  function fillTask(kindId, field, text) {
+  const catPicked = () => [...document.querySelectorAll("#catBody [data-cpick]:checked")].map((x) => x.closest("tr").dataset.cdom);
+  $("catFilter").addEventListener("change", (e) => { cat.filter = e.target.value; loadCategories(); });
+  $("catQ").addEventListener("input", (e) => { cat.q = e.target.value; clearTimeout(cat.timer); cat.timer = setTimeout(loadCategories, 300); });
+  $("catChips").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-cchip]");
+    if (b) { cat.filter = b.dataset.cchip; loadCategories(); }
+  });
+  $("catBody").addEventListener("change", (e) => {
+    const tr = e.target.closest("tr[data-cdom]");
+    if (!tr) return;
+    if (e.target.matches("[data-cset]")) {
+      const v = e.target.value;
+      catSet([tr.dataset.cdom], v, v ? `${tr.dataset.cdom}: ${v}. ${catName(Number(v))}` : `${tr.dataset.cdom}: категория снята`);
+    }
+    if (e.target.matches("[data-cpick]")) $("catBulkGo").disabled = !catPicked().length;
+  });
+  $("catAll").addEventListener("change", (e) => {
+    document.querySelectorAll("#catBody [data-cpick]").forEach((x) => { x.checked = e.target.checked; });
+    $("catBulkGo").disabled = !catPicked().length;
+  });
+  $("catBulkGo").addEventListener("click", () => {
+    const picked = catPicked();
+    const v = $("catBulk").value;
+    if (picked.length && confirm(`${v ? `Категория «${v}. ${catName(Number(v))}»` : "Снять категорию"} — сайтов: ${picked.length}?`)) catSet(picked, v);
+  });
+  function fillTask(kindId, field, text, extra) {
     openTask(kindId);
     const ta = $(`f-${kindId}-${field}`);
     if (ta) { ta.value = text; ta.dispatchEvent(new Event("input", { bubbles: true })); ta.focus(); }
-  }
-  $("catList").addEventListener("input", () => catDirty(true));
-  $("catList").addEventListener("click", (e) => {
-    const card = e.target.closest("[data-cat]");
-    if (!card) return;
-    if (e.target.closest("[data-cdel]")) {
-      const name = card.querySelector("[data-cname]").value;
-      if (confirm(`Убрать категорию «${name}»? Ссылки из неё пропадут из списка после «Сохранить».`)) { card.remove(); catDirty(true); }
-      return;
+    for (const [k, v] of Object.entries(extra || {})) {
+      const el = $(`f-${kindId}-${k}`);
+      if (el) { el.value = v; el.dispatchEvent(new Event("change", { bubbles: true })); }
     }
-    const go = e.target.closest("[data-cgo]");
-    if (!go) return;
-    const lines = card.querySelector("[data-curls]").value.split("\n").map((x) => x.trim()).filter((x) => x && !x.startsWith("#"));
-    if (!lines.length) { $("catMsg").textContent = "в категории нет ссылок"; return; }
-    if (go.dataset.cgo === "collect") fillTask("collect", "urls", lines.join("\n"));
-    else fillTask("monitor", "sites", lines.map((u) => `${u} 15 60`).join("\n"));
+  }
+  function catShown() {
+    return ((cat.data && cat.data.sites) || []).map((s) => (s.category ? `https://${s.domain}/ #${s.category}` : `https://${s.domain}/`));
+  }
+  $("catModel").addEventListener("click", () => openTask("categorize"));
+  $("catCollect").addEventListener("click", () => {
+    const lines = catShown();
+    if (!lines.length) { $("catMsg").textContent = "сайтов нет"; return; }
+    fillTask("collect", "urls", lines.join("\n"));
   });
-  $("catAdd").addEventListener("click", () => {
-    const d = cat.data || { categories: [], unassigned: [] };
-    const cur = catRead();
-    cur.push({ id: "", name: `Новая категория ${cur.length + 1}`, urls: [] });
-    renderCategories({ ...d, categories: cur.map((c) => ({ ...c, stats: (d.categories.find((x) => x.id === c.id) || {}).stats })) });
-    catDirty(true);
+  $("catMonitor").addEventListener("click", () => {
+    const lines = catShown();
+    if (!lines.length) { $("catMsg").textContent = "сайтов нет"; return; }
+    fillTask("monitor", "sites", lines.map((u) => u.replace(/^(\S+)/, "$1 15 60")).join("\n"));
   });
-  $("catSave").addEventListener("click", saveCategories);
-  $("catLoose").addEventListener("click", async (e) => {
-    if (!e.target.closest("#catAssign")) return;
-    if (cat.dirty && !confirm("Есть несохранённые правки категорий — они пропадут. Продолжить?")) return;
-    try { const r = await api("/api/control/categories/assign", {}); renderCategories(r); $("catMsg").textContent = `разложено доменов: ${r.moved}`; }
-    catch (err) { $("catMsg").textContent = err.message; }
+  $("catLinesGo").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/control/categories/add", { lines: $("catLines").value, category: $("catLinesDefault").value || null });
+      $("catLinesMsg").textContent = `записано меток: ${fmt(r.labelled)}` + (r.without_category ? ` · без категории пропущено: ${fmt(r.without_category)}` : "");
+      loadCategories();
+    } catch (e) { $("catLinesMsg").textContent = e.message; }
   });
 
   // --- сводка «Сейчас» --------------------------------------------------------------------

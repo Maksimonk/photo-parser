@@ -333,6 +333,10 @@ def profile_weights(profile: Optional[str] = None) -> tuple[str, list[dict[str, 
         for weight in models.CONSENT_LLM_NAMES:
             out.setdefault(weight, {"name": weight, "critical": False, "library": False,
                                     "models": ["consent_llm"]})
+        # категории сайтов (D-099): модель эмбеддингов текста
+        for weight in models.SITE_EMBED_NAMES:
+            out.setdefault(weight, {"name": weight, "critical": False, "library": False,
+                                    "models": ["site_categories"]})
     return chosen, sorted(out.values(), key=lambda w: w["name"])
 
 

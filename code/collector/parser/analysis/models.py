@@ -143,6 +143,43 @@ def _consent_llm_specs() -> dict[str, "ModelSpec"]:
     return out
 
 
+# Категории сайтов (D-099): Qwen3-Embedding-0.6B (Apache-2.0) — смысловое сравнение «адрес + заголовки
+# страниц» с описаниями категорий и с уже размеченными сайтами. Генеративная Qwen3-0.6B окон согласия на
+# этой задаче не годится (на 52 сайтах — 21 верно по названиям, буквами — 11–12; эмбеддинги — 39).
+# Ревизия закреплена; sha256 посчитаны по загрузке 2026-12-03.
+SITE_EMBED_REPO = "Qwen/Qwen3-Embedding-0.6B"
+SITE_EMBED_REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+SITE_EMBED_DIR = "site-embed/qwen3-embedding-0.6b"
+_SITE_EMBED_FILES = (
+    ("site_embed", "model.safetensors",
+     "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd", 1_191_586_416),
+    ("site_embed_config", "config.json",
+     "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9", 727),
+    ("site_embed_tokenizer", "tokenizer.json",
+     "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a", 11_423_705),
+    ("site_embed_tokenizer_config", "tokenizer_config.json",
+     "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0", 9_706),
+    ("site_embed_vocab", "vocab.json",
+     "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910", 2_776_833),
+    ("site_embed_merges", "merges.txt",
+     "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5", 1_671_853),
+)
+SITE_EMBED_NAMES = tuple(name for name, *_rest in _SITE_EMBED_FILES)
+
+
+def _site_embed_specs() -> dict[str, "ModelSpec"]:
+    base = f"https://huggingface.co/{SITE_EMBED_REPO}/resolve/{SITE_EMBED_REVISION}"
+    out = {}
+    for name, filename, sha, size in _SITE_EMBED_FILES:
+        what = "веса" if filename == "model.safetensors" else filename
+        out[name] = ModelSpec(
+            name=name, url=f"{base}/{filename}", sha256=sha, filename=f"{SITE_EMBED_DIR}/{filename}",
+            size=size, task="site_category", license="Apache-2.0 (Qwen3-Embedding-0.6B)",
+            description=f"Qwen3-Embedding-0.6B ({what}): категория сайта по заголовкам страниц (D-099)",
+        )
+    return out
+
+
 REGISTRY: dict[str, ModelSpec] = {
     "yunet": ModelSpec(
         name="yunet",
@@ -424,6 +461,7 @@ REGISTRY: dict[str, ModelSpec] = {
         f"MIT (код, переобучение на PyTorch); {_POSE_300WLP}"),
 }
 REGISTRY.update(_consent_llm_specs())
+REGISTRY.update(_site_embed_specs())
 
 
 class ModelError(RuntimeError):

@@ -93,7 +93,9 @@ def import_queue(
     cleaned = links.sanitize_stored_urls()
     if cleaned:
         activity_log("link_strip_tracking", "links", f"count={cleaned}", level="ok")
-    raw_lines = read_queue_lines(target)
+    from .site_categories import split_lines
+
+    raw_lines = split_lines(read_queue_lines(target), links.db)  # «адрес #3» — метка категории (D-099)
     seen: set[str] = set()
     fresh: list[str] = []
     lowered: list[str] = []
@@ -347,8 +349,10 @@ class AddResult:
 
 def add_urls(links: "LinkRepository", raw_urls: list[str], *, force: bool = False) -> AddResult:
     """Поставить URL в очередь (глубина 0), ничего не открывая. ``force`` — разобрать заново."""
+    from .site_categories import split_lines
+
     result = AddResult()
-    for raw in raw_urls:
+    for raw in split_lines(raw_urls, links.db):  # «адрес #3» — метка категории (D-099)
         text = (raw or "").strip()
         scheme = text.split(":", 1)[0].lower() if ":" in text else ""
         if not text or scheme in _SKIP_SCHEMES or scheme == "ftp":

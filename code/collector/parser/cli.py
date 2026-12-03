@@ -246,6 +246,10 @@ def cmd_run(ns: argparse.Namespace) -> int:
             return EXIT_PROBLEMS
         # пачка «только ваши ссылки»: номер у ссылок и у всего, что обход найдёт от них
         batch_id = links.new_batch_id() if only_given else getattr(ns, "batch", None)
+        if ns.urls:  # «адрес #3» — метка категории (D-099): записать, дальше — только адрес
+            from .site_categories import split_lines
+
+            ns.urls = split_lines(ns.urls, db)
         shown = 0
         with links.db.transaction():
             for raw in ns.urls:
@@ -757,6 +761,7 @@ def cmd_monitor(ns: argparse.Namespace) -> int:
         for line in bad:
             print(f"[!] не понял строку: {line}")
         monitor.save_sites(new)
+        monitor.record_categories(new)
         print(f"[+] сайтов в списке: {len(new)} ({monitor.config_path()})")
         return EXIT_OK if not bad else 3
     if not ns.target:
@@ -771,6 +776,8 @@ def cmd_monitor(ns: argparse.Namespace) -> int:
     site = parsed[0]
     rest = [s for s in sites if s.domain != site.domain]
     monitor.save_sites(rest + [site] if action == "add" else rest)
+    if action == "add":
+        monitor.record_categories([site])
     print(f"[+] {'добавлен' if action == 'add' else 'убран'}: {site.domain}; сайтов в списке: "
           f"{len(rest) + (1 if action == 'add' else 0)}")
     return EXIT_OK
@@ -1042,6 +1049,72 @@ def cmd_renumber_files(ns: argparse.Namespace) -> int:
         return EXIT_PROBLEMS
     print(report.render())
     return EXIT_OK
+
+
+def cmd_categorize(ns: argparse.Namespace) -> int:
+    """Категории сайтов (D-099): прежний список вкладки → база, правила по адресу, затем модель."""
+    import signal
+
+    from . import site_categories as sc
+    from . import site_classifier as clf
+
+    if ns.list:
+        for c in sc.CATEGORIES:
+            print(f"  {c.code:>2}  {c.slug:<8} {c.name}")
+        return EXIT_OK
+    _bootstrap()
+    db = _open_db(ns.db, verbose=False)
+    stop = {"now": False}
+
+    def _soft(_sig, _frame):
+        stop["now"] = True
+        print("[*] Остановка: доделываю начатую пачку и выхожу")
+
+    signal.signal(signal.SIGTERM, _soft)
+    signal.signal(signal.SIGINT, _soft)
+    try:
+        moved = sc.import_legacy(db)
+        if moved:
+            print(f"[+] из прежней вкладки категорий перенесено доменов: {moved}")
+        ruled = sc.apply_rules(db)
+        print(f"[+] по правилам адреса: {ruled}")
+        if ns.no_model:
+            return EXIT_OK
+        problem = clf.runtime_problem()
+        if problem:
+            print(f"[!] модель недоступна — только правила ({problem})")
+            return EXIT_PROBLEMS
+        items = clf.pending_items(db, redo=ns.redo, limit=ns.limit)
+        if not items:
+            print("[*] размечать моделью нечего: у всех сайтов есть категория")
+            return EXIT_OK
+        workers = max(1, min(int(ns.workers or 1), 8))
+        print(f"[*] модель {clf.MODEL_NAME}: сайтов {len(items)}, процессов {workers} "
+              f"(каждый — до {clf.RECYCLE_EVERY} текстов, затем перезапуск: память не копится)")
+        # частями: размеченное пишется сразу — остановка не теряет сделанного
+        part = max(clf.RECYCLE_EVERY, clf.RECYCLE_EVERY * workers)
+        stored, doubt = 0, 0
+        for start in range(0, len(items), part):
+            verdicts = clf.classify(db, items[start:start + part], workers=workers, should_stop=lambda: stop["now"])
+            if verdicts is None:
+                break
+            with db.transaction():
+                stored += sum(bool(clf.store(db, v)) for v in verdicts)
+            doubt += sum(1 for v in verdicts if v.confidence < sc.DOUBT_BELOW)
+            print(f"[+] записано: {stored} из {len(items)}")
+            if stop["now"]:
+                break
+        if stop["now"]:
+            print(f"[*] остановлено — записано сайтов: {stored}")
+        print(f"[+] модель разметила сайтов: {stored} (сомнительных, уверенность ниже "
+              f"{sc.DOUBT_BELOW:.0%}: {doubt}) — проверьте во вкладке «Категории»")
+        from .activity import log as activity_log
+
+        activity_log("categorize", "site_categories", f"rules={ruled} model={stored} workers={workers}",
+                     level="ok")
+        return EXIT_OK
+    finally:
+        db.close()
 
 
 def cmd_migrate(ns: argparse.Namespace) -> int:
@@ -1401,6 +1474,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="сырые фото и видео — плоско, по номеру: raw_all/<номер>.<ext>; --apply — перенести")
     rn.add_argument("--apply", action="store_true")
     rn.set_defaults(func=cmd_renumber_files)
+
+    cg = sub.add_parser("categorize", help="категории сайтов (D-099): правила по адресу и локальная модель")
+    cg.add_argument("--workers", type=int, default=1, help="процессов модели параллельно (каждый ~2,4 ГБ)")
+    cg.add_argument("--limit", type=int, default=5000, help="не больше сайтов за раз")
+    cg.add_argument("--redo", action="store_true", help="переразметить и то, что уже размечено моделью")
+    cg.add_argument("--no-model", action="store_true", help="только правила по адресу")
+    cg.add_argument("--list", action="store_true", help="показать категории и их коды")
+    cg.set_defaults(func=cmd_categorize)
 
     mg = sub.add_parser("migrate", help="перевести БД на новую схему с бэкапом и сверкой")
     mg.add_argument("--dry-run", action="store_true", help="на копии, оригинал не трогать")

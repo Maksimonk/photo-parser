@@ -54,6 +54,7 @@ class Site:
     url: str
     interval_min: float = DEFAULT_INTERVAL_MIN
     revisit_min: float = DEFAULT_REVISIT_MIN
+    category: Optional[int] = None  # метка категории сайта (D-099): «адрес 15 60 #3»
 
     @property
     def domain(self) -> str:
@@ -91,7 +92,7 @@ _LINE = re.compile(r"^\s*(\S+)(?:\s+(\d+(?:[.,]\d+)?))?(?:\s+(\d+(?:[.,]\d+)?))?
 
 
 def parse_lines(text: str) -> tuple[list[Site], list[str]]:
-    """Строки «адрес [минут] [старые_минут]» → сайты и непонятые строки. Пустые и ``#`` — пропуск.
+    """Строки «адрес [минут] [старые_минут] [#категория]» → сайты и непонятые строки. Пустые и ``#`` — пропуск.
 
     Домен без схемы — https. Один сайт (домен) — одна строка: повтор заменяет прежнюю.
     """
@@ -103,6 +104,9 @@ def parse_lines(text: str) -> tuple[list[Site], list[str]]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
+        from .site_categories import split_label
+
+        line, category = split_label(line)
         m = _LINE.match(line)
         if not m:
             bad.append(line)
@@ -117,7 +121,7 @@ def parse_lines(text: str) -> tuple[list[Site], list[str]]:
             continue
         interval = float(m.group(2).replace(",", ".")) if m.group(2) else DEFAULT_INTERVAL_MIN
         revisit = float(m.group(3).replace(",", ".")) if m.group(3) else DEFAULT_REVISIT_MIN
-        site = Site(url, max(MIN_INTERVAL_MIN, interval), max(MIN_INTERVAL_MIN, revisit))
+        site = Site(url, max(MIN_INTERVAL_MIN, interval), max(MIN_INTERVAL_MIN, revisit), category)
         if not site.domain:
             bad.append(line)
             continue
@@ -126,7 +130,8 @@ def parse_lines(text: str) -> tuple[list[Site], list[str]]:
 
 
 def format_lines(sites: list[Site]) -> str:
-    return "\n".join(f"{s.url} {s.interval_min:g} {s.revisit_min:g}" for s in sites)
+    return "\n".join(f"{s.url} {s.interval_min:g} {s.revisit_min:g}" + (f" #{s.category}" if s.category else "")
+                     for s in sites)
 
 
 def load_sites(path: Optional[str] = None) -> list[Site]:
@@ -139,10 +144,26 @@ def load_sites(path: Optional[str] = None) -> list[Site]:
     for item in doc.get("sites") or []:
         try:
             out.append(Site(str(item["url"]), float(item.get("interval_min") or DEFAULT_INTERVAL_MIN),
-                            float(item.get("revisit_min") or DEFAULT_REVISIT_MIN)))
+                            float(item.get("revisit_min") or DEFAULT_REVISIT_MIN),
+                            int(item["category"]) if item.get("category") else None))
         except (KeyError, TypeError, ValueError):
             continue
     return out
+
+
+def record_categories(sites: list[Site]) -> int:
+    """Метки сайтов списка (``#3``) — в базу сбора как метки ссылок (D-099)."""
+    labelled = [(s.url, s.category) for s in sites if s.category]
+    if not labelled:
+        return 0
+    from .db import initialize_database
+    from .site_categories import record_labels
+
+    db = initialize_database(verbose=False)
+    try:
+        return record_labels(db, labelled)
+    finally:
+        db.close()
 
 
 def save_sites(sites: list[Site], path: Optional[str] = None) -> str:

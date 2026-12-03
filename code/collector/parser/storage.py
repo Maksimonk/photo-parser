@@ -542,6 +542,9 @@ class ImageStore:
                 pending.record.page_title = title
         if self.images is not None and page_url:
             self.images.fill_page_title_for_url(page_url, title)
+            from .site_categories import domain_of, note_title
+
+            note_title(self.images.db, domain_of(page_url), title)  # сигнал для категории сайта (D-099)
 
     def apply_dom_meta(self, meta_by_url: dict[str, dict[str, Any]],
                        page_url: Optional[str] = None) -> int:
