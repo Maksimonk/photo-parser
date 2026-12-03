@@ -1097,15 +1097,6 @@ class LinkRepository:
                 cap = 1
         return busy >= cap
 
-    def extend_lease(self, url: str, owner: Optional[str], lease_seconds: float) -> None:
-        """Продлить аренду длинной страницы (лента на 20 минут)."""
-        key = urls.page_url_key(urls.stored_http_url(url))
-        self.db.execute(
-            "UPDATE links SET lease_expires_at = ? WHERE url_key = ? AND status = 'parsing' "
-            "AND (lease_owner IS ? OR lease_owner = ?)",
-            (_now() + lease_seconds, key, owner, owner),
-        )
-
     def release(self, url: str, *, keep_attempt: bool = False, forget_run: bool = False) -> None:
         """Вернуть страницу в очередь без вердикта (Ctrl+C, лимит времени, падение браузера).
 
@@ -2080,14 +2071,6 @@ class DownloadRepository:
                 chunk,
             )
         return len(stale)
-
-    def pending_count(self) -> int:
-        now = _now()
-        row = self.db.query_one(
-            f"SELECT COUNT(*) AS n FROM downloads WHERE {self._CLAIMABLE_SQL}", (now, now)
-        )
-        return int(row["n"]) if row else 0
-
     def stats(self) -> dict[str, int]:
         return {
             row["status"]: int(row["n"])

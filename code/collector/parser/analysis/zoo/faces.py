@@ -73,10 +73,6 @@ def align_crop(bgr: np.ndarray, landmarks: np.ndarray, size: int = 112,
     return cv2.warpAffine(bgr, matrix, (size, size), borderValue=0.0)
 
 
-def _onnx_providers() -> list[str]:
-    return ["CPUExecutionProvider"]
-
-
 # --- детекторы ----------------------------------------------------------------
 
 

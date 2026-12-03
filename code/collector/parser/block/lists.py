@@ -19,9 +19,6 @@ class Blocklist:
         default=None, repr=False, compare=False
     )
 
-    def domain_set(self) -> set[str]:
-        return {normalize_listed_domain(d) for d in self.domains if d}
-
     def url_keys(self) -> set[str]:
         return {urls.page_url_key(u) for u in self.urls if u and urls.page_url_key(u)}
 

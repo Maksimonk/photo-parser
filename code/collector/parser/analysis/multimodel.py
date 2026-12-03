@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 import numpy as np
 
@@ -29,7 +29,7 @@ from ..db.connection import Database
 from .detectors import Detection, landmarks_from_list
 from .ensemble import EnsembleResult, FaceGeometry, FlagSpec, ModelVote, combine
 from .taxonomy import ATTRIBUTES, REVIEW_MIN_SEVERITY, EnsembleRules
-from .zoo.base import FaceContext, Prediction
+from .zoo.base import Prediction
 
 PIPELINE_VERSION = "analysis-ensemble-v1"
 MATCH_IOU = 0.4  # рамки разных детекторов — одно лицо
@@ -649,28 +649,6 @@ def recompute_ensemble(db: Database, face_id: int, rules: EnsembleRules, now: fl
                             "models": result.contributing},
                    now=now)
     return results
-
-
-def run_attribute_models(models: dict[str, Any], ctx: FaceContext, *, db: Database, face_id: int,
-                         now: float, force: bool = False,
-                         only: Optional[Iterable[str]] = None,
-                         log: Callable[[str], None] = print) -> dict[str, int]:
-    """Прогнать атрибутные модели по лицу; уже посчитанное этой версией — пропустить."""
-    wanted = set(only) if only is not None else None
-    done: dict[str, int] = {}
-    for name, model in models.items():
-        if wanted is not None and name not in wanted:
-            continue
-        if not force and has_predictions(db, face_id, name, model.version):
-            continue
-        try:
-            preds = model.predict(ctx)
-        except Exception as exc:  # noqa: BLE001 — одна модель не роняет лицо
-            log(f"[!] {name}: лицо {face_id}: {type(exc).__name__}: {exc}")
-            preds = [Prediction(a, null_reason=f"error: {type(exc).__name__}")
-                     for a in getattr(model, "attributes", ())]
-        done[name] = store_predictions(db, face_id, name, model.version, preds, now)
-    return done
 
 
 def store_detections(db: Database, sha256: str, per_model: dict[str, tuple[str, list[Detection]]],

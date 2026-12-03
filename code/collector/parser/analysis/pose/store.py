@@ -197,11 +197,5 @@ def flag_text(d: dict) -> str:
 def details(d: dict) -> str:
     return json.dumps({k: d.get(k) for k in ("yaw", "pitch", "roll", "cone", "spread", "used", "decision", "reason")},
                       ensure_ascii=False)
-
-
-def keep_decision() -> str:
-    return KEEP
-
-
 def uncertain() -> str:
     return UNCERTAIN

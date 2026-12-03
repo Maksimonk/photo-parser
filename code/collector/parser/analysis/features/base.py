@@ -71,11 +71,6 @@ class Feature:
     def __init__(self, ctx: RunContext):
         self.ctx = ctx
 
-    @property
-    def decides(self) -> bool:
-        """Решение функции применяется, только если её просили явно (не зависимость)."""
-        return self.name in self.ctx.requested
-
     def run_image(self, item: ImageItem) -> None:
         """Картинка целиком (dedup, detect) — результат в ``item.results[self.name]``."""
 

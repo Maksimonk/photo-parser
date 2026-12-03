@@ -459,11 +459,6 @@ class SharedTabs:
         page.on("close", forget)
         return page
 
-    def remember_current(self, page) -> None:
-        target = getattr(page, "_parser_target_id", None)
-        if target:
-            _current.update(target=target, endpoint=self.endpoint)
-
     def close_all(self) -> None:
         for page in list(self.pages):
             try:

@@ -78,12 +78,6 @@ class CaptchaBlocked(PageOutcome):
         self.strong = strong
 
 
-class RobotsDisallowed(PageOutcome):
-    """robots.txt запрещает эту страницу."""
-
-    link_status = "robots"
-
-
 class CrawlInterrupted(RuntimeError):
     """Остановить обход; текущую ссылку вернуть в очередь."""
 

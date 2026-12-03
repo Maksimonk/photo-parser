@@ -29,7 +29,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -95,11 +94,6 @@ class FaceInputs:
         if got is None or got[0] in (None, UNABLE) or got[1] < min_conf:
             return None
         return got[0]
-
-    def has_measures(self) -> bool:
-        """Модели «паспорта» уже смотрели на лицо (без них судить не по чему)."""
-        return any(k.startswith("icao_") for k in self.numbers) or "eye_openness" in self.numbers
-
 
 @dataclass(frozen=True)
 class Violation:
@@ -266,7 +260,3 @@ def face_inputs(db: Database, face_id: int) -> FaceInputs:
 
 def face_verdict(db: Database, face_id: int) -> Verdict:
     return assess(face_inputs(db, face_id))
-
-
-def verdict_json(verdict: Verdict) -> str:
-    return json.dumps(verdict.as_dict(), ensure_ascii=False)

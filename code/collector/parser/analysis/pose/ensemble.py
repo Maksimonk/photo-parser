@@ -20,7 +20,7 @@ from __future__ import annotations
 import itertools
 import math
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Sequence
 
 import numpy as np
 
@@ -113,7 +113,3 @@ def inverse_mse_weights(errors: dict[str, np.ndarray]) -> dict[str, tuple[float,
         mse = np.nanmean(e ** 2, axis=0) if e.size else np.array([np.nan] * 3)
         out[name] = tuple(float(1.0 / m) if np.isfinite(m) and m > 1e-9 else 0.0 for m in mse)
     return out
-
-
-def ensemble_names(spec: Optional[EnsembleSpec]) -> tuple[str, ...]:
-    return spec.members if spec else ()

@@ -40,30 +40,6 @@ class PoseInput:
         if who:
             self.cache.setdefault("explain", {}).setdefault(who, {}).update(info)
 
-    def square_crop(self, scale: float, *, shift_y: float = 0.0) -> tuple[np.ndarray, tuple[int, int, int, int]]:
-        """Квадрат со стороной ``scale × max(w, h)`` рамки вокруг её центра (сдвиг — доля высоты).
-
-        Края за кадром дополняются копией крайних пикселей (как делают обучающие кропы
-        большинства моделей позы). Возвращает (кроп, (x0, y0, x1, y1) в координатах кадра).
-        """
-        key = f"sq:{scale}:{shift_y}"
-        if key in self.cache:
-            return self.cache[key]
-        x, y, w, h = self.box
-        side = max(w, h) * scale
-        cx, cy = x + w / 2.0, y + h / 2.0 + shift_y * h
-        x0, y0 = int(round(cx - side / 2.0)), int(round(cy - side / 2.0))
-        x1, y1 = x0 + int(round(side)), y0 + int(round(side))
-        H, W = self.bgr.shape[:2]
-        pad = max(0, -x0, -y0, x1 - W, y1 - H)
-        img = self.bgr
-        if pad:
-            img = np.pad(img, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
-        crop = img[y0 + pad:y1 + pad, x0 + pad:x1 + pad]
-        self.cache[key] = (crop, (x0, y0, x1, y1))
-        return self.cache[key]
-
-
 @dataclass(frozen=True)
 class Convention:
     """Как привести сырые углы оценщика к соглашению анализа (подбирается на валидации).
