@@ -331,8 +331,7 @@ def settings_path() -> str:
 
 def lock_path(analysis_db: Optional[str] = None) -> str:
     """Замок единственного экземпляра лежит рядом с analysis.sqlite."""
-    target = analysis_db or base_config.analysis_db_path()
-    return os.path.join(os.path.dirname(os.path.abspath(target)), LOCK_FILENAME)
+    return base_config.analysis_lock_path(analysis_db)
 
 
 def project_root() -> str:

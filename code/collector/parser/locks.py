@@ -5,8 +5,11 @@
 держит ``flock`` на ``<database>/collector.lock``; ядро снимает блокировку само,
 когда процесс умирает (в том числе от ``kill -9``), поэтому «вечных» lock-файлов нет.
 
-Файл не удаляется при выходе (удаление lock-файла создаёт гонки) — в нём лежит
-JSON с pid/host/временем последнего владельца, чтобы сообщение об отказе было понятным.
+Файл не удаляется при выходе — в нём лежит JSON с pid/host/временем последнего владельца, чтобы
+сообщение об отказе было понятным. Все замки — в ``<database>/run/``; лишние (замки прошедших
+параллельных сборов и воркеров) убирает ``tidy_run_files`` — только взяв замок самого файла, а
+``acquire`` после захвата сверяет, что файл под этим именем тот же (иначе берёт заново): удаление
+не даёт двоим «держать» один замок.
 """
 
 from __future__ import annotations
@@ -58,14 +61,22 @@ class ProcessLock:
         parent = os.path.dirname(os.path.abspath(self.path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        fh = open(self.path, "a+", encoding="utf-8")
-        if _HAVE_FCNTL:
+        legacy = legacy_path(self.path)
+        if legacy and is_locked(legacy, legacy=False):
+            raise LockBusy(legacy, read_holder(legacy))  # процесс прежней версии держит замок на старом месте
+        for _attempt in range(20):
+            fh = open(self.path, "a+", encoding="utf-8")
+            if not _HAVE_FCNTL:
+                break
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 holder = read_holder(self.path)
                 fh.close()
                 raise LockBusy(self.path, holder) from None
+            if same_file(fh.fileno(), self.path):
+                break
+            fh.close()  # файл убрали (tidy_run_files), пока мы его открывали — взять новый
         info = {
             "pid": os.getpid(),
             "host": socket.gethostname(),
@@ -112,8 +123,29 @@ def read_holder(path: str) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def is_locked(path: str) -> bool:
-    """Держит ли сейчас кто-то блокировку (проба без захвата)."""
+def same_file(fd: int, path: str) -> bool:
+    """Открытый файл — всё ещё тот, что лежит под этим именем."""
+    try:
+        a, b = os.fstat(fd), os.stat(path)
+    except OSError:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def legacy_path(path: str) -> Optional[str]:
+    """Где замок лежал до папки ``run/`` (рядом с базой). Пока работает процесс прежней версии, он держит
+    замок там — проверки занятости смотрят и туда (переходное: после перезапуска всех процессов не нужно)."""
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.basename(folder) != "run":
+        return None
+    return os.path.join(os.path.dirname(folder), os.path.basename(path))
+
+
+def is_locked(path: str, *, legacy: bool = True) -> bool:
+    """Держит ли сейчас кто-то блокировку (проба без захвата); и на прежнем месте замка."""
+    old = legacy_path(path) if legacy else None
+    if old and is_locked(old, legacy=False):
+        return True
     if not _HAVE_FCNTL or not os.path.isfile(path):
         return False
     try:
@@ -135,7 +167,8 @@ def locked_holder_pid(path: str) -> Optional[int]:
     """PID процесса, который прямо сейчас держит блокировку, иначе None."""
     if not is_locked(path):
         return None
-    holder = read_holder(path) or {}
+    old = legacy_path(path)
+    holder = read_holder(old if old and is_locked(old, legacy=False) else path) or {}
     try:
         pid = int(holder.get("pid") or 0)
     except (TypeError, ValueError):
@@ -170,8 +203,11 @@ def collector_lock_paths() -> list[str]:
     import re
 
     base = collector_lock_base()
-    extra = [p for p in glob.glob(base + RUN_SUFFIX + "*") if re.search(r"\.run\d+$", p)]
-    return [base] + sorted(extra, key=lambda p: int(p.rsplit(RUN_SUFFIX, 1)[1]))
+    numbers = set()
+    for root in filter(None, (base, legacy_path(base))):
+        numbers |= {int(m.group(1)) for p in glob.glob(root + RUN_SUFFIX + "*")
+                    if (m := re.search(r"\.run(\d+)$", p))}
+    return [base] + [f"{base}{RUN_SUFFIX}{n}" for n in sorted(numbers)]
 
 
 def collecting_holders() -> list[dict[str, Any]]:
@@ -208,6 +244,7 @@ def acquire_collector(purpose: str, *, parallel: bool = True) -> "ProcessLock":
     try:
         lock = ProcessLock(base, purpose=purpose).acquire()
         os.environ["PHOTO_PARSER_COLLECTOR_LOCK"] = base
+        _tidy_quietly()
         return lock
     except LockBusy:
         if not parallel:
@@ -222,5 +259,94 @@ def acquire_collector(purpose: str, *, parallel: bool = True) -> "ProcessLock":
         os.environ["PHOTO_PARSER_COLLECTOR_LOCK"] = path
         print(f"[*] Уже идёт другой сбор — этот запускаю параллельно (сбор {n}, свои браузеры)", flush=True)
         _ = config  # путь своего сбора — config.collector_lock_path() в этом процессе и потомках
+        _tidy_quietly()
         return lock
     raise first_busy  # type: ignore[misc]
+
+
+# --- уборка run/ ---------------------------------------------------------------------------------
+# Замки и файлы прогонов копятся: каждый параллельный сбор — свой ``collector.lock.runN``, у каждого —
+# замки воркеров ``.wN``, адрес общего браузера ``.cdp.json``, «окно капчи» ``.captcha``, «стоп» ``.stop``.
+# До папки ``run/`` всё это лежало рядом с базами (``database/``).
+_LOCK_NAMES = ("collector.lock", "dashboard.lock", "monitor.lock", "env_sync.lock", "analysis.lock",
+               "analysis.follow.lock", "probes.lock")
+_PLAIN_SUFFIXES = (".cdp.json", ".captcha", ".stop")
+
+
+def _remove_if_free(path: str) -> bool:
+    """Удалить файл замка, если его никто не держит: под своим захватом (см. ``ProcessLock.acquire``)."""
+    if not _HAVE_FCNTL:
+        return False
+    try:
+        fh = open(path, "a+", encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        if not same_file(fh.fileno(), path):
+            return False
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        fh.close()
+
+
+def _owner_of(name: str) -> Optional[str]:
+    for suffix in _PLAIN_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return None
+
+
+def tidy_run_files(database: Optional[str] = None) -> dict[str, int]:
+    """Убрать замки и файлы прогонов, которые никто не держит: прошедшие параллельные сборы (``.runN``) и
+    воркеры (``.wN``) в ``run/``; на прежнем месте (рядом с базами) — все свободные замки. Основные замки
+    в ``run/`` остаются (их держат по одному). → {"removed": N, "busy": M}."""
+    from . import config
+
+    database = database or config.database_dir()
+    out = {"removed": 0, "busy": 0}
+    run = os.path.join(database, config.RUN_DIRNAME)
+    for folder, legacy in ((run, False), (database, True)):
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(folder, name)
+            if not os.path.isfile(path):
+                continue
+            owner = _owner_of(name)
+            stem = owner or name
+            ours = stem.startswith("collector.lock") or stem in _LOCK_NAMES or stem.endswith(".migrate.lock")
+            if not ours:
+                continue
+            if not legacy and (stem in _LOCK_NAMES or stem.endswith(".migrate.lock")) and owner is None:
+                continue  # основной замок в run/ — не трогаем
+            if owner is not None:  # простой файл прогона: убрать, если его сбор не идёт
+                if is_locked(os.path.join(folder, owner), legacy=False):
+                    out["busy"] += 1
+                    continue
+                try:
+                    os.remove(path)
+                    out["removed"] += 1
+                except OSError:
+                    pass
+                continue
+            if _remove_if_free(path):
+                out["removed"] += 1
+            else:
+                out["busy"] += 1
+    return out
+
+
+def _tidy_quietly() -> None:
+    try:
+        tidy_run_files()
+    except Exception:  # noqa: BLE001 — уборка не мешает сбору
+        pass

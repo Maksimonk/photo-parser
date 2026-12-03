@@ -63,14 +63,25 @@ def analysis_lock(path: str) -> Iterator[str]:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    if not _try_lock(fd):
+    from ..locks import is_locked, legacy_path, same_file
+
+    old = legacy_path(path)
+    if old and is_locked(old, legacy=False):  # анализ прежней версии держит замок на старом месте
+        raise AnalysisLockedError(f"анализ уже запущен (pid {_read_holder(old)}); замок {old}. "
+                                  "Дождитесь окончания или остановите тот процесс.")
+    for _attempt in range(20):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        if not _try_lock(fd):
+            os.close(fd)
+            holder = _read_holder(path)
+            raise AnalysisLockedError(
+                f"анализ уже запущен (pid {holder}); замок {path}. "
+                "Дождитесь окончания или остановите тот процесс."
+            )
+        if not _HAVE_FCNTL or same_file(fd, path):
+            break
+        _unlock(fd)  # файл замка убрали, пока открывали (locks.tidy_run_files) — взять заново
         os.close(fd)
-        holder = _read_holder(path)
-        raise AnalysisLockedError(
-            f"анализ уже запущен (pid {holder}); замок {path}. "
-            "Дождитесь окончания или остановите тот процесс."
-        )
     try:
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)

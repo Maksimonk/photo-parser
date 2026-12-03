@@ -39,7 +39,7 @@ def analysis_log_path() -> str:
 
 def follow_lock_path() -> str:
     """Замок «следящего» анализа: держится всё время его жизни, а не одного прохода."""
-    return os.path.join(os.path.dirname(os.path.abspath(config.analysis_db_path())), "analysis.follow.lock")
+    return config.analysis_follow_lock_path()
 
 
 def missing_dependency() -> Optional[str]:

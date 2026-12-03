@@ -93,7 +93,7 @@ def log_path() -> str:
 
 
 def lock_path() -> str:
-    return os.path.join(config.database_dir(), LOCK_FILENAME)
+    return os.path.join(config.run_dir(), LOCK_FILENAME)
 
 
 def load_state() -> dict[str, Any]:

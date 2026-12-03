@@ -43,6 +43,8 @@ CONSOLE_FILENAME = "console.log"
 ACTIVITY_FILENAME = "activity.log"
 QUEUE_FILENAME = "queue.txt"
 COLLECTOR_LOCK_FILENAME = "collector.lock"
+# замки процессов и служебные файлы прогона (pid, адрес общего браузера, «стоп»…) — одной папкой рядом с базой
+RUN_DIRNAME = "run"
 BACKUPS_DIRNAME = "backups"
 ORPHANS_DIRNAME = "orphans"
 DEFAULT_DASHBOARD_PORT = 8765
@@ -130,17 +132,33 @@ def queue_file_path() -> str:
     )
 
 
+def run_dir_beside(path: str) -> str:
+    """``run/`` рядом с файлом базы: замки и служебные файлы процессов, а не рядом с данными."""
+    return os.path.join(os.path.dirname(os.path.abspath(path)), RUN_DIRNAME)
+
+
+def run_dir() -> str:
+    """``<database>/run/``: все замки (сбор, воркеры, анализ, дашборд, служба…) и файлы прогона."""
+    return os.path.join(database_dir(), RUN_DIRNAME)
+
+
 def dashboard_lock_path() -> str:
-    return os.environ.get("PHOTO_PARSER_DASHBOARD_LOCK") or os.path.join(
-        database_dir(), DASHBOARD_LOCK_FILENAME
-    )
+    return os.environ.get("PHOTO_PARSER_DASHBOARD_LOCK") or os.path.join(run_dir(), DASHBOARD_LOCK_FILENAME)
 
 
 def collector_lock_path() -> str:
-    """flock единственного процесса сбора (см. parser/locks.py)."""
-    return os.environ.get("PHOTO_PARSER_COLLECTOR_LOCK") or os.path.join(
-        database_dir(), COLLECTOR_LOCK_FILENAME
-    )
+    """flock процесса сбора (см. parser/locks.py)."""
+    return os.environ.get("PHOTO_PARSER_COLLECTOR_LOCK") or os.path.join(run_dir(), COLLECTOR_LOCK_FILENAME)
+
+
+def analysis_lock_path(analysis_db: str | None = None) -> str:
+    """Замок прохода анализа — в ``run/`` рядом с analysis.sqlite."""
+    return os.path.join(run_dir_beside(analysis_db or analysis_db_path()), "analysis.lock")
+
+
+def analysis_follow_lock_path(analysis_db: str | None = None) -> str:
+    """Замок «следящего» (фонового) анализа — на всё время его жизни."""
+    return os.path.join(run_dir_beside(analysis_db or analysis_db_path()), "analysis.follow.lock")
 
 
 def backups_dir() -> str:

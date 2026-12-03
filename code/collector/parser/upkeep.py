@@ -127,9 +127,8 @@ def busy_reason() -> Optional[str]:
     from .analysis_background import follow_lock_path
     from .locks import is_locked
 
-    analysis_dir = os.path.dirname(os.path.abspath(config.analysis_db_path()))
     for path, why in ((config.collector_lock_path(), "идёт сбор"),
-                      (os.path.join(analysis_dir, "analysis.lock"), "идёт анализ"),
+                      (config.analysis_lock_path(), "идёт анализ"),
                       (follow_lock_path(), "идёт фоновый анализ"),
                       (envsync.lock_path(), "идёт синхронизация окружения")):
         if is_locked(path):

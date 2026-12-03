@@ -780,7 +780,7 @@ def _lock_holder(path: str) -> Optional[dict[str, Any]]:
 
 
 def _analysis_lock_path() -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(config.analysis_db_path())), "analysis.lock")
+    return config.analysis_lock_path()
 
 
 def _follow_lock_path() -> str:

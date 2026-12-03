@@ -216,10 +216,8 @@ def preflight(root: str, *, pull: bool, deps: bool, fresh: bool = False) -> tupl
                         "Активируйте его (source photo_parser/bin/activate) или добавьте --skip-deps")
     busy = []
     for label, path in (("сбор", cfg.collector_lock_path()),
-                        ("анализ", os.path.join(os.path.dirname(os.path.abspath(cfg.analysis_db_path())),
-                                                "analysis.lock")),
-                        ("фоновый анализ", os.path.join(os.path.dirname(os.path.abspath(cfg.analysis_db_path())),
-                                                        "analysis.follow.lock"))):
+                        ("анализ", cfg.analysis_lock_path()),
+                        ("фоновый анализ", cfg.analysis_follow_lock_path())):
         if is_locked(path):
             busy.append(label)
     from .locks import any_collecting

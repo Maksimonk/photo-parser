@@ -112,6 +112,12 @@ def start_dashboard(
         _configure_hosts(host, allow_hosts)
         _reclaim_previous(preferred)
         server, bound = _bind_server(preferred)
+        from ..locks import tidy_run_files
+
+        try:  # замки прошедших сборов и воркеров, прежние замки рядом с базами (до папки run/)
+            tidy_run_files()
+        except Exception:  # noqa: BLE001
+            pass
 
         ctx = _DashboardContext(
             db_path=db_path,

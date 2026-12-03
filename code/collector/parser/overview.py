@@ -84,7 +84,7 @@ def _analysis() -> dict[str, Any]:
     adb_path = config.analysis_db_path()
     out: dict[str, Any] = {
         "background": _lock_info(follow_lock_path()),
-        "foreground": _lock_info(os.path.join(os.path.dirname(os.path.abspath(adb_path)), "analysis.lock")),
+        "foreground": _lock_info(config.analysis_lock_path(adb_path)),
         "log": analysis_log_path(),
     }
     conn = _ro(adb_path)

@@ -538,9 +538,17 @@ def _migrate_lock(path):
         except ImportError:  # Windows — без замка, как раньше
             yield
             return
-        fh = open(os.path.abspath(str(path)) + ".migrate.lock", "a+")
-        try:
+        folder = os.path.join(os.path.dirname(os.path.abspath(str(path))), "run")  # замки — в run/ (как config.RUN_DIRNAME)
+        os.makedirs(folder, exist_ok=True)
+        target = os.path.join(folder, os.path.basename(str(path)) + ".migrate.lock")
+        while True:
+            fh = open(target, "a+")
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            st, now = os.fstat(fh.fileno()), (os.stat(target) if os.path.exists(target) else None)
+            if now is not None and (st.st_dev, st.st_ino) == (now.st_dev, now.st_ino):
+                break
+            fh.close()  # файл убрали, пока ждали (уборка run/) — взять заново
+        try:
             yield
         finally:
             try:

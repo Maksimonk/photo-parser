@@ -943,7 +943,7 @@ def acquire_lock(analysis_path: str):
 
         folder = os.path.dirname(os.path.abspath(base_config.analysis_db_path()))
     try:
-        return ProcessLock(os.path.join(folder, "probes.lock"), purpose="probes train").acquire()
+        return ProcessLock(os.path.join(folder, "run", "probes.lock"), purpose="probes train").acquire()
     except LockBusy:
         return None
 
