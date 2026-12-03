@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 # Рекламные и аналитические query-метки не меняют страницу/файл, но плодят
@@ -128,8 +129,22 @@ def _clean_query(query: str) -> str:
     return urlencode(_kept_query_pairs(query, sort=True))
 
 
+# `#…`, который меняет содержимое страницы (D-097): маршрут одностраничного сайта (`#!/news/2`,
+# `#/page/2`) и номер страницы ленты (`#page=2`, `#p2`). Обычный якорь (`#comments`) — та же страница.
+_ROUTE_FRAGMENT = re.compile(r"^(?:!?/.+|(?:page|paged|p|pg|offset|start|from)[=/_-]?\d+)$", re.I)
+
+
+def route_fragment(url: str) -> str:
+    """Значимый `#…` адреса (без `#`) или пустая строка."""
+    try:
+        fragment = urlparse(url).fragment
+    except ValueError:
+        return ""
+    return fragment if fragment and _ROUTE_FRAGMENT.match(fragment) else ""
+
+
 def strip_tracking_url(url: str) -> str:
-    """Тот же http(s) URL, но без tracking-меток и `#якоря`.
+    """Тот же http(s) URL, но без tracking-меток и `#якоря` (маршрут `#!/…`, `#page=2` — остаётся).
 
     Схему, хост и путь не трогаем: это адрес для записи в БД и для открытия.
     Query разбирается целиком (`parse_qsl`), поэтому `ysclid=` в начале,
@@ -146,7 +161,8 @@ def strip_tracking_url(url: str) -> str:
     if scheme and scheme not in ("http", "https"):
         return url
     query = urlencode(_kept_query_pairs(parsed.query, sort=False))
-    return urlunparse(parsed._replace(query=query, fragment=""))
+    fragment = parsed.fragment if parsed.fragment and _ROUTE_FRAGMENT.match(parsed.fragment) else ""
+    return urlunparse(parsed._replace(query=query, fragment=fragment))
 
 
 def stored_http_url(url: str) -> str:
@@ -185,7 +201,7 @@ def url_key(url: str) -> str:
 
 
 def page_url_key(url: str) -> str:
-    """Ключ страницы для очереди обхода: как ``url_key``, плюс схлопывание ``/``.
+    """Ключ страницы для очереди обхода: как ``url_key``, плюс схлопывание ``/`` и маршрут ``#…``.
 
     ``https://example.com``, ``https://example.com/`` и ``https://www.example.com/``
     — одна и та же страница; для картинок конечный слэш в пути значим, здесь нет.
@@ -193,11 +209,14 @@ def page_url_key(url: str) -> str:
     key = url_key(url)
     if not key:
         return key
+    route = route_fragment(url)  # `#!/news/2`, `#page=2` — другая страница (D-097)
     if "?" in key:
         path, _, query = key.partition("?")
         path = path.rstrip("/") or path
-        return f"{path}?{query}"
-    return key.rstrip("/") or key
+        key = f"{path}?{query}"
+    else:
+        key = key.rstrip("/") or key
+    return f"{key}#{route}" if route else key
 
 
 def same_page_url(left: str, right: str) -> bool:

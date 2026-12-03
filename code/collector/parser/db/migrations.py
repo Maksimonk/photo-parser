@@ -164,7 +164,7 @@ CREATE TABLE links (
 )
 """
 
-# Файлы по содержимому: raw_all/ab/cd/<sha256>.<ext>, один файл на sha256.
+# Реестр файлов: один файл на sha256 (сейчас raw_all/<image_id>.<ext>, D-096; раньше raw_all/ab/cd/<sha256>).
 _IMAGE_FILES = """
 CREATE TABLE image_files (
     sha256        TEXT PRIMARY KEY,
@@ -274,7 +274,7 @@ _001_INITIAL = (
     _IMAGE_FILES, _DOWNLOADS, _SITES, _OCCURRENCES, *_INDEXES,
 )
 
-# Видео (режим video_mode=frames): файл по содержимому collector/videos/ab/cd/<sha256>.<ext>.
+# Видео (режим video_mode=frames): файл collector/videos/<video_id>.<ext> (D-096; раньше videos/ab/cd/<sha256>).
 # Кадры с лицами вынимает анализ (стадия video) — здесь только сам файл.
 _002_VIDEOS = (
     """
@@ -466,6 +466,28 @@ _006_BATCH_SHARED_PACE = (
 )
 
 
+# --- 007: ленты (D-097) -----------------------------------------------------------------------
+# Страница-лента (росла при прокрутке, «Показать ещё», «Далее»): дошли ли в прошлый раз до конца.
+# Дошли — в следующий раз прокрутка останавливается, когда пошло только уже собранное; не дошли
+# (лимит) — крутится глубже. Ленты повторно обходятся вместе со стартовыми страницами (recrawl).
+_007_FEED_PAGES = (
+    """
+    CREATE TABLE feed_pages (
+        url_key       TEXT    PRIMARY KEY,
+        url           TEXT    NOT NULL,
+        reached_end   INTEGER NOT NULL DEFAULT 0,
+        stop_reason   TEXT,
+        scrolls       INTEGER,
+        new_images    INTEGER,
+        visits        INTEGER NOT NULL DEFAULT 1,
+        updated_at    REAL    NOT NULL
+    )
+    """,
+    # служебные значения базы сбора: crawl_algo — версия алгоритма разбора, на которой страницы разобраны
+    "CREATE TABLE collector_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
@@ -474,6 +496,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(4, "004_indexes_time_fix", run=_004_indexes_time_fix),
     Migration(5, "005_drop_dead_columns", run=_005_drop_dead_columns),
     Migration(6, "006_batch_shared_pace", _006_BATCH_SHARED_PACE),
+    Migration(7, "007_feed_pages", _007_FEED_PAGES),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

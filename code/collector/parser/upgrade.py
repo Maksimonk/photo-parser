@@ -456,6 +456,18 @@ def migrate(report: Report) -> tuple[str, str]:
     return "ok", (f"применено миграций: {len(applied)}" if applied else "схемы обеих баз уже последние")
 
 
+def renumber_files(report: Report) -> tuple[str, str]:
+    """Старые сырые файлы — плоско, по номеру фото (D-096); повторно — ничего не делает."""
+    from .renumber import run_renumber
+
+    result = run_renumber(apply=True)
+    moved = result.images_moved + result.videos_moved
+    if result.missing:
+        report.line(f"     файлов нет на диске: {len(result.missing)} (sweep разберёт)")
+    return "ok", (f"перенесено: фото {result.images_moved}, видео {result.videos_moved}" if moved
+                  else "все файлы уже по номерам")
+
+
 def _migration_names(path: str) -> list[str]:
     if not os.path.isfile(path):
         return []
@@ -747,6 +759,7 @@ def finish(args: argparse.Namespace, report: Report) -> int:
         status, seconds, name, detail = raw.split("|", 3)
         report.steps.append(Step(name, status, detail, float(seconds)))
     report.run("6. Миграции баз", lambda: migrate(report))
+    report.run("6б. Сырые файлы по номерам", lambda: renumber_files(report))
     if args.skip_models:
         report.steps.append(Step("7. Модели анализа", "skip", "--skip-models"))
     else:

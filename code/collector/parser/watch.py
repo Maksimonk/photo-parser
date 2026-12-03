@@ -5,8 +5,8 @@
 по кругу:
 
 1. ``queue.txt`` изменился (время изменения файла) — новые строки в очередь;
-2. ``--recrawl-days N`` — стартовые страницы (глубина 0), разобранные больше N дней
-   назад, снова в очередь;
+2. ``--recrawl-days N`` — стартовые страницы (глубина 0) и ленты (``feed_pages``, D-097),
+   разобранные больше N дней назад, снова в очередь;
 3. в очереди есть что разобрать сейчас — обычный прогон сбора (тот же, что
    ``scraper run`` без URL: те же настройки и глубина);
 4. нечего — сон до ``--interval`` секунд; изменение ``queue.txt`` будит сразу.
@@ -106,14 +106,22 @@ def parse_until(text: str, *, now: Optional[datetime] = None) -> float:
 
 
 def requeue_stale_seeds(links: Any, days: float, *, now: Optional[float] = None) -> int:
-    """Стартовые страницы (глубина 0), разобранные больше ``days`` дней назад, — в очередь."""
+    """Стартовые страницы (глубина 0) и ленты (D-097: на том же адресе появляются новые посты),
+    разобранные больше ``days`` дней назад, — в очередь."""
     from .clock import parse
 
     limit = (now if now is not None else time.time()) - days * 86400
     stale = []
-    for row in links.db.query_all(
-        "SELECT url, parsed_at FROM links WHERE depth = 0 AND status = 'parsed'"
-    ):
+    try:
+        feeds = {r["url_key"] for r in links.db.query_all("SELECT url_key FROM feed_pages")}
+    except Exception:  # noqa: BLE001 — схема до 007
+        feeds = set()
+    rows = links.db.query_all("SELECT url, url_key, depth, parsed_at FROM links WHERE status = 'parsed'"
+                              if feeds else
+                              "SELECT url, url_key, depth, parsed_at FROM links WHERE depth = 0 AND status = 'parsed'")
+    for row in rows:
+        if row["depth"] != 0 and row["url_key"] not in feeds:
+            continue
         parsed = parse(row["parsed_at"])
         if parsed is not None and parsed.timestamp() < limit:
             stale.append(row["url"])

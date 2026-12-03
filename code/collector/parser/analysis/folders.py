@@ -2,11 +2,14 @@
 
 ``data/photos/`` (``PHOTO_PARSER_PHOTOS_DIR``):
 
-* ``raw/<домен>/<номер>_<подпись>.<ext>`` — все скачанные фото, по одному файлу на
-  содержимое, с понятными именами (служебное хранилище ``collector/raw_all`` — по
-  хэшам). На APFS файл — клон (места не занимает, правка копии оригинал не меняет),
+Имена — только номера (D-096): фото — ``image_id`` (как в ``collector/raw_all``), кроп лица —
+``face_id`` (как в дашборде и базе анализа). Файлы прежних версий (``номер_подпись_faceN``)
+переименовываются на месте по манифесту — кропы, белый фон и маски не пересчитываются.
+
+* ``raw/<домен>/<номер фото>.<ext>`` — все скачанные фото, по одному файлу на
+  содержимое. На APFS файл — клон (места не занимает, правка копии оригинал не меняет),
   иначе обычная копия;
-* ``faces/<решение>/<домен>/<номер>_<подпись>_face<N>.jpg`` — каждое лицо отдельным снимком
+* ``faces/<решение>/<домен>/<номер лица>.jpg`` — каждое лицо отдельным снимком
   (на командном фото 10 лиц — 10 файлов), разложено по решению (``layout.py``):
   ``accepted`` — годные, ``uncertain`` — нужен взгляд человека (только при настройке
   ``pose_uncertain = ask``: поза у границы конуса или оценщики спорят; по умолчанию такое
@@ -22,7 +25,7 @@
   (``face_crop_others``, D-063: trim — кадр подрезан со стороны соседа, cover — голова соседа
   закрыта серым, blur — сильно размыта): модель, обучаемая на кропах, смотрит только на это лицо.
   ``tight`` — квадрат: голова целиком с полем ``face_crop_tight_margin``;
-* ``annotated/<домен>/<номер>_<подпись>.jpg`` — фото с лицами: рамка и номер каждого
+* ``annotated/<домен>/<номер фото>.jpg`` — фото с лицами: рамка и номер каждого
   лица, уверенность детектора в процентах; зелёная — годное лицо, жёлтая — под вопросом,
   оранжевая — отбраковано (причина подписана).
 
@@ -45,7 +48,6 @@ import shutil
 import sys
 import unicodedata
 from typing import Any, Callable, Optional
-from urllib.parse import unquote
 
 import cv2
 import numpy as np
@@ -281,18 +283,12 @@ def slug(text: Optional[str], limit: int = 60) -> str:
     return text[:limit].rstrip("._ ")
 
 
-def _name_part(row: dict[str, Any]) -> str:
-    for key in ("alt_text", "caption", "title"):
-        part = slug(row.get(key))
-        if part:
-            return part
-    url = (row.get("source_url") or "").split("?", 1)[0].rstrip("/")
-    name = unquote(os.path.splitext(os.path.basename(url))[0])
-    return slug(name) or (row.get("sha256") or "")[:12]
+FICLONE = 0x40049409  # ioctl Linux: общий блок данных (btrfs, XFS с reflink); ext4 — не умеет
 
 
 def clone_or_copy(src: str, dst: str) -> None:
-    """Копия файла: на APFS (macOS) — клон без занятого места; иначе обычная копия."""
+    """Копия файла без занятого места, где ФС умеет клоны: APFS (macOS), btrfs / XFS (Linux, FICLONE);
+    иначе обычная копия. Правка копии оригинал не меняет (не жёсткая ссылка)."""
     tmp = f"{dst}.tmp-{os.getpid()}"
     if sys.platform == "darwin":
         try:
@@ -304,8 +300,37 @@ def clone_or_copy(src: str, dst: str) -> None:
                 return
         except (OSError, AttributeError):
             pass
+    elif sys.platform.startswith("linux") and _linux_clone(src, tmp):
+        os.replace(tmp, dst)
+        return
     shutil.copy2(src, tmp)
     os.replace(tmp, dst)
+
+
+_CLONE_UNSUPPORTED: set[int] = set()  # устройства, где FICLONE не прошёл: дальше сразу копия
+
+
+def _linux_clone(src: str, tmp: str) -> bool:
+    import fcntl
+
+    try:
+        dev = os.stat(src).st_dev
+    except OSError:
+        return False
+    if dev in _CLONE_UNSUPPORTED:
+        return False
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            fcntl.ioctl(fout.fileno(), FICLONE, fin.fileno())
+        shutil.copystat(src, tmp)
+        return True
+    except OSError:
+        _CLONE_UNSUPPORTED.add(dev)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
 
 
 def jpeg_bytes(image: np.ndarray, quality: int = 92) -> bytes:
@@ -355,7 +380,7 @@ class _Manifest:
 
 
 def _collector_rows(collector_path: str) -> dict[str, dict[str, Any]]:
-    """sha256 → первая строка коллектора с этим содержимым (имя, домен, подписи)."""
+    """sha256 → первая строка коллектора с этим содержимым (номер, путь, домен)."""
     from .source import CollectorUnavailableError, open_collector_readonly
 
     try:
@@ -364,7 +389,7 @@ def _collector_rows(collector_path: str) -> dict[str, dict[str, Any]]:
         return {}
     try:
         rows = conn.execute(
-            "SELECT image_id, sha256, path, domain, source_url, alt_text, caption, title FROM images "
+            "SELECT image_id, sha256, path, domain FROM images "
             "WHERE sha256 IS NOT NULL AND path IS NOT NULL AND download_status = 'downloaded' "
             "ORDER BY image_id").fetchall()
     finally:
@@ -396,10 +421,11 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     # --- raw: все скачанные фото, по одному файлу на содержимое ---------------------
     raw_root = os.path.join(out_dir, "raw")
     man = _Manifest(raw_root)
+    _rename_legacy(raw_root, man, _legacy_photo_name)
     wanted: dict[str, str] = {}
     for sha, row in collector.items():
         ext = os.path.splitext(row["path"])[1].lower() or ".jpg"
-        rel = os.path.join(slug(row["domain"]) or "_", f"{row['image_id']:06d}_{_name_part(row)}{ext}")
+        rel = os.path.join(slug(row["domain"]) or "_", f"{row['image_id']}{ext}")
         wanted[rel] = sha
         dst = os.path.join(raw_root, rel)
         if not rebuild and man.files.get(rel) == sha and os.path.isfile(dst):
@@ -461,6 +487,12 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     bg_root, mask_root = os.path.join(out_dir, "faces_bg"), os.path.join(out_dir, "faces_mask")
     bg_man = _Manifest(bg_root) if bg_tools is not None else None
     mask_man = _Manifest(mask_root) if bg_tools is not None and bg.mask else None
+    # имена прежних версий (номер_подпись_faceN) → номера (D-096): переименовать, а не пересчитывать
+    _rename_legacy(ann_root, ann_man, _legacy_photo_name)
+    for root, legacy_man in ((face_root, face_man), (bg_root, bg_man), (mask_root, mask_man)):
+        if legacy_man is not None:
+            _rename_legacy(root, legacy_man, _legacy_face_name)
+    video_ids = _video_ids(adb)
     bg_key = bg_settings_key(bg) if bg_tools is not None else ""
     want_bg: dict[str, str] = {}
     want_mask: dict[str, str] = {}
@@ -472,10 +504,12 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     cropped: list[int] = []
     for sha, faces in faces_by_sha.items():
         row = collector.get(sha)
+        # имена — только номера (D-096): фото с рамками — номер фото, кроп — номер лица (face_id)
         if row is not None:
-            base = os.path.join(slug(row["domain"]) or "_", f"{row['image_id']:06d}_{_name_part(row)}")
+            base = os.path.join(slug(row["domain"]) or "_", str(row["image_id"]))
         elif faces[0]["source_kind"] == "video_frame":
-            base = os.path.join("video", f"{(faces[0]['video_sha256'] or sha)[:12]}_{int(faces[0]['frame_ms'] or 0):08d}ms")
+            video = video_ids.get(faces[0]["video_sha256"] or "") or (faces[0]["video_sha256"] or sha)[:12]
+            base = os.path.join("video", f"{video}_{int(faces[0]['frame_ms'] or 0)}")
         else:
             base = os.path.join("_", sha[:12])
         # ложные срабатывания (низкая уверенность детектора на технике, узорах) — не лица:
@@ -497,8 +531,9 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         ann_rel = f"{base}.jpg"
         if real:
             want_ann[ann_rel] = sig_ann  # без настоящих лиц фото с рамками не нужно (старое уберётся)
-        face_rels = {os.path.join(f["bucket"], f"{base}_face{n}.jpg"): f"{f['face_id']}:{crop_key}{fill}:{sigs[f['face_id']]}"
-                     for n, f in good}
+        folder = os.path.dirname(base)
+        face_rels = {os.path.join(f["bucket"], folder, f"{f['face_id']}.jpg"):
+                     f"{f['face_id']}:{crop_key}{fill}:{sigs[f['face_id']]}" for _n, f in good}
         want_faces.update(face_rels)
         need_ann = bool(real) and (redo_ann or ann_man.files.get(ann_rel) != sig_ann
                                    or not os.path.isfile(os.path.join(ann_root, ann_rel)))
@@ -529,7 +564,7 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
             _write_jpeg(dst, annotate(bgr, real, crop))
             ann_man.files[ann_rel] = sig_ann
             stats["annotated"] += 1
-        by_rel = {os.path.join(f["bucket"], f"{base}_face{n}.jpg"): f for n, f in good}
+        by_rel = {os.path.join(f["bucket"], folder, f"{f['face_id']}.jpg"): f for _n, f in good}
         for rel in need_faces:
             dst = os.path.join(face_root, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -568,6 +603,53 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     face_man.save(crop_key)
     ann_man.save(ANNOTATE_VERSION)
     return stats
+
+
+_LEGACY_PHOTO = re.compile(r"^0*(\d+)_.+$")
+_LEGACY_FACE = re.compile(r"^.+_face\d+$")
+
+
+def _legacy_photo_name(rel: str, _sig: str) -> Optional[str]:
+    """``домен/003679_подпись.jpg`` → ``домен/3679.jpg``."""
+    stem, ext = os.path.splitext(os.path.basename(rel))
+    m = _LEGACY_PHOTO.match(stem)
+    return os.path.join(os.path.dirname(rel), f"{int(m.group(1))}{ext}") if m else None
+
+
+def _legacy_face_name(rel: str, sig: str) -> Optional[str]:
+    """``решение/домен/003679_подпись_face2.jpg`` → ``решение/домен/<face_id>.jpg`` (face_id — начало подписи)."""
+    stem, ext = os.path.splitext(os.path.basename(rel))
+    face_id = sig.split(":", 1)[0]
+    if not _LEGACY_FACE.match(stem) or not face_id.isdigit():
+        return None
+    return os.path.join(os.path.dirname(rel), f"{int(face_id)}{ext}")
+
+
+def _rename_legacy(root: str, man: "_Manifest", new_name: Callable[[str, str], Optional[str]]) -> int:
+    """Свои файлы со старыми именами — переименовать на месте (манифест — сразу): кроп, белый фон
+    и маска не пересчитываются. Чужие файлы (не из манифеста) не трогаются."""
+    moved = 0
+    for rel in list(man.files):
+        new = new_name(rel, man.files[rel])
+        if not new or new == rel or new in man.files or os.path.lexists(os.path.join(root, new)):
+            continue
+        src = os.path.join(root, rel)
+        if os.path.isfile(src):
+            os.makedirs(os.path.dirname(os.path.join(root, new)), exist_ok=True)
+            os.replace(src, os.path.join(root, new))
+        man.files[new] = man.files.pop(rel)
+        moved += 1
+    if moved:
+        man.save(man.params)
+    return moved
+
+
+def _video_ids(adb: Database) -> dict[str, int]:
+    try:
+        return {r["sha256"]: int(r["video_id"]) for r in adb.query_all(
+            "SELECT sha256, video_id FROM analysis_videos WHERE video_id IS NOT NULL")}
+    except Exception:  # noqa: BLE001 — старая схема
+        return {}
 
 
 def png_name(rel: str) -> str:

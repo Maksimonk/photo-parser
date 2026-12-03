@@ -1,20 +1,23 @@
-"""Запись пойманных картинок: проверка, хранение по содержимому, строка в SQLite.
+"""Запись пойманных картинок: проверка, хранение, строка в SQLite.
 
-Файлы лежат в ``raw_all`` по содержимому: ``raw_all/ab/cd/<sha256>.<ext>``.
-Имя — функция байтов, поэтому:
+Файлы лежат в ``raw_all`` плоско, по номеру фото (D-096): ``raw_all/<image_id>.<ext>``.
+Номер появляется только при записи строки, поэтому байты сначала ложатся во временную
+папку по содержимому — ``raw_all/.incoming/<sha256>.<ext>``:
 
 * повторная запись тех же байтов идемпотентна (файл уже есть — не пишем);
-* два процесса не могут затереть чужой файл (раньше номер брался из листинга);
+* два процесса не могут затереть чужой файл: номер выдаёт SQLite внутри транзакции;
 * файл, записанный перед ``kill -9`` до коммита строки, при следующей встрече
   тех же байтов просто «усыновляется», а не дублируется второй копией.
 
-Порядок записи: временный файл → fsync → атомарный rename → fsync каталога →
-одна транзакция SQLite (реестр ``image_files`` + строка ``images`` + связь
-дубликата + вхождение на странице). Обрыв в любой точке оставляет либо ничего,
-либо целый файл без строки (его подберёт следующая встреча или ``sweep``).
+Порядок записи: временный файл → fsync → атомарный rename в ``.incoming`` → одна транзакция
+SQLite (реестр ``image_files`` + строка ``images`` + переименование в ``<image_id>.<ext>`` +
+связь дубликата + вхождение на странице). Транзакция не прошла — файл возвращается в
+``.incoming``. Обрыв в любой точке оставляет либо ничего, либо целый файл без строки (его
+подберёт следующая встреча или ``sweep``).
 
-Старые файлы с 20-значными именами продолжают работать: в БД хранится путь.
-БД необязательна: без репозитория класс пишет только файлы.
+Старые раскладки (``ab/cd/<sha256>``, 20-значные имена) продолжают работать: в БД хранится
+путь; ``python -m scraper renumber-files`` переводит их на номера.
+БД необязательна: без репозитория класс пишет только файлы (``raw_all/<sha256>.<ext>``).
 """
 
 from __future__ import annotations
@@ -140,9 +143,27 @@ def next_run_number(runs: Optional[RunRepository] = None) -> int:
     return runs.max_run_id() + 1
 
 
-def content_path(all_dir: str, digest: str, ext: str) -> str:
-    """``raw_all/ab/cd/<sha256>.<ext>`` — два уровня по 256 каталогов."""
-    return os.path.join(all_dir, digest[:2], digest[2:4], f"{digest}{ext}")
+INCOMING_DIRNAME = ".incoming"
+
+
+def incoming_path(all_dir: str, digest: str, ext: str) -> str:
+    """Временное место байтов до номера: ``raw_all/.incoming/<sha256>.<ext>``."""
+    return os.path.join(all_dir, INCOMING_DIRNAME, f"{digest}{ext}")
+
+
+def is_incoming(rel_or_abs: str) -> bool:
+    return os.path.basename(os.path.dirname(rel_or_abs)) == INCOMING_DIRNAME
+
+
+def numbered_path(all_dir: str, image_id: int, ext: str) -> str:
+    """``raw_all/<image_id>.<ext>``; имя занято (тот же адрес отдал новые байты, старые
+    ещё нужны своим ссылкам) — ``<image_id>_2.<ext>``, ``_3``…"""
+    path = os.path.join(all_dir, f"{int(image_id)}{ext}")
+    n = 2
+    while os.path.lexists(path):
+        path = os.path.join(all_dir, f"{int(image_id)}_{n}{ext}")
+        n += 1
+    return path
 
 
 def _fsync_dir(directory: str) -> None:
@@ -181,6 +202,13 @@ def _atomic_write(path: str, body: bytes) -> None:
             except OSError:
                 pass
         raise
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def _is_fatal(exc: BaseException) -> bool:
@@ -403,7 +431,7 @@ class ImageStore:
         activity_log(
             "image_saved",
             url,
-            f"file={os.path.basename(global_path)} {info.width}x{info.height} "
+            f"file={os.path.basename(item.global_path)} {info.width}x{info.height} "
             f"size={len(body)} page={page_url}",
             level="ok",
         )
@@ -589,14 +617,15 @@ class ImageStore:
 
     def _file_location(self, digest: str, ext: str) -> str:
         """Куда положить байты: уже зарегистрированный файл того же содержимого
-        (например, старое 20-значное имя), иначе путь по sha256."""
-        if self.images is not None:
-            row = self.images.file_for_sha(digest)
-            if row is not None and row["path"]:
-                existing = os.path.join(config.data_dir(), row["path"])
-                if os.path.isfile(existing):
-                    return existing
-        return content_path(self.all_dir, digest, ext)
+        (старое имя тоже годится), иначе ``.incoming`` — номер дадут при записи строки."""
+        if self.images is None:
+            return os.path.join(self.all_dir, f"{digest}{ext}")
+        row = self.images.file_for_sha(digest)
+        if row is not None and row["path"]:
+            existing = os.path.join(config.data_dir(), row["path"])
+            if os.path.isfile(existing):
+                return existing
+        return incoming_path(self.all_dir, digest, ext)
 
     def _queue(
         self,
@@ -681,16 +710,22 @@ class ImageStore:
                 return 0
             batch = self._pending
             self._pending = []
+            moved: list[tuple[str, str]] = []  # (из .incoming, в номер) — откат при сбое
+            renamed: dict[str, str] = {}  # путь в .incoming → итоговый (для дублей той же пачки)
+            leftovers: list[str] = []  # байты в .incoming, которые уже лежат у другого владельца
             try:
                 ids: list[int] = []
                 with self.images.db.transaction():
                     for pending in batch:
+                        record = pending.record
+                        record.path = renamed.get(record.path, record.path)
+                        staged = None
                         if pending.file_row is not None:
-                            first = self.images.register_file(**pending.file_row)
-                            if not first:
-                                self._yield_to_owner(pending)
-                        image_id = self.images.save(pending.record)
+                            staged = self._register(pending, renamed, leftovers)
+                        image_id = self.images.save(record)
                         ids.append(image_id)
+                        if staged is not None:
+                            self._number_file(staged, image_id, pending, renamed, moved)
                         if pending.item is not None:
                             pending.item.db_id = image_id
                         original = pending.duplicate_of_item
@@ -701,18 +736,77 @@ class ImageStore:
                                 image_id, pending.occurrence_page, self.run_no
                             )
                     self._sync_run_progress()
+                for path in leftovers:
+                    _remove_quietly(path)
                 for digest_holder in batch:
                     item = digest_holder.item
                     if item is not None and item.db_id is not None:
+                        rel = digest_holder.record.path
+                        if rel and rel != config.relative_to_dataset(item.global_path):
+                            item.path = item.global_path = os.path.join(config.data_dir(), rel)
                         cached = self.known_sha.get(item.sha256)
                         if cached is not None and cached.item is item:
                             cached.image_id = item.db_id
+                            cached.path = rel or cached.path
                 return len(ids)
             except Exception:
-                # диск/БД отказали: вернём пачку в очередь — close() или следующий
-                # flush попробуют ещё раз, а не молча потеряют метаданные
+                # диск/БД отказали: файлы — обратно в .incoming, пачку — в очередь: close()
+                # или следующий flush попробуют ещё раз, а не молча потеряют метаданные
+                for src, dst in reversed(moved):
+                    try:
+                        os.replace(dst, src)
+                    except OSError:
+                        pass
+                back = {new: old for old, new in renamed.items()}
+                for pending in batch:
+                    if pending.file_row is not None:
+                        pending.record.path = pending.file_row["path"]
+                    else:
+                        pending.record.path = back.get(pending.record.path, pending.record.path)
                 self._pending = batch + self._pending
                 raise
+
+    def _register(self, pending: _Pending, renamed: dict[str, str], leftovers: list[str]) -> Optional[str]:
+        """Реестр файлов для новой картинки. Вернёт путь в ``.incoming``, если файл надо
+        переименовать в номер строки (мы — первый владелец этих байтов)."""
+        row = pending.file_row
+        record = pending.record
+        staged = row["path"] if is_incoming(row["path"]) else None
+        if staged is None:
+            if not self.images.register_file(**row):
+                self._yield_to_owner(pending)
+            return None
+        existing = self.images.file_for_sha(row["sha256"])
+        if existing is not None and existing["path"] != staged and os.path.isfile(
+                os.path.join(config.data_dir(), existing["path"])):
+            # те же байты уже сохранил другой писатель (другой воркер, поток загрузчика):
+            # путь реестра не трогаем, наша копия в .incoming не нужна
+            self.images.register_file(**{**row, "path": existing["path"]})
+            record.path = existing["path"]
+            self._yield_to_owner(pending)
+            leftovers.append(os.path.join(config.data_dir(), staged))
+            renamed[staged] = record.path
+            return None
+        self.images.register_file(**row)
+        return staged
+
+    def _number_file(self, staged: str, image_id: int, pending: _Pending,
+                     renamed: dict[str, str], moved: list[tuple[str, str]]) -> None:
+        """``.incoming/<sha>.<ext>`` → ``<image_id>.<ext>``; путь — в реестре и строке."""
+        src = os.path.join(config.data_dir(), staged)
+        if not os.path.isfile(src):
+            return  # байты уже унёс другой писатель — строка останется на его пути
+        ext = os.path.splitext(staged)[1]
+        dst = numbered_path(self.all_dir, image_id, ext)
+        os.replace(src, dst)
+        moved.append((src, dst))
+        _fsync_dir(os.path.dirname(dst))
+        rel = config.relative_to_dataset(dst)
+        self.images.db.execute("UPDATE image_files SET path = ? WHERE sha256 = ?",
+                               (rel, pending.file_row["sha256"]))
+        self.images.db.execute("UPDATE images SET path = ? WHERE image_id = ?", (rel, image_id))
+        pending.record.path = rel
+        renamed[staged] = rel
 
     def _yield_to_owner(self, pending: _Pending) -> None:
         """Те же байты успел сохранить другой писатель (поток загрузчика, другой

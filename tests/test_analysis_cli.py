@@ -87,7 +87,7 @@ def test_paths(dataset, monkeypatch, tmp_path):
     monkeypatch.setenv("PHOTO_PARSER_EXPORT_DIR", str(tmp_path / "e"))
     assert models_dir() == str(tmp_path / "m")
     assert export_dir() == str(tmp_path / "e")
-    assert lock_path() == os.path.join(str(dataset), "database", "analysis.lock")
+    assert lock_path() == os.path.join(str(dataset), "database", "run", "analysis.lock")
     assert settings_path() == os.path.join(str(dataset), "database", "analysis_settings.json")
 
 

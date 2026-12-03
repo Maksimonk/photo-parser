@@ -270,7 +270,7 @@ def test_video_mode_on_a_real_page(site, chromium, db, mode):
     assert len(rows) == 1 and rows[0]["source_url"].endswith("/video/clip.mp4")
     path = os.path.join(config.data_dir(), rows[0]["path"])
     assert os.path.getsize(path) == rows[0]["file_size"] > 10_000
-    assert rows[0]["path"].startswith(os.path.join("collector", "videos", rows[0]["sha256"][:2]))
+    assert rows[0]["path"] == os.path.join("collector", "videos", f"{rows[0]['video_id']}.mp4")  # по номеру (D-096)
 
 
 def test_job_taken_after_stop_goes_back_to_queue(site, db):

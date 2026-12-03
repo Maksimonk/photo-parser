@@ -73,7 +73,7 @@ def test_clean_all_removes_db_and_raw_dirs(dataset):
     (sorted_cats / "keep").mkdir()
     wal = f"{db_path}-wal"
     open(wal, "wb").close()
-    lock = dataset / "database" / "dashboard.lock"
+    lock = dataset / "database" / "run" / "dashboard.lock"  # замки — в run/ (D-096)
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text("{}", encoding="utf-8")
     errors_log = dataset / "database" / "errors.log"

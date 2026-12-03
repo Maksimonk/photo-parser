@@ -16,7 +16,7 @@ def _touch(path: str, text: str = "{}") -> None:
         fh.write(text)
 
 
-def test_locks_live_in_run_dir():
+def test_locks_live_in_run_dir(dataset):
     run = config.run_dir()
     assert os.path.dirname(config.collector_lock_path()) == run
     assert os.path.dirname(config.dashboard_lock_path()) == run
@@ -24,7 +24,7 @@ def test_locks_live_in_run_dir():
     assert config.analysis_follow_lock_path().endswith(os.path.join("run", "analysis.follow.lock"))
 
 
-def test_lock_held_at_old_place_counts_as_busy():
+def test_lock_held_at_old_place_counts_as_busy(dataset):
     """Процесс прежней версии держит замок рядом с базой — новая версия его видит и не берёт свой."""
     old = os.path.join(config.database_dir(), "collector.lock")
     holder = ProcessLock(old, purpose="old version").acquire()

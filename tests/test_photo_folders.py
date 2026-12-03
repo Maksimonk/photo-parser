@@ -240,10 +240,11 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     stats = sync()
     assert stats == {"raw": 2, "faces": 4, "annotated": 2, "removed": 0, "errors": 0, "leveled": 0}
     raw = sorted(os.listdir(os.path.join(out, "raw", "example.com")))
-    assert raw[0] == f"{team.image_id:06d}_Сборная_2026.png"  # подпись в имени, «/» убран
+    assert raw == sorted([f"{team.image_id}.png", f"{close.image_id}.png"])  # имя — только номер фото (D-096)
     # раскладка по решению: годные — faces/accepted/<домен>/
     # кроп-исходник (лицо во весь снимок): тот же кадр «как на документы», поля за краем — чёрные
-    close_crop = cv2.imread(os.path.join(out, "faces", "accepted", "example.com", f"{close.image_id:06d}_closeup_face1.jpg"))
+    close_fid = adb.query_one("SELECT face_id FROM faces WHERE sha256 = ?", (close.sha256,))["face_id"]
+    close_crop = cv2.imread(os.path.join(out, "faces", "accepted", "example.com", f"{close_fid}.jpg"))
     assert close_crop.shape[0] > 120 and abs(close_crop.shape[1] / close_crop.shape[0] - 0.75) < 0.02
     level = adb.query_one("SELECT note FROM face_level WHERE face_id = (SELECT face_id FROM faces WHERE sha256 = ?)",
                           (close.sha256,))
@@ -258,13 +259,16 @@ def test_sync_writes_raw_faces_and_annotated(dataset, tmp_path):
     sync()
     faces_dir = os.path.join(out, "faces", "accepted", "example.com")
     blurry_dir = os.path.join(out, "faces", "rejected", "blurry", "example.com")
-    names = sorted(n for n in os.listdir(faces_dir) if "Сборная" in n)
-    # 4 рамки, ложное (low_confidence) — не лицо: 3 файла, по одному на человека; размытое — в rejected/blurry
-    assert names == [f"{team.image_id:06d}_Сборная_2026_face{n}.jpg" for n in (1, 2)]
-    assert os.listdir(blurry_dir) == [f"{team.image_id:06d}_Сборная_2026_face3.jpg"]
+    team_ids = {r["x"]: r["face_id"] for r in adb.query_all("SELECT x, face_id FROM faces WHERE sha256 = ?",
+                                                             (team.sha256,))}
+    names = sorted((n for n in os.listdir(faces_dir) if n != f"{close_fid}.jpg"), key=lambda n: int(n[:-4]))
+    # 4 рамки, ложное (low_confidence) — не лицо: 3 файла, по одному на человека; размытое — в rejected/blurry;
+    # имя кропа — номер лица (face_id)
+    assert names == [f"{team_ids[x]}.jpg" for x in (20, 120)]
+    assert os.listdir(blurry_dir) == [f"{team_ids[220]}.jpg"]
     face = cv2.imread(os.path.join(faces_dir, names[0]))
     assert abs(face.shape[1] - 40 * 1.4) <= 2 and abs(face.shape[1] / face.shape[0] - 0.75) < 0.03
-    ann = cv2.imread(os.path.join(out, "annotated", "example.com", f"{team.image_id:06d}_Сборная_2026.jpg"))
+    ann = cv2.imread(os.path.join(out, "annotated", "example.com", f"{team.image_id}.jpg"))
     assert ann.shape[:2] == (240, 320)
     # повторный запуск — ничего нового
     assert sync() == {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "leveled": 0}
@@ -345,3 +349,27 @@ def test_crop_is_rebuilt_when_a_neighbour_face_goes_away(dataset, tmp_path):
     manifest = json.load(open(os.path.join(out, "faces", ".manifest.json"), encoding="utf-8"))
     assert len(manifest["files"]) == 1 and ";hide=" not in next(iter(manifest["files"].values()))
     adb.close()
+
+
+def test_legacy_names_are_renamed_not_rebuilt(dataset, tmp_path):
+    """Прежние имена (номер_подпись_faceN) — переименовываются на месте, кроп не пересчитывается."""
+    out = tmp_path / "photos"
+    faces = out / "faces" / "accepted" / "example.com"
+    faces.mkdir(parents=True)
+    (faces / "003679_Сборная_face2.jpg").write_bytes(b"crop")
+    (faces / "чужой_face1.jpg").write_bytes(b"x")  # не из манифеста — не трогаем
+    json.dump({"params": "p", "files": {"accepted/example.com/003679_Сборная_face2.jpg": "41:p:1,2,3,4,0.0"}},
+              open(out / "faces" / ".manifest.json", "w", encoding="utf-8"))
+    ann = out / "annotated" / "example.com"
+    ann.mkdir(parents=True)
+    (ann / "003679_Сборная.jpg").write_bytes(b"ann")
+    json.dump({"params": "v", "files": {"example.com/003679_Сборная.jpg": "[]"}},
+              open(out / "annotated" / ".manifest.json", "w", encoding="utf-8"))
+
+    man = folders._Manifest(str(out / "faces"))
+    assert folders._rename_legacy(str(out / "faces"), man, folders._legacy_face_name) == 1
+    assert sorted(os.listdir(faces)) == ["41.jpg", "чужой_face1.jpg"] and (faces / "41.jpg").read_bytes() == b"crop"
+    assert folders._Manifest(str(out / "faces")).files == {"accepted/example.com/41.jpg": "41:p:1,2,3,4,0.0"}
+    man = folders._Manifest(str(out / "annotated"))
+    assert folders._rename_legacy(str(out / "annotated"), man, folders._legacy_photo_name) == 1
+    assert os.listdir(ann) == ["3679.jpg"]

@@ -1031,6 +1031,19 @@ def cmd_sweep(ns: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_renumber_files(ns: argparse.Namespace) -> int:
+    """Старые сырые файлы (папки ab/cd по sha256) — плоско, по номеру фото (D-096)."""
+    from .renumber import Busy, run_renumber
+
+    try:
+        report = run_renumber(apply=ns.apply, db_path=ns.db or None)
+    except Busy as exc:
+        print(f"[!] {exc}")
+        return EXIT_PROBLEMS
+    print(report.render())
+    return EXIT_OK
+
+
 def cmd_migrate(ns: argparse.Namespace) -> int:
     from .maintenance import migrate
 
@@ -1383,6 +1396,11 @@ def build_parser() -> argparse.ArgumentParser:
     sw = sub.add_parser("sweep", help="сироты: отчёт; --apply — убрать (файлы в карантин)")
     sw.add_argument("--apply", action="store_true")
     sw.set_defaults(func=cmd_sweep)
+
+    rn = sub.add_parser("renumber-files",
+                        help="сырые фото и видео — плоско, по номеру: raw_all/<номер>.<ext>; --apply — перенести")
+    rn.add_argument("--apply", action="store_true")
+    rn.set_defaults(func=cmd_renumber_files)
 
     mg = sub.add_parser("migrate", help="перевести БД на новую схему с бэкапом и сверкой")
     mg.add_argument("--dry-run", action="store_true", help="на копии, оригинал не трогать")

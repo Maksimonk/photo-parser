@@ -18,7 +18,7 @@ from parser.db import (
     apply_migrations,
     initialize_database,
 )
-from parser.storage import ImageStore, StorageFatal, content_path
+from parser.storage import ImageStore, StorageFatal
 
 
 def store_for(images, **kw):
@@ -63,10 +63,13 @@ def test_file_written_but_row_lost_is_adopted_not_duplicated(dataset, images, mo
     fresh = store_for(images)  # «перезапуск процесса»
     item = add(fresh, body, "https://cdn.example.com/a.png")
     assert item is not None
-    assert all_files(config.raw_all_dir()) == files
+    assert "/.incoming/" in files[0]  # до номера байты лежат во временной папке
+    now = all_files(config.raw_all_dir())
+    assert len(now) == 1 and now[0] == item.global_path  # сирота усыновлена и получила номер
     row = images.find_by_url("https://cdn.example.com/a.png")
     assert row["download_status"] == "downloaded"
-    assert os.path.join(config.data_dir(), row["path"]) == files[0]
+    assert os.path.join(config.data_dir(), row["path"]) == now[0]
+    assert os.path.basename(now[0]) == f"{row['image_id']}.png"
     assert images.file_for_sha(item.sha256)["path"] == row["path"]
 
 
@@ -146,7 +149,7 @@ def test_missing_registered_file_is_rewritten_by_content(dataset, images):
     again = store_for(images)
     item2 = add(again, body, "https://cdn.example.com/b.png")
     assert item2 is not None and os.path.isfile(item2.global_path)
-    assert item2.global_path == content_path(config.raw_all_dir(), item.sha256, ".png")
+    assert item2.global_path == os.path.join(config.raw_all_dir(), f"{item2.db_id}.png")
 
 
 def test_same_url_new_content_clears_stale_duplicate_link(dataset, images):

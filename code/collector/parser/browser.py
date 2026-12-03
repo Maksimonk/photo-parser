@@ -327,10 +327,18 @@ def adaptive_scroll(
     humanize: Optional[Humanize] = None,
     confirm_extend: Optional[ConfirmExtend] = None,
     stay: Optional[StayOnPage] = None,
+    known_stop: int = 0,
+    report: Optional[dict[str, Any]] = None,
 ) -> tuple[int, bool]:
     """Крутим ленту, пока приходят новые картинки или растёт страница.
 
     ``stay`` — сторож «не уходить со страницы»: документ сменился — стоп сразу.
+
+    ``known_stop`` (D-097): лента растёт, а ``known_stop`` экранов подряд приходят только уже
+    собранные фото (повторы по sha256, ни одного нового) — дальше она уже собрана, стоп.
+    0 — правило выключено (прошлый заход не докрутил ленту до конца: крутим глубже).
+    ``report`` — сюда пишется итог: ``reason`` (end / known / limit / left), ``grew`` (лента росла),
+    ``clicks`` («Показать ещё» / «Далее»).
 
     Останавливаемся, когда idle_rounds подряд ничего нового не появилось
     (лента закончилась) либо сработал лимит по числу прокруток/времени/картинок.
@@ -435,6 +443,12 @@ def adaptive_scroll(
 
     try_accept_cookies(page, wait_ms=0)
     try_dismiss_auth(page)
+    out = report if report is not None else {}
+    out.setdefault("clicks", 0)
+    out.setdefault("grew", False)
+    out["reason"] = "end"
+    saved_prev, dups_prev = len(store.saved), int(getattr(store, "skipped_duplicates", 0) or 0)
+    known_streak = 0  # экранов подряд: лента подгружает, но только уже собранное
     first_height = last_height  # высота не растёт — страница конечная, а не бесконечная лента
     extend_top = 0  # позиция при прошлом продлении: продлеваем, только если прокрутка движется
     at_bottom = False  # прошлый шаг упёрся в дно
@@ -469,6 +483,7 @@ def adaptive_scroll(
             decided = offer("scrolls")
             if decided is None:
                 limited = True
+                out["reason"] = "limit"
                 break
             apply_extra("scrolls", *decided)
             continue
@@ -482,6 +497,7 @@ def adaptive_scroll(
             decided = offer("seconds")
             if decided is None:
                 limited = True
+                out["reason"] = "limit"
                 break
             apply_extra("seconds", *decided)
             continue
@@ -495,6 +511,7 @@ def adaptive_scroll(
             decided = offer("images")
             if decided is None:
                 limited = True
+                out["reason"] = "limit"
                 break
             apply_extra("images", *decided)
             continue
@@ -524,6 +541,7 @@ def adaptive_scroll(
             )
         if stay is not None and stay.should_stop():
             print("[*] Стоп прокрутки: страница сменилась (клик увёл на другую) — возвращаюсь")
+            out["reason"] = "left"
             break
 
         count = len(store.saved)
@@ -533,6 +551,21 @@ def adaptive_scroll(
         got_new = seen > last_count
         at_bottom = bool(state.get("atBottom"))
 
+        if grew:
+            out["grew"] = True
+        dups_now = int(getattr(store, "skipped_duplicates", 0) or 0)
+        if count > saved_prev:
+            known_streak = 0
+        elif (got_new or grew) and dups_now > dups_prev:
+            known_streak += 1
+        saved_prev, dups_prev = count, dups_now
+        if known_stop and known_streak >= known_stop:
+            print(f"[*] Стоп: дальше лента уже собрана — {known_streak} экранов подряд только уже известные фото "
+                  f"(прокруток: {scrolls}, картинок: {count})")
+            activity_log("scroll_stop", page.url, f"reason=known screens={known_streak} scrolls={scrolls} images={count}")
+            out["reason"] = "known"
+            break
+
         if got_new or grew:
             idle = 0
         elif at_bottom:
@@ -541,8 +574,10 @@ def adaptive_scroll(
             ) if clicks_ok else 0
             if stay is not None and stay.should_stop():
                 print("[*] Стоп прокрутки: страница сменилась (клик увёл на другую) — возвращаюсь")
+                out["reason"] = "left"
                 break
             if more:
+                out["clicks"] += more
                 idle = 0
                 last_height = max(last_height, page_scroll_height(page))
                 last_count = page_images()
@@ -1546,37 +1581,62 @@ _MARK_LOAD_MORE_JS = """() => {
   const textRe = /показать\\s*ещ[её]|загрузить\\s*ещ[её]|load\\s*more|show\\s*more|more\\s*(posts|articles|items)|ещ[её]\\s*↓/i;
   const classRe = /show-more|load-more|loadmore|showmore|show_more|load_more|more-btn/i;
   const skip = /запис|купить|оплат|отправ|войти|login|sign.?in|logout|cookie|согласи|закрыть|удалить|скачать|download/i;
+  // «следующая страница» без адреса (D-097): посты меняются на месте — нажимать, как «Показать ещё»;
+  // только внутри пагинации (или rel=next), чтобы не листать слайдеры и галереи
+  const nextRe = /^(далее|дальше|следующая( страница)?|вперёд|вперед|ещё новости|next( page)?|older( posts| entries)?|›|»|→|>)$/i;
+  const pagerRe = /pagin|pager|page-numbers|nav-links|navigation|pages/i;
+  const inPager = (el) => {
+    for (let p = el, i = 0; p && i < 5; p = p.parentElement, i++) {
+      const id = ((typeof p.className === 'string' ? p.className : '') + ' ' + (p.id || '') + ' '
+        + (p.getAttribute('aria-label') || '') + ' ' + (p.getAttribute('role') || ''));
+      if (pagerRe.test(id)) return true;
+    }
+    return false;
+  };
+  const realHref = (href) => href && href !== '#' && !href.startsWith('#') && !href.toLowerCase().startsWith('javascript:');
   let n = 0;
-  for (const el of document.querySelectorAll('button, [role="button"], a[href]')) {
+  for (const el of document.querySelectorAll('button, [role="button"], a[href], a:not([href])')) {
     el.removeAttribute('data-parser-more');
+    el.removeAttribute('data-parser-more-kind');
     if (el.getAttribute('data-parser-more-done') === '1') continue;
     const label = ((el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '')
       .replace(/\\s+/g, ' ').trim());
     const cls = (typeof el.className === 'string' ? el.className : '').toString();
     const slug = (el.getAttribute('data-slug') || '').toLowerCase();
     if (skip.test(label)) continue;
+    const href = el.tagName === 'A' ? (el.getAttribute('href') || '') : '';
     const looks = textRe.test(label) || classRe.test(cls) || slug === 'more'
       || el.hasAttribute('data-load-more');
-    if (!looks) continue;
-    if (el.tagName === 'A') {
-      const href = el.getAttribute('href') || '';
-      if (href && href !== '#' && !href.startsWith('#') && !href.toLowerCase().startsWith('javascript:')) {
-        try {
-          const u = new URL(href, location.href);
-          if (u.origin !== location.origin || u.pathname !== location.pathname) continue;
-        } catch (e) { continue; }
-      }
+    // кнопка «далее» с настоящим адресом — это ссылка: её возьмёт обход (?page=2, /page/2/)
+    const next = !looks && !realHref(href) && (nextRe.test(label) || el.getAttribute('rel') === 'next')
+      && (inPager(el) || el.getAttribute('rel') === 'next');
+    if (!looks && !next) continue;
+    if (el.tagName === 'A' && realHref(href)) {
+      try {
+        const u = new URL(href, location.href);
+        if (u.origin !== location.origin || u.pathname !== location.pathname) continue;
+      } catch (e) { continue; }
     }
     el.setAttribute('data-parser-more', '1');
+    if (next) el.setAttribute('data-parser-more-kind', 'next');
     n += 1;
   }
   return n;
 }"""
 
 
+# сколько разных адресов видела страница за всё время: растёт и когда лента дописывается, и когда
+# «Далее» меняет посты на месте (число ссылок в DOM тогда то же)
+_SEEN_HREFS_JS = """() => {
+  const seen = window.__ppSeenHrefs || (window.__ppSeenHrefs = new Set());
+  for (const a of document.querySelectorAll('a[href]')) seen.add(a.href);
+  return seen.size;
+}"""
+
+
 def _dom_href_count(page) -> int:
     try:
-        return int(page.evaluate("document.querySelectorAll('a[href]').length") or 0)
+        return int(page.evaluate(_SEEN_HREFS_JS) or 0)
     except Exception:  # noqa: BLE001
         return 0
 
@@ -1626,6 +1686,10 @@ def click_load_more(
             break
         before = _load_more_progress(page, store)
         try:
+            is_next = target.get_attribute("data-parser-more-kind", timeout=500) == "next"
+        except Exception:  # noqa: BLE001
+            is_next = False
+        try:
             target.scroll_into_view_if_needed(timeout=1500)
         except Exception:  # noqa: BLE001
             pass
@@ -1647,11 +1711,16 @@ def click_load_more(
         clicked += 1
         page.wait_for_timeout(pause_ms)
         after = _load_more_progress(page, store)
-        grew = after > before
+        grew = any(a > b for a, b in zip(after, before, strict=False))
         if grew:
             idle = 0
             _safe_emit_hrefs(page, on_hrefs)
-            print(f"[*] «Показать ещё»: клик {clicked}, лента выросла")
+            if is_next:
+                # посты заменились на месте: наверх — ленивые фото новой страницы подгрузятся при прокрутке
+                scroller.reset(page)
+                print(f"[*] «Далее»: клик {clicked}, на странице новые посты")
+            else:
+                print(f"[*] «Показать ещё»: клик {clicked}, лента выросла")
         else:
             try:
                 target.evaluate("el => el.setAttribute('data-parser-more-done', '1')")
@@ -2057,11 +2126,6 @@ def collect_dom_candidates(page) -> list[tuple[str, str]]:
         },
     )
     return [(str(url), str(kind)) for url, kind in (raw or [])]
-
-
-def collect_largest_srcset_urls(page) -> list[str]:
-    """URL кандидатов из DOM (см. ``collect_dom_candidates``)."""
-    return [url for url, _kind in collect_dom_candidates(page)]
 
 
 def collect_dom_image_meta(page) -> dict[str, dict[str, Any]]:
@@ -2532,9 +2596,15 @@ def _capture_page(
             except Exception:  # noqa: BLE001
                 return (-1, -1, len(store.saved))
 
+        from . import feeds
+
+        feed_db = store.images.db if getattr(store, "images", None) is not None else None
+        feed_report: dict[str, Any] = {}
+        feed_scrolls, feed_saved0 = 0, len(store.saved)
+        known_stop = feeds.known_stop_for(feed_db, url)
         for i in range(1, max(1, scroll_passes) + 1):
             print(f"[*] Скролл, проход {i}/{scroll_passes} …")
-            _, limited = adaptive_scroll(
+            done_scrolls, limited = adaptive_scroll(
                 page, capture, store,
                 idle_rounds=idle_rounds,
                 max_scrolls=max_scrolls,
@@ -2545,7 +2615,14 @@ def _capture_page(
                 humanize=motion,
                 confirm_extend=confirm_extend,
                 stay=stay,
+                known_stop=known_stop,
+                report=feed_report,
             )
+            feed_scrolls += done_scrolls
+            if feed_report.get("reason") == "known":
+                feeds.record(feed_db, url, feed_report, scrolls=feed_scrolls,
+                             new_images=len(store.saved) - feed_saved0)
+                break  # дальше уже собрано — второй проход не нужен
             shape_scrolled = page_shape()
             if stay.check():
                 continue  # вернулись на страницу — следующий проход прокрутки
@@ -2557,6 +2634,9 @@ def _capture_page(
             stay.check()
             wait_until_quiet(page, capture, quiet_ms=quiet_ms)
             _safe_emit_hrefs(page, on_hrefs)
+            if limited or i == scroll_passes or page_shape() == shape_scrolled:
+                feeds.record(feed_db, url, feed_report, scrolls=feed_scrolls,
+                             new_images=len(store.saved) - feed_saved0)
             if limited:
                 break
             if i < scroll_passes and page_shape() == shape_scrolled:

@@ -52,6 +52,9 @@ def _isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("PHOTO_PARSER_ENV", str(tmp_path / "absent.env"))
     monkeypatch.delenv("PHOTO_PARSER_CLEAN_PASSWORD_HASH", raising=False)
     monkeypatch.delenv("PHOTO_PARSER_UNATTENDED", raising=False)
+    # замок своего сбора записывается в окружение процесса (для воркеров) — между тестами не переносить
+    monkeypatch.delenv("PHOTO_PARSER_COLLECTOR_LOCK", raising=False)
+    monkeypatch.delenv("PHOTO_PARSER_DASHBOARD_LOCK", raising=False)
     # вежливая пауза между страницами одного домена в тестах не нужна
     monkeypatch.setenv("PHOTO_PARSER_MIN_DOMAIN_DELAY", "0")
     monkeypatch.setenv("PHOTO_PARSER_DASHBOARD", "0")

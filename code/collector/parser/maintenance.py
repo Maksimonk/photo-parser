@@ -26,6 +26,7 @@ from typing import Any, Optional
 from . import config
 from .activity import log as activity_log
 from .db.repository import effective_run
+from .storage import is_incoming
 from .db import (
     LATEST_VERSION,
     Database,
@@ -200,8 +201,10 @@ def sweep(db: Database, *, apply: bool = False, tmp_min_age: float = TMP_MIN_AGE
         r["path"]
         for r in db.query_all("SELECT path FROM image_files")
     } | {r["path"] for r in db.query_all("SELECT DISTINCT path FROM images WHERE path IS NOT NULL")}
+    # .incoming — байты до номера (D-096): свежие ещё ждут записи строки другим процессом
     orphans = sorted(
         p for p in _walk_files(raw_all) if not p.endswith(TMP_SUFFIX) and _rel(p) not in known
+        and not (is_incoming(p) and now - os.path.getmtime(p) < tmp_min_age)
     )
     report.checks["файлы без строк"] = len(orphans)
     if orphans and apply:

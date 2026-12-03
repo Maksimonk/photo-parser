@@ -156,7 +156,7 @@ _COLLECTOR: dict[str, dict[str, Any]] = {
                             "NULL — ссылка ни в какую такую пачку не попадала"),
     },
     "image_files": {
-        "_": "Файлы по содержимому: один sha256 — один файл на диске.",
+        "_": "Реестр файлов: один sha256 — один файл на диске (raw_all/<номер фото>.<ext>, D-096).",
         "sha256": _c("SHA-256 содержимого"),
         "path": _c("Путь к файлу относительно каталога данных"),
         "file_size": _c("Размер", "bytes"),
@@ -221,7 +221,7 @@ _COLLECTOR: dict[str, dict[str, Any]] = {
         "first_seen_at": _c("Когда впервые замечена здесь", E),
     },
     "videos": {
-        "_": "Скачанные видео (режим кадров): файл по содержимому.",
+        "_": "Скачанные видео (режим кадров): файл videos/<номер видео>.<ext>, одни байты — один файл.",
         "video_id": _c("Номер видео"),
         "source_url": _c("Адрес видео"),
         "source_url_key": _c("Нормализованный адрес (уникален)"),
@@ -233,6 +233,25 @@ _COLLECTOR: dict[str, dict[str, Any]] = {
         "content_type": _c("MIME-тип"),
         "run_id": _c("Прогон (runs.run_id)"),
         "created_at": _c("Создано", E),
+    },
+    "feed_pages": {
+        "_": "Ленты (D-097): страницы, которые росли при прокрутке или листались «Показать ещё» / «Далее».",
+        "url_key": _c("Ключ страницы (как links.url_key)"),
+        "url": _c("Адрес ленты"),
+        "reached_end": _c("Прошлый заход дошёл до конца ленты (1) или упёрся в лимит (0)",
+                          note="1 — в следующий раз прокрутка остановится, когда пойдёт только уже собранное"),
+        "stop_reason": _c("Чем закончилась прокрутка: end — конец ленты, known — дальше уже собрано, "
+                          "limit — лимит, left — ушли со страницы"),
+        "scrolls": _c("Прокруток в прошлый заход"),
+        "new_images": _c("Новых фото в прошлый заход"),
+        "visits": _c("Сколько раз лента разбиралась"),
+        "updated_at": _c("Последний разбор", E),
+    },
+    "collector_meta": {
+        "_": "Служебные отметки базы сбора: например, версия алгоритма разбора страниц (crawl_algo, D-097).",
+        "key": _c("Имя отметки"),
+        "value": _c("Значение",
+                    note="crawl_algo новее в коде — разобранные страницы один раз ставятся в очередь заново"),
     },
     "v_image_full": {
         "_": "Представление: картинка вместе с её файлом (images ⨝ image_files).",
@@ -860,6 +879,7 @@ TIME_COLUMNS: dict[str, dict[str, str]] = {
         "runs": "started_at", "blocked_attempts": "attempted_at", "images": "created_at",
         "links": "discovered_at", "image_files": "first_seen_at", "downloads": "updated_at",
         "sites": "updated_at", "image_occurrences": "first_seen_at", "videos": "created_at",
+        "feed_pages": "updated_at",
         "schema_migrations": "applied_at",
     },
     ANALYSIS: {

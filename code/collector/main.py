@@ -926,6 +926,13 @@ def _run_capture_locked(args, images, runs, links) -> int:
         if reclaimed:
             print(f"[*] Вернул в очередь брошенные страницы (parsing после обрыва): {reclaimed}")
             activity_log("queue_reclaim", "links", f"count={reclaimed}", level="ok")
+        # алгоритм разбора новее, чем у разобранных страниц (обновление кода): ещё раз теми же ссылками
+        from parser.algo_version import requeue_after_algo_change
+
+        again = requeue_after_algo_change(links.db)
+        if again:
+            print(f"[*] Алгоритм разбора обновился — разобранные страницы ещё раз в очереди: {again} "
+                  "(уже скачанные фото второй раз не пишутся)")
 
     if queue_only and links is not None and not links.iter_queue():
         print("[*] очередь пуста: нет неспарсенных ссылок")

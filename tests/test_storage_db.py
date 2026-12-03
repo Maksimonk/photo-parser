@@ -10,7 +10,7 @@ import pytest
 from conftest import make_png
 
 from parser import config
-from parser.storage import ImageStore, content_path, next_run_number
+from parser.storage import ImageStore, next_run_number
 
 
 def store_for(run_no: int, images=None, **kwargs) -> ImageStore:
@@ -34,8 +34,8 @@ def test_photo_is_written_to_raw_all(dataset, images):
     store.flush()
 
     assert os.path.isfile(item.path) and item.path == item.global_path
-    # хранение по содержимому: raw_all/ab/cd/<sha256>.png
-    assert item.global_path == content_path(config.raw_all_dir(), item.sha256, ".png")
+    # плоско, по номеру фото: raw_all/<image_id>.png (D-096)
+    assert item.global_path == os.path.join(config.raw_all_dir(), f"{item.db_id}.png")
 
 
 def test_one_by_one_beacon_is_not_saved(dataset, images):
@@ -58,9 +58,8 @@ def test_row_is_created_with_technical_metadata(dataset, images):
     assert row["sha256"] == item.sha256 and row["file_size"] == item.size_bytes
     assert row["run_id"] == 1
     # путь относительный от корня датасета — датасет переносим между машинами
-    assert row["path"] == os.path.join(
-        "collector", "raw_all", item.sha256[:2], item.sha256[2:4], f"{item.sha256}.png"
-    )
+    assert row["path"] == os.path.join("collector", "raw_all", f"{row['image_id']}.png")
+    assert images.file_for_sha(item.sha256)["path"] == row["path"]
     assert not os.path.isabs(row["path"])
 
 
@@ -242,7 +241,7 @@ def test_existing_numbered_files_are_never_overwritten(dataset, images):
 
     store = store_for(1, images)
     item = add(store, make_png(), "https://cdn.example.com/next.png")
-    assert item.global_path == content_path(all_dir, item.sha256, ".png")
+    assert item.global_path == os.path.join(all_dir, f"{item.db_id}.png")
     for number in (1, 2, 6, 7, 8):
         with open(os.path.join(all_dir, f"{number:020d}.png"), "rb") as f:
             assert f.read() == b"x"

@@ -197,7 +197,8 @@ def test_folders_read_avif_gif_and_fill_transparency_gray(dataset, tmp_path):
     stats = sync()
     assert stats["errors"] == 0 and stats["faces"] == 3 and stats["annotated"] == 3
     faces_dir = os.path.join(out, "faces", "accepted", "example.com")
-    cut_name = next(n for n in os.listdir(faces_dir) if "cut" in n)
+    cut_face = adb.query_one("SELECT face_id FROM faces WHERE image_id = ?", (items[2].image_id,))["face_id"]
+    cut_name = f"{cut_face}.jpg"  # кроп назван номером лица (D-096)
     crop = cv2.imread(os.path.join(faces_dir, cut_name))
     # кадр начинается левее фото (x0 = −8): там чёрное поле, а прозрачное внутри фото — серое
     assert np.abs(crop[3, 20].astype(int) - 128).max() <= 3  # прозрачное — серое (было чёрное)
