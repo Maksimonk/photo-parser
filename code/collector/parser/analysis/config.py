@@ -39,6 +39,8 @@ MIN_FACE_FRAME_PX = 400
 # высота самого лица (линия роста волос — подбородок, D-078) с D-084 — только фильтр в «Лицах»:
 # по умолчанию не отбор (0); задать порог можно в настройках, как раньше
 MIN_FACE_HEIGHT_PX = 0
+# резкая высота лица (D-095): до какой высоты лицо можно уменьшить, чтобы оно стало резким; ниже — «размыто»
+MIN_SHARP_HEIGHT_PX = 300
 # фото без лиц — в карантин после прохода анализа (D-078): владелец — включено по умолчанию;
 # тесты выключают заранее (conftest), свои — с явной настройкой
 AUTO_DELETE_NO_FACE = True
@@ -113,6 +115,8 @@ class AnalysisConfig:
     # размытие σ=1 ≈24, σ=2 ≈8, σ=3 ≈3.5; лицо 36 px резкий ≈31)
     sharpness_scale: float = 20.0
     blur_min_sharpness: float = 12.0  # ниже — blurry (отсекает размытие от σ≈2)
+    # резкая высота лица, px (D-095: высота × min(1, 2 / размытие в px снимка)); ниже — blurry; 0 — не проверять
+    min_sharp_height_px: int = field(default_factory=lambda: MIN_SHARP_HEIGHT_PX)
     # обученная оценка качества лица (face_quality, 0–100) ниже — low_quality; None — порог из
     # `python -m scraper quality select` (configs/quality_thresholds.yaml), 0 — не проверять
     min_face_quality: Optional[float] = None

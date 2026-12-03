@@ -386,6 +386,85 @@ def sharpness_for_blur(degree: float) -> float:
     return float(BLUR_SHARP_HI * math.exp(-d * math.log(BLUR_SHARP_HI / BLUR_SHARP_LO)))
 
 
+# --- размытие в пикселях снимка и «резкая высота» лица (D-095) ---------------------------------------
+#
+# Резкость выше мерится на кропе 112×112: крупное, но не в фокусе лицо (№31069: 825 px, размытие ≈ 8 px)
+# после уменьшения выглядит резким. Здесь размытие меряется в пикселях самого снимка — выбором масштаба
+# (Lindeberg): у края, размытого гауссианой σ, нормированный градиент √s·|∇(I∗g_s)| максимален при s = σ.
+# Края выбираются на среднем масштабе (шум их не выбирает), уровень шума — по ровным местам того же лица и
+# вычитается: зернистое размытое фото не считается резким. Синтетика (JPEG, шум до 16): σ 2 → 2,5;
+# 4 → 4,1; 8 → 7,0; резкие края — 1,6…1,9. На лицах копии базы резкие — 1,6…2,6.
+#
+# «Резкая высота» = высота лица × min(1, SHARP_BLUR_PX / размытие): до какой высоты лицо можно уменьшить,
+# чтобы оно стало резким. Резкое лицо 600 px → 600; лицо 825 px с размытием 8 px → ≈ 200.
+BLUR_SCALES = tuple(float(2 ** (k / 4)) for k in range(-4, 19))  # σ 0,5 … 22,6 px
+SHARP_BLUR_PX = 2.0  # размытие резкого снимка (так меряет этот способ: резкие края — 1,6…1,9)
+# «размыто» — только если лицо и правда размыто сильнее резких лиц базы (1,6…2,6): мелкое, но резкое лицо —
+# дело порогов размера, не этого правила
+SOFT_BLUR_PX = 2.6
+BLUR_MEASURE_SIDE = 700  # крупнее — уменьшается (быстрее); резкая высота тогда не больше ≈ 1000 px
+BLUR_INNER = 0.15  # мерится середина рамки лица: черты лица, без фона и волос по краям
+_BLUR_EDGE_SCALE = 2.83  # масштаб, на котором выбираются края
+_BLUR_EDGES = 0.03  # доля самых сильных краёв
+_BLUR_FLAT = 0.30  # доля самых ровных мест — уровень шума
+
+
+def _scale_response(gray: np.ndarray, s: float) -> np.ndarray:
+    smooth = cv2.GaussianBlur(gray, (0, 0), s)
+    gx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3)
+    return np.hypot(gx, gy) * (math.sqrt(s) / 8.0)
+
+
+def blur_radius_px(gray_face: Optional[np.ndarray]) -> Optional[float]:
+    """Размытие краёв лица — σ гауссианы в пикселях снимка (≈ 1,6…2,6 — резко). Мало пикселей или лицо
+    без краёв — None."""
+    if gray_face is None or gray_face.size == 0 or min(gray_face.shape[:2]) < 24:
+        return None
+    g = gray_face.astype(np.float32)
+    k = max(1.0, g.shape[0] / BLUR_MEASURE_SIDE)
+    if k > 1.0:
+        g = cv2.resize(g, (max(1, int(round(g.shape[1] / k))), max(1, int(round(g.shape[0] / k)))),
+                       interpolation=cv2.INTER_AREA)
+    if float(g.std()) < 2.0:
+        return None
+    resp = np.stack([_scale_response(g, s) for s in BLUR_SCALES])
+    ref = resp[int(np.argmin(np.abs(np.asarray(BLUR_SCALES) - _BLUR_EDGE_SCALE)))]
+    edges = ref >= np.quantile(ref, 1.0 - _BLUR_EDGES)
+    flats = ref <= np.quantile(ref, _BLUR_FLAT)
+    if not edges.any() or not flats.any():
+        return None
+    strength = resp[:, edges].mean(axis=1)
+    noise = np.median(resp[:, flats], axis=1)
+    curve = np.sqrt(np.maximum(strength ** 2 - noise ** 2, 1e-12))
+    i = int(np.argmax(curve))
+    log_s = math.log2(BLUR_SCALES[i])
+    if 0 < i < len(BLUR_SCALES) - 1:  # вершина параболы по трём точкам (шаг 1/4 октавы)
+        y0, y1, y2 = (math.log(float(v)) for v in curve[i - 1:i + 2])
+        den = y0 - 2.0 * y1 + y2
+        if den < 0:
+            log_s += 0.25 * 0.5 * (y0 - y2) / den
+    return float(2.0 ** log_s * k)
+
+
+def blur_crop(gray: np.ndarray, det: Detection) -> Optional[np.ndarray]:
+    """Середина рамки лица в пикселях снимка — то, на чём мерится размытие."""
+    h, w = gray.shape[:2]
+    return _crop(gray, clip_box(det, w, h, shrink=BLUR_INNER))
+
+
+def sharp_height_px(face_height: Optional[float], blur_px: Optional[float]) -> Optional[float]:
+    """Резкая высота лица (px): высота × min(1, SHARP_BLUR_PX / размытие). Нет замера — None."""
+    if face_height is None or blur_px is None or blur_px <= 0:
+        return None
+    return float(face_height) * min(1.0, SHARP_BLUR_PX / float(blur_px))
+
+
+def sharp_height_sql(size_expr: str, blur_expr: str = "q.blur_px") -> str:
+    """То же в SQL (порог в запросах — без пересчёта лиц); NULL, если размытие не измерено."""
+    return f"(({size_expr}) * MIN(1.0, {SHARP_BLUR_PX} / {blur_expr}))"
+
+
 def sharpness_score(value: float, cfg: AnalysisConfig) -> float:
     return float(1.0 - math.exp(-max(0.0, value) / max(cfg.sharpness_scale, 1e-6)))
 
@@ -643,6 +722,7 @@ class FaceQuality:
     centering_score: float
     total: float
     pose_method: str = "none"
+    blur_px: Optional[float] = None  # размытие краёв в px снимка (D-095); None — не измерено
 
     def components(self) -> dict[str, float]:
         return {
@@ -686,6 +766,7 @@ def assess_face(
     face = _crop(gray, clip_box(det, w, h))
     inner = _crop(gray, clip_box(det, w, h, shrink=0.1))
     sharp = sharpness_value(face)
+    blur = blur_radius_px(blur_crop(gray, det))
     iod = inter_eye_px(det)
     quality = FaceQuality(
         yaw=yaw,
@@ -702,6 +783,7 @@ def assess_face(
         centering_score=centering_score(det, w, h, cfg),
         total=0.0,
         pose_method=method,
+        blur_px=blur,
     )
     quality.total = weighted_total(quality.components(), cfg.normalized_weights())
     return quality
@@ -820,6 +902,13 @@ def quality_reject_reason(quality: FaceQuality, det: Detection, cfg: AnalysisCon
         quality.pitch is not None and abs(quality.pitch) > cfg.max_pitch
     ):
         reasons.append(REASON_EXTREME_POSE)
-    if quality.sharpness < cfg.blur_min_sharpness:
+    if quality.sharpness < cfg.blur_min_sharpness or soft_face(cfg, face_size_px(det), quality.blur_px):
         reasons.append(REASON_BLURRY)
     return most_severe(*reasons)
+
+
+def soft_face(cfg: AnalysisConfig, face_height: Optional[float], blur_px: Optional[float]) -> bool:
+    """Лицо не в фокусе для своей высоты (D-095): резкая высота ниже ``min_sharp_height_px``."""
+    limit = float(getattr(cfg, "min_sharp_height_px", 0) or 0)
+    sharp = sharp_height_px(face_height, blur_px)
+    return limit > 0 and sharp is not None and sharp < limit and float(blur_px or 0) > SOFT_BLUR_PX

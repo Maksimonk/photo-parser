@@ -349,6 +349,9 @@ _ANALYSIS: dict[str, dict[str, Any]] = {
         "total": _c("Итоговое качество", "0..1"),
         "weights_json": _c("Веса составляющих", J),
         "computed_at": _c("Посчитано", E),
+        "blur_px": _c("Размытие краёв лица в пикселях снимка (σ; резкое ≈ 1,6…2,6)", "px",
+                      note="Резкая высота = faces.face_height_px × min(1, 2 / blur_px); ниже min_sharp_height_px — "
+                           "blurry (D-095)"),
     },
     "persons": {
         "_": "Люди: кластеры лиц одного человека.",

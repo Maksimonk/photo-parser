@@ -7,6 +7,7 @@
   const SEL_RU = {accept: "вы вернули в годные", reject: "вы подтвердили отказ"};
   const minSize = () => (F && F.data && F.data.settings && F.data.settings.min_face_height_px) || 0;
   const minFrame = () => (F && F.data && F.data.settings && F.data.settings.min_face_frame_px) || 0;
+  const minSharp = () => (F && F.data && F.data.settings && F.data.settings.min_sharp_height_px) || 0;
 
   // --- фильтры «Лица»: высота лица и ручная проверка ---------------------------------------
   const bar = document.querySelector("#found .bar");
@@ -18,6 +19,9 @@
        <label title="Высота лица на исходном фото: от линии роста волос до низа подбородка, вдоль лица (наклон головы учтён; по точкам лица MediaPipe, без точек — по рамке)">Высота лица
          <select id="fSize"><option value="">любая</option><option value="200">от 200 px</option><option value="300">от 300 px</option>
          <option value="400">от 400 px</option><option value="600">от 600 px</option><option value="800">от 800 px</option></select></label>
+       <label title="Резкость лица (D-095): до какой высоты лицо можно уменьшить, чтобы оно стало резким. Размытие меряется в пикселях самого фото: крупное, но не в фокусе лицо 800 px с размытием 8 px — это ≈ 200 px">Резкость
+         <select id="fSharp"><option value="">любая</option><option value="250">от 250 px</option><option value="300">от 300 px</option>
+         <option value="350">от 350 px</option><option value="400">от 400 px</option><option value="600">от 600 px</option></select></label>
        <label id="fReviewBox" title="Отсеянные фильтрами можно вернуть вручную («всё же годное») или подтвердить отказ">Проверка
          <select id="fReview"><option value="">все</option><option value="unreviewed">вы ещё не смотрели</option>
          <option value="accept">вы вернули в годные</option><option value="reject">вы подтвердили отказ</option></select></label>`);
@@ -27,8 +31,8 @@
       if (saved) el.value = saved;
       el.addEventListener("change", () => { lsSet("strict:" + id, el.value); loadFound(true); });
     };
-    keep("fFrame"); keep("fSize"); keep("fReview");
-    if (lsGet("strict:fFrame") || lsGet("strict:fSize") || lsGet("strict:fReview")) setTimeout(() => loadFound(true), 0);
+    keep("fFrame"); keep("fSize"); keep("fSharp"); keep("fReview");
+    if (lsGet("strict:fFrame") || lsGet("strict:fSize") || lsGet("strict:fSharp") || lsGet("strict:fReview")) setTimeout(() => loadFound(true), 0);
   }
   const hint = document.getElementById("fHint");
   if (hint) hint.insertAdjacentHTML("beforeend", " Отсеянное — «Отклонённые»: причина, «всё же годное» / «подтвердить отказ».");
@@ -39,6 +43,8 @@
     const frame = document.getElementById("fFrame");
     if (frame && frame.value) p.min_frame = frame.value;
     if (size && size.value) p.min_size = size.value;
+    const sharp = document.getElementById("fSharp");
+    if (sharp && sharp.value) p.min_sharp = sharp.value;
     if (review && review.value) p.review = review.value;
     return p;
   };
@@ -50,6 +56,7 @@
     if (it.frame_px != null) parts.push(`кадр ${Math.round(it.frame_px)} px${minFrame() && it.frame_px < minFrame() ? ` < ${minFrame()}` : ""}`);
     const h = it.size_px != null ? it.size_px : it.h;
     if (h != null) parts.push(`лицо ${Math.round(h)} px${minSize() && h < minSize() ? ` < ${minSize()}` : ""}`);
+    if (it.sharp_px != null) parts.push(`резкость ${Math.round(it.sharp_px)} px${minSharp() && it.sharp_px < minSharp() ? ` < ${minSharp()}` : ""}`);
     return parts.join(", ");
   };
 
@@ -93,6 +100,11 @@
       const how = f.size_src === "box" ? "по рамке лица: точки не нашлись" : "от линии волос до подбородка";
       parts.push(`высота лица <b${small ? ' class="bad"' : ""}>${Math.round(f.size_px)} px</b> <span class="muted">(${how})</span>` +
         (f.min_face_height_px ? ` <span class="muted">нужно от ${f.min_face_height_px}</span>` : ""));
+    }
+    if (f.sharp_px != null) {
+      const soft = f.min_sharp_height_px && f.sharp_px < f.min_sharp_height_px;
+      parts.push(`резкость <b${soft ? ' class="bad"' : ""}>${Math.round(f.sharp_px)} px</b> <span class="muted">(резкое как лицо такой высоты; размытие ${Number(f.blur_px).toFixed(1)} px на фото)</span>` +
+        (f.min_sharp_height_px ? ` <span class="muted">нужно от ${f.min_sharp_height_px}</span>` : ""));
     }
     const pp = f.passport;
     if (pp && pp.assessed) {

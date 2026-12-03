@@ -67,6 +67,8 @@ FIELDS: tuple[Field, ...] = (
     Field("pose_keep", "Фильтр «анфас» пропустил", "Поворот", "flag",
           help="решение фильтра поворота: угол и согласие оценщиков (D-045); ваша метка «анфас» — да"),
     Field("blur", "Размытость", "Качество", "range", "0–100", "0 — резкое, 100 — сильно размыто"),
+    Field("sharp", "Резкость лица", "Качество", "range", "px",
+          "до какой высоты лицо можно уменьшить, чтобы оно стало резким (D-095): крупное, но не в фокусе — мало"),
     Field("quality", "Качество снимка лица", "Качество", "range", "0–1", step=0.05),
     Field("face_quality", "Качество лица (модели)", "Качество", "range", "0–100"),
     Field("det_score", "Уверенность детектора", "Качество", "range", "0–1", step=0.05),
@@ -116,6 +118,8 @@ def defaults(cfg: Any = None) -> dict[str, Any]:
     blur = blur_degree(cfg.blur_min_sharpness)
     if blur is not None:
         good["blur_max"] = float(blur)
+    if getattr(cfg, "min_sharp_height_px", 0):
+        good["sharp_min"] = float(cfg.min_sharp_height_px)
     if cfg.passport_filter:
         good["passport"] = "yes"
     if cfg.not_live_min <= 1:
@@ -254,6 +258,7 @@ def features(db: Any, cfg: Any, *, collector_path: Optional[str] = None, need: f
         r["visibility"] = _num(got.get("vis_total"))
         r["ita"] = _num(got.get("skin_ita"))
         r["face_h"] = r.get("size_px")
+        r["sharp"] = r.get("sharp_px")
         # решение фильтра «анфас»: ваша метка сильнее; поворота нет — не посчитано
         manual = r.get("manual_pose")
         r["pose_keep"] = (True if manual == "frontal" else False if manual in search._MANUAL_NOT_FRONTAL  # noqa: SLF001

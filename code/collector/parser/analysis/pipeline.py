@@ -59,6 +59,7 @@ from .jobs import (
 )
 from .lock import analysis_lock
 from .quality import (
+    REASON_BLURRY,
     REASON_SOURCE_DELETED,
     REASON_DUPLICATE,
     REASON_LOW_CONFIDENCE,
@@ -82,7 +83,7 @@ from .source import CollectorUnavailableError, iter_videos, iter_work_units, ope
 
 STAGE_BEST = "best"
 # причины, которые этап качества пересчитывает каждый раз (пороги и выбор моделей могли смениться)
-RECOMPUTED_REASONS = frozenset({REASON_LOW_QUALITY, REASON_PASSPORT, REASON_NOT_LIVE, REASON_MANUAL_REJECTED})
+RECOMPUTED_REASONS = frozenset({REASON_BLURRY, REASON_LOW_QUALITY, REASON_PASSPORT, REASON_NOT_LIVE, REASON_MANUAL_REJECTED})
 ALL_STAGES = (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_POSE, STAGE_ATTRIBUTES, STAGE_QUALITY,
               STAGE_EMBED, STAGE_CLUSTER, STAGE_BEST)
 FRAMES_DIRNAME = os.path.join("analysis", "video_frames")  # от корня датасета
@@ -1294,8 +1295,8 @@ class Pipeline:
                     INSERT INTO face_quality (face_id, yaw, pitch, roll, pose_score, sharpness,
                         sharpness_score, inter_eye_px, resolution_score, exposure_score,
                         eyes_open_score, occlusion_score, centering_score, total,
-                        weights_json, computed_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        weights_json, computed_at, blur_px)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(face_id) DO UPDATE SET
                         yaw = excluded.yaw, pitch = excluded.pitch, roll = excluded.roll,
                         pose_score = excluded.pose_score, sharpness = excluded.sharpness,
@@ -1307,7 +1308,7 @@ class Pipeline:
                         occlusion_score = excluded.occlusion_score,
                         centering_score = excluded.centering_score,
                         total = excluded.total, weights_json = excluded.weights_json,
-                        computed_at = excluded.computed_at
+                        computed_at = excluded.computed_at, blur_px = excluded.blur_px
                     """,
                     (
                         int(face["face_id"]),
@@ -1326,6 +1327,7 @@ class Pipeline:
                         quality.total,
                         weights,
                         now,
+                        quality.blur_px,
                     ),
                 )
                 if reason != face["reject_reason"]:

@@ -109,7 +109,8 @@ def apply_manual(db: Database, face_id: int, cfg=None) -> Optional[str]:
     from ..quality import REASON_BLURRY, REASON_LOW_QUALITY, most_severe
     from ..quality_bench import threshold as quality_threshold
 
-    row = db.query_one("SELECT f.reject_reason, q.sharpness, e.value_num AS face_quality FROM faces f "
+    row = db.query_one("SELECT f.reject_reason, f.face_height_px, f.h, q.sharpness, q.blur_px, "
+                       "e.value_num AS face_quality FROM faces f "
                        "LEFT JOIN face_quality q ON q.face_id = f.face_id "
                        "LEFT JOIN face_attribute_ensemble e ON e.face_id = f.face_id AND e.attribute = 'face_quality' "
                        "WHERE f.face_id = ?", (face_id,))
@@ -122,7 +123,12 @@ def apply_manual(db: Database, face_id: int, cfg=None) -> Optional[str]:
         from ..config import load_config
 
         cfg = load_config(warn=lambda _m: None)
-    blurry = REASON_BLURRY if row["sharpness"] < cfg.blur_min_sharpness else None
+    from ..face_height import size_of
+    from ..quality import soft_face
+
+    soft = row["blur_px"] is not None and soft_face(cfg, float(size_of(row["face_height_px"], row["h"])),
+                                                    float(row["blur_px"]))
+    blurry = REASON_BLURRY if row["sharpness"] < cfg.blur_min_sharpness or soft else None
     fq_min = quality_threshold(cfg)
     low = (REASON_LOW_QUALITY if fq_min is not None and row["face_quality"] is not None
            and row["face_quality"] < fq_min else None)

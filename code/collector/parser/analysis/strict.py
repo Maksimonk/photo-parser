@@ -193,7 +193,7 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
     out = {"too_small": 0, "returned": 0, "requeued": 0, "frames": 0}
     rows = db.query_all(
         "SELECT f.face_id, f.sha256, f.x, f.y, f.w, f.h, f.det_score, f.reject_reason, f.detector, f.face_height_px, "
-        "f.frame_height_px, a.width, a.height, q.inter_eye_px FROM faces f "
+        "f.frame_height_px, a.width, a.height, q.inter_eye_px, q.computed_at AS q_at, q.sharpness, q.blur_px FROM faces f "
         "JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected' "
         "LEFT JOIN face_quality q ON q.face_id = f.face_id ORDER BY f.face_id")
     frames = frame_heights(db, rows, cfg)
@@ -226,6 +226,9 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
                 queue.requeue_one(r["sha256"], STAGE_POSE)
             out["returned"] += 1
             continue
+        if reason in _LIGHTER and r["q_at"] is not None and _blur_stale(r, reason, det, cfg):
+            stale.add(r["sha256"])  # размытие в px не мерилось (лица до D-095) или порог сменился
+            continue
         if reason in _LIGHTER or reason in (REASON_PASSPORT, REASON_NOT_LIVE):
             has = db.query_one("SELECT 1 AS x FROM face_attribute_predictions WHERE face_id = ? LIMIT 1", (face_id,))
             if has is None:
@@ -251,6 +254,17 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
 
         rebuild(db, now=now, auto_remove=cfg.face_dup_auto_remove, one_per_person=cfg.person_one_face)
     return out
+
+
+def _blur_stale(r: Any, reason: Optional[str], det: Any, cfg: AnalysisConfig) -> bool:
+    """Этап качества нужен заново: размытие в px не измерено или «размыто» разошлось с порогами (D-095)."""
+    from .quality import face_size_px, soft_face
+
+    if r["blur_px"] is None:
+        return float(getattr(cfg, "min_sharp_height_px", 0) or 0) > 0
+    blurry = (r["sharpness"] is not None and float(r["sharpness"]) < cfg.blur_min_sharpness) or soft_face(
+        cfg, face_size_px(det), float(r["blur_px"]))
+    return blurry != (reason == REASON_BLURRY) and (blurry or reason == REASON_BLURRY)
 
 
 def frame_heights(db: Database, rows: list[Any], cfg: AnalysisConfig) -> dict[str, Any]:

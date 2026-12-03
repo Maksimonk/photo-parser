@@ -27,7 +27,8 @@ from .config import AnalysisConfig
 from .quality import (NOT_REAL_FACES, REASON_BLURRY, REASON_DUPLICATE, REASON_EXTREME_POSE, REASON_LOW_CONFIDENCE,
                       REASON_LOW_QUALITY, REASON_MANUAL_REJECTED, REASON_MANUAL_REMOVED, REASON_NOT_FACE,
                       REASON_NOT_LIVE, REASON_NOT_PHOTO, REASON_PASSPORT, REASON_POSE_NOT_FRONTAL, REASON_POSE_TILTED,
-                      REASON_SOURCE_DELETED, REASON_TOO_SMALL, blur_degree, sharpness_for_blur)
+                      REASON_SOURCE_DELETED, REASON_TOO_SMALL, SOFT_BLUR_PX, blur_degree, sharp_height_sql,
+                      sharpness_for_blur)
 from .face_height import size_sql
 from .taxonomy import UNABLE
 
@@ -83,6 +84,7 @@ class Query:
     min_eye: Optional[float] = None  # px между глазами
     min_size: Optional[float] = None  # px: высота лица от линии волос до подбородка (D-057, D-078)
     min_frame: Optional[float] = None  # px: высота кадра лица на исходном фото (D-084)
+    min_sharp: Optional[float] = None  # px: резкая высота лица (D-095, quality.sharp_height_px)
     # ручное решение по отбору: unreviewed — ещё нет; accept — «всё же годное»; reject — отказ подтверждён
     review: Optional[str] = None
     min_quality: Optional[float] = None  # 0–1
@@ -118,7 +120,7 @@ class Query:
         person = params.get("person")
         return cls(status=status, max_cone=None if angle in (None, "any", "all") or min_cone is not None else float(angle),
                    min_cone=min_cone, any_angle=angle in ("any", "all"), reason=params.get("reason") or None, attributes=attrs,
-                   min_eye=num("min_eye"), min_size=num("min_size"), min_frame=num("min_frame"), review=_review(params.get("review")),
+                   min_eye=num("min_eye"), min_size=num("min_size"), min_frame=num("min_frame"), min_sharp=num("min_sharp"), review=_review(params.get("review")),
                    min_quality=num("min_quality"), domain=params.get("domain") or None,
                    person=int(person) if person not in (None, "") else None,
                    age_min=num("age_min"), age_max=num("age_max"), ita_min=num("ita_min"), ita_max=num("ita_max"),
@@ -164,6 +166,10 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool, *, base: bool = False) -> tupl
     roll_ok = "1" if roll is None else "(d.roll IS NULL OR ABS(d.roll) <= ?)"
     params: list[Any] = [] if roll is None else [float(roll)]
     params.append(float(cfg.blur_min_sharpness))
+    sharp_px = sharp_height_sql(size_sql('f'))
+    sharp_min = float(getattr(cfg, "min_sharp_height_px", 0) or 0)
+    sharp_ok = "1" if sharp_min <= 0 else f"(q.blur_px IS NULL OR q.blur_px <= {SOFT_BLUR_PX} OR {sharp_px} >= ?)"
+    params += [] if sharp_min <= 0 else [sharp_min]
     fq_min = quality_threshold(cfg)
     fq_ok = "1" if fq_min is None else "(fq.value_num IS NULL OR fq.value_num >= ?)"
     params += [] if fq_min is None else [float(fq_min)]
@@ -192,6 +198,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool, *, base: bool = False) -> tupl
                f.frame_height_px AS frame_px,
                f.det_score, f.reject_reason, f.detector,
                q.total AS quality, q.sharpness, q.inter_eye_px, fq.value_num AS face_quality,
+               q.blur_px, {sharp_px} AS sharp_px,
                d.cone, d.yaw, d.pitch, d.roll, d.spread, d.reason AS pose_reason, d.fallback AS pose_fallback,
                d.used AS pose_used, d.decision AS pose_decision,
                ml.value AS manual_pose, (ex.face_id IS NOT NULL) AS dup_hidden, sel.value AS selection,
@@ -212,7 +219,7 @@ def _inner_sql(cfg: AnalysisConfig, joined: bool, *, base: bool = False) -> tupl
                          AND j.status NOT IN ('done', 'skipped', 'failed')) THEN 'pending'{status}
                  WHEN f.reject_reason IS NULL THEN 'good'
                  WHEN f.reject_reason = '{REASON_POSE_NOT_FRONTAL}' AND d.cone IS NOT NULL AND {roll_ok}
-                      AND (q.sharpness IS NULL OR q.sharpness >= ?) AND {fq_ok}
+                      AND (q.sharpness IS NULL OR q.sharpness >= ?) AND {sharp_ok} AND {fq_ok}
                       AND COALESCE(ml.value, '') NOT IN ({manual_not}) THEN 'near'
                  ELSE 'rejected'
                END AS st
@@ -338,6 +345,9 @@ def _where(q: Query, cfg: AnalysisConfig, joined: bool, *, skip_attr: Optional[s
     if q.min_frame is not None:
         where.append("frame_px >= ?")
         params.append(float(q.min_frame))
+    if q.min_sharp is not None:
+        where.append("sharp_px IS NOT NULL AND sharp_px >= ?")
+        params.append(float(q.min_sharp))
     if q.review == "unreviewed":
         where.append("selection IS NULL")
     elif q.review:
@@ -406,6 +416,7 @@ def search(db: Database, q: Query, cfg: AnalysisConfig, *, sort: str = "quality"
             "settings": {"max_cone": _default_cone(cfg), "max_roll": cfg.pose_max_roll,
                          "min_inter_eye_px": cfg.min_inter_eye_px, "min_face_height_px": cfg.min_face_height_px,
                          "min_face_frame_px": cfg.min_face_frame_px,
+                         "min_sharp_height_px": getattr(cfg, "min_sharp_height_px", 0),
                          "angles": [[v, t.format(max=f"{_default_cone(cfg):g}")] for v, t in ANGLES]}}
 
 
@@ -434,7 +445,8 @@ def face_status(db: Database, face_id: int, cfg: AnalysisConfig) -> Optional[dic
     out["size_src"] = out.get("size_src")
     out["min_face_height_px"] = cfg.min_face_height_px
     out["min_face_frame_px"] = cfg.min_face_frame_px
-    return {k: out.get(k) for k in ("status", "why", "cone", "yaw", "pitch", "roll", "direction", "max_cone",
+    out["min_sharp_height_px"] = getattr(cfg, "min_sharp_height_px", 0)
+    return {k: out.get(k) for k in ("sharp_px", "blur_px", "min_sharp_height_px", "status", "why", "cone", "yaw", "pitch", "roll", "direction", "max_cone",
                                     "manual_pose", "pose_reason", "reject_reason", "selection", "size_px",
                                     "size_src", "min_face_height_px", "frame_px", "min_face_frame_px",
                                     "passport", "not_live")}
@@ -600,6 +612,19 @@ def _turned(row: dict[str, Any], limit: Optional[float] = None) -> str:
     return f"повёрнута на {_deg(row['cone'], limit)}" + (f" ({where})" if where else "")
 
 
+def _soft(row: dict[str, Any], cfg: AnalysisConfig) -> bool:
+    """Не в фокусе для своей высоты (D-095): резкая высота ниже порога."""
+    limit = float(getattr(cfg, "min_sharp_height_px", 0) or 0)
+    sharp, blur = row.get("sharp_px"), row.get("blur_px")
+    return limit > 0 and sharp is not None and float(sharp) < limit and float(blur or 0) > SOFT_BLUR_PX
+
+
+def soft_text(sharp: Optional[float], height: Optional[float], blur: Optional[float], cfg: AnalysisConfig) -> str:
+    limit = float(getattr(cfg, "min_sharp_height_px", 0) or 0)
+    detail = f" (лицо {height:.0f} px, размытие {blur:.1f} px)" if height is not None and blur is not None else ""
+    return f"размыто: резкое лишь как лицо {sharp:.0f} px{detail}, нужно от {limit:.0f}"
+
+
 def why(row: dict[str, Any], cfg: AnalysisConfig) -> Optional[str]:
     """Почему лицо не в годных (или почему «почти анфас»); None — годно."""
     status = row.get("status")
@@ -643,7 +668,7 @@ def _reason_text(row: dict[str, Any], cfg: AnalysisConfig, reason: Optional[str]
             text = (f"голова {_turned(row, limit)}: по оценке моделей годно до {decision_at:g}° "
                     f"(порог {limit:.0f}° с поправкой {decision_at - limit:+g}°, подобранной на открытых наборах)")
         sharp = row.get("sharpness")
-        if sharp is not None and sharp < cfg.blur_min_sharpness:
+        if (sharp is not None and sharp < cfg.blur_min_sharpness) or _soft(row, cfg):
             text += "; ещё и размыто"
         roll = row.get("roll")
         if cfg.pose_max_roll is not None and roll is not None and abs(roll) > cfg.pose_max_roll:
@@ -687,6 +712,8 @@ def _reason_text(row: dict[str, Any], cfg: AnalysisConfig, reason: Optional[str]
         detail = f": {fq:.0f} из 100, нужно от {fq_min:g}" if fq is not None and fq_min is not None else ""
         return f"низкое качество лица{detail} — маска, перекрытие, сильное размытие или не живое лицо"
     if reason == REASON_BLURRY:
+        if _soft(row, cfg):
+            return soft_text(row.get("sharp_px"), row.get("size_px"), row.get("blur_px"), cfg)
         sharp = row.get("sharpness")
         return (f"размыто: резкость {sharp:.0f}, нужно от {cfg.blur_min_sharpness:.0f}"
                 if sharp is not None else "размыто")

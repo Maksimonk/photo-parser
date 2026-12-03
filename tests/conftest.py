@@ -36,6 +36,9 @@ import parser.analysis.config as _analysis_config  # noqa: E402
 _analysis_config.MIN_FACE_HEIGHT_PX = 0
 _analysis_config.MIN_FACE_FRAME_PX = 0
 _analysis_config.AUTO_DELETE_NO_FACE = False
+# «фото» тестов (analysis_fakes.photo_like) — гладкое поле и зерно, без черт лица: в пикселях снимка оно
+# размыто (σ 6…15 px), порог резкости D-095 отсеял бы их все; правило проверяется своими тестами
+_analysis_config.MIN_SHARP_HEIGHT_PX = 0
 
 
 @pytest.fixture(autouse=True)

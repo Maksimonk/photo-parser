@@ -1103,6 +1103,14 @@ def _028_face_verdicts(db: Database) -> None:
             " criteria_key TEXT NOT NULL, computed_at REAL NOT NULL)")
 
 
+# --- 029: размытие лица в пикселях снимка (D-095, quality.blur_radius_px) -----------------------------------
+# NULL — не измерено (лица до D-095: strict.refilter ставит им этап качества, он и меряет).
+def _029_blur_px(db: Database) -> None:
+    with db.transaction():
+        if "blur_px" not in _columns(db, "face_quality"):
+            db.execute("ALTER TABLE face_quality ADD COLUMN blur_px REAL")
+
+
 # Одна начальная схема (история 001–002 свёрнута 2026-10-11). Изменения — новыми
 # миграциями в конце, не правкой 001. Сводка по картинке для дашборда — v_image_summary (020).
 ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
@@ -1146,6 +1154,7 @@ ANALYSIS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(26, "026_face_height", run=_026_face_height),
     Migration(27, "027_frame_height", run=_027_frame_height),
     Migration(28, "028_face_verdicts", run=_028_face_verdicts),
+    Migration(29, "029_blur_px", run=_029_blur_px),
 )
 
 
