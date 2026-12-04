@@ -91,6 +91,74 @@ def test_candidates_collected_while_scrolling():
                     "https://cdn.example.com/card-50.jpg": "img"}
 
 
+class FakeStay:
+    """Страховка stay.py: ``left`` — куда увели вкладку (None — на своей странице)."""
+
+    interactions_allowed = True
+
+    def __init__(self, start_url: str) -> None:
+        self.start_url = start_url
+        self.left = None
+
+    def should_stop(self) -> bool:
+        return self.left is not None
+
+
+class LeavingPage(ScrollPage):
+    """Клик на дне уводит вкладку на чужую страницу: дальше DOM — чужой."""
+
+    def __init__(self, stay: FakeStay, leave_after: int) -> None:
+        super().__init__()
+        self.stay = stay
+        self.leave_after = leave_after
+        self.steps = 0
+
+    def evaluate(self, script: str, arg=None):
+        if "__ppScroller.step" in script:
+            self.steps += 1
+            if self.steps == self.leave_after:
+                self.url = "https://example.com/other"
+                self.stay.left = self.url
+        if "lightboxAttrs" in script:
+            self.calls.append("dom")
+            if self.url.endswith("/other"):
+                return [["https://example.com/img/foreign.jpg", "img:srcset"]]
+            return [["https://example.com/img/own.jpg", "img:srcset"]]
+        return super().evaluate(script, arg)
+
+
+def test_candidates_of_a_foreign_page_are_not_collected():
+    """Клик увёл вкладку: прокрутка останавливается, а кандидаты чужой страницы в пул не идут
+    (иначе после возврата их догрузили бы и записали этой странице)."""
+    stay = FakeStay("https://example.com/feed")
+    page = LeavingPage(stay, leave_after=12)
+    pool: dict[str, str] = {}
+    report: dict = {}
+    _scroll(page, max_scrolls=50, candidates=pool, stay=stay, report=report)
+    assert report["reason"] == "left"
+    assert pool == {"https://example.com/img/own.jpg": "img:srcset"}
+
+
+def test_candidates_read_during_navigation_are_dropped():
+    stay = FakeStay("https://example.com/feed")
+    page = ScrollPage(dom_batches=[[["https://example.com/img/x.jpg", "img"]]])
+    real = page.evaluate
+
+    def navigating(script, arg=None):
+        out = real(script, arg)
+        if "lightboxAttrs" in script:
+            page.url = "https://example.com/other"  # переход случился, пока читали DOM
+        return out
+
+    page.evaluate = navigating
+    pool: dict[str, str] = {}
+    assert browser._collect_candidates_into(page, pool, stay=stay) == 0 and pool == {}
+    # та же страница с якорем — своя
+    page2 = ScrollPage(dom_batches=[[["https://example.com/img/y.jpg", "img"]]])
+    page2.url = "https://example.com/feed#top"
+    assert browser._collect_candidates_into(page2, pool, stay=stay) == 1
+
+
 def test_stop_request_ends_scroll_and_reports_it():
     page = ScrollPage()
     report: dict = {}

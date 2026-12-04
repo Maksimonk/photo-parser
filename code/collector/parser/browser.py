@@ -24,7 +24,7 @@ from .humanize.input_guard import INPUT_SHIELD_JS, mark_shielded, own_input, use
 from .humanize.input_guard import click as guarded_click
 from .humanize.pointer import CURSOR_OVERLAY_JS
 from .humanize.timing import scale_ms
-from .stay import StayOnPage
+from .stay import StayOnPage, _doc_key
 from . import scroller
 from . import stopflag
 # вид в очереди загрузок для фото, чьё тело браузер поймал, но не смог прочитать: BODY_LOST_KIND
@@ -449,7 +449,7 @@ def adaptive_scroll(
 
     if scroll_step <= 0:
         _safe_emit_hrefs(page, on_hrefs)
-        _collect_candidates_into(page, candidates)
+        _collect_candidates_into(page, candidates, stay=stay)
         return 0, False
 
     # наверх: карусели и скрытые панели до прокрутки увели страницу к себе (scroll_into_view)
@@ -628,7 +628,7 @@ def adaptive_scroll(
         if scrolls % 10 == 0:
             print(f"[*] Прокруток: {scrolls}, картинок: {count}, высота: {height}px")
             _safe_emit_hrefs(page, on_hrefs)
-            _collect_candidates_into(page, candidates)
+            _collect_candidates_into(page, candidates, stay=stay)
 
         last_count = seen
         last_height = max(height, last_height)
@@ -642,19 +642,37 @@ def adaptive_scroll(
             dismiss_modals(page)
 
     _safe_emit_hrefs(page, on_hrefs)
-    _collect_candidates_into(page, candidates)
+    _collect_candidates_into(page, candidates, stay=stay)
     scroller.reset(page)
     page.wait_for_timeout(scale_ms(500))
     return scrolls, limited
 
 
-def _collect_candidates_into(page, pool: Optional[dict[str, str]]) -> int:
-    """Кандидаты из DOM — в общий словарь страницы (первый вид остаётся). Сбой не мешает прокрутке."""
-    if pool is None:
+def on_start_page(page, stay: Optional[StayOnPage]) -> bool:
+    """Вкладка сейчас на собираемой странице (а не на той, куда её увёл клик или скрипт)."""
+    if stay is None:
+        return True
+    if stay.should_stop():
+        return False
+    try:
+        return _doc_key(page.url) == _doc_key(stay.start_url)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _collect_candidates_into(page, pool: Optional[dict[str, str]], *,
+                             stay: Optional[StayOnPage] = None) -> int:
+    """Кандидаты из DOM — в общий словарь страницы (первый вид остаётся). Сбой не мешает прокрутке.
+
+    Вкладку увели на чужую страницу — её картинки не наши: не собираем (и до, и после чтения DOM:
+    переход мог случиться во время него)."""
+    if pool is None or not on_start_page(page, stay):
         return 0
     try:
         found = collect_dom_candidates(page)
     except Exception:  # noqa: BLE001 — страница в переходе: соберём в следующий раз / в конце
+        return 0
+    if not on_start_page(page, stay):
         return 0
     before = len(pool)
     for url, kind in found:
@@ -2940,14 +2958,19 @@ def _capture_page(
         level="ok",
     )
 
-    dom_meta = collect_dom_image_meta(page)
+    # вкладка не на своей странице (остановка застала её на чужой) — чужой DOM не читаем
+    home = on_start_page(page, stay)
+    dom_meta = collect_dom_image_meta(page) if home else None
     if dom_meta:
         updated = store.apply_dom_meta(dom_meta, page_url=page.url)
         print(f"[*] Подписей (alt/title/caption) записано в БД: {updated}")
 
     print("[*] Ищу максимальные варианты (srcset / без resize-параметров) …")
     try:
-        for found_url, kind in collect_dom_candidates(page):
+        found_final = collect_dom_candidates(page) if home else []
+        if not on_start_page(page, stay):
+            found_final = []  # DOM читали, а вкладка уже ушла — это чужие адреса
+        for found_url, kind in found_final:
             dom_pool.setdefault(found_url, kind)
     except Exception as e:  # noqa: BLE001 — DOM уже разобран, картинки собраны
         if is_browser_dead(e):
