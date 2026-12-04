@@ -6,6 +6,8 @@ Excel открывает файл напрямую. .xls (BIFF) здесь не 
 from __future__ import annotations
 
 import io
+import math
+import re
 import zipfile
 from typing import Any, Iterable, Optional, Sequence
 from xml.sax.saxutils import escape
@@ -39,7 +41,7 @@ def _sheet_name(name: str) -> str:
 
 
 def _workbook_xml(sheet_name: str) -> str:
-    title = escape(_sheet_name(sheet_name), {'"': "&quot;"})
+    title = escape(clean_text(_sheet_name(sheet_name)), {'"': "&quot;"})
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
@@ -47,6 +49,14 @@ def _workbook_xml(sheet_name: str) -> str:
         f'<sheets><sheet name="{title}" sheetId="1" r:id="rId1"/></sheets>'
         "</workbook>"
     )
+
+
+# символы, запрещённые в XML 1.0: с ними Excel считает файл повреждённым (заголовки чужих страниц бывают с \x0b, \x1b)
+_BAD_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def clean_text(value: str) -> str:
+    return _BAD_XML.sub("", value)
 
 
 def _cell(value: Any) -> str:
@@ -57,8 +67,10 @@ def _cell(value: Any) -> str:
     if isinstance(value, int) and not isinstance(value, bool):
         return f"<c><v>{value}</v></c>"
     if isinstance(value, float):
-        return f"<c><v>{value}</v></c>"
-    text = escape(str(value), {'"': "&quot;"})
+        if not math.isfinite(value):
+            return "<c/>"  # NaN / бесконечность — пустая ячейка, а не «nan» (Excel не откроет)
+        return f"<c><v>{value!r}</v></c>"
+    text = escape(clean_text(str(value)), {'"': "&quot;"})
     return f'<c t="inlineStr"><is><t xml:space="preserve">{text}</t></is></c>'
 
 

@@ -278,12 +278,7 @@ def _build(db: Any, key: str) -> list[dict[str, Any]]:
             "lock_seen": g.get("lock_seen", True),  # False — замок не найден, сбор узнан по строкам runs
             "started_ts": started,
             "since": clock.stamp(datetime.fromtimestamp(started, timezone.utc)) if started else None,
-            "tabs": {
-                "running": len(g["live"]),
-                "allowed": _as_int((tabs or {}).get("allowed")),
-                "max": _as_int((tabs or {}).get("max")),
-                "note": str((tabs or {}).get("note") or ""),
-            },
+            "tabs": _tabs_view(tabs, len(g["live"])),
             # «параметры на ходу» (D-103): {"updated": …, "values": {"paused": true, …}}
             "paused": bool(((live_cfg or {}).get("values") or {}).get("paused")),
             "photos": sum(photos.get(i, {}).get("saved", 0) for i in ids),
@@ -294,6 +289,32 @@ def _build(db: Any, key: str) -> list[dict[str, Any]]:
         })
     out.sort(key=lambda item: (not item["lock_seen"], item["started_ts"] or 0))
     return out
+
+
+_TABS_KNOWN = ("allowed", "max", "note", "congested", "timeout_factor", "last")
+
+
+def _tabs_view(tabs: Optional[dict[str, Any]], running: int) -> dict[str, Any]:
+    """Подбор вкладок (D-101) из ``<замок>.tabs.json``: разрешено / максимум, причина, перегрузка.
+
+    ``congested`` — упёрлись (сеть, процессор, память), ``timeout_factor`` — во сколько раз растянуты
+    тайм-ауты страниц; прочие простые поля подбора — в ``extra`` как есть (для подписи на карточке)."""
+    tabs = tabs or {}
+    try:
+        factor = float(tabs["timeout_factor"]) if tabs.get("timeout_factor") is not None else None
+    except (TypeError, ValueError):
+        factor = None
+    extra = {k: v for k, v in tabs.items()
+             if k not in _TABS_KNOWN and isinstance(k, str) and isinstance(v, (str, int, float, bool))}
+    return {
+        "running": running,
+        "allowed": _as_int(tabs.get("allowed")),
+        "max": _as_int(tabs.get("max")),
+        "note": str(tabs.get("note") or ""),
+        "congested": bool(tabs.get("congested")),
+        "timeout_factor": factor,
+        "extra": extra,
+    }
 
 
 def active_collects(db: Any, key: str) -> list[dict[str, Any]]:

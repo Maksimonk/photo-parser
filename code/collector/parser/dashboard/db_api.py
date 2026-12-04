@@ -17,6 +17,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import sqlite3
 import threading
 import time
@@ -406,8 +407,55 @@ def _coerce(value: str, decl_type: str) -> Any:
             return value
 
 
-def parse_filters(query: dict[str, list[str]], cols: list[dict[str, Any]]) -> tuple[list[str], list[Any]]:
-    """``f.<колонка>=<оп>:<значение>``: eq, ne, gt, ge, lt, le, like, range:a..b, null, notnull."""
+_STAMP_INPUT = re.compile(
+    r"^\s*(?:(?P<d>\d{1,2})\.(?P<m>\d{1,2})\.(?P<y>\d{4})|(?P<Y>\d{4})-(?P<M>\d{1,2})-(?P<D>\d{1,2}))"
+    r"(?:[ T](?P<h>\d{1,2}):(?P<mi>\d{2})(?::(?P<s>\d{2}))?)?\s*(?:UTC)?\s*$")
+
+
+def stamp_bounds(text: str) -> Optional[tuple[str, str]]:
+    """«дд.мм.гггг [ЧЧ:ММ[:СС]]» или ISO → (начало, конец) в виде «гггг-мм-дд ЧЧ:ММ:СС» (как ``_stamp_sort_expr``).
+
+    Только дата — весь день; с минутами — вся минута. Непонятно — None."""
+    m = _STAMP_INPUT.match(text or "")
+    if not m:
+        return None
+    y, mo, d = (m["y"], m["m"], m["d"]) if m["y"] else (m["Y"], m["M"], m["D"])
+    day = f"{int(y):04d}-{int(mo):02d}-{int(d):02d}"
+    if m["h"] is None:
+        return f"{day} 00:00:00", f"{day} 23:59:59"
+    hm = f"{day} {int(m['h']):02d}:{m['mi']}"
+    if m["s"] is not None:
+        return f"{hm}:{m['s']}", f"{hm}:{m['s']}"
+    return f"{hm}:00", f"{hm}:59"
+
+
+def _stamp_filter(q: str, op: str, arg: str) -> Optional[tuple[str, list[Any]]]:
+    """Фильтр по колонке-штампу: сравнение по времени, а не строк «дд.мм.гггг» (иначе 11.10 > 01.12)."""
+    bounds = stamp_bounds(arg)
+    if bounds is None:
+        return None
+    lo, hi = bounds
+    if op == "eq":
+        return f"({q}) BETWEEN ? AND ?", [lo, hi]
+    if op == "ne":
+        return f"({q}) NOT BETWEEN ? AND ?", [lo, hi]
+    if op == "gt":
+        return f"({q}) > ?", [hi]
+    if op == "ge":
+        return f"({q}) >= ?", [lo]
+    if op == "lt":
+        return f"({q}) < ?", [lo]
+    if op == "le":
+        return f"({q}) <= ?", [hi]
+    return None
+
+
+def parse_filters(query: dict[str, list[str]], cols: list[dict[str, Any]], *, kind: str = "",
+                  table: str = "") -> tuple[list[str], list[Any]]:
+    """``f.<колонка>=<оп>:<значение>``: eq, ne, gt, ge, lt, le, like, range:a..b, null, notnull.
+
+    Колонки-штампы (``unit == "stamp"`` в словаре данных) сравниваются по времени: значение — дата
+    «дд.мм.гггг [ЧЧ:ММ]» или ISO; «до» с одной датой — включая весь этот день."""
     types = {c["name"]: c["type"] for c in cols}
     where: list[str] = []
     params: list[Any] = []
@@ -418,8 +466,22 @@ def parse_filters(query: dict[str, list[str]], cols: list[dict[str, Any]]) -> tu
         if col not in types:
             raise ApiError(400, f"нет колонки «{col}»")
         q = quote_ident(col)
+        entry = dd.column(kind, table, col) if kind and table else None
+        stamp = _stamp_sort_expr(col) if entry is not None and entry.unit == "stamp" else None
         for raw in values:
             op, _, arg = raw.partition(":")
+            if stamp and (op in _OPS or op == "range"):
+                parts = [(o, a) for o, a in zip(("ge", "le"), arg.partition("..")[::2], strict=True) if a] \
+                    if op == "range" else [(op, arg)]
+                if op == "range" and ".." not in arg:
+                    raise ApiError(400, "диапазон: range:от..до")
+                built = [_stamp_filter(stamp, o, a) for o, a in parts]
+                if all(built):
+                    for clause, values_ in built:  # type: ignore[misc]
+                        where.append(clause)
+                        params.extend(values_)
+                    continue
+                # не дата — как раньше, сравнением строк
             if op == "null" and not arg:
                 where.append(f"{q} IS NULL")
             elif op == "notnull" and not arg:
@@ -474,7 +536,7 @@ def encode_cell(value: Any) -> Any:
 class _Query:
     """Разобранный запрос строк: всё, что попадает в SQL, проверено по схеме."""
 
-    def __init__(self, conn: sqlite3.Connection, table: str, query: dict[str, list[str]]):
+    def __init__(self, conn: sqlite3.Connection, table: str, query: dict[str, list[str]], kind: str = ""):
         self.obj = resolve_table(conn, table)
         self.table = table
         self.cols = table_columns(conn, table)
@@ -494,7 +556,7 @@ class _Query:
         if len(self.keys) > 1 and sort == self.keys[0]:
             sort = ""
         self.sort = sort
-        self.where, self.params = parse_filters(query, self.cols)
+        self.where, self.params = parse_filters(query, self.cols, kind=kind, table=table)
 
     def _key_exprs(self) -> list[str]:
         return ["rowid" if k == "rowid" else quote_ident(k) for k in self.keys]
@@ -571,7 +633,7 @@ def table_rows(ctx: Any, kind: str, table: str, query: dict[str, list[str]]) -> 
     path = _path_of(ctx, kind)
     conn = open_ro(path)
     try:
-        q = _Query(conn, table, query)
+        q = _Query(conn, table, query, kind)
         limit = _limit(query)
         after = (query.get("after") or [""])[0]
         cursor = _decode_cursor(after) if after else None
@@ -617,7 +679,7 @@ def table_csv(ctx: Any, kind: str, table: str, query: dict[str, list[str]]) -> t
     path = _path_of(ctx, kind)
     conn = open_ro(path)
     try:
-        q = _Query(conn, table, query)
+        q = _Query(conn, table, query, kind)
         sql, params, skip = q.select(None, CSV_MAX_ROWS)
         cur = conn.execute(sql, params)
     except BaseException:

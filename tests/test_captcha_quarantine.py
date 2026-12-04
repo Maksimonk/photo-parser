@@ -117,3 +117,49 @@ def test_background_resume_command_has_no_window():
                              "wait_captcha": False, "window": "headless"})
     step = build_steps(kind, values)[0]
     assert "--headless" in step and "--headed" not in step and values.get("wait_captcha") is False
+
+
+def test_auto_resume_runs_at_most_two_collects_and_queues_the_rest(dataset, monkeypatch):
+    """Раньше — отдельный сбор с браузером на каждый истёкший домен без предела (ревью 04.12, раздел 4)."""
+    from parser import config
+    from parser.dashboard import control_api
+
+    started: list[tuple[str, dict]] = []
+
+    def fake_start(kind, params, ctx):
+        started.append((kind, params))
+        return {"id": f"t{len(started)}", "status": "running"}
+
+    monkeypatch.setattr(control_api, "start_task", fake_start)
+    running: list[dict] = []
+    monkeypatch.setattr(control_api, "running_tasks", lambda: running)
+    db = initialize_database()
+    links = LinkRepository(db)
+
+    def captcha_on(domains):
+        for d in domains:
+            links.add_discovered([f"https://{d}/p/{len(started)}/"], source_url=f"https://{d}/", depth=1)
+            db.execute("UPDATE links SET status = 'captcha' WHERE domain = ?", (d,))
+            db.execute("INSERT INTO sites (domain, backoff_until, captcha_hits, updated_at) VALUES (?, ?, 1, 'x') "
+                       "ON CONFLICT(domain) DO UPDATE SET backoff_until = excluded.backoff_until, captcha_hits = 1",
+                       (d, time.time() - 1))
+
+    resumer = control_api.QuarantineResumer(SimpleNamespace(db_path=config.db_path()))
+    captcha_on(["a.ru", "b.ru", "c.ru"])
+    first = resumer.tick()
+    assert sorted(first) == ["a.ru", "b.ru", "c.ru"] and len(started) == 2  # 3 домена — на 2 места
+    assert len(set(resumer.launched.values())) == 2 and resumer.waiting == []
+    running[:] = [{"id": "t1"}, {"id": "t2"}]
+    captcha_on(["d.ru", "e.ru"])
+    assert resumer.tick() == [] and len(started) == 2  # оба места заняты — ждут
+    assert sorted(resumer.waiting) == ["d.ru", "e.ru"]
+    assert len(quarantine.due(config.db_path())) == 2  # из карантина не сняты, пока не запущены
+    running[:] = [{"id": "t2"}]  # одно место освободилось
+    assert sorted(resumer.tick()) == ["d.ru", "e.ru"] and len(started) == 3  # одним сбором
+    assert started[-1][1]["urls"].count("\n") == 1 and resumer.waiting == []
+    running[:] = [{"id": "t2"}, {"id": "t3"}]
+    captcha_on(["f.ru"])
+    assert resumer.tick() == [] and resumer.waiting == ["f.ru"]
+    live = {t["id"] for t in running}
+    assert len({tid for tid in resumer.launched.values() if tid in live}) <= control_api.AUTO_RESUME_MAX
+    db.close()

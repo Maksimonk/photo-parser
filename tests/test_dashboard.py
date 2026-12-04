@@ -613,7 +613,8 @@ def test_overview_shows_each_running_collect(db, images):
         got = payload["active_collects"]
         assert [c["lock"] for c in got] == ["collector.lock", "collector.lock.run2", None]
         first, second, old = got
-        assert first["tabs"] == {"running": 2, "allowed": 3, "max": 4, "note": "разгон"}
+        assert first["tabs"] == {"running": 2, "allowed": 3, "max": 4, "note": "разгон", "congested": False,
+                                 "timeout_factor": None, "extra": {}}
         assert first["paused"] is True and first["lock_seen"] is True
         assert first["photos"] == 3 and first["duplicates"] == 1  # с перезапущенным воркером № 4
         assert first["pages"] == 1

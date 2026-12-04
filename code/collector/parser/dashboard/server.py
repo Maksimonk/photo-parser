@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import mimetypes
 import os
@@ -25,10 +26,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import activity as activity_journal
 from .. import analysis_db, clock, config, console
-from .filters import apply_filters, facets_for, parse_filters
+from .filters import apply_filters, display_value, facets_for, parse_filters
 from .xlsx import build_xlsx
 from ..block import load_blocklist
-from ..errors import count_entries, read_entries
+from ..errors import count_entries, read_entries, report as report_error
 from ..settings import load_settings
 from ..db import (
     BlockedAttemptRepository,
@@ -65,6 +66,9 @@ class DashboardHandle:
     data_dir: str
     server: ThreadingHTTPServer
     thread: threading.Thread
+    analysis_path: Optional[str] = None
+    host: Optional[str] = None
+    allow_hosts: tuple[str, ...] = ()
 
     @property
     def alive(self) -> bool:
@@ -103,7 +107,15 @@ def start_dashboard(
 
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
         bootstrap = initialize_database(db_path)
-        bootstrap.close()
+        try:  # прежние списки вкладки «Категории» (D-083) — один раз; сама вкладка читает базу только на чтение
+            from .. import site_categories
+
+            if site_categories._has_tables(bootstrap):
+                site_categories.import_legacy(bootstrap)
+        except Exception:  # noqa: BLE001 — перенос старого списка не мешает дашборду
+            pass
+        finally:
+            bootstrap.close()
         # схема анализа — один раз при старте: запросы страниц читают базу только на чтение
         from ..analysis_db import initialize_analysis_database
 
@@ -144,6 +156,9 @@ def start_dashboard(
             data_dir=data_dir,
             server=server,
             thread=thread,
+            analysis_path=analysis_path,
+            host=host,
+            allow_hosts=tuple(allow_hosts or ()),
         )
         _handle = handle
         atexit.register(stop_dashboard)
@@ -262,7 +277,9 @@ def restart_in_place(handle: DashboardHandle, reason: str, *, execv: Any = None,
         print(f"[!] перезапуск не удался ({exc}) — дашборд снова поднят старым кодом; перезапустите его сами",
               flush=True)
         try:
-            start_dashboard(db_path=handle.db_path, data_dir=handle.data_dir, port=port)
+            # те же адрес и разрешённые имена: дашборд с --host 0.0.0.0 не должен переехать на 127.0.0.1
+            start_dashboard(db_path=handle.db_path, data_dir=handle.data_dir, port=port,
+                            analysis_path=handle.analysis_path, host=handle.host, allow_hosts=handle.allow_hosts)
         except Exception as again:  # noqa: BLE001
             print(f"[!] дашборд не поднялся: {again}", flush=True)
         finally:
@@ -354,7 +371,7 @@ def _stop_pid(pid: int) -> None:
 
 
 def _probe_health(port: int, timeout: float = 0.4) -> Optional[dict[str, Any]]:
-    url = f"http://{_url_host()}:{port}/api/health"
+    url = f"http://{_url_host()}:{port}/api/health?probe=1"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -731,8 +748,144 @@ def _recent_counts(db: Any, key: str) -> dict[str, int]:
     return out
 
 
+QUARANTINE_TTL = 300.0  # с: объём карантина файлов пересчитывается в фоне не чаще
+_quarantine_files: dict[str, Any] = {}
+_quarantine_lock = threading.Lock()
+
+
+def _quarantine_volume(data_dir: str) -> Optional[dict[str, Any]]:
+    """Объём карантина файлов для «Обзора» (``parser.quarantine_files.summary``): обход папок — в фоне, раз в
+    5 минут; ответ главной не ждёт. Модуля нет — None."""
+    now = time.monotonic()
+    with _quarantine_lock:
+        hit = _quarantine_files.get(data_dir)
+        busy = _quarantine_files.get(("busy", data_dir))
+        if (hit is None or now - hit[0] > QUARANTINE_TTL) and not busy:
+            _quarantine_files[("busy", data_dir)] = True
+
+            def refresh() -> None:
+                try:
+                    from .. import quarantine_files
+
+                    value = quarantine_files.summary(data_dir)
+                except Exception:  # noqa: BLE001 — модуля нет / папка недоступна
+                    value = None
+                with _quarantine_lock:
+                    _quarantine_files[data_dir] = (time.monotonic(), value)
+                    _quarantine_files.pop(("busy", data_dir), None)
+
+            threading.Thread(target=refresh, name="quarantine-volume", daemon=True).start()
+    return hit[1] if hit else None
+
+
+def _run_counts(db: Any, run_ids: list[int]) -> dict[int, dict[str, int]]:
+    """Живые счётчики фото только этих прогонов (раньше — GROUP BY по всем фото при каждом опросе)."""
+    ids = sorted({int(i) for i in run_ids if i})
+    if not ids:
+        return {}
+    rows = db.query_all(
+        "SELECT run_id, SUM(download_status = 'downloaded') AS saved, SUM(download_status = 'duplicate') AS duplicates, "
+        f"SUM(download_status = 'failed') AS failed FROM images WHERE run_id IN ({', '.join('?' * len(ids))}) "
+        "GROUP BY run_id", ids)
+    return {int(r["run_id"]): {"saved": int(r["saved"] or 0), "duplicates": int(r["duplicates"] or 0),
+                               "failed": int(r["failed"] or 0)} for r in rows}
+
+
+# --- кэш строк таблиц для фильтров и фасетов (perf, п. 2 отчёта о скорости дашборда) ---------------
+ROWS_SLOW = 0.25  # с: сборка строк дольше — при идущей записи повторять не чаще, чем раз в 10× её время
+ROWS_STALE_MAX = 10.0
+_rows_cache: dict[Any, tuple[Any, float, float, list[dict[str, Any]]]] = {}
+_rows_lock = threading.Lock()
+
+
+def _file_stamp(*paths: str) -> tuple[Any, ...]:
+    out: list[Any] = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            out += [st.st_ino, st.st_mtime_ns, st.st_size]
+        except OSError:
+            out += [None, None, None]
+    return tuple(out)
+
+
+def _cached_rows(key: Any, stamp: Any, build: Any) -> list[dict[str, Any]]:
+    """Строки таблицы для фильтра / фасетов / Excel: база не менялась — те же строки (обход всех фото с
+    проверкой файла — секунды на большой базе). Идёт запись и сборка медленная — не чаще раза в 10× её время
+    (до 10 с). Строки общие: вызывающие их не меняют."""
+    now = time.monotonic()
+    with _rows_lock:
+        hit = _rows_cache.get(key)
+    if hit and (hit[0] == stamp or (hit[2] > ROWS_SLOW and now - hit[1] < min(ROWS_STALE_MAX, hit[2] * 10))):
+        return hit[3]
+    started = time.monotonic()
+    rows = build()
+    with _rows_lock:
+        _rows_cache[key] = (stamp, now, time.monotonic() - started, rows)
+    return rows
+
+
+def _db_stamp(db_path: str) -> tuple[Any, ...]:
+    """Метка базы: сам файл и журнал WAL (пустой WAL = нет WAL: его создаёт первое чтение)."""
+    try:
+        wal = os.stat(db_path + "-wal")
+        wal_part: tuple[Any, ...] = (wal.st_size, wal.st_mtime_ns) if wal.st_size else (0, None)
+    except OSError:
+        wal_part = (0, None)
+    return _file_stamp(db_path) + wal_part
+
+
+HEALTH_TTL = 10.0  # с: значок «самопроверка» опрашивает каждая открытая страница — проверки не чаще
+_health_cache: dict[Any, tuple[float, dict[str, Any]]] = {}
+
+
+def _health_checks(data_dir: str, *, deep: bool) -> Optional[dict[str, Any]]:
+    """``parser.health.collect`` (None — модуля нет). Быстрые проверки — из кэша на HEALTH_TTL, глубокие — всегда
+    заново (по кнопке «Полная проверка»)."""
+    try:
+        from .. import health
+    except ImportError:
+        return None
+    key = (data_dir, deep)
+    now = time.monotonic()
+    hit = _health_cache.get(key)
+    if hit and not deep and now - hit[0] < HEALTH_TTL:
+        return hit[1]
+    try:
+        result = health.collect(data_dir, deep=deep)
+    except Exception as exc:  # noqa: BLE001 — сломанная проверка не роняет /api/health
+        result = {"ok": False, "at": None, "checks": [
+            {"name": "health", "ok": False, "level": "warn", "detail": f"проверки упали: {type(exc).__name__}: {exc}"}]}
+    _health_cache[key] = (now, result)
+    return result
+
+
+def _upgrade_state() -> Optional[dict[str, Any]]:
+    """Прерванное / упавшее обновление (``parser.upgrade.read_state`` / ``describe_state``) — для строки в
+    шапке. None — всё в порядке, идёт или в этой версии нет состояния обновления."""
+    try:
+        from .. import upgrade
+    except Exception:  # noqa: BLE001
+        return None
+    read_state = getattr(upgrade, "read_state", None)
+    describe = getattr(upgrade, "describe_state", None)
+    if read_state is None or describe is None:
+        return None
+    try:
+        state = read_state()
+        detail = describe(state)
+    except Exception:  # noqa: BLE001
+        return None
+    if not detail:
+        return None
+    return {"interrupted": bool(state and state.get("interrupted")), "ok": False,
+            "status": (state or {}).get("status"), "step": (state or {}).get("step"), "detail": detail}
+
+
 def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, Any]:
     payload = _empty_overview(db_path, data_dir, analysis_path)
+    # объём карантина файлов: «quarantine» (как ждёт интерфейс) и прежнее имя «quarantine_files»
+    payload["quarantine"] = payload["quarantine_files"] = _quarantine_volume(data_dir)
     db = _open_collector(db_path)
     if db is None:
         payload["analysis"]["total"] = analysis_db.count_rows(analysis_path)
@@ -752,7 +905,7 @@ def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, 
         payload["runs_total"] = runs.max_run_id()
         latest = runs.recent(1)
         payload["current_run"] = (
-            _with_live_run_counts(_row_dict(latest[0]), images.counts_by_run())
+            _with_live_run_counts(_row_dict(latest[0]), _run_counts(db, [latest[0]["run_id"]]))
             if latest
             else None
         )
@@ -772,6 +925,11 @@ def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, 
 
 
 def _collect_images(db_path: str, data_dir: str) -> list[dict[str, Any]]:
+    return _cached_rows(("images", db_path, data_dir), _db_stamp(db_path),
+                        lambda: _build_images(db_path, data_dir))
+
+
+def _build_images(db_path: str, data_dir: str) -> list[dict[str, Any]]:
     db = _open_collector(db_path)
     if db is None:
         return []
@@ -838,6 +996,10 @@ def live_images(
 
 
 def _collect_links(db_path: str) -> list[dict[str, Any]]:
+    return _cached_rows(("links", db_path), _db_stamp(db_path), lambda: _build_links(db_path))
+
+
+def _build_links(db_path: str) -> list[dict[str, Any]]:
     db = _open_collector(db_path)
     if db is None:
         return []
@@ -912,6 +1074,19 @@ def live_runs(
     filters: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     filters = filters or {}
+    if not filters and limit is not None:
+        # без фильтра — страница из базы; живые счётчики — только у идущих прогонов этой страницы
+        db = _open_collector(db_path)
+        if db is None:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset}
+        try:
+            page = db.query_all("SELECT * FROM runs ORDER BY run_id DESC LIMIT ? OFFSET ?", (max(1, limit), offset))
+            total = int(db.query_one("SELECT COUNT(*) AS n FROM runs")["n"])
+            live = _run_counts(db, [r["run_id"] for r in page if r["status"] == "running"])
+            items = [_with_live_run_counts(_row_dict(row), live) for row in page]
+        finally:
+            db.close()
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
     rows = _collect_runs(db_path)
     page, total = _page_of(rows, filters, limit=limit, offset=offset)
     return {"items": page, "total": total, "limit": limit, "offset": offset}
@@ -949,6 +1124,11 @@ def live_errors(limit: int = 200) -> dict[str, Any]:
 
 
 def _collect_activity() -> list[dict[str, Any]]:
+    path = config.activity_log_path()
+    return _cached_rows(("activity", path), _file_stamp(path), _build_activity)
+
+
+def _build_activity() -> list[dict[str, Any]]:
     items = activity_journal.read_entries(limit=None)
     items.reverse()
     for item in items:
@@ -1103,7 +1283,19 @@ _EXPORT_SHEETS = {
 def live_facets(kind: str, db_path: str, data_dir: str) -> dict[str, Any]:
     columns = _TABLE_FACETS[kind]
     rows = _rows_for_kind(kind, db_path, data_dir)
-    return {"kind": kind, "facets": facets_for(rows, columns)}
+    facets = facets_for(rows, columns, cap=FACET_CAP)
+    # capped: значений больше, чем показано, — снятая галка в окне фильтра значит «исключить это»
+    capped = {}
+    for column, values in facets.items():
+        capped[column] = len(values) >= FACET_CAP and _more_values(rows, column, set(values))
+    return {"kind": kind, "facets": facets, "capped": capped}
+
+
+FACET_CAP = 400
+
+
+def _more_values(rows: list[dict[str, Any]], column: str, shown: set[str]) -> bool:
+    return any(display_value(row.get(column)) not in shown for row in rows)
 
 
 def _rows_for_kind(kind: str, db_path: str, data_dir: str) -> list[dict[str, Any]]:
@@ -1136,6 +1328,50 @@ def export_xlsx(
 
 
 # --- HTTP --------------------------------------------------------------------
+
+SOCKET_TIMEOUT = 120.0  # с: простаивающее keep-alive и медленный клиент не держат поток вечно
+HEAVY_SLOTS = 2  # тяжёлых расчётов (белый фон, поворот / возраст «заново») одновременно
+HEAVY_WAIT = 20.0  # с: дольше слот не ждём — 503 и «повторите»
+_heavy = threading.BoundedSemaphore(HEAVY_SLOTS)
+# защита от встраивания в чужую страницу (кликджекинг) и от подмены типа
+SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+# картинки: адрес по содержимому (sha) — кэш надолго; по номеру — проверка ETag (304 через SSH-туннель — без тела)
+CACHE_IMMUTABLE = "private, max-age=31536000, immutable"
+CACHE_DAY = "private, max-age=86400"
+CACHE_REVALIDATE = "private, no-cache"
+
+
+def _heavy_request(path: str, query: dict[str, list[str]]) -> bool:
+    """Запрос, который считает модели в потоке ответа (секунды CPU): белый фон, «заново» для поворота / возраста."""
+    if path.startswith(("/face_bg/", "/face_mask/")):
+        return True
+    live = (query.get("live") or [""])[0] == "1"
+    return live and path.startswith(("/api/review/pose/", "/api/agegender/face/"))
+
+
+def _foreign_fetch(headers: Any, *, strict: bool) -> bool:
+    """Запрос пришёл со страницы чужого сайта (Sec-Fetch-Site). Переход по ссылке (navigate) — можно.
+
+    ``strict`` (запись и тяжёлые GET) — и «same-site» (другая страница на localhost:другой_порт); свой
+    адрес — и через SSH-туннель на localhost:порт — всегда «same-origin». Старые браузеры без заголовка — по
+    Origin (у записи) и Host, как раньше."""
+    site = (headers.get("Sec-Fetch-Site") or "").lower()
+    if site in ("", "same-origin", "none"):
+        return False
+    if site == "same-site" and not strict:
+        return False
+    navigate = (headers.get("Sec-Fetch-Mode") or "").lower() == "navigate"
+    dest = (headers.get("Sec-Fetch-Dest") or "document").lower()
+    return not (navigate and dest == "document")
+
+
+def _etag(body: bytes) -> str:
+    return '"' + hashlib.blake2b(body, digest_size=12).hexdigest() + '"'
 
 # общие файлы страниц: static/<имя>.js|.css (без подкаталогов и точек в имени)
 _STATIC_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\.(js|css)$")
@@ -1181,11 +1417,46 @@ class _DashboardContext:
 def _make_handler(ctx: _DashboardContext):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = SOCKET_TIMEOUT  # StreamRequestHandler.setup: settimeout на сокет соединения
+        _sent = False  # заголовки ответа уже ушли (после них 500 не отправить — только закрыть)
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
+        def do_GET(self) -> None:
+            self._guarded(self._route_get)
+
         def do_POST(self) -> None:
+            self._guarded(self._route_post)
+
+        def _guarded(self, route: Any) -> None:
+            """Неожиданная ошибка — ответ 500 с JSON (а не оборванное соединение и «Failed to fetch»)."""
+            self._sent = False
+            try:
+                route()
+            except CLIENT_GONE:
+                self.close_connection = True
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+            except Exception as exc:  # noqa: BLE001 — любая ошибка обработчика
+                try:
+                    report_error("dashboard", urlparse(self.path).path[:200], f"{type(exc).__name__}: {exc}",
+                                 quiet=True)
+                except Exception:  # noqa: BLE001 — журнал ошибок недоступен: ответ важнее
+                    pass
+                if self._sent:
+                    self.close_connection = True  # тело уже идёт — честно оборвать
+                    return
+                message = str(exc) or type(exc).__name__
+                if "database is locked" in message:
+                    message = "база занята (идёт запись) — повторите через несколько секунд"
+                try:
+                    self._send_json({"error": f"ошибка сервера: {type(exc).__name__}: {message}"[:2000],
+                                     "server_error": True}, status=500)
+                except CLIENT_GONE:
+                    self.close_connection = True
+
+        def _route_post(self) -> None:
             # запись — разметка (analysis.sqlite, review_api.py) и «Управление»: задачи из белого
             # списка и файлы настроек (control_api.py). Защита — D-018, D-060.
             from . import control_api, review_api
@@ -1194,23 +1465,45 @@ def _make_handler(ctx: _DashboardContext):
             if not path.startswith(("/api/review/", "/api/control/")):
                 self._reject_write()
                 return
-            if not _host_allowed(self.headers.get("Host"), required=True) or not _origin_allowed(
-                    self.headers.get("Origin"), self.headers.get("Host")):
+            if (not _host_allowed(self.headers.get("Host"), required=True)
+                    or not _origin_allowed(self.headers.get("Origin"), self.headers.get("Host"))
+                    or _foreign_fetch(self.headers, strict=True)):
+                self.close_connection = True
                 self._send_json({"error": "чужой адрес: только http://127.0.0.1"}, status=403)
                 return
+            if path == "/api/control/external/upload-raw":
+                self._upload_raw()
+                return
             if "application/json" not in (self.headers.get("Content-Type") or ""):
+                self.close_connection = True
                 self._send_json({"error": "нужен application/json"}, status=415)
                 return
             limit = (control_api.EXTERNAL_UPLOAD_LIMIT * 4 // 3 + 4096) if path == "/api/control/external/upload" \
                 else (control_api.UPLOAD_LIMIT * 4 // 3 + 4096) if path.startswith("/api/control/") else 1 << 20
+            raw_length = (self.headers.get("Content-Length") or "0").strip()
+            if not raw_length.isdigit():
+                # -1 / мусор: rfile.read(-1) ждал бы конца соединения — поток висел навсегда
+                self.close_connection = True
+                self._send_json({"error": "плохой Content-Length"}, status=400)
+                return
+            length = int(raw_length)
+            if length > limit:
+                self.close_connection = True
+                self._send_json({"error": "слишком большой запрос"}, status=413)
+                return
             try:
-                length = int(self.headers.get("Content-Length") or 0)
-                if length > limit:
-                    self.close_connection = True
-                    self._send_json({"error": "слишком большой запрос"}, status=413)
-                    return
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, OSError):
+                data = self.rfile.read(length)
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+                self._send_json({"error": "тело запроса не пришло вовремя"}, status=408)
+                return
+            if len(data) < length:
+                self.close_connection = True
+                self._send_json({"error": "тело запроса оборвалось"}, status=400)
+                return
+            try:
+                body = json.loads(data or b"{}")
+            except ValueError:
                 self._send_json({"error": "плохой JSON"}, status=400)
                 return
             if not isinstance(body, dict):
@@ -1222,6 +1515,32 @@ def _make_handler(ctx: _DashboardContext):
                 result = review_api.handle_post(path, body, self.headers, ctx)
             status, payload = result if result else (404, {"error": "not found"})
             self._send_json(payload, status=status)
+
+        def _upload_raw(self) -> None:
+            """Файл внешней базы телом запроса (``?name=…``), кусками на диск — не JSON с base64 в памяти."""
+            from . import control_api
+
+            if self.headers.get(control_api.WRITE_HEADER) != "1":
+                self.close_connection = True
+                self._send_json({"error": f"нужен заголовок {control_api.WRITE_HEADER}: 1"}, status=403)
+                return
+            if "application/octet-stream" not in (self.headers.get("Content-Type") or ""):
+                self.close_connection = True
+                self._send_json({"error": "нужен application/octet-stream"}, status=415)
+                return
+            raw_length = (self.headers.get("Content-Length") or "").strip()
+            if not raw_length.isdigit():
+                self.close_connection = True
+                self._send_json({"error": "плохой Content-Length"}, status=400)
+                return
+            name = (parse_qs(urlparse(self.path).query).get("name") or [""])[0]
+            try:
+                result = control_api.external_upload_stream(name, self.rfile, int(raw_length))
+            except control_api.ApiError as exc:
+                self.close_connection = True
+                self._send_json({"error": exc.message}, status=exc.status)
+                return
+            self._send_json(result)
 
         def do_PUT(self) -> None:
             self._reject_write()
@@ -1235,7 +1554,7 @@ def _make_handler(ctx: _DashboardContext):
         def _reject_write(self) -> None:
             self._send_json({"error": "read-only"}, status=405)
 
-        def do_GET(self) -> None:
+        def _route_get(self) -> None:
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
             query = parse_qs(parsed.query)
@@ -1244,6 +1563,26 @@ def _make_handler(ctx: _DashboardContext):
                 # DNS rebinding: чужое имя, указывающее на 127.0.0.1, не читает данные дашборда
                 self._send_error(403, "чужой адрес: откройте http://127.0.0.1")
                 return
+            heavy = _heavy_request(path, query)
+            if _foreign_fetch(self.headers, strict=heavy) or (
+                    heavy and not _origin_allowed(self.headers.get("Origin"), self.headers.get("Host"))):
+                # чужая страница не дёргает тяжёлые расчёты картинками и не встраивает дашборд
+                self._send_error(403, "запрос с чужой страницы")
+                return
+            if heavy:
+                if not _heavy.acquire(timeout=HEAVY_WAIT):
+                    self._send(503, "application/json; charset=utf-8",
+                               json.dumps({"error": "заняты тяжёлые расчёты — повторите через несколько секунд"},
+                                          ensure_ascii=False).encode("utf-8"), extra={"Retry-After": "5"})
+                    return
+                try:
+                    self._route_get_inner(path, query)
+                finally:
+                    _heavy.release()
+                return
+            self._route_get_inner(path, query)
+
+        def _route_get_inner(self, path: str, query: dict[str, list[str]]) -> None:
             if path in ("/", "/index.html"):
                 self._send_static("index.html", "text/html; charset=utf-8")
                 return
@@ -1275,18 +1614,32 @@ def _make_handler(ctx: _DashboardContext):
                 self._send_json(payload, status=status)
                 return
             if path == "/api/health":
-                self._send_json(
-                    {
-                        "app": APP_NAME,
-                        "ok": True,
-                        "pid": os.getpid(),
-                        "port": ctx.port,
-                        "db_path": ctx.db_path,
-                        "data_dir": ctx.data_dir,
-                        "readonly": True,
-                        "service": os.environ.get("PHOTO_PARSER_SERVICE") == "1",
-                    }
-                )
+                payload = {
+                    "app": APP_NAME,
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "port": ctx.port,
+                    "db_path": ctx.db_path,
+                    "data_dir": ctx.data_dir,
+                    "readonly": True,
+                    "service": os.environ.get("PHOTO_PARSER_SERVICE") == "1",
+                }
+                deep = (query.get("deep") or [""])[0] == "1"
+                if (query.get("probe") or [""])[0] != "1":
+                    # самопроверка (parser.health) — для значка в шапке; ?probe=1 (узнать прежний дашборд при
+                    # запуске) — только «я жив», мгновенно
+                    checks = _health_checks(ctx.data_dir, deep=deep)
+                    if checks is None and deep:
+                        self._send_json({**payload, "error": "проверки недоступны: нет parser.health"}, status=501)
+                        return
+                    if checks is not None:
+                        # «ok» остаётся «сервер жив» (по нему ждут запуска); итог проверок — «healthy»
+                        payload.update(checks=checks.get("checks") or [], at=checks.get("at"),
+                                       healthy=bool(checks.get("ok")), health=checks)
+                    upgrade = _upgrade_state()
+                    if upgrade is not None:
+                        payload["upgrade"] = upgrade
+                self._send_json(payload)
                 return
             if path == "/api/console":
                 limit = _clamp_limit((query.get("limit") or [None])[0], 400, 2000)
@@ -1382,7 +1735,7 @@ def _make_handler(ctx: _DashboardContext):
                 if found is None:
                     self._send_error(404, "not found")
                     return
-                self._send(200, found[0], found[1])
+                self._send_cached(found[0], found[1], CACHE_IMMUTABLE)  # адрес — sha256 содержимого
                 return
             if path.startswith("/person/") and path.endswith(".jpg"):
                 from . import review_api
@@ -1395,7 +1748,7 @@ def _make_handler(ctx: _DashboardContext):
                 if body is None:
                     self._send_error(404, "not found")
                     return
-                self._send(200, "image/jpeg", body)
+                self._send_cached("image/jpeg", body, CACHE_REVALIDATE)  # лучший кадр человека меняется
                 return
             if path.startswith("/thumb/") and path.endswith(".jpg"):
                 from . import review_api
@@ -1404,7 +1757,7 @@ def _make_handler(ctx: _DashboardContext):
                 if body is None:
                     self._send_error(404, "not found")
                     return
-                self._send(200, "image/jpeg", body)
+                self._send_cached("image/jpeg", body, CACHE_DAY)  # по sha; сутки — на случай новой версии миниатюр
                 return
             if path == "/api/review/photos.csv":
                 from . import review_api
@@ -1429,6 +1782,14 @@ def _make_handler(ctx: _DashboardContext):
             if path.startswith("/export/"):
                 from . import review_api
 
+                if path == "/export/" + review_api.BEST_ZIP:  # папка export/best целиком (F15)
+                    folder = review_api.best_dir()
+                    if folder is None:
+                        self._send_error(404, "папки export/best ещё нет — задача «Выгрузить лучшие кадры людей»")
+                        return
+                    self._send_stream("application/zip", review_api.best_zip_chunks(folder), {
+                        "Content-Disposition": f'attachment; filename="best-{time.strftime("%Y%m%d-%H%M%S")}.zip"'})
+                    return
                 archive = review_api.export_file(path[len("/export/"):])
                 if archive is None:
                     self._send_error(404, "not found")
@@ -1438,7 +1799,7 @@ def _make_handler(ctx: _DashboardContext):
                     with open(target, "rb") as fh:
                         yield from iter(lambda: fh.read(1 << 20), b"")
 
-                self._send_stream("application/zip", chunks(), {
+                self._send_stream(review_api.export_type(archive), chunks(), {
                     "Content-Disposition": f'attachment; filename="{os.path.basename(archive)}"'})
                 return
             if path.startswith(("/face_bg/", "/face_mask/")) and path.endswith((".png", ".jpg")):
@@ -1456,7 +1817,7 @@ def _make_handler(ctx: _DashboardContext):
                     self._send_error(404, "нет кропа или модели отделения фона "
                                           "(python -m scraper models download birefnet_portrait)")
                     return
-                self._send(200, "image/png", body)
+                self._send_cached("image/png", body, CACHE_REVALIDATE)
                 return
             if path.startswith("/face/") and path.endswith(".jpg"):
                 from . import review_api
@@ -1470,7 +1831,7 @@ def _make_handler(ctx: _DashboardContext):
                 if body is None:
                     self._send_error(404, "not found")
                     return
-                self._send(200, "image/jpeg", body)
+                self._send_cached("image/jpeg", body, CACHE_REVALIDATE)  # рамку лица могут поправить
                 return
             if path.startswith("/api/review/"):
                 from . import review_api
@@ -1514,11 +1875,12 @@ def _make_handler(ctx: _DashboardContext):
 
         def _send_stream(self, content_type: str, chunks: Any, extra: dict[str, str]) -> None:
             """Ответ кусками (chunked): большая выгрузка не собирается в памяти."""
+            self._sent = True
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            for key, value in extra.items():
+            for key, value in {**SECURITY_HEADERS, **extra}.items():
                 self.send_header(key, value)
             self.end_headers()
             try:
@@ -1556,11 +1918,12 @@ def _make_handler(ctx: _DashboardContext):
                 return
             mime = mimetypes.guess_type(photo)[0] or "application/octet-stream"
             try:
-                body = open(photo, "rb").read()
+                with open(photo, "rb") as fh:
+                    body = fh.read()
             except OSError:
                 self._send_error(404, "not found")
                 return
-            self._send(200, mime, body)
+            self._send_cached(mime, body, CACHE_REVALIDATE)
 
         def _send_static(self, name: str, content_type: str) -> None:
             path = os.path.join(_STATIC_DIR, name)
@@ -1582,6 +1945,21 @@ def _make_handler(ctx: _DashboardContext):
         def _send_error(self, status: int, message: str) -> None:
             self._send_json({"error": message}, status=status)
 
+        def _send_cached(self, content_type: str, body: bytes, cache: str) -> None:
+            """Картинка с ETag: тот же снимок второй раз — 304 без тела (через SSH-туннель не качается заново)."""
+            tag = _etag(body)
+            asked = self.headers.get("If-None-Match") or ""
+            if tag in [x.strip() for x in asked.split(",")] or asked.strip() == "*":
+                self._sent = True
+                self.send_response(304)
+                self.send_header("ETag", tag)
+                self.send_header("Cache-Control", cache)
+                for key, value in SECURITY_HEADERS.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                return
+            self._send(200, content_type, body, extra={"ETag": tag, "Cache-Control": cache})
+
         def _send(
             self,
             status: int,
@@ -1589,14 +1967,17 @@ def _make_handler(ctx: _DashboardContext):
             body: bytes,
             extra: Optional[dict[str, str]] = None,
         ) -> None:
+            extra = extra or {}
+            self._sent = True
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            self.send_header("Pragma", "no-cache")
+            if "Cache-Control" not in extra:
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
             if status == 405:
                 self.send_header("Allow", "GET, HEAD")
-            for key, value in (extra or {}).items():
+            for key, value in {**SECURITY_HEADERS, **extra}.items():
                 self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)

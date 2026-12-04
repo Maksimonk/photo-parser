@@ -85,6 +85,12 @@ def test_quick_links_forever_merges_list_and_starts_monitor(db, monkeypatch, qui
     assert set(sites) == {"old.ru", "a.ru", "new.ru"}
     assert sites["a.ru"].category == 3 and sites["new.ru"].category == 2
     assert started and started[0][0] == "monitor"
+    # запуск — слиянием (только новые сайты + «_merge»): правка списка в другой вкладке не теряется
+    params = dict(started[0][1])
+    assert params.pop("_merge") is True
+    merged = control_api._merge_monitor_sites({**params, "_merge": True})
+    got = {s.domain: s for s in monitor.parse_lines(merged["sites"])[0]}
+    assert set(got) == {"old.ru", "a.ru", "new.ru"} and got["new.ru"].category == 2
     row = db.query_one("SELECT category, source FROM site_categories WHERE domain = 'new.ru'")
     assert (row["category"], row["source"]) == (2, "link")
     # бесконечный парсинг уже идёт — только список, второй не запускается
