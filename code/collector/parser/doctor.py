@@ -611,6 +611,29 @@ def check_datasets(ctx: dict[str, Any]) -> tuple[str, str, str]:
             "python main.py --upgrade (или python -m scraper datasets download)")
 
 
+def check_operations(ctx: dict[str, Any]) -> tuple[str, str, str]:
+    """Прерванное обновление (run/upgrade.json), возраст ежедневных копий баз, служба — как в ``health``."""
+    from parser import health
+
+    rank = {"ok": 0, "warn": 1, "fail": 2}
+    found = []
+    now = time.time()
+    paths = health._Paths(None)
+    for fn in (health.check_upgrade, health.check_backups, health.check_service):
+        try:
+            found.append(fn(paths, now))
+        except Exception as exc:  # noqa: BLE001
+            found.append({"name": fn.__name__, "level": "warn", "detail": f"{type(exc).__name__}: {exc}"})
+    level = max((c["level"] for c in found), key=rank.__getitem__)
+    detail = "; ".join(f"{c['name']}: {c['detail']}" for c in found)
+    hint = ""
+    if any(c["name"] == "Обновление" and c["level"] == "fail" for c in found):
+        hint = "./setup.sh (или python main.py --upgrade) — повторить обновление; копия баз — в строке выше"
+    elif level != "ok":
+        hint = "python -m scraper health — подробности"
+    return level, detail, hint
+
+
 # --- прогон -------------------------------------------------------------------------------
 
 CHECKS: tuple[tuple[str, str, bool], ...] = (
@@ -624,6 +647,7 @@ CHECKS: tuple[tuple[str, str, bool], ...] = (
     ("Запись в data/", "check_write", False),
     ("Место на диске", "check_disk", False),
     ("Базы данных", "check_databases", False),
+    ("Обновление, копии, служба", "check_operations", False),
     ("Веса моделей", "check_weights", False),
     ("Наборы для выбора моделей", "check_datasets", False),
     ("FAISS", "check_faiss", True),
@@ -690,6 +714,9 @@ def main(argv: Optional[Sequence[str]] = None, *, out: Callable[[str], None] = p
     ap.add_argument("--deep", action="store_true", help="пересчитать sha256 всех весов (без кэша)")
     ap.add_argument("--quick", action="store_true", help="без Chromium, FAISS и загрузки моделей")
     args = ap.parse_args(list(argv) if argv is not None else None)
+    from .upgrade import _to_project_root
+
+    _to_project_root(PROJECT_ROOT, (lambda _t: None) if args.json else out)
     try:
         from .envfile import load_dotenv
 

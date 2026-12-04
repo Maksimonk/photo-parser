@@ -289,3 +289,19 @@ def test_short_commands_never_start_pip_under_themselves(env_sync):
     started = []
     envsync.ensure(env_sync["root"], starter=lambda **kw: started.append(kw) or 1, skip_packages=True)
     assert started == [{"force": False, "skip_packages": True}]
+
+
+def test_doctor_reports_an_interrupted_update(monkeypatch):
+    from parser import doctor
+
+    monkeypatch.setattr(service, "installed", lambda: False)
+    os.makedirs(os.path.dirname(upgrade.state_path()), exist_ok=True)
+    with open(upgrade.state_path(), "w", encoding="utf-8") as fh:
+        json.dump({"status": "running", "step": "3. git pull", "pid": 2 ** 22 + 4321,
+                   "backup": "/x/backups/upgrade-2"}, fh)
+    level, detail, hint = doctor.check_operations({})
+    assert level == "fail" and "3. git pull" in detail and "/x/backups/upgrade-2" in detail
+    assert "setup.sh" in hint
+    upgrade.clear_state()
+    level, detail, _hint = doctor.check_operations({})
+    assert level != "fail" and "не прерывалось" in detail

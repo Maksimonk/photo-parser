@@ -28,6 +28,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from . import config
 
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 EXIT_OK, EXIT_WARN, EXIT_FAIL = 0, 1, 2
 DISK_FAIL_MB, DISK_WARN_MB = 500, 2048
 HEARTBEAT_STALE_SECONDS = 15 * 60
@@ -354,6 +355,16 @@ def main(argv: Optional[Sequence[str]] = None, *, out: Callable[[str], None] = p
     ap.add_argument("--deep", action="store_true", help="ещё quick_check баз и связь баз по sha256 (дольше)")
     ap.add_argument("--json", action="store_true", help="результат в JSON")
     args = ap.parse_args(list(argv) if argv is not None else None)
+    from .upgrade import _to_project_root
+
+    # cron запускает из домашней папки: data/ по умолчанию считается от папки проекта
+    _to_project_root(PROJECT_ROOT, lambda _t: None)
+    try:
+        from .envfile import load_dotenv
+
+        load_dotenv()
+    except Exception:  # noqa: BLE001
+        pass
     result = collect(deep=args.deep)
     code = exit_code(result)
     if args.json:
