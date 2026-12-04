@@ -11,7 +11,10 @@
 3. обучает: категории — многоклассовая логистическая регрессия с весами классов,
    числа (возраст, качество) — гребневая регрессия; признаки стандартизуются;
 4. проверяет честно: кросс-проверка со стратификацией (k = 5; при малых выборках —
-   «по одному»), вероятности калибруются температурой на ответах вне обучения;
+   «по одному»), **по группам**: лица одного человека (компонента личности, ``split``:
+   персона и связанные с ней) целиком в обучении или целиком в проверке — иначе зонд
+   «узнаёт» человека, а не признак, и точность завышена; вероятности калибруются
+   температурой на ответах вне обучения;
    сравнивает с ансамблем моделей на тех же лицах (ансамбль считается без голосов
    самих зондов — иначе зонд сравнивался бы сам с собой);
 5. внедряет зонд, только если он лучше ансамбля с запасом и не хуже минимума;
@@ -60,7 +63,7 @@ LOO_BELOW = 30  # меньше примеров — проверка «по од
 FOLDS = 5
 ARCFACE_GAIN = 0.02  # ArcFace добавляется к признакам, только если даёт столько сверху
 HYPER = {"C": 1.0, "class_weight": "balanced", "ridge_alpha": 10.0, "standardize": True,
-         "temperature": "cv-nll", "min_per_class": MIN_PER_CLASS, "algo": "v1"}
+         "temperature": "cv-nll", "min_per_class": MIN_PER_CLASS, "algo": "v2-group-cv"}
 
 # автозапуск (фон анализа): настройки analysis_settings.json, здесь — значения по умолчанию
 AUTO_MIN_NEW_LABELS = 30
@@ -273,19 +276,40 @@ def fit_linear(kind: str, X: np.ndarray, y: Sequence[Any], classes: Sequence[str
     return Linear(kind, mean, scale, np.asarray(clf.coef_, float), np.asarray(clf.intercept_, float), order)
 
 
-def folds(y: Sequence[Any], kind: str, seed: int = 0) -> list[tuple[np.ndarray, np.ndarray]]:
+def folds(y: Sequence[Any], kind: str, seed: int = 0, groups: Optional[Sequence[Any]] = None
+          ) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Разбиения кросс-проверки. ``groups`` — группа каждого примера (человек): группа целиком в одной части.
+
+    Групп меньше ``LOO_BELOW`` — «по одной группе» (без групп — «по одному»)."""
     n = len(y)
-    if n < LOO_BELOW:
-        idx = np.arange(n)
-        return [(np.delete(idx, i), np.array([i])) for i in range(n)]
+    idx = np.arange(n)
+    g = None if groups is None else np.asarray([str(x) for x in groups])
+    n_groups = n if g is None else len(set(g.tolist()))
+    if n_groups < LOO_BELOW:
+        if g is None:
+            return [(np.delete(idx, i), np.array([i])) for i in range(n)]
+        return [(idx[g != u], idx[g == u]) for u in sorted(set(g.tolist()))]
     if kind == "numeric":
-        from sklearn.model_selection import KFold
+        if g is None:
+            from sklearn.model_selection import KFold
 
-        return list(KFold(FOLDS, shuffle=True, random_state=seed).split(np.zeros(n)))
-    from sklearn.model_selection import StratifiedKFold
+            return list(KFold(FOLDS, shuffle=True, random_state=seed).split(np.zeros(n)))
+        from sklearn.model_selection import GroupKFold
 
-    k = min(FOLDS, min(Counter(y).values()))
-    return list(StratifiedKFold(max(2, k), shuffle=True, random_state=seed).split(np.zeros(n), list(y)))
+        return list(GroupKFold(min(FOLDS, n_groups)).split(np.zeros(n), groups=g))
+    k = max(2, min(FOLDS, min(Counter(y).values())))
+    if g is None:
+        from sklearn.model_selection import StratifiedKFold
+
+        return list(StratifiedKFold(k, shuffle=True, random_state=seed).split(np.zeros(n), list(y)))
+    import warnings
+
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    with warnings.catch_warnings():  # класс у меньшего числа людей, чем частей, — допустимо
+        warnings.simplefilter("ignore", UserWarning)
+        return list(StratifiedGroupKFold(min(k, n_groups), shuffle=True, random_state=seed)
+                    .split(np.zeros(n), list(y), g))
 
 
 def fit_temperature(logp: np.ndarray, y_idx: np.ndarray) -> float:
@@ -299,11 +323,18 @@ def fit_temperature(logp: np.ndarray, y_idx: np.ndarray) -> float:
     return best_t
 
 
-def cross_validate(kind: str, X: np.ndarray, y: Sequence[Any], hyper: Optional[dict] = None) -> dict[str, Any]:
-    """Ответы вне обучения для каждого примера. Категории: (лог-вероятности, классы)."""
+def cross_validate(kind: str, X: np.ndarray, y: Sequence[Any], hyper: Optional[dict] = None,
+                   groups: Optional[Sequence[Any]] = None) -> dict[str, Any]:
+    """Ответы вне обучения для каждого примера. Категории: (лог-вероятности, классы).
+
+    ``groups`` — человек каждого примера: его лица не бывают одновременно в обучении и в проверке."""
     y = list(y)
-    splits = folds(y, kind)
-    validation = "loo" if len(y) < LOO_BELOW else f"{len(splits)}-fold"
+    splits = folds(y, kind, groups=groups)
+    n_groups = len(y) if groups is None else len({str(x) for x in groups})
+    if groups is None:
+        validation = "loo" if len(y) < LOO_BELOW else f"{len(splits)}-fold"
+    else:
+        validation = "leave-one-person-out" if n_groups < LOO_BELOW else f"person-{len(splits)}-fold"
     if kind == "numeric":
         oof = np.zeros(len(y))
         for train, test in splits:
@@ -313,7 +344,11 @@ def cross_validate(kind: str, X: np.ndarray, y: Sequence[Any], hyper: Optional[d
     classes = sorted(set(y))
     logp = np.zeros((len(y), len(classes)))
     for train, test in splits:
-        model = fit_linear(kind, X[train], [y[i] for i in train], hyper=hyper)
+        y_train = [y[i] for i in train]
+        if len(set(y_train)) < 2:  # все лица класса — у одного человека: в этой части учить не на чем
+            logp[test] = np.log(1.0 / len(classes))
+            continue
+        model = fit_linear(kind, X[train], y_train, hyper=hyper)
         p = model.proba(X[test])
         full = np.full((len(test), len(classes)), 1e-12)
         for j, c in enumerate(model.classes):
@@ -322,7 +357,7 @@ def cross_validate(kind: str, X: np.ndarray, y: Sequence[Any], hyper: Optional[d
     y_idx = np.array([classes.index(v) for v in y])
     temperature = fit_temperature(logp, y_idx)
     return {"classes": classes, "proba": softmax(logp / temperature), "temperature": temperature,
-            "validation": "stratified-" + validation if validation != "loo" else validation}
+            "validation": "stratified-" + validation if "fold" in validation else validation}
 
 
 def categorical_metrics(truth: Sequence[str], pred: Sequence[Optional[str]]) -> dict[str, Any]:
@@ -417,7 +452,8 @@ def probe_version(attribute: str, labels: dict[int, Any], feature_version: str, 
 
 
 def evaluate_categorical(plan: Plan, X_eval: np.ndarray, eval_faces: list[int], train_mask: np.ndarray,
-                         hyper: Optional[dict] = None) -> tuple[dict[str, Any], Linear, dict[int, dict[str, float]]]:
+                         hyper: Optional[dict] = None, groups: Optional[dict[int, Any]] = None
+                         ) -> tuple[dict[str, Any], Linear, dict[int, dict[str, float]]]:
     """Кросс-проверка на обучающих лицах; лица редких классов — ответом полной модели.
 
     Вернуть (метрики, полная модель, лицо → вероятности вне обучения).
@@ -425,7 +461,8 @@ def evaluate_categorical(plan: Plan, X_eval: np.ndarray, eval_faces: list[int], 
     truth = [plan.labels[f] for f in eval_faces]
     train_idx = np.flatnonzero(train_mask)
     y_train = [truth[i] for i in train_idx]
-    cv = cross_validate("categorical", X_eval[train_idx], y_train, hyper)
+    cv = cross_validate("categorical", X_eval[train_idx], y_train, hyper,
+                        groups=None if groups is None else [groups.get(eval_faces[i], eval_faces[i]) for i in train_idx])
     model = fit_linear("categorical", X_eval[train_idx], y_train, hyper=hyper)
     model.temperature = cv["temperature"]
     oof: dict[int, dict[str, float]] = {}
@@ -444,9 +481,11 @@ def evaluate_categorical(plan: Plan, X_eval: np.ndarray, eval_faces: list[int], 
 
 
 def evaluate_numeric(plan: Plan, X: np.ndarray, faces: list[int], tol: float,
-                     hyper: Optional[dict] = None) -> tuple[dict[str, Any], Linear, dict[int, float]]:
+                     hyper: Optional[dict] = None, groups: Optional[dict[int, Any]] = None
+                     ) -> tuple[dict[str, Any], Linear, dict[int, float]]:
     truth = [float(plan.labels[f]) for f in faces]
-    cv = cross_validate("numeric", X, truth, hyper)
+    cv = cross_validate("numeric", X, truth, hyper,
+                        groups=None if groups is None else [groups.get(f, f) for f in faces])
     model = fit_linear("numeric", X, truth, hyper=hyper)
     oof = {f: float(v) for f, v in zip(faces, cv["pred"], strict=True)}
     metrics = numeric_metrics(truth, [oof[f] for f in faces], tol)
@@ -506,6 +545,9 @@ def train_attribute(db: Database, plan: Plan, clip: dict[int, Optional[np.ndarra
         base = numeric_metrics([float(plan.labels[f]) for f in faces], [base_raw.get(f) for f in faces], tol)
         base["tolerance"] = tol
     candidates: dict[str, tuple[dict, Linear, dict, Optional[np.ndarray]]] = {}
+    from .split import face_groups
+
+    groups = face_groups(db, faces)  # лицо → компонента личности: один человек — в одной части проверки
     sets = ["clip"]
     arc = pf.arcface(db, faces) if use_arcface else {}
     if use_arcface and arc and all(f in arc for f in faces):
@@ -514,9 +556,9 @@ def train_attribute(db: Database, plan: Plan, clip: dict[int, Optional[np.ndarra
         arc_part = arc if fs == "clip+arcface" else None
         X = _features_matrix(faces, clip, arc_part)
         if plan.kind == "categorical":
-            metrics, model, oof = evaluate_categorical(plan, X, faces, train_mask)
+            metrics, model, oof = evaluate_categorical(plan, X, faces, train_mask, groups=groups)
         else:
-            metrics, model, oof = evaluate_numeric(plan, X, faces, tol)
+            metrics, model, oof = evaluate_numeric(plan, X, faces, tol, groups=groups)
         fill = np.mean([arc[f] for f in faces], axis=0) if arc_part is not None else None
         candidates[fs] = (metrics, model, oof, fill)
 
