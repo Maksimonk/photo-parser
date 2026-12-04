@@ -53,6 +53,24 @@ def members(db):
     return {int(r["face_id"]): int(r["person_id"]) for r in db.query_all("SELECT face_id, person_id FROM face_person")}
 
 
+def test_collector_attached_read_only(adb, tmp_path):
+    import sqlite3
+
+    from parser.analysis import search
+
+    col = tmp_path / "database.sqlite"
+    conn = sqlite3.connect(col)
+    conn.execute("CREATE TABLE images (image_id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    assert search.attach_collector(adb, str(col))
+    assert adb.query_one("SELECT COUNT(*) AS n FROM col.images")["n"] == 0
+    if search._uri_attach_supported():  # noqa: SLF001
+        with pytest.raises(Exception, match="readonly"):
+            adb.execute("INSERT INTO col.images (image_id) VALUES (1)")
+    assert not list(tmp_path.glob("file:*"))  # строка URI не стала именем нового файла
+
+
 def test_merge_candidates_show_split_same_person_pairs_but_not_ones_said_apart(adb):
     rng = np.random.default_rng(0)
     f1, f2 = add_face(adb, "a", near(axis(1), rng)), add_face(adb, "b", near(axis(1), rng))

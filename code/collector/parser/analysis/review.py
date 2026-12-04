@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import json
-import os
 from typing import Any, Optional
 
 from ..db.connection import Database
@@ -34,13 +33,10 @@ SORTS = {
 
 
 def _attach(db: Database, collector_path: Optional[str]) -> bool:
-    if not collector_path or not os.path.isfile(collector_path):
-        return False
-    try:
-        db.execute("ATTACH DATABASE ? AS col", (collector_path,))
-    except Exception:  # noqa: BLE001 — уже подключена
-        pass
-    return True
+    """База сбора как ``col`` — только на чтение (``search.attach_collector``)."""
+    from .search import attach_collector
+
+    return attach_collector(db, collector_path)
 
 
 def list_faces(db: Database, *, attribute: str, filters: Optional[dict[str, Any]] = None,
