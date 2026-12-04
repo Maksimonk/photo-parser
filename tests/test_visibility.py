@@ -221,8 +221,10 @@ def test_portrait_zones_visible_and_covered_mouth_drops(zone_model):
     ctx = _face(img)
     res, head, polys, grid = zone_model.analyse(ctx)
     mouth = polys["mouth"]
-    x0, y0 = mouth.min(axis=0) - 6
-    x1, y1 = mouth.max(axis=0) + 6
+    # с запасом 12 px: при 6 px разбор лица на этой искусственной полосе неустойчив — сдвиг кропа на
+    # 1 px (квадратный кроп, ревью 4.12 п. 8) менял видимость рта 73 → 54 → 13
+    x0, y0 = mouth.min(axis=0) - 12
+    x1, y1 = mouth.max(axis=0) + 12
     covered = img.copy()
     # тёмный «микрофон» поперёк рта — с ручкой до края кадра (предмет заходит на лицо снаружи)
     covered[int(y0):int(y1), int(x0):] = (40, 40, 40)
