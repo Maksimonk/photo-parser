@@ -8,7 +8,7 @@ from typing import Any, Iterable, Iterator, Optional, Sequence
 
 from .. import urls
 from ..activity import log as activity_log
-from .connection import SUPPORTS_RETURNING, Database
+from .connection import SUPPORTS_RETURNING, Database, DatabaseError
 from .models import (
     DEFAULT_MAX_ATTEMPTS,
     DOWNLOAD_DELETED,
@@ -884,6 +884,17 @@ def rotation_order(candidates: Sequence[dict], now: float, *, rng: Any = None) -
     return [c["domain"] for c in sorted(candidates, key=key)]
 
 
+def _url_rules_fingerprint() -> str:
+    """Отпечаток правил очистки адресов (модуль ``urls``): поменялись — проверить все ссылки заново."""
+    import hashlib
+
+    try:
+        with open(urls.__file__, "rb") as fh:
+            return hashlib.sha1(fh.read()).hexdigest()[:12]
+    except OSError:
+        return "unknown"
+
+
 def owner_alive(owner: Optional[str]) -> bool:
     """Владелец аренды ``host:pid`` жив? Чужой хост считаем живым (не знаем)."""
     import os
@@ -955,21 +966,51 @@ class LinkRepository:
             source = urls.stored_http_url(source)
         return stored, key, source
 
+    SANITIZE_META_KEY = "urls_sanitized"
+
     def sanitize_stored_urls(self) -> int:
-        """Убрать tracking из уже лежащих ``url`` / ``source_url``. ``url_key`` не меняется."""
-        rows = self.db.query_all("SELECT link_id, url, source_url FROM links")
-        touched = 0
+        """Убрать tracking из уже лежащих ``url`` / ``source_url``. ``url_key`` не меняется.
+
+        Раньше — на каждом старте вкладки весь проход по таблице внутри записи (0.4 с на 36 тыс.
+        ссылок, 6 с на 436 тыс.): 16 вкладок × N сборов ждали друг друга и ловили «database is
+        locked». Теперь чтение — без записи; запись — только изменённых строк, коротко; уже
+        проверенные ссылки (до ``link_id`` из отметки при тех же правилах) не перечитываются.
+        """
+        fingerprint = _url_rules_fingerprint()
+        top_row = self.db.query_one("SELECT COALESCE(MAX(link_id), 0) AS n FROM links")
+        top = int(top_row["n"]) if top_row else 0
+        since = 0
+        try:
+            mark = self.db.query_one("SELECT value FROM collector_meta WHERE key = ?",
+                                     (self.SANITIZE_META_KEY,))
+        except DatabaseError:
+            mark = None  # старая схема без collector_meta — проверяем всё
+        if mark is not None:
+            rules, _, done = str(mark["value"]).partition(":")
+            if rules == fingerprint and done.isdigit():
+                since = int(done)
+        if since >= top:
+            return 0
+        rows = self.db.query_all(
+            "SELECT link_id, url, source_url FROM links WHERE link_id > ? AND link_id <= ?", (since, top))
+        changes = []
+        for row in rows:
+            stored, _, source = self._stored_page(row["url"], row["source_url"])
+            if stored != row["url"] or source != row["source_url"]:
+                changes.append((stored, source, row["link_id"], row["url"], row["source_url"]))
         with self.db.transaction():
-            for row in rows:
-                stored, _, source = self._stored_page(row["url"], row["source_url"])
-                if stored == row["url"] and source == row["source_url"]:
-                    continue
+            for stored, source, link_id, old_url, old_source in changes:
+                # строка могла измениться между чтением и записью — только если она та же
                 self.db.execute(
-                    "UPDATE links SET url = ?, source_url = ? WHERE link_id = ?",
-                    (stored, source, row["link_id"]),
-                )
-                touched += 1
-        return touched
+                    "UPDATE links SET url = ?, source_url = ? WHERE link_id = ? AND url IS ? "
+                    "AND source_url IS ?", (stored, source, link_id, old_url, old_source))
+            try:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO collector_meta (key, value) VALUES (?, ?)",
+                    (self.SANITIZE_META_KEY, f"{fingerprint}:{top}"))
+            except DatabaseError:
+                pass
+        return len(changes)
 
     def add_discovered(
         self,
@@ -1631,13 +1672,19 @@ class LinkRepository:
             params.extend(exclude)
         return where, params
 
-    def others_busy(self, owner: Optional[str]) -> bool:
-        """Есть ли страницы в работе у других живых воркеров (они могут найти ещё ссылки)."""
-        rows = self.db.query_all(
-            "SELECT DISTINCT lease_owner FROM links WHERE status = 'parsing' "
-            "AND lease_owner IS NOT ? AND lease_expires_at >= ?",
-            (owner, _now()),
-        )
+    def others_busy(self, owner: Optional[str], batch_id: Optional[int] = None) -> bool:
+        """Есть ли страницы в работе у других живых воркеров (они могут найти ещё ссылки).
+
+        ``batch_id`` — только страницы этой пачки: соседний сбор со своими сайтами ссылок в
+        пачку не добавит, и ждать его незачем (иначе «только ваши ссылки» не заканчивался бы,
+        пока идёт другой сбор)."""
+        sql = ("SELECT DISTINCT lease_owner FROM links WHERE status = 'parsing' "
+               "AND lease_owner IS NOT ? AND lease_expires_at >= ?")
+        params: list[Any] = [owner, _now()]
+        if batch_id is not None:
+            sql += " AND batch_id = ?"
+            params.append(int(batch_id))
+        rows = self.db.query_all(sql, tuple(params))
         return any(owner_alive(r["lease_owner"]) for r in rows)
 
     def seed_domains(self, batch_id: Optional[int] = None) -> list[str]:

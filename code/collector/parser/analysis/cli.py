@@ -524,7 +524,9 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
                 _probes_when_idle(summary, analysis_db, out)
             except locked_error:
                 out(f"[*] {stamp()} идёт ручной analyze — подожду")
-                collector_running = True
+                # без паузы цикл ниже сразу выходит (сбора нет) и журнал растёт тысячами строк в секунду
+                time.sleep(FOLLOW_INTERVAL)
+                continue
             if not collector_running:
                 break
             deadline = time.monotonic() + FOLLOW_INTERVAL

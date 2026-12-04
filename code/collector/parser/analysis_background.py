@@ -37,6 +37,31 @@ def analysis_log_path() -> str:
     return os.path.join(config.database_dir(), "analysis.log")
 
 
+# журнал фонового анализа растёт без предела (бывал 354 МБ): при запуске — только хвост
+LOG_MAX_BYTES = 20 * 1024 * 1024
+LOG_KEEP_BYTES = 5 * 1024 * 1024
+
+
+def trim_analysis_log(path: str = "") -> None:
+    path = path or analysis_log_path()
+    try:
+        size = os.path.getsize(path)
+        if size <= LOG_MAX_BYTES:
+            return
+        with open(path, "rb") as fh:
+            fh.seek(size - LOG_KEEP_BYTES)
+            tail = fh.read()
+        if b"\n" in tail:
+            tail = tail.split(b"\n", 1)[1]
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "wb") as fh:
+            fh.write(f"# … начало журнала обрезано ({size // (1024 * 1024)} МБ)\n".encode("utf-8"))
+            fh.write(tail)
+        os.replace(tmp, path)
+    except OSError:
+        pass  # журнал — не повод не запускать анализ
+
+
 def follow_lock_path() -> str:
     """Замок «следящего» анализа: держится всё время его жизни, а не одного прохода."""
     return config.analysis_follow_lock_path()
@@ -80,6 +105,7 @@ def start_background_analysis(*, mode: Optional[str] = None, log: Callable[[str]
         return None
     os.makedirs(config.database_dir(), exist_ok=True)
     env = dict(os.environ, PHOTO_PARSER_DASHBOARD="0", PYTHONUNBUFFERED="1")
+    trim_analysis_log()
     try:
         log_fh = open(analysis_log_path(), "a", encoding="utf-8")
     except OSError as exc:

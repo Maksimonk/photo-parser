@@ -7,7 +7,8 @@ import sqlite3
 
 from parser import tabs_pace
 from parser.tabs_pace import PaceReader, TabController
-from parser.worker_pool import EXIT_CRASHED, RESPAWN_LIMIT, WorkerPool
+from parser.worker_pool import (EXIT_CRASHED, EXIT_LIMIT, RESPAWN_LIMIT, RESPAWN_WINDOW_SECONDS,
+                                WorkerPool)
 
 
 class Clock:
@@ -47,7 +48,9 @@ def test_backs_off_when_loads_get_slower_and_on_timeouts():
     ctl = TabController(8, start=6, clock=clock)
     fill(ctl, clock, 12, load=1.0)  # обычная скорость каждого сайта
     assert ctl.allowed == 7
-    assert fill(ctl, clock, 16, load=3.0) == "down"  # втрое медленнее обычного
+    assert fill(ctl, clock, 16, load=3.0) == "hold"  # втрое медленнее: одно окно — ещё не повод
+    assert ctl.allowed == 7 and "ещё окно" in ctl.note
+    assert fill(ctl, clock, 16, load=3.0) == "down"  # второе окно подряд — сбавить
     assert ctl.allowed == 4 and "медленнее" in ctl.note
     assert fill(ctl, clock, 8, timeout=True) == "down"
     assert ctl.allowed == 2 and "тайм-аут" in ctl.note
@@ -181,15 +184,18 @@ def test_tab_crashing_again_and_again_is_given_up():
 
 
 def test_stopped_tabs_are_not_respawned():
-    pool, spawned, clock = make_pool(2)
+    pool, spawned, clock = make_pool(3)
     pool.start()
-    spawned[0].code = 4  # stop / лимит времени
+    spawned[0].code = 4  # эта вкладка остановлена (место на диске, база)
+    spawned[2].code = EXIT_LIMIT  # дошла до своего --max-pages
     pool.poll()
     spawned[1].code = 1
     pool.poll()
     clock.t += 100
     pool.poll()
-    assert len(spawned) == 2 and not pool.pending()
+    # остановленное и исчерпавшее лимит места не поднимаются, а упавшее соседнее — поднимается
+    assert sorted(pool.procs) == [1] and len(spawned) == 4
+    assert pool.final_codes() == [4, 1, 0]
     pool2, spawned2, clock2 = make_pool(1)
     pool2.start()
     pool2.stopping = True
@@ -309,3 +315,161 @@ def test_auto_tabs_setting_reaches_run_args():
     args = RunSettings(auto_tabs=False).apply_to_args(SimpleNamespace())
     assert args.auto_tabs is False
     assert not hasattr(RunSettings().apply_to_args(SimpleNamespace()), "auto_tabs")
+
+
+# --- исправления после разбора D-101 -------------------------------------------------------------
+
+
+def test_crashed_slot_above_lowered_limit_does_not_hang_the_pool():
+    allowed = {"n": 3}
+    pool, spawned, clock = make_pool(3, allowed=lambda: allowed["n"])
+    pool.start()
+    spawned[2].code = 1  # упала и ждёт подъёма
+    spawned[0].code = spawned[1].code = 0
+    pool.poll()
+    allowed["n"] = 1  # подбор сбавил, пока она ждала
+    clock.t += 100
+    pool.poll()
+    assert not pool.pending() and 2 in pool.yielded  # раньше pending() был True вечно
+
+
+def test_given_up_slot_tries_again_after_the_window():
+    pool, spawned, clock = make_pool(1)
+    pool.start()
+    for _ in range(RESPAWN_LIMIT + 1):
+        spawned[-1].code = 1
+        pool.poll()
+        clock.t += 61
+        pool.poll()
+    assert 0 in pool.given_up
+    clock.t += RESPAWN_WINDOW_SECONDS
+    pool.poll()
+    assert 0 not in pool.given_up and 0 in pool.procs
+
+
+def test_spawn_waits_until_ready():
+    ready = {"ok": False}
+    pool, spawned, clock = make_pool(2, ready=lambda: ready["ok"])
+    pool.start()
+    assert spawned == [] and not pool.procs
+    ready["ok"] = True
+    pool.poll()
+    assert sorted(pool.procs) == [0, 1]
+
+
+def test_no_spawn_after_stop():
+    pool, spawned, _clock = make_pool(2)
+    pool.stopping = True
+    pool.start()
+    assert spawned == []
+
+
+def test_controller_waits_for_extra_tabs_before_deciding_again():
+    clock = Clock()
+    ctl = TabController(8, start=4, clock=clock)
+    for _ in range(3):
+        ctl.feed(page(timeout=True))
+    for _ in range(9):
+        ctl.feed(page())
+    clock.t += 30
+    assert ctl.decide() == "down" and ctl.allowed == 2
+    for _ in range(12):
+        ctl.feed(page(timeout=True))  # лишние вкладки ещё на старых страницах
+    clock.t += 30
+    assert ctl.decide(settling=True) is None and ctl.window == []
+    assert ctl.allowed == 2  # без каскада
+    for _ in range(12):
+        ctl.feed(page(timeout=True))
+    clock.t += tabs_pace.SETTLE_MAX_SECONDS + 1
+    # зависшая вкладка не морозит подбор навсегда: после SETTLE_MAX_SECONDS — решаем
+    assert ctl.decide(settling=True) == "down" and ctl.allowed == 1
+
+
+def test_pages_started_before_change_are_ignored():
+    import time as _time
+
+    clock = Clock()
+    ctl = TabController(8, start=4, clock=clock)
+    ctl.changed_wall = _time.time()
+    ctl.feed(dict(page(), t0=ctl.changed_wall - 30))
+    assert ctl.window == []
+    ctl.feed(dict(page(), t0=ctl.changed_wall + 1))
+    assert len(ctl.window) == 1
+
+
+def test_noisy_but_steady_loads_do_not_look_slow():
+    import random
+
+    rng = random.Random(7)
+    clock = Clock()
+    ctl = TabController(8, start=2, clock=clock)
+    decisions = []
+    for _ in range(12):
+        for i in range(16):
+            ctl.feed(page(domain=f"s{i % 4}.ru", load=rng.lognormvariate(0, 0.5)))
+        clock.t += 30
+        decisions.append(ctl.decide())
+    assert "down" not in decisions and ctl.allowed >= 6
+
+
+def test_wrapped_locked_database_is_transient():
+    from parser.db.connection import DatabaseError, is_transient_db_error
+
+    try:
+        try:
+            raise sqlite3.OperationalError("database is locked")
+        except sqlite3.OperationalError as exc:
+            raise DatabaseError("не удалось записать") from exc
+    except DatabaseError as wrapped:
+        assert is_transient_db_error(wrapped)
+    assert not is_transient_db_error(DatabaseError("disk I/O error"))
+
+
+def test_others_busy_is_scoped_to_the_batch(db):
+    from parser.db import LinkRepository
+
+    links = LinkRepository(db)
+    links.add_discovered(["https://other.ru/1"], source_url="https://other.ru/", depth=1, batch_id=1)
+    import os
+    import socket
+
+    owner = f"{socket.gethostname()}:{os.getpid()}"
+    db.execute("UPDATE links SET status='parsing', lease_owner=?, lease_expires_at=? WHERE url=?",
+               (owner, "2999-01-01T00:00:00", "https://other.ru/1"))
+    assert links.others_busy("me") and links.others_busy("me", batch_id=1)
+    assert not links.others_busy("me", batch_id=2)  # соседняя пачка ссылок в мою не добавит
+
+
+def test_analysis_log_is_trimmed(tmp_path, monkeypatch):
+    from parser import analysis_background
+
+    path = tmp_path / "analysis.log"
+    path.write_bytes(b"x" * 100 + b"\n" + b"line\n" * 100)
+    monkeypatch.setattr(analysis_background, "LOG_MAX_BYTES", 200)
+    monkeypatch.setattr(analysis_background, "LOG_KEEP_BYTES", 120)
+    analysis_background.trim_analysis_log(str(path))
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("# … начало журнала обрезано") and "x" not in text.splitlines()[1]
+    assert len(text.encode()) < 200
+
+
+def test_url_cleanup_checks_only_new_links(db):
+    from parser.db import LinkRepository
+
+    links = LinkRepository(db)
+    links.add_discovered(["https://a.ru/1"], source_url="https://a.ru/", depth=1)
+    db.execute("UPDATE links SET url = 'https://a.ru/1?utm_source=x'")
+    assert links.sanitize_stored_urls() == 1
+    assert links.get("https://a.ru/1")["url"] == "https://a.ru/1"
+    calls = {"n": 0}
+    real = db.query_all
+
+    def counting(sql, params=()):
+        calls["n"] += "FROM links WHERE link_id >" in sql
+        return real(sql, params)
+
+    db.query_all = counting
+    assert links.sanitize_stored_urls() == 0 and calls["n"] == 0  # уже проверено — не читаем
+    links.add_discovered(["https://a.ru/2"], source_url="https://a.ru/", depth=1)
+    db.execute("UPDATE links SET url = 'https://a.ru/2?utm_source=y' WHERE url = 'https://a.ru/2'")
+    assert links.sanitize_stored_urls() == 1 and calls["n"] == 1

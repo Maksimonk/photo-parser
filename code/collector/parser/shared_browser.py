@@ -129,6 +129,7 @@ class SharedBrowserHost:
         self._stack = None
         self._closed = False
         self.released = False  # браузер закрыт намеренно (вкладки закончили / остановка)
+        self.idle_closed = False  # закрыт, потому что вкладок не осталось: можно открыть снова
         self.started = time.time()
         self.first_run = last_run_id(config.db_path())  # прогоны воркеров — с номерами больше
         self._board_at = 0.0

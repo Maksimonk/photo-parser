@@ -282,7 +282,10 @@ class HttpDownloader:
             try:
                 self._process(row)
             except Exception as exc:  # noqa: BLE001 — одна загрузка не роняет пул
-                self._failed(row, None, f"{type(exc).__name__}: {exc}", throttled=False)
+                try:
+                    self._failed(row, None, f"{type(exc).__name__}: {exc}", throttled=False)
+                except Exception:  # noqa: BLE001 — и запись ошибки (база занята) не убивает поток:
+                    pass           # аренда строки истечёт, её возьмут снова
             finally:
                 with self._busy_lock:
                     self._busy -= 1

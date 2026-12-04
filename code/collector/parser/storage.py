@@ -42,6 +42,7 @@ from .db import (
     ImageRepository,
     RunRepository,
 )
+from .db.connection import is_transient_db_error
 from .filters import ext_for, is_svg
 from .outcomes import CrawlInterrupted
 
@@ -305,6 +306,10 @@ class ImageStore:
             except StorageFatal:
                 raise
             except (OSError, DatabaseError) as exc:
+                if is_transient_db_error(exc):
+                    # «база занята» дольше busy_timeout — проходит сама: эта картинка — ошибка
+                    # capture, а не остановка всей вкладки (D-101)
+                    raise
                 if isinstance(exc, DatabaseError) or _is_fatal(exc):
                     fatal = StorageFatal(f"{type(exc).__name__}: {exc}")
                     self.fatal_error = self.fatal_error or fatal

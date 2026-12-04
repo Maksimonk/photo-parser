@@ -663,6 +663,7 @@ EXIT_BUSY = 3          # другой процесс уже собирает э�
 EXIT_INTERRUPTED = 4   # остановлено (Ctrl+C, SIGTERM, лимит времени, диск) — можно продолжить
 EXIT_CRASHED = 5       # воркер: вкладка/браузер падали чаще лимита — координатор поднимет заново
 EXIT_YIELDED = 6       # воркер: координатор сбавил число вкладок — эта уступила место (D-101)
+EXIT_LIMIT = 7         # воркер: дошёл до --max-pages / --max-images — место не поднимать заново
 # столько 5xx подряд на домене — уже признак перегрузки сайта, а не одной страницы
 SERVER_ERROR_STREAK = 3
 
@@ -1210,7 +1211,12 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     if rss:
                         browser_memory_mb.append(rss)
             holder.page = page
-            hrefs = HrefList(collect_site_links(page))
+            # сбор ссылок из DOM тоже под сторожем: зависшая вкладка не держит воркер вечно
+            watchdog.arm(url)
+            try:
+                hrefs = HrefList(collect_site_links(page))
+            finally:
+                watchdog.disarm()
             try:
                 final = page.url
             except Exception:  # noqa: BLE001
@@ -1312,7 +1318,12 @@ def _run_capture_locked(args, images, runs, links) -> int:
         # закрываются сейчас, а не после докачки
         watchdog.stop()
         holder.close()
-        if downloader is not None:
+        yielded = bool(worker_mode and crawl_stats is not None and crawl_stats.yielded)
+        if downloader is not None and yielded:
+            # уступившая вкладка не докачивает общую очередь (она общая для всех вкладок и сборов,
+            # иначе место висит минутами): незаконченное докачают остальные
+            downloader.stop()
+        elif downloader is not None:
             cap = float(getattr(args, "download_drain_seconds", None) or 0) or None
             left = downloader.repo.remaining(retry_within=60.0,
                                              exclude_domains=sorted(downloader.dead_domains))
@@ -1325,8 +1336,13 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 if left:
                     print("[+] Фоновая очередь загрузок докачана")
         store.flush()
-        if worker_mode and crawl_stats is not None and crawl_stats.yielded:
+        if yielded:
             exit_code = EXIT_YIELDED
+        elif worker_mode and crawl_stats is not None and (
+            crawl_stats.pages >= max(1, max_pages)
+            or (args.max_images and len(store.saved) >= args.max_images)
+        ):
+            exit_code = EXIT_LIMIT  # свой лимит исчерпан: координатор это место не поднимает
     except (CrawlInterrupted, KeyboardInterrupt) as exc:
         # мягкая остановка: всё собранное уже в БД, ссылка вернулась в очередь
         status = "interrupted"

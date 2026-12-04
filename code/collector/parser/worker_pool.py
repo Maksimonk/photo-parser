@@ -9,7 +9,9 @@
   крутится бесконечно;
 * воркер, вышедший с 0 («работы нет»), поднимается снова, когда в очереди появилась ссылка, которую
   можно взять (проверка не чаще раза в ``WORK_CHECK_SECONDS``);
-* остановка (stop, Ctrl+C, лимит времени, место на диске — код «остановлен») — никого не поднимаем;
+* остановка (stop, Ctrl+C, лимит времени) — никого не поднимаем; вкладка вышла «остановлен» или
+  «свой лимит страниц/фото» — не поднимаем только её место; место, падавшее слишком часто, ждёт
+  окно и пробует снова;
 * число мест — подбор по скорости загрузки (``tabs_pace.TabController``): воркеры запускаются по
   мере разгона; при сбавлении лишние доделывают страницу и выходят (код «уступила») и
   поднимаются снова, когда место опять разрешено.
@@ -28,6 +30,8 @@ WORK_CHECK_SECONDS = 20.0
 # подбор сбавил число вкладок — эта уступила место, поднять, когда разрешат снова
 EXIT_CRASHED = 5
 EXIT_YIELDED = 6
+# вкладка дошла до своего --max-pages / --max-images — место закончено, не поднимать
+EXIT_LIMIT = 7
 
 
 class WorkerPool:
@@ -42,6 +46,7 @@ class WorkerPool:
         clock: Callable[[], float] = time.monotonic,
         log: Callable[[str], None] = print,
         exit_interrupted: int = 4,
+        ready: Optional[Callable[[], bool]] = None,
     ):
         self.maximum = max(1, int(maximum))
         self.spawn_fn = spawn
@@ -51,12 +56,13 @@ class WorkerPool:
         self.clock = clock
         self.log = log
         self.exit_interrupted = exit_interrupted
+        self.ready_fn = ready  # перед запуском: всё ли готово (общий браузер открыт); False — позже
         self.procs: dict[int, object] = {}
         self.codes: dict[int, int] = {}          # последний код выхода места
         self.respawn_at: dict[int, float] = {}   # упавшее место: когда поднять
         self.history: dict[int, list[float]] = {}
-        self.given_up: set[int] = set()
-        self.stopped: set[int] = set()           # вышли «остановлен» — не поднимать
+        self.given_up: dict[int, float] = {}     # место падало слишком часто: с какого времени не поднимаем
+        self.stopped: set[int] = set()           # вышли «остановлен» / «лимит» — это место не поднимать
         self.idle: set[int] = set()              # вышли с 0 — поднять, когда будет работа
         self.yielded: set[int] = set()           # уступили место — поднять, когда место разрешат
         self.stopping = False
@@ -70,12 +76,20 @@ class WorkerPool:
     def alive(self) -> list[object]:
         return [p for p in self.procs.values() if p.poll() is None]
 
+    def _limit(self) -> int:
+        return min(self.maximum, max(1, self.allowed_fn()))
+
     def pending(self) -> bool:
-        """Ещё есть живые воркеры или упавшие, которых скоро поднимем."""
-        return bool(self.procs) or (bool(self.respawn_at) and self._may_spawn())
+        """Ещё есть живые воркеры или упавшие (в пределах разрешённых мест), которых скоро поднимем."""
+        if self.procs:
+            return True
+        limit = self._limit()
+        return self._may_spawn() and any(slot < limit for slot in self.respawn_at)
 
     def _may_spawn(self) -> bool:
-        if self.stopping or not self.spawning or self.stopped:
+        # остановка одной вкладки (код «остановлен») не запрещает поднимать другие: общая остановка
+        # приходит через ``stopping`` (сигнал, stop-файл) и ``deadline``
+        if self.stopping or not self.spawning:
             return False
         return self.deadline is None or self.clock() < self.deadline
 
@@ -85,11 +99,22 @@ class WorkerPool:
         for slot in range(min(self.maximum, max(1, self.allowed_fn()))):
             self._spawn(slot)
 
-    def _spawn(self, slot: int) -> None:
-        self.procs[slot] = self.spawn_fn(slot)
+    def _spawn(self, slot: int) -> bool:
+        if self.stopping:
+            return False
+        if self.ready_fn is not None and not self.ready_fn():
+            return False  # место остаётся в своём списке — попробуем на следующем шаге
+        proc = self.spawn_fn(slot)
+        self.procs[slot] = proc
         self.respawn_at.pop(slot, None)
         self.idle.discard(slot)
         self.yielded.discard(slot)
+        if self.stopping:  # сигнал пришёл, пока процесс запускался — передать и ему
+            try:
+                proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
 
     def poll(self) -> None:
         now = self.clock()
@@ -100,26 +125,33 @@ class WorkerPool:
             del self.procs[slot]
             self.codes[slot] = int(code)
             self._exited(slot, int(code), now)
+        for slot, since in list(self.given_up.items()):
+            if now - since >= RESPAWN_WINDOW_SECONDS:  # окно прошло — попробовать снова
+                del self.given_up[slot]
+                self.history.pop(slot, None)
+                self.respawn_at[slot] = now
         if not self._may_spawn():
             return
-        limit = min(self.maximum, max(1, self.allowed_fn()))
+        limit = self._limit()
+        for slot in [s for s in self.respawn_at if s >= limit]:
+            # подбор сбавил вкладки, пока упавшая ждала подъёма: она — «уступившая»
+            del self.respawn_at[slot]
+            self.yielded.add(slot)
         for slot in range(limit):
-            if slot in self.procs or slot in self.given_up:
+            if slot in self.procs or slot in self.given_up or slot in self.stopped:
                 continue
             if slot in self.respawn_at:
-                if now >= self.respawn_at[slot]:
-                    self.log(f"[*] Вкладка {slot + 1} упала — поднимаю заново")
+                if now >= self.respawn_at[slot] and self._spawn(slot):
+                    self.log(f"[*] Вкладка {slot + 1} упала — подняла заново")
                     self.respawned += 1
-                    self._spawn(slot)
                 continue
             if slot in self.yielded:
                 self._spawn(slot)  # место снова разрешено (разгон)
                 continue
             if slot in self.idle or slot in self.codes:
-                if self._work_available(now):
+                if self._work_available(now) and self._spawn(slot):
                     self.log(f"[*] В очереди снова есть ссылки — вкладка {slot + 1} снова в работе")
                     self._work = False  # одна вкладка за проверку: следующая — когда снова есть
-                    self._spawn(slot)
                 continue
             self._spawn(slot)  # место открылось разгоном
 
@@ -132,15 +164,15 @@ class WorkerPool:
         if code == EXIT_YIELDED:
             self.yielded.add(slot)
             return
-        if code == self.exit_interrupted:
-            # stop / лимит времени / место на диске / Ctrl+C — общий для всех, не поднимаем
+        if code in (self.exit_interrupted, EXIT_LIMIT):
+            # stop / лимит времени / место на диске / свой лимит страниц — это место не поднимаем
             self.stopped.add(slot)
             return
         recent = [t for t in self.history.get(slot, []) if now - t < RESPAWN_WINDOW_SECONDS]
         if len(recent) >= RESPAWN_LIMIT:
-            self.given_up.add(slot)
+            self.given_up[slot] = now
             self.log(f"[!] Вкладка {slot + 1} падает снова и снова (код {code}, {len(recent)} раз за "
-                     f"{RESPAWN_WINDOW_SECONDS // 60} мин) — больше не поднимаю")
+                     f"{RESPAWN_WINDOW_SECONDS // 60} мин) — подниму через {RESPAWN_WINDOW_SECONDS // 60} мин")
             return
         recent.append(now)
         self.history[slot] = recent
@@ -159,5 +191,5 @@ class WorkerPool:
 
     def final_codes(self) -> list[int]:
         """Коды мест для итога прогона; упавшие и не поднятые — как «ошибка»."""
-        mapped = {EXIT_CRASHED: 1, EXIT_YIELDED: 0}
+        mapped = {EXIT_CRASHED: 1, EXIT_YIELDED: 0, EXIT_LIMIT: 0}
         return [mapped.get(code, code) for _slot, code in sorted(self.codes.items())]

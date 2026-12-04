@@ -19,8 +19,16 @@ SUPPORTS_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
 
 def is_transient_db_error(exc: BaseException) -> bool:
     """«База занята» (соседи пишут дольше busy_timeout) — проходит сама, повторить позже."""
-    text = str(exc).lower()
-    return isinstance(exc, sqlite3.OperationalError) and ("locked" in text or "busy" in text)
+    # своя обёртка ``DatabaseError`` прячет исходную ошибку sqlite в ``__cause__``
+    seen = 0
+    while exc is not None and seen < 5:
+        if isinstance(exc, (sqlite3.OperationalError, DatabaseError)):
+            text = str(exc).lower()
+            if "locked" in text or "busy" in text:
+                return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
 
 
 class DatabaseError(RuntimeError):
@@ -116,11 +124,26 @@ class Database:
             except sqlite3.Error as e:
                 raise DatabaseError(f"SQL error: {e}\n{sql}") from e
 
+    # дочитывать под замком: недочитанный SELECT держит снимок чтения, и запись другого потока
+    # на том же соединении получает «database is locked» сразу, без busy_timeout (снимок устарел);
+    # к тому же потоки перемешивали курсоры («another row available»)
     def query_one(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
-        return self.execute(sql, params).fetchone()
+        with self._lock:
+            try:
+                cur = self.conn.execute(sql, params)
+                try:
+                    return cur.fetchone()
+                finally:
+                    cur.close()
+            except sqlite3.Error as e:
+                raise DatabaseError(f"SQL error: {e}\n{sql}") from e
 
     def query_all(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
-        return self.execute(sql, params).fetchall()
+        with self._lock:
+            try:
+                return self.conn.execute(sql, params).fetchall()
+            except sqlite3.Error as e:
+                raise DatabaseError(f"SQL error: {e}\n{sql}") from e
 
     # --- версия схемы --------------------------------------------------------
 

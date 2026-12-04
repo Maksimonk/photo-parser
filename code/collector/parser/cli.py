@@ -41,6 +41,7 @@ compare-models, calibrate, models, dups, train — ``python -m scraper <кома
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -251,7 +252,8 @@ def cmd_run(ns: argparse.Namespace) -> int:
 
             ns.urls = split_lines(ns.urls, db)
         shown = 0
-        with links.db.transaction():
+        # без ссылок (воркер, разбор очереди) — не брать запись в базу зря: она занята другими
+        with (links.db.transaction() if ns.urls else contextlib.nullcontext()):
             for raw in ns.urls:
                 url = stored_http_url(raw if "://" in raw else f"https://{raw}")
                 if not is_followable(url):
@@ -280,6 +282,11 @@ def cmd_run(ns: argparse.Namespace) -> int:
             if getattr(ns, "since", None):
                 # начало всего прогона (родителя): «одна страница после 429» и stop — от него
                 args.stop_since = float(ns.since)
+                if getattr(args, "time_limit_seconds", None):
+                    # лимит времени — от начала всего сбора: поднятая заново вкладка не начинает
+                    # его отсчёт заново (D-101)
+                    left = float(ns.since) + float(args.time_limit_seconds) - time.time()
+                    args.time_limit_seconds = max(1, int(left))
         elif not ns.urls:
             from .queuefile import begin_queue_run
             from .settings import load_settings
@@ -461,12 +468,28 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *common]
         return subprocess.Popen(cmd)
 
+    def ready() -> bool:
+        """Перед запуском вкладки: общий браузер закрыт за ненадобностью — открыть снова."""
+        if host is None or not host.released:
+            return True
+        if stopping["flag"] or not host.idle_closed:
+            return False  # остановка / браузер не поднять — вкладке не к чему подключиться
+        try:
+            host.open()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[!] Общий браузер не открыть снова: {type(exc).__name__}: {exc}")
+            return False
+        host.released = host.idle_closed = False
+        print("[*] В очереди снова есть страницы — открываю общий браузер заново", flush=True)
+        return True
+
     pool = WorkerPool(
         workers, spawn,
         allowed=(lambda: controller.allowed) if controller is not None else None,
         has_work=_work_probe(ns, args, since),
         deadline=deadline,
         exit_interrupted=collector_main.EXIT_INTERRUPTED,
+        ready=ready,
     )
 
     def forward(signum, frame):  # noqa: ARG001
@@ -484,7 +507,9 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
             for record in reader.read():
                 controller.feed(record)
             before = controller.allowed
-            if controller.decide() is not None:
+            # лишние после сбавления ещё доделывают страницу — подождать их (без каскада сбавлений)
+            settling = any(slot >= controller.allowed for slot in pool.procs)
+            if controller.decide(settling=settling) is not None:
                 tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
                 if controller.allowed != before:
                     print(f"[*] Вкладок в работе: {controller.allowed} из {workers} — {controller.note}",
@@ -641,8 +666,9 @@ def _supervise_tabs(pool, host, stopping: dict, forward, step) -> None:
             if time.monotonic() - idle_since >= TABS_IDLE_CLOSE_SECONDS:
                 print("[*] Вкладки разобрали свои страницы — закрываю общий браузер "
                       "(загрузки докачиваются без него)")
-                pool.spawning = False  # без браузера новой вкладке не к чему подключиться
                 host.release()
+                host.idle_closed = True  # понадобится новой вкладке — откроется снова (ready)
+                seen_tabs, idle_since = False, None
     for proc in list(pool.procs.values()):
         proc.wait()
     pool.poll()

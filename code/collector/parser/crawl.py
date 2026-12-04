@@ -329,7 +329,7 @@ def crawl_site(
                                    allowed_domains=resume_domains, batch_id=batch_id)
         start_domain = site_domain or ((seed["domain"] if seed is not None else "") or "")
         # воркер: стартовую уже взял сосед — не уходим, ждём найденных им ссылок
-        if seed is None and not (worker_mode and links.others_busy(owner)):
+        if seed is None and not (worker_mode and links.others_busy(owner, batch_id)):
             print("[*] очередь пуста: продолжать нечего")
             activity_log("resume", "links", "empty")
             return CrawlStats()
@@ -655,7 +655,7 @@ def crawl_site(
             time.sleep(idle_wait_seconds)
             continue
         if nxt is None and worker_mode:
-            if links.others_busy(owner):
+            if links.others_busy(owner, batch_id):
                 # соседи ещё разбирают страницы и могут добавить ссылки — подождём
                 time.sleep(idle_wait_seconds)
                 continue
