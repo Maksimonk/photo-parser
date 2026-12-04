@@ -2145,7 +2145,8 @@ class DownloadRepository:
         page_url: Optional[str],
         run_id: Optional[int],
     ) -> int:
-        """Добавить ``[(url, вид)]``. Уже известные (в очереди или скачанные) — пропуск."""
+        """Добавить ``[(url, вид)]``. Уже известные (в очереди или скачанные) — пропуск; временный
+        прошлый вердикт (см. ``_DOWNLOAD_REVIVE_SQL``) — снова в очередь."""
         now = _now()
         added = 0
         with self.db.transaction():
@@ -2167,7 +2168,12 @@ class DownloadRepository:
                         (source_url, source_url_key, page_url, domain, kind, status,
                          run_id, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-                    ON CONFLICT(source_url_key) DO NOTHING
+                    ON CONFLICT(source_url_key) DO UPDATE SET
+                        status = 'pending', attempts = 0, next_retry_at = NULL, last_error = NULL,
+                        lease_owner = NULL, lease_expires_at = NULL, kind = excluded.kind,
+                        page_url = COALESCE(excluded.page_url, downloads.page_url),
+                        run_id = excluded.run_id, updated_at = excluded.updated_at
+                     WHERE """ + _DOWNLOAD_REVIVE_SQL + """
                     """,
                     (stored, key, page_url, urls.normalize_domain(stored) or None, kind,
                      run_id, now, now),
@@ -2193,7 +2199,8 @@ class DownloadRepository:
                 f"SELECT source_url_key AS k FROM images WHERE source_url_key IN ({marks}) "
                 "AND download_status IN ('downloaded', 'duplicate', 'skipped', 'deleted') "
                 f"UNION SELECT source_url_key FROM downloads WHERE source_url_key IN ({marks}) "
-                "AND status IN ('done', 'gone', 'skipped', 'dead')",
+                "AND status IN ('done', 'gone', 'skipped', 'dead') "
+                "AND NOT (status = 'skipped' AND last_error LIKE 'guess_off%')",
                 (*chunk, *chunk),
             ):
                 found.add(by_key[row["k"]])
@@ -2334,3 +2341,49 @@ class DownloadRepository:
             row["status"]: int(row["n"])
             for row in self.db.query_all("SELECT status, COUNT(*) AS n FROM downloads GROUP BY status")
         }
+
+    # --- хранение и загрузки (4.12.2026): отложить без вердикта, продлить аренду, вернуть ---------
+
+    def defer(self, download_id: int, *, retry_in: float, error: str) -> None:
+        """«Не в этом прогоне», но не навсегда: ``failed`` с повтором через ``retry_in`` с.
+        Попытка не расходуется (захват её прибавил — вычитаем): запроса не было."""
+        now = _now()
+        self.db.execute(
+            "UPDATE downloads SET status = 'failed', lease_owner = NULL, lease_expires_at = NULL, "
+            "attempts = MAX(attempts - 1, 0), next_retry_at = ?, last_error = ?, updated_at = ? "
+            "WHERE download_id = ?",
+            (now + retry_in, error[:500], now, download_id),
+        )
+
+    def extend_lease(self, download_id: int, owner: str, lease_seconds: float) -> bool:
+        """Продлить свою аренду (долгая загрузка). False — задание уже не наше."""
+        cursor = self.db.execute(
+            "UPDATE downloads SET lease_expires_at = ? "
+            "WHERE download_id = ? AND status = 'in_progress' AND lease_owner = ?",
+            (_now() + lease_seconds, download_id, owner),
+        )
+        return bool(cursor.rowcount)
+
+    def retry_failed(self, *, domain: Optional[str] = None) -> int:
+        """``retry-failed``: неудачные и мёртвые загрузки — в очередь с чистым счётчиком
+        (с ``domain`` — только этого домена, как и страницы)."""
+        where = "status IN ('failed', 'dead')"
+        params: list[Any] = []
+        if domain:
+            where += " AND domain = ?"
+            params.append(urls.normalize_domain(domain) or domain)
+        cursor = self.db.execute(
+            "UPDATE downloads SET status = 'pending', attempts = 0, next_retry_at = NULL, "
+            f"lease_owner = NULL, lease_expires_at = NULL WHERE {where}",
+            params,
+        )
+        return cursor.rowcount or 0
+
+
+# повторная постановка уже известного адреса возвращает его в очередь, только если прошлый
+# вердикт был временным: «в этом прогоне не гадаем» (раньше писался навсегда как skipped) или
+# браузер снова получил эту картинку (capture-retry), а загрузчик её раньше не дождался (dead/gone)
+_DOWNLOAD_REVIVE_SQL = (
+    "((downloads.status = 'skipped' AND downloads.last_error LIKE 'guess_off%')"
+    " OR (excluded.kind = 'capture-retry' AND downloads.status IN ('failed', 'dead', 'gone')))"
+)

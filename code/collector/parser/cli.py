@@ -1274,10 +1274,9 @@ def cmd_retry_failed(ns: argparse.Namespace) -> int:
     db = _open_db(ns.db)
     try:
         n = LinkRepository(db).retry_failed(statuses=statuses, domain=ns.domain)
-        downloads = db.execute(
-            "UPDATE downloads SET status = 'pending', attempts = 0, next_retry_at = NULL "
-            "WHERE status IN ('failed', 'dead')"
-        ).rowcount or 0
+        from .db import DownloadRepository
+
+        downloads = DownloadRepository(db).retry_failed(domain=ns.domain)  # --domain — и для загрузок
     finally:
         db.close()
     print(f"[+] Вернул в очередь страниц: {n} ({', '.join(statuses)}), загрузок: {downloads}")
