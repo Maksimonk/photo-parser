@@ -117,13 +117,32 @@ def test_sha_mismatch_is_seen_in_the_link():
     _set_sha(ids)
     _analysis_rows(ids)
     link = dm.pair_link(config.db_path(), config.analysis_db_path())
-    assert link == {"orphans": 0, "sha_mismatch": 0, "rows": 3}
+    assert link == {"orphans": 0, "sha_mismatch": 0, "url_new_bytes": 0, "rows": 3}
     _set_sha(ids[:1], sha="other")
     assert dm.pair_link(config.db_path(), config.analysis_db_path())["sha_mismatch"] == 1
     adb = Database(config.analysis_db_path())
     adb.execute("UPDATE analysis_images SET status = 'rejected' WHERE image_id = ?", (ids[0],))
     adb.close()
     assert dm.pair_link(config.db_path(), config.analysis_db_path())["sha_mismatch"] == 0
+
+
+def test_same_url_new_bytes_is_not_a_reissued_number(capsys):
+    """Тот же адрес позже отдал другие байты: строка сбора перешла на новый sha256, старый файл остался
+    в реестре (``<номер>_2`` рядом) — анализ старого снимка не «привязан к чужому фото» (сервер, 05.12)."""
+    ids = _save_images(2)
+    _set_sha(ids)
+    _analysis_rows(ids)
+    db = Database(config.db_path())
+    try:
+        ImageRepository(db).register_file(sha256=f"sha{ids[0]}", path=f"collector/raw_all/{ids[0]}.jpg",
+                                          file_size=1, width=1, height=1, format="jpeg")
+    finally:
+        db.close()
+    _set_sha(ids[:1], sha="newbytes")
+    link = dm.pair_link(config.db_path(), config.analysis_db_path())
+    assert (link["sha_mismatch"], link["url_new_bytes"]) == (0, 1)
+    initialize_database().close()
+    assert "sha256" not in capsys.readouterr().out
 
 
 def test_opening_the_base_warns_about_sha_mismatch(capsys):

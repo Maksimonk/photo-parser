@@ -425,8 +425,10 @@ def drop_passed_placeholders(collector_path: str) -> int:
 def pair_link(collector_path: str, analysis_path: str) -> dict[str, int]:
     """Связь пары баз (только чтение): ``orphans`` — строки анализа с номером, которого нет в базе сбора;
     ``sha_mismatch`` — номер есть, но sha256 другой (лицо привязано к чужому снимку), без отбракованных;
-    ``rows`` — строк анализа с номером."""
-    out = {"orphans": 0, "sha_mismatch": 0, "rows": 0}
+    ``url_new_bytes`` — тоже другой sha256, но прежний снимок база сбора знает (``image_files``): тот же адрес
+    позже отдал новые байты, строка сбора перешла на них, а старый файл лежит рядом (``<номер>_2``) — это
+    не ошибка (сервер, 05.12.2026: ложная тревога «номер выдан повторно»); ``rows`` — строк анализа с номером."""
+    out = {"orphans": 0, "sha_mismatch": 0, "url_new_bytes": 0, "rows": 0}
     if not (os.path.isfile(collector_path) and os.path.isfile(analysis_path)):
         return out
     conn = sqlite3.connect(_ro_uri(collector_path), uri=True, timeout=30)
@@ -437,10 +439,12 @@ def pair_link(collector_path: str, analysis_path: str) -> dict[str, int]:
         out["orphans"] = int(conn.execute(
             "SELECT COUNT(*) FROM a.analysis_images x LEFT JOIN images i ON i.image_id = x.image_id "
             "WHERE x.image_id IS NOT NULL AND i.image_id IS NULL").fetchone()[0])
-        out["sha_mismatch"] = int(conn.execute(
-            "SELECT COUNT(*) FROM a.analysis_images x JOIN images i ON i.image_id = x.image_id "
-            "WHERE COALESCE(x.source_kind, 'image') = 'image' AND x.status != 'rejected' "
-            "AND i.sha256 IS NOT NULL AND x.sha256 != i.sha256").fetchone()[0])
+        differ = ("FROM a.analysis_images x JOIN images i ON i.image_id = x.image_id "
+                  "WHERE COALESCE(x.source_kind, 'image') = 'image' AND x.status != 'rejected' "
+                  "AND i.sha256 IS NOT NULL AND x.sha256 != i.sha256")
+        known = "EXISTS (SELECT 1 FROM image_files f WHERE f.sha256 = x.sha256)"
+        out["sha_mismatch"] = int(conn.execute(f"SELECT COUNT(*) {differ} AND NOT {known}").fetchone()[0])
+        out["url_new_bytes"] = int(conn.execute(f"SELECT COUNT(*) {differ} AND {known}").fetchone()[0])
     except sqlite3.Error:
         pass
     finally:
