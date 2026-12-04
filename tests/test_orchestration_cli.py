@@ -72,3 +72,21 @@ def test_ctrl_c_returns_stopped_code(monkeypatch, capsys):
     monkeypatch.setattr(parser, "parse_known_args", parse)
     assert cli.main(["status"]) == 4
     assert "Traceback" not in capsys.readouterr().out
+
+
+def test_tune_skips_browsers_parent(dataset, capsys):
+    from parser import config, live_tune
+    from parser.locks import acquire_collector
+
+    parent = acquire_collector("browsers x2")
+    child = acquire_collector("coordinator x4")
+    try:
+        assert cli.main(["tune", "tabs=3", "--collect", "1"]) == 1
+        assert "родитель --browsers" in capsys.readouterr().out
+        assert live_tune.read_values(live_tune.live_path(config.collector_lock_path())) == {}
+        assert cli.main(["tune", "tabs=3"]) == 0  # все: пишется только дочернему сбору
+        out = capsys.readouterr().out
+        assert "Сбор 2" in out and "Сбор 1 " not in out
+    finally:
+        child.release()
+        parent.release()

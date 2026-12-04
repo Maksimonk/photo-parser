@@ -1169,6 +1169,16 @@ def cmd_tune(ns: argparse.Namespace) -> int:
                 print(f"[!] {exc}")
                 return 2
             for item in chosen:
+                if str(item.get("purpose") or "").startswith("browsers"):
+                    # родитель --browsers файл параметров не читает: работают его дочерние сборы
+                    others = [str(c["number"]) for c in collects if c is not item
+                              and not str(c.get("purpose") or "").startswith("browsers")]
+                    if len(chosen) == 1:
+                        print(f"[!] Сбор {item['number']} — родитель --browsers, сам страниц не открывает; "
+                              "параметры — его окнам: " + (f"--collect {' / '.join(others)} или --collect all"
+                                                            if others else "--collect all"))
+                        code = EXIT_PROBLEMS
+                    continue
                 before = dict(item["values"])
                 try:
                     item["values"] = live_tune.write_values(live_tune.live_path(item["path"]), req.values,
