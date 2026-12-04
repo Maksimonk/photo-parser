@@ -130,3 +130,39 @@ def clean_all_dataset() -> list[str]:
             os.remove(directory)
             removed.append(directory)
     return removed
+
+
+def _dir_volume(path: str) -> tuple[int, int]:
+    files = size = 0
+    for base, _dirs, names in os.walk(path):
+        for name in names:
+            try:
+                size += os.path.getsize(os.path.join(base, name))
+            except OSError:
+                continue
+            files += 1
+    return files, size
+
+
+def clean_all_leftovers() -> list[tuple[str, str, int, int]]:
+    """Что ``--clean-all`` сознательно не трогает: (путь, что это, файлов, байт).
+
+    Карантин удаляется только командой ``scraper quarantine purge`` (решение владельца), папки для
+    человека (``photos``) и видео — отдельные данные. Здесь их только перечисляем, чтобы после
+    сброса было видно, где ещё лежат файлы.
+    """
+    from .analysis import config as analysis_config
+
+    candidates = (
+        (os.path.join(config.collector_dir(), "deleted"), "карантин (scraper quarantine purge)"),
+        (config.orphans_dir(), "файлы без строк в БД (sweep)"),
+        (os.path.join(config.collector_dir(), "videos"), "видео"),
+        (analysis_config.photos_dir(), "папки для человека (photos)"),
+    )
+    out = []
+    for path, what in candidates:
+        if os.path.isdir(path):
+            files, size = _dir_volume(path)
+            if files:
+                out.append((path, what, files, size))
+    return out

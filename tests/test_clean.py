@@ -104,6 +104,25 @@ def test_clean_all_removes_db_and_raw_dirs(dataset):
     assert not os.path.isdir(sorted_cats)
 
 
+def test_clean_all_lists_what_it_leaves(dataset, monkeypatch):
+    """--clean-all не удаляет карантин, orphans, видео и photos — но перечисляет их с объёмом."""
+    from parser.clean import clean_all_leftovers
+
+    monkeypatch.delenv("PHOTO_PARSER_PHOTOS_DIR", raising=False)
+    quarantine = dataset / "collector" / "deleted" / "20261201-120000"
+    quarantine.mkdir(parents=True)
+    (quarantine / "a.jpg").write_bytes(b"x" * 100)
+    (dataset / "collector" / "orphans").mkdir(parents=True)  # пустая — не показываем
+    photos = dataset / "photos" / "all"
+    photos.mkdir(parents=True)
+    (photos / "b.jpg").write_bytes(b"y" * 10)
+
+    clean_all_dataset()
+    left = {os.path.basename(path): (files, size) for path, _what, files, size in clean_all_leftovers()}
+    assert left == {"deleted": (1, 100), "photos": (1, 10)}
+    assert (quarantine / "a.jpg").exists()
+
+
 def test_ensure_clean_password_offers_set_on_enter(tmp_path, monkeypatch):
     from parser.clean import ensure_clean_password
 
