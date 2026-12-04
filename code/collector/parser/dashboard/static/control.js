@@ -60,7 +60,8 @@
     if (location.hash !== hash) history.replaceState(null, "", hash);
     if ((tab === "asettings" || tab === "csettings") && !state.settings) loadSettings();
     if (tab === "history") loadTasks();
-    if (tab === "categories") loadCategories();
+    if (tab === "tasks") loadExports();  // после выгрузки список архивов — новый
+    if (tab === "categories") { loadCategories(); loadEmptyPatterns(); }
     if (tab === "quarantine") loadQuarantine();
     if (tab === "criteria") loadCriteria();
     if (tab === "external") loadExternal();
@@ -88,7 +89,7 @@
   function exCard(src) {
     const kinds = exState.data.kinds.map((k) => `<option value="${k.id}" ${k.id === src.kind ? "selected" : ""}>${esc(k.label)}</option>`).join("");
     const fields = (EX_FIELDS[src.kind] || []).map(([k, t]) => {
-      const val = k === "password" ? "" : (src[k] == null ? "" : src[k]);
+      const val = k === "password" ? (src._typed_password || "") : (src[k] == null ? "" : src[k]);
       const ph = k === "password" && src.has_password ? "сохранён — пусто: оставить" : "";
       const input = k === "query" || k === "where"
         ? `<textarea rows="2" data-x="${k}" style="width:100%" spellcheck="false">${esc(val)}</textarea>`
@@ -136,8 +137,11 @@
     exDirty();
     const card = e.target.closest("[data-src]");
     if (e.target.dataset.x === "kind" && card) {  // другой тип — другие поля
+      // сведения сервера (пароль сохранён, когда прочитан, ошибка) — по id карточки, а не по месту в списке:
+      // после удаления карточки чужие сведения соседке не достаются; введённый пароль остаётся в поле
+      const byId = Object.fromEntries((exState.data.sources || []).filter((x) => x.id).map((x) => [x.id, x]));
       const cur = exAll();
-      renderExternal({ ...exState.data, sources: cur.map((s, i) => ({ ...(exState.data.sources[i] || {}), ...s })) });
+      renderExternal({ ...exState.data, sources: cur.map((x) => ({ ...(x.id ? byId[x.id] || {} : {}), ...x, _typed_password: x.password || "" })) });
       exDirty();
     }
     if (e.target.matches("[data-xup]") && e.target.files[0]) {
@@ -321,7 +325,7 @@
       loadQuarantine();
     } catch (err) { $("qMsg").textContent = err.message; b.disabled = false; }
   });
-  setInterval(() => { if (state.tab === "quarantine") loadQuarantine(); }, 30000);
+  setInterval(() => { if (state.tab === "quarantine" && !document.hidden) loadQuarantine(); }, 30000);
 
   // --- категории сайтов (D-099) ----------------------------------------------------------
   const cat = { data: null, filter: "", q: "", timer: null };
@@ -350,7 +354,7 @@
       const conf = s.confidence == null ? "" : `${Math.round(s.confidence * 100)}%`;
       const doubt = s.source === "model" && s.confidence != null && s.confidence < (d.doubt_below || 0.6);
       const hint = s.category == null && s.suggest ? `подсказка: ${s.suggest}. ${esc(catName(s.suggest))}` : "";
-      return `<tr data-cdom="${esc(s.domain)}"><td><input type="checkbox" data-cpick></td><td>${esc(s.domain)}</td>
+      return `<tr data-cdom="${esc(s.domain)}"><td><input type="checkbox" data-cpick></td><td data-cdomain="${esc(s.domain)}" title="Пустые шаблоны адресов этого сайта — ниже">${esc(s.domain)}</td>
         <td>${fmt(s.images)}</td><td>${fmt(s.pages)}</td>
         <td><select data-cset style="width:auto;min-width:220px">${catOptions("—", s.category)}</select></td>
         <td>${s.source ? esc(src[s.source] || s.source) : '<span class="muted">—</span>'}</td>
@@ -359,10 +363,14 @@
     $("catAll").checked = false;
     $("catBulkGo").disabled = true;
   }
+  const catSeq = PP.latest();  // поиск с задержкой: ответ на прежний текст не затирает новый
   async function loadCategories() {
     const qs = new URLSearchParams({ category: cat.filter, q: cat.q });
-    try { renderCategories(await api(`/api/control/categories?${qs}`)); }
-    catch (e) { $("catBody").innerHTML = `<tr><td colspan="8" class="err">${esc(e.message)}</td></tr>`; }
+    const seq = catSeq.next();
+    try {
+      const d = await api(`/api/control/categories?${qs}`);
+      if (catSeq.current(seq)) renderCategories(d);
+    } catch (e) { if (catSeq.current(seq)) $("catBody").innerHTML = `<tr><td colspan="8" class="err">${esc(e.message)}</td></tr>`; }
   }
   async function catSet(domains, category, msg) {
     try {
@@ -399,7 +407,7 @@
   function fillTask(kindId, field, text, extra) {
     openTask(kindId);
     const ta = $(`f-${kindId}-${field}`);
-    if (ta) { ta.value = text; ta.dispatchEvent(new Event("input", { bubbles: true })); ta.focus(); }
+    if (ta) { ta.value = text; ta.dataset.edited = "1"; ta.dispatchEvent(new Event("input", { bubbles: true })); ta.focus(); }
     for (const [k, v] of Object.entries(extra || {})) {
       const el = $(`f-${kindId}-${k}`);
       if (el) { el.value = v; el.dispatchEvent(new Event("change", { bubbles: true })); }
@@ -414,10 +422,18 @@
     if (!lines.length) { $("catMsg").textContent = "сайтов нет"; return; }
     fillTask("collect", "urls", lines.join("\n"));
   });
-  $("catMonitor").addEventListener("click", () => {
+  // сайты фильтра — ДОБАВИТЬ к списку бесконечного парсинга (как «Бесконечный парсинг» на главной);
+  // раньше форма задачи заполнялась только ими, и запуск заменял весь прежний список
+  $("catMonitor").addEventListener("click", async () => {
     const lines = catShown();
     if (!lines.length) { $("catMsg").textContent = "сайтов нет"; return; }
-    fillTask("monitor", "sites", lines.map((u) => u.replace(/^(\S+)/, "$1 15 60")).join("\n"));
+    if (!confirm(`Добавить сайтов: ${lines.length} в бесконечный парсинг? Прежний список остаётся; идущий парсинг подхватит их на ходу.`)) return;
+    try {
+      const r = await api("/api/control/quick-links", { mode: "forever", lines: lines.join("\n") });
+      $("catMsg").textContent = `в бесконечном парсинге сайтов: ${fmt(r.total)} (добавлено ${fmt(r.added)})`
+        + (r.started ? " — парсинг запущен" : " — идущий подхватит на ходу");
+      refreshStatus(true);
+    } catch (e) { $("catMsg").textContent = e.message; }
   });
   $("catLinesGo").addEventListener("click", async () => {
     try {
@@ -426,6 +442,119 @@
       loadCategories();
     } catch (e) { $("catLinesMsg").textContent = e.message; }
   });
+
+  // --- служебные задачи (F15), карантин файлов, пустые шаблоны адресов ---------------------------------
+  // Задачи берутся из каталога сервера: нет такой задачи (старый сервер) — нет и кнопки.
+  const TOOLS = [
+    [["restore_deleted"], "Вернуть фото из карантина", "Снимки из collector/deleted/ — обратно в базу (python -m scraper restore-deleted)"],
+    [["dedup_photos"], "Убрать дубли фото", "Одинаковые снимки — в карантин, остаётся лучшая копия (python -m scraper dedup photos)"],
+    [["redetect", "analyze_redetect"], "Повторный поиск лиц", "Заново найти лица на уже разобранных снимках новыми детекторами; ручная разметка сохраняется"],
+    [["bg_report"], "PDF-отчёт по фону", "До / после белого фона на годных лицах → export/background-report-….pdf"],
+    [["export_best"], "Лучшие кадры людей", "export/best/ + manifest — по лучшему кадру на человека"],
+  ];
+  const PURGE_IDS = ["quarantine_purge", "purge_quarantine"];
+  const findKind = (ids) => (state.catalog ? state.catalog.kinds.find((k) => ids.includes(k.id)) : null);
+  function renderTools() {
+    const btns = TOOLS.map(([ids, label, help]) => {
+      const k = findKind(ids);
+      return k ? `<button class="btn" data-open="${esc(k.id)}" title="${esc(help)}">${esc(label)}</button>` : "";
+    }).filter(Boolean);
+    $("toolsBtns").innerHTML = btns.join(" ");
+    $("toolsCard").hidden = !btns.length;
+    $("qfPurge").hidden = !findKind(PURGE_IDS);
+  }
+
+  // объём карантина — из /api/overview (quarantine: {files, bytes, oldest, older_than: {"30": {files, bytes}}})
+  async function quarantineSummary() {
+    const ov = await api("/api/overview");
+    return ov.quarantine || ov.quarantine_files || null;
+  }
+  async function refreshQuarantineFiles() {
+    let q;
+    try { q = await quarantineSummary(); } catch (e) { $("qfLine").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+    if (!q) { $("qfCard").hidden = true; return; }  // сервер ещё не считает объём карантина
+    $("qfCard").hidden = false;
+    const old = (q.older_than && q.older_than["30"]) || null;
+    $("qfLine").innerHTML = `Всего: <b>${fmt(q.files)}</b> файлов, <b>${esc(PP.bytes(q.bytes))}</b>`
+      + (q.oldest ? ` · самый старый — ${esc(new Date(q.oldest).toLocaleDateString("ru-RU"))}` : "")
+      + (old ? ` · старше 30 дней: <b>${fmt(old.files)}</b> файлов, <b>${esc(PP.bytes(old.bytes))}</b>` : "");
+  }
+  $("qfRefresh").addEventListener("click", refreshQuarantineFiles);
+  $("qfPurge").addEventListener("click", async () => {
+    const kind = findKind(PURGE_IDS);
+    if (!kind) return;
+    $("qfPurge").disabled = true;
+    try {
+      const q = await quarantineSummary();
+      const old = q && q.older_than && q.older_than["30"];
+      if (!old || !old.files) { alert("В карантине нет файлов старше 30 дней — удалять нечего."); return; }
+      if (!confirm(`Удалить с диска файлы карантина старше 30 дней: ${fmt(old.files)} файлов, ${PP.bytes(old.bytes)}?\n\n`
+        + "Это необратимо: удалённые файлы вернуть будет нельзя (restore-deleted их уже не найдёт). "
+        + "Файлы моложе 30 дней остаются.")) return;
+      const params = {};
+      for (const p of kind.params) {
+        if (/older|days|age/.test(p.name)) {
+          if (p.kind === "choice") { const c = (p.choices || []).find(([v]) => /^30\D?$/.test(v) || v === "30d"); if (c) params[p.name] = c[0]; }
+          else if (p.kind === "text") params[p.name] = "30d";
+          else params[p.name] = 30;
+        } else if (p.kind === "flag" && /^(yes|confirm|apply)$/.test(p.name)) params[p.name] = true;
+      }
+      if (kind.confirm) {
+        const word = prompt(`Введите «${kind.confirm}», чтобы удалить файлы безвозвратно.`);
+        if (word == null) return;
+        params._confirm = word.trim().toLowerCase();
+      }
+      const t = await api("/api/control/tasks", { kind: kind.id, params });
+      showTask(t.id, t);
+      refreshStatus(true);
+    } catch (e) { alert(e.message); }
+    finally { $("qfPurge").disabled = false; }
+  });
+
+  // пустые шаблоны адресов (F2): GET /api/control/empty-patterns[?domain=…] → {items: [{domain, pattern, pages, photos, deferred}]}
+  const epSeq = PP.latest();
+  async function loadEmptyPatterns() {
+    const domain = $("epDomain").value.trim().toLowerCase();
+    const seq = epSeq.next();
+    let d;
+    try { d = await api("/api/control/empty-patterns" + (domain ? `?domain=${encodeURIComponent(domain)}` : "")); }
+    catch (e) {
+      if (!epSeq.current(seq)) return;
+      if (e.status === 404 || e.status === 501) { $("epCard").hidden = true; return; }  // старый сервер — без списка
+      $("epCard").hidden = false;
+      $("epList").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+      return;
+    }
+    if (!epSeq.current(seq)) return;
+    $("epCard").hidden = false;
+    const items = d.items || [];
+    $("epList").innerHTML = items.length ? `<table><thead><tr><th>Домен</th><th>Шаблон адреса</th><th>Страниц</th><th>Фото</th><th>Очередь</th></tr></thead><tbody>`
+      + items.map((x) => `<tr><td>${esc(x.domain || domain)}</td><td class="mono">${esc(x.pattern)}</td><td>${fmt(x.pages)}</td>`
+        + `<td>${fmt(x.photos)}</td><td>${x.deferred ? "в конце очереди" : '<span class="muted">—</span>'}</td></tr>`).join("") + "</tbody></table>"
+      : `<span class="muted">${domain ? `у ${esc(domain)} пустых шаблонов нет` : "пустых шаблонов нет"}</span>`;
+  }
+  $("epGo").addEventListener("click", loadEmptyPatterns);
+  $("epDomain").addEventListener("keydown", (e) => { if (e.key === "Enter") loadEmptyPatterns(); });
+  $("catBody").addEventListener("click", (e) => {
+    const td = e.target.closest("td[data-cdomain]");
+    if (!td || $("epCard").hidden) return;
+    $("epDomain").value = td.dataset.cdomain;
+    loadEmptyPatterns();
+    $("epCard").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  });
+
+  // --- программа как служба на сервере (без окна): другие подсказки про капчу ----------------------------
+  let serviceMode = false;
+  async function detectService() {
+    try { serviceMode = Boolean((await api("/api/health")).service); } catch (_e) { return; }
+    if (!serviceMode) return;
+    $("logCaptcha").textContent = "Сбор ждёт капчу, но программа работает службой на сервере — окна нет. Страница с капчей "
+      + "отложится, домен уйдёт в «Карантин (капча)» и продолжится позже сам.";
+    const note = document.querySelector("#taskGroups .note[data-collect-note]");
+    if (note) note.textContent = SERVICE_COLLECT_NOTE;
+  }
+  const SERVICE_COLLECT_NOTE = "Программа работает службой на сервере: браузер сбора — без окна. Если сайт покажет капчу или "
+    + "попросит войти, страница отложится, а домен уйдёт в «Карантин (капча)» и продолжится позже — сам или кнопкой там.";
 
   // --- сводка «Сейчас» --------------------------------------------------------------------
   function jobsPending(a) {
@@ -473,7 +602,9 @@
       out.push(["Начните со сбора: вставьте ссылки или домены — или загрузите .txt / .xlsx со списком.", open("collect", "Собрать по ссылкам"), "шаг 1"]);
     }
     if (c.running) {
-      out.push([`Идёт ${c.purpose === "watch" ? "автосбор" : "сбор"}. Окно браузера — на этом компьютере: если сайт покажет капчу, пройдите её там, сбор ждёт.`,
+      out.push([`Идёт ${c.purpose === "watch" ? "автосбор" : "сбор"}. ` + (serviceMode
+        ? "Браузер — на сервере без окна: домены с капчей уходят в «Карантин (капча)»."
+        : "Окно браузера — на этом компьютере: если сайт покажет капчу, пройдите её там, сбор ждёт."),
         open("stop_collector", "Остановить сбор"), "сейчас"]);
     } else if (q.due_now) {
       out.push([`В очереди ${fmt(q.due_now)} страниц можно разобрать сейчас.`, open("queue", "Разобрать очередь"), "сбор"]);
@@ -561,7 +692,8 @@
   async function refreshStatus(fresh) {
     clearTimeout(statusTimer);
     try { renderStatus(await api("/api/control/status" + (fresh ? "?fresh=1" : ""))); } catch (_e) { /* следующий раз */ }
-    statusTimer = setTimeout(refreshStatus, document.hidden ? 15000 : 3000);
+    clearTimeout(statusTimer);
+    if (!document.hidden) statusTimer = setTimeout(refreshStatus, 3000);
   }
 
   // --- полнота расчёта (D-069) ----------------------------------------------------------------
@@ -602,7 +734,8 @@
   async function refreshCompleteness() {
     clearTimeout(cmpTimer);
     try { renderCompleteness(await api("/api/control/completeness")); } catch (e) { $("cmpHead").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
-    cmpTimer = setTimeout(refreshCompleteness, document.hidden ? 60000 : 15000);
+    clearTimeout(cmpTimer);
+    if (!document.hidden) cmpTimer = setTimeout(refreshCompleteness, 15000);
   }
   for (const [id, force] of [["cmpCheck", false], ["cmpForce", true]]) {
     $(id).addEventListener("click", async () => {
@@ -657,7 +790,8 @@
   async function refreshEnv() {
     clearTimeout(envTimer);
     try { renderEnv(await api("/api/control/env")); } catch (_e) { /* дашборд перезапускается — следующий раз */ }
-    envTimer = setTimeout(refreshEnv, document.hidden ? 60000 : 10000);
+    clearTimeout(envTimer);
+    if (!document.hidden) envTimer = setTimeout(refreshEnv, 10000);
   }
   $("envRetry").addEventListener("click", async () => {
     $("envRetry").disabled = true;
@@ -728,16 +862,19 @@
       if (!kinds.length) continue;
       html.push(`<div class="group"><h2>${esc(gname)}</h2>`);
       if (gid === "collect") {
-        html.push(`<p class="note">Окно браузера сбора открывается на компьютере, где запущена программа (адрес этой страницы — 127.0.0.1). `
-          + `Если сайт покажет капчу или попросит войти — сделайте это в том окне: с галочкой «Я у этого компьютера» сбор ждёт вас; `
-          + `без неё страница с капчей откладывается и вернётся позже.</p>`);
+        html.push(`<p class="note" data-collect-note>${serviceMode ? esc(SERVICE_COLLECT_NOTE)
+          : "Окно браузера сбора открывается на компьютере, где запущена программа (адрес этой страницы — 127.0.0.1). "
+          + "Если сайт покажет капчу или попросит войти — сделайте это в том окне: с галочкой «Я у этого компьютера» сбор ждёт вас; "
+          + "без неё страница с капчей откладывается и вернётся позже."}</p>`);
       }
       for (const k of kinds) {
         html.push(`<details class="task" data-kind="${k.id}" id="task-${k.id}"><summary><span class="t">${esc(k.title)}</span>`
           + `<span class="run" hidden>идёт</span><span class="c" title="${esc(k.command)}">${esc(k.command)}</span></summary><div class="tbody">`
           + `<p>${esc(k.help)}</p>${k.params.length ? `<div class="fields">${k.params.map((p) => fieldHtml(k, p)).join("")}</div>` : ""}`
-          + (k.confirm ? `<p class="note">Перед обновлением остановите сбор и анализ. Обновление делает копию баз; после него перезапустите программу `
-            + `(<code>python main.py</code>) — эта страница работает на старом коде, пока её процесс не перезапущен.</p>` : "")
+          + (k.id === "upgrade" ? `<p class="note">Проще — кнопка «Обновить» в верхней панели: она сама мягко остановит сбор и анализ. `
+            + `Эта задача — для ручного запуска: остановите сбор и анализ сами. Обновление делает копию баз; дашборд затем перейдёт `
+            + `на новый код сам (строка «Окружение» в «Сейчас»), если нет — перезапустите программу.</p>`
+            : k.confirm ? `<p class="note">Действие необратимо — перед запуском попросит ввести слово «${esc(k.confirm)}».</p>` : "")
           + `<div class="actions"><button class="btn primary" data-start="${k.id}">Запустить</button>`
           + (k.long ? `<span class="small muted">идёт долго — журнал справа, страницу можно закрыть</span>` : "")
           + `<span class="small err" data-err="${k.id}"></span></div></div></details>`);
@@ -749,6 +886,7 @@
     const h = parseHash();
     if (h.open) openTask(h.open, false);
     loadExports();
+    renderTools();
   }
 
   function openTask(kindId, switchTab = true) {
@@ -757,6 +895,21 @@
     if (!node) return;
     node.open = true;
     node.scrollIntoView({ block: "start", behavior: "smooth" });
+    refreshLinesDefaults(kindId);
+  }
+  // поле «адрес [минут] [минут]» (бесконечный парсинг) берёт текущий список с сервера: сайты, добавленные
+  // после загрузки страницы (с главной, из «Категорий»), не затрутся при сохранении формы.
+  // Поле, которое вы уже правили, не трогается.
+  async function refreshLinesDefaults(kindId) {
+    const kind = state.catalog && state.catalog.kinds.find((k) => k.id === kindId);
+    if (!kind || !kind.params.some((p) => p.kind === "lines")) return;
+    let fresh;
+    try { fresh = await api("/api/control/catalog"); } catch (_e) { return; }
+    const fk = (fresh.kinds || []).find((k) => k.id === kindId);
+    for (const p of (fk && fk.params) || []) {
+      const ta = $(`f-${kindId}-${p.name}`);
+      if (p.kind === "lines" && ta && !ta.dataset.edited) ta.value = p.default || "";
+    }
   }
 
   $("taskGroups").addEventListener("click", async (e) => {
@@ -774,6 +927,9 @@
         $(`${dom.dataset.domains}-info`).textContent = `добавлено доменов: ${list.length}`;
       } catch (err) { $(`${dom.dataset.domains}-info`).textContent = err.message; }
     }
+  });
+  $("taskGroups").addEventListener("input", (e) => {
+    if (e.isTrusted && e.target.matches("textarea[data-p]")) e.target.dataset.edited = "1";
   });
   $("taskGroups").addEventListener("change", async (e) => {
     const up = e.target.closest("[data-upload]");
@@ -797,6 +953,7 @@
     const root = $(`task-${kindId}`);
     const err = root.querySelector(`[data-err="${kindId}"]`);
     err.textContent = "";
+    if (kind.params.some((p) => p.kind === "lines")) await refreshLinesDefaults(kindId);
     const params = readParams(kind, root);
     if (kind.confirm) {
       const word = prompt(`${kind.title}: это git pull + установка библиотек + миграции баз (с копией). Введите «${kind.confirm}», чтобы начать.`);
@@ -842,11 +999,13 @@
   }
 
   // --- журнал: задача или внешний процесс ------------------------------------------------
-  const logView = { kind: null, id: null, which: null, offset: 0, pending: "", timer: null, lines: 0, task: null, stick: true };
+  // gen — номер показа журнала: опрос прежнего показа (тот же журнал, щёлкнутый ещё раз) сам прекращается
+  const logView = { kind: null, id: null, which: null, offset: 0, pending: "", timer: null, lines: 0, task: null, stick: true, gen: 0 };
   const LOG_MAX_LINES = 6000;
 
   function resetLog(title) {
     clearTimeout(logView.timer);
+    logView.gen++;
     Object.assign(logView, { offset: 0, pending: "", lines: 0, task: null, stick: true, captcha: false });
     $("log").textContent = "";
     $("logTitle").textContent = title;
@@ -963,12 +1122,66 @@
     } else if (t.status === "done" && t.kind === "export_zip") {
       act.push(`<button class="btn" data-open="export_zip">Готовые архивы</button>`);
     } else if (t.kind === "upgrade" && (t.status === "done" || t.status === "warn")) {
-      act.push(`<span class="small okc">Обновлено. Перезапустите программу (<code>python main.py</code>), чтобы работал новый код.</span>`);
+      act.push(`<span class="small okc">Обновлено. Дашборд перейдёт на новый код сам (строка «Окружение» в «Сейчас»); `
+        + `если этого не случилось — перезапустите программу.</span>`);
+    }
+    const kind = !t.running && state.catalog && state.catalog.kinds.find((k) => k.id === t.kind);
+    if (kind) {
+      if (!kind.confirm) act.push(`<button class="btn" data-retry="run" title="Запустить ещё раз с теми же параметрами">Повторить</button>`);
+      if (kind.params.length) act.push(`<button class="btn" data-retry="form" title="Открыть форму задачи с этими параметрами — поправить и запустить">Изменить и запустить…</button>`);
     }
     $("logActions").innerHTML = act.join(" ");
   }
 
+  // форма задачи — значениями прошлого запуска (что не записано в задаче — как по умолчанию)
+  function fillParams(kindId, params) {
+    const kind = state.catalog.kinds.find((k) => k.id === kindId);
+    const root = $(`task-${kindId}`);
+    if (!kind || !root) return;
+    openTask(kindId);
+    for (const p of kind.params) {
+      const v = params[p.name];
+      if (p.kind === "multi") {
+        const on = new Set(Array.isArray(v) ? v : []);
+        root.querySelectorAll(`[data-m="${p.name}"]`).forEach((x) => { x.checked = on.has(x.value); });
+        continue;
+      }
+      const input = root.querySelector(`[data-p="${p.name}"]`);
+      if (!input || input.disabled) continue;
+      if (p.kind === "flag") input.checked = Boolean(v);
+      else if (p.kind === "urls") continue;  // ссылки задача не хранит — вставьте заново
+      else { input.value = v == null ? "" : Array.isArray(v) ? v.join("\n") : String(v); if (p.kind === "lines") input.dataset.edited = "1"; }
+    }
+  }
+  async function retryTask(mode) {
+    const t = logView.task;
+    if (!t || !state.catalog) return;
+    const kind = state.catalog.kinds.find((k) => k.id === t.kind);
+    const hasUrls = kind && kind.params.some((p) => p.kind === "urls");
+    if (mode === "form") {
+      fillParams(t.kind, t.params || {});
+      const err = $(`task-${t.kind}`) && $(`task-${t.kind}`).querySelector(`[data-err="${t.kind}"]`);
+      if (err) err.textContent = hasUrls ? "параметры прошлого запуска; ссылки вставьте заново" : "параметры прошлого запуска — проверьте и «Запустить»";
+      return;
+    }
+    if (!confirm(`Запустить снова «${t.title}» с теми же параметрами?`)) return;
+    try {
+      let nt;
+      try { nt = await api(`/api/control/tasks/${t.id}/retry`, {}); }
+      catch (e) {
+        if (e.status !== 404 && e.status !== 405) throw e;
+        // сервер без повтора: ссылки задача не хранит — тогда форма; остальное — те же параметры
+        if (hasUrls) { retryTask("form"); return; }
+        nt = await api("/api/control/tasks", { kind: t.kind, params: t.params || {} });
+      }
+      showTask(nt.id, nt);
+      refreshStatus(true);
+    } catch (e) { alert(e.message); }
+  }
+
   $("logActions").addEventListener("click", async (e) => {
+    const rb = e.target.closest("[data-retry]");
+    if (rb) { retryTask(rb.dataset.retry); return; }
     const b = e.target.closest("[data-stop]");
     if (!b || !logView.task) return;
     const mode = b.dataset.stop;
@@ -978,13 +1191,13 @@
     b.disabled = false;
   });
 
-  async function pollTask() {
-    if (logView.kind !== "task") return;
+  async function pollTask(gen) {
+    if (logView.kind !== "task" || logView.gen !== gen) return;
     const id = logView.id;
     let more = false;
     try {
       const res = await api(`/api/control/tasks/${id}/log?offset=${logView.offset}`);
-      if (logView.id !== id) return;
+      if (logView.gen !== gen) return;
       logView.offset = res.offset;
       more = res.more;
       const lines = feed(res.text || "");
@@ -995,9 +1208,9 @@
         if (/Капча, похоже, пройдена|Таймаут ожидания капчи|Enter — продолжаю|Капча всё ещё видна/.test(line)) logView.captcha = false;
       }
       $("logCaptcha").hidden = !(res.task.running && logView.captcha);
-      if (!res.task.running && !more) { renderLogSources(); loadTasks(); return; }
+      if (!res.task.running && !more) { renderLogSources(); loadTasks(); loadExports(); return; }
     } catch (_e) { /* сервер перезапускается */ }
-    logView.timer = setTimeout(pollTask, more ? 50 : 1000);
+    if (logView.gen === gen) logView.timer = setTimeout(() => pollTask(gen), more ? 50 : 1000);
   }
 
   function showTask(id, first) {
@@ -1012,22 +1225,22 @@
     history.replaceState(null, "", `#tab=${state.tab}` + Object.entries(extra).map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join(""));
     renderLogSources();
     for (const tr of document.querySelectorAll("#histBody tr")) tr.classList.toggle("sel", tr.dataset.view === id);
-    pollTask();
+    pollTask(logView.gen);
     if (matchMedia("(max-width: 1000px)").matches) $("logPane").scrollIntoView({ behavior: "smooth" });
   }
 
-  async function pollExternal() {
-    if (logView.kind !== "ext") return;
+  async function pollExternal(gen) {
+    if (logView.kind !== "ext" || logView.gen !== gen) return;
     const which = logView.which;
     try {
       const res = await api(`/api/control/external-log?which=${which}` + (logView.offset ? `&offset=${logView.offset}` : ""));
-      if (logView.which !== which) return;
+      if (logView.gen !== gen) return;
       if (!res.exists) $("log").textContent = "Журнала пока нет.";
       if (res.offset < logView.offset) { $("log").textContent = ""; }
       logView.offset = res.offset;
       feed(res.text || "");
-      logView.timer = setTimeout(pollExternal, res.more ? 50 : 2000);
-    } catch (_e) { logView.timer = setTimeout(pollExternal, 4000); }
+      logView.timer = setTimeout(() => pollExternal(gen), res.more ? 50 : 2000);
+    } catch (_e) { if (logView.gen === gen) logView.timer = setTimeout(() => pollExternal(gen), 4000); }
   }
 
   function showExternal(which) {
@@ -1042,7 +1255,7 @@
         ? "Библиотеки профиля, Chromium и веса моделей под текущий код (python -m scraper env sync) — само при запуске и после git pull."
         : "Вывод сбора и команд, запущенных из меню или терминала (последние 64 КБ).";
     renderLogSources();
-    pollExternal();
+    pollExternal(logView.gen);
   }
   $("logSrc").addEventListener("click", (e) => {
     const v = e.target.closest("[data-view]");
@@ -1057,13 +1270,26 @@
       const res = await api("/api/control/tasks");
       state.tasks = res.items || [];
       $("histDir").innerHTML = `журналы: <code>${esc(res.dir)}</code>`;
-      $("histBody").innerHTML = state.tasks.length ? state.tasks.map((t) => `<tr data-view="${t.id}" class="${logView.id === t.id ? "sel" : ""}">`
+      renderHistory();
+    } catch (e) { $("histBody").innerHTML = `<tr><td colspan="5" class="err">${esc(e.message)}</td></tr>`; }
+  }
+  function renderHistory() {
+    const sel = $("histKind");
+    const kinds = [...new Map(state.tasks.map((t) => [t.kind, t.title])).entries()];
+    const keep = sel.value;
+    sel.innerHTML = `<option value="">все задачи (${state.tasks.length})</option>`
+      + kinds.map(([k, title]) => `<option value="${esc(k)}">${esc(title)} (${state.tasks.filter((t) => t.kind === k).length})</option>`).join("");
+    sel.value = kinds.some(([k]) => k === keep) ? keep : "";
+    const shown = sel.value ? state.tasks.filter((t) => t.kind === sel.value) : state.tasks;
+    {
+      $("histBody").innerHTML = shown.length ? shown.map((t) => `<tr data-view="${t.id}" class="${logView.id === t.id ? "sel" : ""}">`
         + `<td>${when(t.started_at)}</td><td><b>${esc(t.title)}</b><div class="muted small mono">${esc((t.display || [])[0] || "")}</div></td>`
         + `<td><span class="st ${t.status}">${esc(STATUS[t.status] || t.status)}</span></td><td>${dur(taskSeconds(t))}</td>`
         + `<td>${t.exit_code == null ? "—" : esc(t.exit_code)}</td></tr>`).join("")
-        : `<tr><td colspan="5" class="muted">Задач ещё не было — вкладка «Задачи».</td></tr>`;
-    } catch (e) { $("histBody").innerHTML = `<tr><td colspan="5" class="err">${esc(e.message)}</td></tr>`; }
+        : `<tr><td colspan="5" class="muted">${state.tasks.length ? "Таких задач в журнале нет." : "Задач ещё не было — вкладка «Задачи»."}</td></tr>`;
+    }
   }
+  $("histKind").addEventListener("change", renderHistory);
 
   // --- настройки ---------------------------------------------------------------------------
   async function loadSettings() {
@@ -1274,12 +1500,18 @@
     refreshStatus(true);
     refreshCompleteness();
     refreshEnv();
+    await detectService();
     try { renderCatalog(await api("/api/control/catalog")); } catch (e) { $("taskGroups").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
+    await refreshQuarantineFiles();
+    if (h.box === "quarantine" && !$("qfCard").hidden) $("qfCard").scrollIntoView({ block: "start" });
     await loadTasks();
     const pick = h.task && state.tasks.find((t) => t.id === h.task) || state.tasks.find((t) => t.running);
     if (pick) showTask(pick.id, pick);
     else renderLogSources();
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshStatus(true); });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      refreshStatus(true); refreshCompleteness(); refreshEnv();
+    });
     // ссылки вида /control#tab=…&open=… на этой же странице (шапка, «Что дальше»)
     window.addEventListener("hashchange", () => {
       const x = parseHash();

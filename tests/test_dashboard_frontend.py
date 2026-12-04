@@ -207,3 +207,49 @@ def test_db_page_dates_and_stale_tables():
     html = _read("db.html")
     assert "PP.parseDay" in html and 'c.unit === "stamp"' in html and 'UPPER = new Set(["lt", "le"])' in html
     assert "SHOW_SEQ.current(seq)" in html and "ROWS_SEQ.current(seq)" in html
+
+
+# --- «Управление» -----------------------------------------------------------------------------------
+
+def _control_fn(js: str, head: str) -> str:
+    start = js.index(head)
+    end = js.find("\n  }\n", start)
+    return js[start:end]
+
+
+def test_control_log_does_not_duplicate_on_second_click():
+    """Повторный клик по задаче: прежний цикл опроса журнала останавливается (номер поколения)."""
+    js = _read("control.js")
+    assert "logView.gen" in js
+    poll = _control_fn(js, "async function pollTask(gen)")
+    assert "logView.gen === gen" in poll or "logView.gen !== gen" in poll
+
+
+def test_control_categories_forever_merges_not_overwrites():
+    """«Категории → Бесконечный парсинг» добавляет к списку автосбора на сервере, а не подменяет форму."""
+    js = _read("control.js")
+    assert 'mode: "forever"' in js and "/api/control/quick-links" in js
+
+
+def test_control_retry_and_history_filter():
+    js = _read("control.js")
+    assert "/retry" in js and 'data-retry="run"' in js and 'data-retry="form"' in js
+    assert 'id="histKind"' in _read("control.html")
+
+
+def test_control_new_backend_features_hide_when_missing():
+    """Служебные задачи — только те, что есть в каталоге; пустые шаблоны — скрыты при 404/501; карантин —
+    очистка только старше 30 дней, с объёмом и предупреждением о необратимости."""
+    js = _read("control.js")
+    assert 'e.status === 404 || e.status === 501' in js and '$("epCard").hidden = true' in js
+    assert "findKind(PURGE_IDS)" in js and "старше 30 дней" in js and "необратимо" in js
+    assert 'older_than["30"]' in js
+
+
+def test_control_polls_only_visible_tab():
+    js = _read("control.js")
+    for timer, fn in (("statusTimer", "refreshStatus"), ("cmpTimer", "refreshCompleteness"), ("envTimer", "refreshEnv")):
+        assert f"if (!document.hidden) {timer} = setTimeout({fn}" in js
+    assert "document.hidden ? 15000" not in js and "document.hidden ? 60000" not in js
+    css = _read("control.html")
+    assert "@media (max-width: 760px)" in css and "overflow-x:auto" in css.replace(" ", "")
