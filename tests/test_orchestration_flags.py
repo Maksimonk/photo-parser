@@ -63,3 +63,15 @@ def test_url_without_scheme_gets_https(dataset, monkeypatch):
     monkeypatch.setattr("sys.argv", ["main.py", "--url", "iphones.ru", "--no-dashboard"])
     assert collector_main.main() == 0
     assert seen[0].url == "https://iphones.ru"
+
+
+def test_main_url_keeps_computer_awake(dataset, monkeypatch):
+    from parser import keepawake
+
+    events: list[str] = []
+    monkeypatch.setattr(keepawake, "start", lambda **_kw: events.append("start") or "proc")
+    monkeypatch.setattr(keepawake, "stop", lambda proc: events.append(f"stop {proc}"))
+    monkeypatch.setattr(collector_main, "run_capture", lambda *a: events.append("run") or 0)
+    monkeypatch.setattr("sys.argv", ["main.py", "--url", "https://example.com/", "--no-dashboard"])
+    assert collector_main.main() == 0
+    assert events == ["start", "run", "stop proc"]

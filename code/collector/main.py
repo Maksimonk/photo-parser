@@ -583,7 +583,7 @@ def _main() -> int:
         return run_menu(
             db_path=args.db or None,
             print_db_stats=print_db_stats,
-            run_capture=run_capture,
+            run_capture=run_capture_awake,
             make_capture_args=lambda **kw: _capture_args_from(args, **kw),
         )
 
@@ -669,7 +669,7 @@ def _main() -> int:
                 args.url = "очередь"
             if not args.no_db:
                 start_live_dashboard()
-            return run_capture(args, images, runs, links)
+            return run_capture_awake(args, images, runs, links)
 
         if not args.url:
             ap.error("нужен --url")
@@ -681,7 +681,7 @@ def _main() -> int:
 
         if not args.no_db:
             start_live_dashboard()
-        return run_capture(args, images, runs, links)
+        return run_capture_awake(args, images, runs, links)
     finally:
         if db is not None:
             db.close()
@@ -861,6 +861,15 @@ def _reused_run_pids(runs) -> set[int]:
         if now - float(beat) >= REUSED_PID_QUIET_SECONDS:
             out.add(int(pid))
     return out
+
+
+def run_capture_awake(args, images, runs, links) -> int:
+    """``python main.py --url/--parse-queue`` и меню: на время сбора компьютер не засыпает (D-087), как у
+    ``python -m scraper run`` (там запрет ставит scraper.cli)."""
+    from parser.keepawake import keep_awake
+
+    with keep_awake():
+        return run_capture(args, images, runs, links)
 
 
 def run_capture(args, images, runs, links) -> int:
