@@ -1102,8 +1102,12 @@ def _launch_unit(unit: str, task_id: str, env: dict[str, str], title: str, log: 
             json.dump(env, fh, ensure_ascii=False)
     except OSError:
         return False
+    # юнит стартует в домашней папке, а папка данных по умолчанию — относительная («data»): без своей
+    # рабочей папки и абсолютного пути посредник искал ~/data/… и падал за секунду (сервер, 05.12.2026)
     cmd = ["systemd-run", "--user", f"--unit={unit}", "--collect", "--quiet",
-           f"--description=photo-parser: {title}"[:200], "--", sys.executable, RUNNER, tasks_dir(), task_id]
+           f"--working-directory={PROJECT_ROOT}",
+           f"--description=photo-parser: {title}"[:200], "--", sys.executable, RUNNER,
+           os.path.abspath(tasks_dir()), task_id]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1227,7 +1231,7 @@ def start_task(kind_id: str, raw_params: Any, ctx: Any, *, resuming: bool = Fals
                 state.pop("unit", None)
                 _write_json(base + ".json", state)
             if not unit:
-                subprocess.Popen([sys.executable, RUNNER, tasks_dir(), task_id], cwd=PROJECT_ROOT,
+                subprocess.Popen([sys.executable, RUNNER, os.path.abspath(tasks_dir()), task_id], cwd=PROJECT_ROOT,
                                  env=env, stdin=subprocess.DEVNULL, stdout=log,
                                  stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
         except OSError as exc:

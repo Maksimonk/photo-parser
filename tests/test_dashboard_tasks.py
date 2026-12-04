@@ -224,7 +224,8 @@ def test_collect_started_as_systemd_unit(dataset, monkeypatch):
     assert task["unit"] == unit and not popen
     cmd = calls[0][0]
     assert cmd[:5] == ["systemd-run", "--user", f"--unit={unit}", "--collect", "--quiet"]
-    assert cmd[-4:] == [sys.executable, control_api.RUNNER, control_api.tasks_dir(), task["id"]]
+    assert f"--working-directory={control_api.PROJECT_ROOT}" in cmd
+    assert cmd[-4:] == [sys.executable, control_api.RUNNER, os.path.abspath(control_api.tasks_dir()), task["id"]]
     assert not any("s3cret" in part for part in cmd)  # окружение — файлом, не аргументами
     env_path = os.path.join(control_api.tasks_dir(), task["id"] + ".env.json")
     assert stat.S_IMODE(os.stat(env_path).st_mode) == 0o600
@@ -292,3 +293,17 @@ def test_collect_card_shows_tab_tuning_congestion():
     assert view == {"running": 37, "allowed": 37, "max": 100, "note": "упёрлись в сеть", "congested": True,
                     "timeout_factor": 1.5, "extra": {"limit_by": "net"}}
     assert _tabs_view(None, 2)["congested"] is False and _tabs_view(None, 2)["allowed"] is None
+
+
+def test_systemd_unit_gets_absolute_tasks_dir_with_relative_data_dir(dataset, monkeypatch):
+    """Сервер: папка данных по умолчанию относительная («data»), служба — в папке проекта, а юнит
+    systemd-run стартует в домашней: путь к задачам ему — абсолютный (иначе ~/data/… и падение)."""
+    monkeypatch.chdir(os.path.dirname(str(dataset)))
+    monkeypatch.setenv("PHOTO_PARSER_DATA_DIR", os.path.basename(str(dataset)))  # «data» — относительно
+    monkeypatch.setattr(control_api, "systemd_run_available", lambda: True)
+    calls = []
+    monkeypatch.setattr(control_api.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    task = control_api.start_task("queue", {}, _ctx())
+    folder = calls[0][-2]
+    assert os.path.isabs(folder) and os.path.isfile(os.path.join(folder, task["id"] + ".json"))
