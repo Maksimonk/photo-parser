@@ -107,6 +107,70 @@ def read_devtools_port(user_data_dir: str, *, timeout: float = 15.0) -> int:
 # --- координатор: один браузер на всех -------------------------------------------------
 
 
+# одноразовые профили общего браузера (--no-profile) в $TMPDIR: ``photo-parser-tabs-<pid>-<случайное>``
+TEMP_PROFILE_PREFIX = "photo-parser-tabs-"
+# профиль старого вида (без pid в имени) и без замка Chromium — чей-то остаток, если старше суток
+STALE_PROFILE_SECONDS = 24 * 3600
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # PermissionError: процесс есть, но чужой
+        return True
+    return True
+
+
+def _profile_owner(path: str, name: str) -> Optional[int]:
+    """Pid владельца профиля: из имени (новый вид) или из замка Chromium ``SingletonLock`` → «host-PID»."""
+    rest = name[len(TEMP_PROFILE_PREFIX):]
+    head = rest.split("-", 1)[0]
+    if "-" in rest and head.isdigit():
+        return int(head)
+    try:
+        target = os.readlink(os.path.join(path, "SingletonLock"))
+    except OSError:
+        return None
+    tail = target.rsplit("-", 1)[-1]
+    return int(tail) if tail.isdigit() else None
+
+
+def cleanup_stale_profiles(directory: Optional[str] = None, *, now: Optional[float] = None) -> int:
+    """Убрать свои одноразовые профили, чей процесс умер (SIGKILL не даёт их удалить на выходе).
+
+    Только каталоги с нашим префиксом; живой владелец (или не понять чей и моложе суток) — не трогаем.
+    Вернуть, сколько удалено."""
+    directory = directory or tempfile.gettempdir()
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        names = [n for n in os.listdir(directory) if n.startswith(TEMP_PROFILE_PREFIX)]
+    except OSError:
+        return 0
+    for name in names:
+        path = os.path.join(directory, name)
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        owner = _profile_owner(path, name)
+        if owner is not None:
+            if owner == os.getpid() or _pid_alive(owner):
+                continue
+        else:
+            try:
+                if now - os.stat(path).st_mtime < STALE_PROFILE_SECONDS:
+                    continue
+            except OSError:
+                continue
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            removed += 1
+    if removed:
+        print(f"[*] Удалено старых временных профилей браузера: {removed}")
+    return removed
+
+
 class SharedBrowserHost:
     """Браузер режима «вкладки». ``open`` → адрес в файле; ``pump`` — пока жив; ``restart`` после падения."""
 
@@ -142,7 +206,8 @@ class SharedBrowserHost:
         user_data_dir = self.profile_dir
         if not user_data_dir:
             # одноразовый профиль (--no-profile): свой каталог — из него читается порт
-            self.temp_dir = tempfile.mkdtemp(prefix="photo-parser-tabs-")
+            cleanup_stale_profiles()  # остатки сборов, убитых SIGKILL (сотни МБ каждый)
+            self.temp_dir = tempfile.mkdtemp(prefix=f"{TEMP_PROFILE_PREFIX}{os.getpid()}-")
             user_data_dir = self.temp_dir
         stack = ExitStack()
         try:
