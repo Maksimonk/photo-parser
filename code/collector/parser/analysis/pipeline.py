@@ -170,6 +170,18 @@ def _detection_from_row(row: Any) -> Detection:
     )
 
 
+def _frame_ms(capture: Any, index: int, fps: float) -> int:
+    """Время кадра видео, мс: метка самого кадра (``CAP_PROP_POS_MSEC`` после ``grab``) — у видео с
+    переменной частотой кадров номер / fps врёт (ревью 4.12 п. 10); метки нет — номер / fps."""
+    try:
+        pos = float(capture.get(cv2.CAP_PROP_POS_MSEC))
+    except Exception:  # noqa: BLE001
+        pos = 0.0
+    if pos > 0:
+        return int(round(pos))
+    return int(round(index * 1000.0 / fps))
+
+
 def _row_get(row: Any, key: str) -> Any:
     """Поле строки, если оно есть в выборке (старые запросы без новых колонок)."""
     try:
@@ -991,7 +1003,7 @@ class Pipeline:
                     continue  # практически неподвижный кадр — повтор предыдущего, в следы не идёт
                 last_hash = frame_hash
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                ms = int(round(current * 1000.0 / fps))
+                ms = _frame_ms(capture, current, fps)
                 tracker.update(ms, [video_tracks.Sighting(ms, (d.x, d.y, d.w, d.h), video_tracks.frame_score(gray, d),
                                                           float(d.score)) for d in found])
         finally:
@@ -1013,7 +1025,7 @@ class Pipeline:
                     if not ok:
                         break
                     current, index = index, index + 1
-                    ms = int(round(current * 1000.0 / fps))
+                    ms = _frame_ms(capture, current, fps)
                     if ms > last:
                         break
                     if ms not in wanted:
