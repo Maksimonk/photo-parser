@@ -266,3 +266,29 @@ def test_kill_unit_task_kills_its_cgroup(dataset, monkeypatch):
         json.dump({"pid": 999999}, fh)
     control_api.stop_task(tid, "kill")
     assert killed == ["photo-parser-collect-" + tid]
+
+
+# --- до 100 вкладок, анализ «когда сбор не идёт», подбор вкладок на карточке ------------------------
+
+
+def test_up_to_100_tabs_and_idle_analysis():
+    kind = control_api.KINDS["collect"]
+    values = control_api.validate(kind, {"urls": "https://example.com/", "workers": 100, "confirm_many": True,
+                                         "analysis": "idle"})
+    args = control_api.build_steps(kind, values)[0]
+    assert args[args.index("--workers") + 1] == "100" and args[args.index("--analysis") + 1] == "idle"
+    with pytest.raises(ValueError):
+        control_api.validate(kind, {"urls": "https://example.com/", "workers": 101, "confirm_many": True})
+    tune = control_api.KINDS["tune"]
+    assert control_api.build_steps(tune, control_api.validate(tune, {"tabs": 100}))[0][1] == "tabs=100"
+    assert "idle" in control_api._COLLECTOR_CHOICES["analysis_mode"]
+
+
+def test_collect_card_shows_tab_tuning_congestion():
+    from parser.dashboard.collects import _tabs_view
+
+    view = _tabs_view({"allowed": 37, "max": 100, "note": "упёрлись в сеть", "congested": True,
+                       "timeout_factor": "1.5", "limit_by": "net", "last": [1, 2]}, 37)
+    assert view == {"running": 37, "allowed": 37, "max": 100, "note": "упёрлись в сеть", "congested": True,
+                    "timeout_factor": 1.5, "extra": {"limit_by": "net"}}
+    assert _tabs_view(None, 2)["congested"] is False and _tabs_view(None, 2)["allowed"] is None

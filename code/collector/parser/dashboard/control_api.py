@@ -140,8 +140,10 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
         Param("captcha_timeout", "int", "Ждать капчу, с", "пусто — 300; 0 — без предела",
               flag="--captcha-timeout", minimum=0, maximum=24 * 3600),
         Param("fast", "flag", "Быстро", "без человеческих пауз (чтение страницы, 2…6 с между страницами сайта) — ждать только по факту сети", flag="--fast"),
-        Param("analysis", "choice", "Анализ лиц", "background — сам, параллельно со сбором",
+        Param("analysis", "choice", "Анализ лиц", "background — сам, параллельно со сбором; idle — анализ и поиск "
+              "дублей ждут, пока идёт любой сбор, и досчитывают после (сбор быстрее)",
               flag="--analysis", choices=(("", "как в настройках"), ("background", "в фоне, параллельно"),
+                                          ("idle", "когда сбор не идёт (быстрее сбор)"),
                                           ("manual", "только вручную"))),
         Param("video", "choice", "Видео", "frames — кадры с лицами из прямых видеофайлов",
               flag="--video", choices=(("", "как в настройках"), ("ignore", "пропускать"),
@@ -159,8 +161,9 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
         out.append(Param("workers", "int", "Вкладок в каждом браузере (страниц параллельно)",
                          "сколько страниц разбирается сразу в одном браузере; вкладки работают в фоне, капча "
                          "ждёт вас в своей вкладке; одну ссылку двое не откроют. Нужны отдельные окна — браузеров "
-                         "N, вкладок 1. Больше 8 — может подвисать",
-                         flag="--workers", minimum=1, maximum=64))
+                         "N, вкладок 1. До 100; больше 8 — может подвисать. Это максимум: сколько вкладок работает "
+                         "сразу, подбирается само по процессору, памяти и скорости сети",
+                         flag="--workers", minimum=1, maximum=100))
         out.append(Param("fixed_tabs", "flag", "Сразу все вкладки",
                          "без подбора числа вкладок по скорости загрузки (как --fixed-tabs)", flag="--fixed-tabs"))
         out.append(Param("per_site", "int", "Страниц одного сайта одновременно",
@@ -227,8 +230,9 @@ def _tune_params() -> tuple[Param, ...]:
     return (
         Param("collect", "choice", "Какой сбор", "номера — как в python -m scraper tune --show; обычно идёт один",
               choices=_TUNE_COLLECTS),
-        Param("tabs", "int", "Вкладок (максимум)", "сколько вкладок может работать сразу; уменьшили — лишние "
-              "доделают страницу и закроются", minimum=1, maximum=64, placeholder=keep),
+        Param("tabs", "int", "Вкладок (максимум)", "сколько вкладок может работать сразу (до 100; больше 8 — может "
+              "подвисать); сколько работает на деле, подбирается само по процессору, памяти и скорости сети; "
+              "уменьшили — лишние доделают страницу и закроются", minimum=1, maximum=100, placeholder=keep),
         Param("auto_tabs", "choice", "Подбор вкладок по скорости", "выкл — сразу все вкладки", choices=_ONOFF),
         Param("per_site", "int", "Страниц одного сайта одновременно", minimum=1, maximum=64, placeholder=keep),
         Param("time_limit", "int", "Лимит времени от начала сбора, с", "0 — без лимита", minimum=0,
@@ -1886,7 +1890,7 @@ ANALYSIS_BY_KEY = {f.key: f for f in ANALYSIS_FIELDS}
 
 _COLLECTOR_GROUPS = {"volume": "Объём", "time": "Время", "browser": "Браузер", "captcha": "Капча",
                      "page": "Страница", "robust": "Надёжность", "blocklist": "Запреты"}
-_COLLECTOR_CHOICES = {"video_mode": ("ignore", "frames"), "analysis_mode": ("background", "manual"),
+_COLLECTOR_CHOICES = {"video_mode": ("ignore", "frames"), "analysis_mode": ("background", "idle", "manual"),
                       "parallel_mode": ("tabs", "windows")}
 _COLLECTOR_TEXT = {"profile_directory": r"[\w .()-]{1,64}",
                    "cdp": r"https?://(127\.0\.0\.1|localhost|\[::1\]):[0-9]{2,5}/?",
