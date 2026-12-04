@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from typing import Optional
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 # Рекламные и аналитические query-метки не меняют страницу/файл, но плодят
 # «разные» URL: одна статья с ?ysclid= в начале, середине или в конце query
@@ -68,7 +69,8 @@ TRACKING_KEYS = {
     "_hsmi",
     "mkt_tok",
     "wickedid",
-    # общие referrer-метки (уже снимались раньше)
+    # общие referrer-метки (уже снимались раньше); from/source/ref с числом — не метка, а номер
+    # (``?from=20`` — пагинация ленты): см. VALUE_SENSITIVE_KEYS
     "ref",
     "ref_src",
     "referrer",
@@ -78,26 +80,49 @@ TRACKING_KEYS = {
     "source",
 }
 
+# Эти метки снимаются, только если значение не число: ``?from=vk`` — откуда пришли, ``?from=20`` —
+# с какой записи показывать ленту (пагинация, страницы 2, 3, … — разные страницы).
+VALUE_SENSITIVE_KEYS = frozenset({"from", "source", "ref"})
+_NUMBER = re.compile(r"^\d+$")
+
 DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 
-def is_tracking_param(name: str) -> bool:
-    """Query-ключ — рекламная/аналитическая метка, а не содержимое страницы."""
+def is_tracking_param(name: str, value: Optional[str] = None) -> bool:
+    """Query-ключ — рекламная/аналитическая метка, а не содержимое страницы.
+
+    ``value`` — значение параметра: ``from``/``source``/``ref`` с числом — не метка (пагинация)."""
     key = (name or "").lower()
     if not key:
         return False
     if key in TRACKING_KEYS:
+        if key in VALUE_SENSITIVE_KEYS and value is not None and _NUMBER.match(value.strip()):
+            return False
         return True
     return any(key.startswith(prefix) for prefix in TRACKING_PREFIXES)
 
 
+def ascii_host(host: str) -> str:
+    """Хост в ASCII: кириллический домен — в punycode (``сайт.рф`` → ``xn--80aswg.xn--p1ai``).
+
+    Один сайт — один ключ: браузер отдаёт ссылки страницы в punycode, а человек вписывает домен
+    по-русски. Не переводится (битая метка) — как есть."""
+    host = (host or "").lower().rstrip(".")
+    if not host or host.isascii():
+        return host
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return host
+
+
 def host_of(url: str) -> str:
-    """Хост без протокола, порта и завершающей точки, в нижнем регистре."""
+    """Хост без протокола, порта и завершающей точки, в нижнем регистре, в ASCII (punycode)."""
     try:
         netloc = urlparse(url).hostname or ""
     except ValueError:
         return ""
-    return netloc.lower().rstrip(".")
+    return ascii_host(netloc)
 
 
 def normalize_domain(url: str) -> str:
@@ -118,7 +143,7 @@ def _kept_query_pairs(query: str, *, sort: bool) -> list[tuple[str, str]]:
     kept = [
         (key, value)
         for key, value in parse_qsl(query, keep_blank_values=True)
-        if not is_tracking_param(key)
+        if not is_tracking_param(key, value)
     ]
     if sort:
         kept.sort()
@@ -194,10 +219,39 @@ def url_key(url: str) -> str:
     if port and str(port) != DEFAULT_PORTS.get(parsed.scheme or "", ""):
         host = f"{host}:{port}"
     query = _clean_query(parsed.query)
-    key = f"{host}{parsed.path}"
+    key = f"{host}{quote_non_ascii(parsed.path)}"
     if query:
         key = f"{key}?{query}"
     return key or url
+
+
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+
+
+def quote_non_ascii(text: str) -> str:
+    """Не-ASCII символы — в %XX (UTF-8), остальное как есть: ``/Новости`` и ``/%D0%9D…`` — один ключ."""
+    if not text or text.isascii():
+        return text
+    return _NON_ASCII.sub(lambda m: quote(m.group(0), safe=""), text)
+
+
+def rekey(key: str) -> str:
+    """Старый ключ (``url_key``/``page_url_key``) → нынешний: хост в punycode, не-ASCII пути в %XX.
+
+    Для пересчёта уже записанных ключей без исходного адреса (миграция). ASCII-ключ не меняется."""
+    if not key or key.isascii():
+        return key
+    cut = len(key)
+    for sep in ("/", "?", "#"):
+        pos = key.find(sep)
+        if pos != -1:
+            cut = min(cut, pos)
+    host, rest = key[:cut], key[cut:]
+    port = ""
+    if ":" in host:
+        host, _, port = host.rpartition(":")
+        port = ":" + port
+    return f"{ascii_host(host)}{port}{quote_non_ascii(rest)}"
 
 
 def page_url_key(url: str) -> str:
@@ -224,3 +278,15 @@ def same_page_url(left: str, right: str) -> bool:
     a = page_url_key(left)
     b = page_url_key(right)
     return bool(a) and a == b
+
+
+def rules_fingerprint() -> str:
+    """Отпечаток правил этого модуля: поменялись — ключи, записанные по старым правилам, пересмотреть
+    (очистка ``links``, индекс внешних баз)."""
+    import hashlib
+
+    try:
+        with open(__file__, "rb") as fh:
+            return hashlib.sha1(fh.read()).hexdigest()[:12]
+    except OSError:
+        return "unknown"

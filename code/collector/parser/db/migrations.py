@@ -524,6 +524,74 @@ _008_SITE_CATEGORIES = (
     """,
 )
 
+# --- 009: кириллические домены — в punycode, не-ASCII пути ключей — в %XX ---------------------------
+# ``urls.host_of`` теперь переводит домен в punycode (``сайт.рф`` → ``xn--80aswg.xn--p1ai``), а ключ
+# страницы/картинки кодирует не-ASCII символы пути (``/Новости`` → ``/%D0%9D…``): одна страница — один
+# ключ, как бы её ни записали. Уже записанные ключи и домены пересчитываются (``urls.rekey`` — без
+# исходного адреса). Трогаются только строки с не-ASCII символами (GLOB — быстро и на большой базе);
+# повтор ничего не меняет. Совпадение с уже существующим ключом: уникальные ключи не сливаются
+# (UPDATE OR IGNORE — строка остаётся со старым ключом), ссылка-дубль в очереди уходит в blocked
+# с причиной (обратимо), разобранная — остаётся как была.
+_NON_ASCII_GLOB = "'*[^ -~]*'"
+# (таблица, колонка, вид): domain — значение целиком домен, key — url_key / page_url_key
+_REKEY_COLUMNS = (
+    ("links", "domain", "domain"),
+    ("sites", "domain", "domain"),
+    ("site_categories", "domain", "domain"),
+    ("link_labels", "url_key", "key"),
+    ("link_labels", "domain", "domain"),
+    ("site_titles", "domain", "domain"),
+    ("feed_pages", "url_key", "key"),
+    ("blocked_attempts", "url_key", "key"),
+    ("blocked_attempts", "domain", "domain"),
+    ("images", "domain", "domain"),
+    ("images", "source_url_key", "key"),
+    ("downloads", "domain", "domain"),
+    ("downloads", "source_url_key", "key"),
+    ("image_occurrences", "page_key", "key"),
+    ("videos", "domain", "domain"),
+    ("videos", "source_url_key", "key"),
+)
+REKEY_DUPLICATE_REASON = "дубль ключа после перевода домена в punycode"
+
+
+def _rekey_links(db: Database) -> int:
+    """links.url_key: уникальный; совпадение — ссылка-дубль в очереди → blocked с причиной."""
+    from .. import urls
+
+    changed = 0
+    rows = db.query_all(f"SELECT link_id, url_key, status FROM links WHERE url_key GLOB {_NON_ASCII_GLOB}")
+    for row in rows:
+        new = urls.rekey(row["url_key"])
+        if not new or new == row["url_key"]:
+            continue
+        twin = db.query_one("SELECT link_id FROM links WHERE url_key = ?", (new,))
+        if twin is None:
+            db.execute("UPDATE links SET url_key = ? WHERE link_id = ?", (new, row["link_id"]))
+            changed += 1
+        elif row["status"] is None or row["status"] in ("failed", "captcha"):
+            db.execute("UPDATE links SET status = 'blocked', last_error = ? WHERE link_id = ?",
+                       (f"{REKEY_DUPLICATE_REASON}: link_id={twin['link_id']}", row["link_id"]))
+    return changed
+
+
+def _009_punycode_keys(db: Database) -> None:
+    from .. import urls
+
+    tables = {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "links" in tables:
+        _rekey_links(db)
+    for table, column, kind in _REKEY_COLUMNS:
+        if table not in tables or column not in _table_columns(db, table):
+            continue
+        olds = [r["v"] for r in db.query_all(
+            f"SELECT DISTINCT {column} AS v FROM {table} WHERE {column} GLOB {_NON_ASCII_GLOB}")]
+        for old in olds:
+            new = urls.ascii_host(old) if kind == "domain" else urls.rekey(old)
+            if new and new != old:
+                db.execute(f"UPDATE OR IGNORE {table} SET {column} = ? WHERE {column} = ?", (new, old))
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
@@ -534,6 +602,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(6, "006_batch_shared_pace", _006_BATCH_SHARED_PACE),
     Migration(7, "007_feed_pages", _007_FEED_PAGES),
     Migration(8, "008_site_categories", _008_SITE_CATEGORIES),
+    Migration(9, "009_punycode_keys", run=_009_punycode_keys, atomic=True),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

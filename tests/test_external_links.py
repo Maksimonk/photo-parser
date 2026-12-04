@@ -176,3 +176,11 @@ def test_broken_source_keeps_previous_list(tmp_path):
     index = ext.ExternalIndex()
     assert index.match("https://keep.ru/1") == "A"  # прежний список остался
     index.close()
+
+
+def test_cyrillic_domain_in_a_cell_matches_punycode_link():
+    """Домен по-русски в ячейке внешней базы и ссылка браузера в punycode — одно и то же."""
+    from parser.external_links import keys_of
+
+    assert list(keys_of("сайт.рф", "auto")) == [("domain", "xn--80aswg.xn--p1ai")]
+    assert list(keys_of("см. https://сайт.рф/news", "auto")) == [("url", "xn--80aswg.xn--p1ai/news")]

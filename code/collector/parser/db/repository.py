@@ -915,13 +915,7 @@ def rotation_order(candidates: Sequence[dict], now: float, *, rng: Any = None) -
 
 def _url_rules_fingerprint() -> str:
     """Отпечаток правил очистки адресов (модуль ``urls``): поменялись — проверить все ссылки заново."""
-    import hashlib
-
-    try:
-        with open(urls.__file__, "rb") as fh:
-            return hashlib.sha1(fh.read()).hexdigest()[:12]
-    except OSError:
-        return "unknown"
+    return urls.rules_fingerprint()
 
 
 def owner_alive(owner: Optional[str]) -> bool:

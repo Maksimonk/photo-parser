@@ -137,3 +137,49 @@ def test_instagram_share_utm_source_is_the_same_page():
     assert same_page_url(share, clean)
     assert same_page_url(share, "https://instagram.com/djharps")
     assert not same_page_url(share, "https://www.instagram.com/miley/")
+
+
+def test_numeric_from_is_pagination_not_a_tracking_mark():
+    """``?from=20`` и ``?from=40`` — разные страницы ленты; ``?from=vk`` — метка источника."""
+    assert page_url_key("https://x.ru/feed?from=20") != page_url_key("https://x.ru/feed?from=40")
+    assert strip_tracking_url("https://x.ru/feed?from=20") == "https://x.ru/feed?from=20"
+    assert strip_tracking_url("https://x.ru/a?from=vk&id=1") == "https://x.ru/a?id=1"
+    assert is_tracking_param("from") and is_tracking_param("from", "telegram")
+    assert not is_tracking_param("from", "20")
+    assert not is_tracking_param("source", "3") and is_tracking_param("ref", "main")
+
+
+def test_cyrillic_domain_and_its_punycode_are_one_site():
+    from parser.urls import ascii_host
+
+    assert ascii_host("сайт.рф") == "xn--80aswg.xn--p1ai"
+    assert normalize_domain("https://www.сайт.рф/") == "xn--80aswg.xn--p1ai"
+    assert normalize_domain("https://Сайт.РФ/") == normalize_domain("https://xn--80aswg.xn--p1ai/")
+    assert page_url_key("https://сайт.рф/news") == page_url_key("https://xn--80aswg.xn--p1ai/news")
+
+
+def test_non_ascii_path_and_its_percent_form_are_one_key():
+    assert page_url_key("https://x.ru/Новости") == page_url_key("https://x.ru/%D0%9D%D0%BE%D0%B2%D0%BE%D1%81%D1%82%D0%B8")
+    assert page_url_key("https://x.ru/Новости").isascii()
+
+
+@pytest.mark.parametrize("old, new", [
+    ("example.com/a?b=1", "example.com/a?b=1"),  # ASCII — без изменений
+    ("сайт.рф/news", "xn--80aswg.xn--p1ai/news"),
+    ("сайт.рф:8080/Новости#page=2", "xn--80aswg.xn--p1ai:8080/%D0%9D%D0%BE%D0%B2%D0%BE%D1%81%D1%82%D0%B8#page=2"),
+    ("x.ru/Новости", "x.ru/%D0%9D%D0%BE%D0%B2%D0%BE%D1%81%D1%82%D0%B8"),
+])
+def test_rekey_old_keys_matches_new_key_rules(old, new):
+    from parser.urls import rekey
+
+    assert rekey(old) == new
+    assert rekey(rekey(old)) == rekey(old)  # повтор ничего не меняет
+
+
+def test_rekey_equals_fresh_key():
+    from parser.urls import rekey
+
+    for url in ("https://сайт.рф/Новости?q=да", "https://www.пример.рф/a/", "http://сайт.рф:81/x#page=3"):
+        old_like = page_url_key(url).replace("xn--80aswg.xn--p1ai", "сайт.рф")
+        assert rekey(page_url_key(url)) == page_url_key(url)
+        assert rekey(old_like) == page_url_key(url)
