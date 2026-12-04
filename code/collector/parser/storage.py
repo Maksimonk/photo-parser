@@ -205,6 +205,20 @@ def _atomic_write(path: str, body: bytes) -> None:
         raise
 
 
+def _same_bytes(path: str, other: str, digest: str) -> bool:
+    """Файл ``path`` — те же байты (размер и sha256), что ``other``/``digest``."""
+    try:
+        if os.path.getsize(path) != os.path.getsize(other):
+            return False
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest() == digest
+    except OSError:
+        return False
+
+
 def _remove_quietly(path: str) -> None:
     try:
         os.remove(path)
@@ -217,6 +231,33 @@ def _is_fatal(exc: BaseException) -> bool:
 
 
 DOM_META_CACHE = 20_000  # подписей в памяти (последние страницы)
+SAVED_TAIL = 2_000  # сохранённых картинок в памяти (для отчётов/тестов), счёт — полный
+
+
+class _SavedLog:
+    """``len()`` — всего сохранено за процесс; перебор — последние ``SAVED_TAIL`` картинок."""
+
+    def __init__(self, tail: int = SAVED_TAIL):
+        from collections import deque
+
+        self._items: "deque[CapturedImage]" = deque(maxlen=tail)
+        self._count = 0
+
+    def append(self, item: CapturedImage) -> None:
+        self._items.append(item)
+        self._count += 1
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __iter__(self):
+        return iter(list(self._items))
+
+    def __getitem__(self, index):
+        return list(self._items)[index]
+
+    def __bool__(self) -> bool:
+        return self._count > 0
 
 
 class ImageStore:
@@ -254,7 +295,9 @@ class ImageStore:
         # подпись прикрепляется в момент сохранения (None — несколько картинок, не угадать)
         self._dom_meta: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
         self._dom_meta_loose: "OrderedDict[str, Optional[dict[str, Any]]]" = OrderedDict()
-        self.saved: list[CapturedImage] = []
+        # счётчик сохранённых (len) + последние SAVED_TAIL картинок: раньше список рос до конца
+        # процесса, а нужен почти всегда только len() — на долгих прогонах сервера это память
+        self.saved = _SavedLog()
         self.skipped_duplicates = 0
         self.skipped_empty = 0
         self.skipped_trackers = 0
@@ -266,8 +309,9 @@ class ImageStore:
         # первая фатальная ошибка записи: обработчик ответов не может бросить
         # исключение в обход Playwright, поэтому обход проверяет этот флаг
         self.fatal_error: Optional[StorageFatal] = None
-        # причина последнего отказа add() (для очереди загрузок): too_small, not_an_image…
-        self.last_reject: Optional[str] = None
+        # причина последнего отказа add() (для очереди загрузок): too_small, not_an_image… — своя у
+        # каждого потока (свойство last_reject): add зовут потоки загрузчика и обработчик браузера
+        self._tls = threading.local()
         self.started_at = clock.stamp()
         self._pending: list[_Pending] = []
         # обработчик ответов Playwright и загрузчик могут звать add из разных потоков
@@ -295,26 +339,69 @@ class ImageStore:
         record_rejects: bool = True,
     ) -> Optional[CapturedImage]:
         """Сохранить байты ответа. ``record_rejects=False`` — для спекулятивных URL
-        (догадки «оригинала»): не-картинка не оставляет строку в images."""
-        with self._lock:
-            try:
+        (догадки «оригинала»): не-картинка не оставляет строку в images.
+
+        Проверка байтов (декодирование PIL) и sha256 — вне замка: потоки загрузчика и
+        обработчик ответов браузера больше не ждут друг друга на чистых вычислениях. Под замком —
+        кэш sha, файл и строка. Причина отказа — ``last_reject`` своего потока."""
+        self.last_reject = None
+        try:
+            checked = self._check(body=body, url=url, page_url=page_url, content_type=content_type)
+            with self._lock:
+                if checked is None:
+                    return None
+                verdict, digest = checked
+                if not verdict.ok:
+                    self.last_reject = verdict.reason
+                    self._reject(verdict, url=url, page_url=page_url, status=status,
+                                 content_type=content_type, record=record_rejects)
+                    return None
                 return self._add(
                     body=body, url=url, page_url=page_url, content_type=content_type,
                     status=status, frame_url=frame_url, etag=etag, last_modified=last_modified,
-                    record_rejects=record_rejects,
+                    verdict=verdict, digest=digest,
                 )
-            except StorageFatal:
+        except StorageFatal:
+            raise
+        except (OSError, DatabaseError) as exc:
+            if is_transient_db_error(exc):
+                # «база занята» дольше busy_timeout — проходит сама: эта картинка — ошибка
+                # capture, а не остановка всей вкладки (D-101)
                 raise
-            except (OSError, DatabaseError) as exc:
-                if is_transient_db_error(exc):
-                    # «база занята» дольше busy_timeout — проходит сама: эта картинка — ошибка
-                    # capture, а не остановка всей вкладки (D-101)
-                    raise
-                if isinstance(exc, DatabaseError) or _is_fatal(exc):
-                    fatal = StorageFatal(f"{type(exc).__name__}: {exc}")
-                    self.fatal_error = self.fatal_error or fatal
-                    raise fatal from exc
-                raise
+            if isinstance(exc, DatabaseError) or _is_fatal(exc):
+                fatal = StorageFatal(f"{type(exc).__name__}: {exc}")
+                self.fatal_error = self.fatal_error or fatal
+                raise fatal from exc
+            raise
+
+    @property
+    def last_reject(self) -> Optional[str]:
+        """Причина последнего отказа ``add()`` в ЭТОМ потоке (too_small, not_an_image, svg…)."""
+        return getattr(self._tls, "reject", None)
+
+    @last_reject.setter
+    def last_reject(self, value: Optional[str]) -> None:
+        self._tls.reject = value
+
+    def _check(self, *, body: bytes, url: str, page_url: str, content_type: str):
+        """Чистая часть add (без замка): None — пустое тело или вектор; иначе (вердикт, sha256)."""
+        if not body:
+            with self._lock:
+                self.skipped_empty += 1
+            self.last_reject = "empty_body"
+            activity_log("image_skip_empty", url, f"page={page_url}")
+            return None
+        if is_svg(url, content_type):
+            with self._lock:
+                self.skipped_svg += 1
+            self.last_reject = "svg"
+            activity_log("image_skip_svg", url, f"page={page_url}")
+            return None
+        verdict = imageinfo.validate(body, min_side=self.min_side, max_bytes=self.max_bytes,
+                                     min_width=self.min_width, min_height=self.min_height)
+        if not verdict.ok:
+            return verdict, None
+        return verdict, hashlib.sha256(body).hexdigest()
 
     def _add(
         self,
@@ -327,25 +414,11 @@ class ImageStore:
         frame_url: Optional[str],
         etag: Optional[str],
         last_modified: Optional[str],
-        record_rejects: bool = True,
+        verdict: imageinfo.Verdict,
+        digest: str,
     ) -> Optional[CapturedImage]:
-        self.last_reject = None
-        if not body:
-            self.skipped_empty += 1
-            activity_log("image_skip_empty", url, f"page={page_url}")
-            return None
-        if self._skip_svg(url, content_type):
-            activity_log("image_skip_svg", url, f"page={page_url}")
-            return None
-        verdict = imageinfo.validate(body, min_side=self.min_side, max_bytes=self.max_bytes,
-                                     min_width=self.min_width, min_height=self.min_height)
+        """Проверенные байты → файл и строка (под ``self._lock``)."""
         info = verdict.info
-        if not verdict.ok:
-            self.last_reject = verdict.reason
-            self._reject(verdict, url=url, page_url=page_url, status=status,
-                         content_type=content_type, record=record_rejects)
-            return None
-        digest = hashlib.sha256(body).hexdigest()
         original = self._known(digest) or self._known_copy(digest, url)
         if original is not None:
             # тот же файл уже есть на диске: второй копии не создаём,
@@ -546,7 +619,8 @@ class ImageStore:
                     continue
                 pending.record.page_title = title
         if self.images is not None and page_url:
-            self.images.fill_page_title_for_url(page_url, title)
+            # в базе адрес страницы хранится без меток (utm_…): ищем по тому же виду
+            self.images.fill_page_title_for_url(urls.stored_http_url(page_url), title)
             from .site_categories import domain_of, note_title
 
             note_title(self.images.db, domain_of(page_url), title)  # сигнал для категории сайта (D-099)
@@ -806,6 +880,11 @@ class ImageStore:
             return  # байты уже унёс другой писатель — строка останется на его пути
         ext = os.path.splitext(staged)[1]
         dst = numbered_path(self.all_dir, image_id, ext)
+        same = os.path.join(self.all_dir, f"{int(image_id)}{ext}")
+        if dst != same and _same_bytes(same, src, pending.file_row["sha256"]):
+            # после пропадания питания коммит откатился, а переименование — нет: <id>.ext уже
+            # наш файл (тот же номер, те же байты) — берём его, а не плодим <id>_2 и сироту
+            dst = same
         os.replace(src, dst)
         moved.append((src, dst))
         _fsync_dir(os.path.dirname(dst))

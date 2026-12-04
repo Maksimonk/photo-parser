@@ -656,13 +656,13 @@ class HttpDownloader:
     def _store(self, row, body: bytes, content_type: str, status: int,
                etag: Optional[str], last_modified: Optional[str], speculative: bool) -> None:
         url = row["source_url"]
-        with self.store._lock:  # noqa: SLF001 — add и причина отказа под одним замком
-            item = self.store.add(
-                body=body, url=url, page_url=row["page_url"] or url, content_type=content_type,
-                status=status, etag=etag, last_modified=last_modified,
-                record_rejects=not speculative,
-            )
-            reason = self.store.last_reject
+        # без общего замка снаружи: проверка байтов идёт параллельно, причина отказа — своя у потока
+        item = self.store.add(
+            body=body, url=url, page_url=row["page_url"] or url, content_type=content_type,
+            status=status, etag=etag, last_modified=last_modified,
+            record_rejects=not speculative,
+        )
+        reason = self.store.last_reject
         if reason is not None:
             self.repo.mark_skipped(row["download_id"], http_status=status, error=reason)
             self._count("skipped")
