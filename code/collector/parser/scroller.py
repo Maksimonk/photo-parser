@@ -4,7 +4,8 @@
 живёт во внутреннем блоке с ``overflow: auto`` (галерея ICPC: ``div.body`` высотой
 260 тыс. px). ``window.scrollBy`` там ничего не делает — новые фото не подгружаются.
 
-Главная область выбирается заново на каждом шаге (страница могла перестроиться):
+Главная область выбирается заново на каждом шаге (страница могла перестроиться; выбор
+держится до 1 с, пока не изменилась высота документа):
 кандидаты — окно и видимые блоки с прокруткой по вертикали не меньше полэкрана;
 побеждает наибольшая видимая площадь × запас прокрутки (запас ограничен 20 экранами,
 чтобы бесконечный узкий список не перебивал основную ленту). Колесо мыши крутит то,
@@ -27,7 +28,19 @@ SCROLLER_JS = r"""() => {
     const cs = getComputedStyle(el);
     return /(auto|scroll|overlay)/.test(cs.overflowY) && cs.visibility !== 'hidden' && cs.display !== 'none';
   };
+  // выбор области — обход всех узлов (5–24 мс); держим его ~1 с, пока высота документа та же
+  let cache = null;
   const pick = () => {
+    const now = Date.now();
+    const docH = docEl().scrollHeight;
+    if (cache && now - cache.at < 1000 && cache.docH === docH && (!cache.el || cache.el.isConnected)) {
+      return cache.el;
+    }
+    const el = pickFresh();
+    cache = {el, at: now, docH};
+    return el;
+  };
+  const pickFresh = () => {
     const vh = innerHeight || 800, cap = vh * 20;
     const de = docEl();
     let best = null;
@@ -72,7 +85,7 @@ SCROLLER_JS = r"""() => {
       const r = el.getBoundingClientRect();
       return [Math.max(0, r.left), Math.max(0, r.top), Math.min(innerWidth, r.right), Math.min(innerHeight, r.bottom)];
     },
-    reset: () => { const el = pick(); if (el) el.scrollTo(0, 0); window.scrollTo(0, 0); },
+    reset: () => { const el = pick(); if (el) el.scrollTo(0, 0); window.scrollTo(0, 0); cache = null; },
   };
   return true;
 }"""
