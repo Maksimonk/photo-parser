@@ -120,7 +120,7 @@ def test_separable_labels_deploy_probe_and_write_predictions(adb):
     probe = res.metrics["probe"]
     base = res.metrics["baseline"]
     assert probe["balanced_accuracy"] >= 0.9 and base["balanced_accuracy"] < 0.7
-    assert probe["validation"] == "stratified-5-fold"
+    assert probe["validation"] == "stratified-person-5-fold"  # по людям (каждое лицо — свой человек)
     row = adb.query_one("SELECT * FROM probe_models WHERE attribute = 'eyes'")
     assert row["deployed"] == 1 and row["model_name"] == probes.PROBE_MODEL and row["label_watermark"] == 40
     # ответы на всех годных лицах, в т.ч. без меток

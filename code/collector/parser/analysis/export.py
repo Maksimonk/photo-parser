@@ -5,7 +5,12 @@
 * ``<person_id>.jpg`` — исходная картинка целиком (EXIF-поворот применён, RGB, JPEG);
 * ``<person_id>_face.jpg`` — кроп лица с полями (``face_crop_margin``);
 * строка в ``manifest.csv`` и ``manifest.json``: откуда кадр, рамка, все
-  компоненты качества и total.
+  компоненты качества и total. Ни один исходник персоны не читается — прежние файлы
+  остаются, строка прежней выгрузки — тоже, с ``stale = 1``.
+
+``accepted_only`` (``scraper export --accepted-only``) — только годные кадры: по «Критериям
+годных» владельца, если включены (D-088), иначе по правилам анализа; персоны без годного кадра
+не выгружаются (без флага лучший кадр — «наименее плохой», в том числе из отбракованных).
 
 Атомарность: всё пишется во временный каталог рядом, затем он подменяет
 ``best/`` двумя переименованиями (старый → .old, новый → best). Читатель видит
@@ -73,6 +78,7 @@ MANIFEST_FIELDS = (
     "detector",
     "embedder",
     *QUALITY_FIELDS,
+    "stale",
 )
 
 # Кандидаты на выгрузку: все не убранные лица персоны, лучший — первым, затем годные.
@@ -203,23 +209,44 @@ def _load_first(candidates: list[dict[str, Any]], fresh_paths: dict[str, str], d
     return None, errors, None
 
 
+def _previous_rows(target: str) -> dict[int, dict[str, Any]]:
+    """Строки прошлой выгрузки по персонам (для персон, чьи исходники сейчас не читаются)."""
+    try:
+        with open(os.path.join(target, "manifest.json"), encoding="utf-8") as fh:
+            rows = json.load(fh)
+        return {int(r["person_id"]): r for r in rows if isinstance(r, dict) and r.get("person_id") is not None}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
 def _export_into(cfg, root, target, by_person, fresh_paths, dataset_root, collector_path, log):
     staging = os.path.join(root, f".{BEST_DIRNAME}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
     os.makedirs(staging)
     manifest: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     chosen: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    previous = _previous_rows(target)
     try:
         for person_id, candidates in sorted(by_person.items()):
             person, image, rel = _load_first(candidates, fresh_paths, dataset_root)
             if person is None:
                 skipped.append({"person_id": person_id, "reason": "; ".join(image)})
                 log(f"[!] export: персона {person_id}: ни один исходник не читается")
-                # прошлую выгрузку этой персоны не теряем
+                # прошлую выгрузку этой персоны не теряем — и её строку в манифесте (stale = 1)
+                copied = []
                 for name in (f"{person_id}.jpg", f"{person_id}_face.jpg"):
                     old = os.path.join(target, name)
                     if os.path.isfile(old):
                         shutil.copy2(old, os.path.join(staging, name))
+                        copied.append(name)
+                if copied:
+                    row = dict(previous.get(int(person_id)) or {
+                        key: _round(candidates[0].get(key)) for key in MANIFEST_FIELDS if key in candidates[0]})
+                    row.update({"person_id": person_id, "stale": 1,
+                                "file": f"{person_id}.jpg" if f"{person_id}.jpg" in copied else None,
+                                "face_file": f"{person_id}_face.jpg" if f"{person_id}_face.jpg" in copied else None})
+                    kept.append(row)
                 continue
             full_name = f"{person_id}.jpg"
             face_name = f"{person_id}_face.jpg"
@@ -240,6 +267,7 @@ def _export_into(cfg, root, target, by_person, fresh_paths, dataset_root, collec
                     "export_fallback": int(person["face_id"] != person["best_face_id"]),
                     "file": full_name,
                     "face_file": face_name if box is not None else None,
+                    "stale": 0,
                 }
             )
             chosen.append(entry)
@@ -249,12 +277,27 @@ def _export_into(cfg, root, target, by_person, fresh_paths, dataset_root, collec
             entry["source_url"] = (source or {}).get("source_url")
             entry["page_url"] = (source or {}).get("page_url")
             manifest.append({key: entry.get(key) for key in MANIFEST_FIELDS})
+        manifest += [{key: row.get(key) for key in MANIFEST_FIELDS} for row in kept]
+        manifest.sort(key=lambda r: int(r["person_id"]))
         _write_manifest(staging, manifest)
         _swap_dirs(staging, target)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     return manifest, skipped
+
+
+def _accepted_faces(db: Database, cfg: AnalysisConfig, collector_path: str, log: Callable[[str], None]) -> set[int]:
+    """Годные лица: вердикт «Критериев годных» (свежий — устаревший пересчитывается), иначе правила анализа."""
+    from . import criteria
+
+    if criteria.custom_good():
+        try:
+            criteria.refresh_if_stale(db, cfg, collector_path=collector_path)
+        except Exception as exc:  # noqa: BLE001 — база занята: по прежним вердиктам
+            log(f"[!] export: вердикты критериев не пересчитаны ({type(exc).__name__}) — могли устареть")
+        return {int(r["face_id"]) for r in db.query_all("SELECT face_id FROM face_verdicts WHERE good = 1")}
+    return {int(r["face_id"]) for r in db.query_all("SELECT face_id FROM faces WHERE reject_reason IS NULL")}
 
 
 def export_best(
@@ -264,9 +307,10 @@ def export_best(
     analysis_db: Optional[str] = None,
     collector_db: Optional[str] = None,
     data_dir: Optional[str] = None,
+    accepted_only: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, Any]:
-    """Выгрузить лучшие кадры всех персон. Возвращает сводку."""
+    """Выгрузить лучшие кадры всех персон (``accepted_only`` — только годные кадры). Возвращает сводку."""
     cfg = cfg or load_config(warn=log)
     root = os.path.abspath(out_dir or export_dir())
     analysis_path = analysis_db or base_config.analysis_db_path()
@@ -278,6 +322,9 @@ def export_best(
     db: Database = initialize_analysis_database(analysis_path)
     try:
         rows = [dict(row) for row in db.query_all(_CANDIDATES_SQL)]
+        if accepted_only:
+            good = _accepted_faces(db, cfg, collector_path, log)
+            rows = [r for r in rows if int(r["face_id"]) in good]
     finally:
         db.close()
     by_person: dict[int, list[dict[str, Any]]] = {}

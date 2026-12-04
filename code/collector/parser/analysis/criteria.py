@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -264,6 +265,8 @@ def features(db: Any, cfg: Any, *, collector_path: Optional[str] = None, need: f
         r["pose_keep"] = (True if manual == "frontal" else False if manual in search._MANUAL_NOT_FRONTAL  # noqa: SLF001
                           else None if r.get("pose_decision") is None else r.get("pose_decision") == "keep")
         r["frame"] = r.get("frame_px")
+        # «лучший кадр человека»: лицо без персоны (не кластеризовано) — не посчитано
+        r["best"] = bool(r.get("is_best")) if r.get("person_id") is not None else None
         for axis in ("yaw", "pitch", "roll"):
             r[axis] = abs(float(r[axis])) if r.get(axis) is not None else None
         r["attrs"] = {a: str(v) for a, v in got.items() if a in search.FILTER_ATTRS and v is not None}
@@ -378,7 +381,8 @@ def drop_match(values: dict[str, Any], face: dict[str, Any]) -> bool:
 
 
 def fingerprint(db: Any) -> str:
-    """Отпечаток данных, от которых зависят вердикты: лица и причины, замеры, позы, ваши метки, дубли."""
+    """Отпечаток данных, от которых зависят вердикты: лица и причины, замеры, позы, ваши метки, дубли,
+    персоны и лучшие кадры (``decisions_fingerprint``)."""
     parts = []
     for sql in ("SELECT COUNT(*) AS a, MAX(face_id) AS b, SUM(LENGTH(COALESCE(reject_reason, ''))) AS c, "
                 "SUM(COALESCE(frame_height_px, 0)) AS d FROM faces",
@@ -392,6 +396,45 @@ def fingerprint(db: Any) -> str:
             parts.append("|".join(str(row[k]) for k in row.keys()))
         except Exception:  # noqa: BLE001 — таблицы нет в старой базе
             parts.append("-")
+    parts.append(decisions_fingerprint(db))
+    return hashlib.sha256("#".join(parts).encode()).hexdigest()[:12]
+
+
+# решения о дублях и личности: таблицы только дописываются (прежняя строка — superseded_by), поэтому
+# число строк и наибольший id меняются при каждом решении, в том числе при «Сделать лучшим», где число
+# скрытых лиц остаётся прежним (скрытые меняются местами)
+_DECISION_SQL = (
+    "SELECT COUNT(*) AS a, MAX(id) AS b FROM face_dup_face_decisions",
+    "SELECT COUNT(*) AS a, MAX(id) AS b FROM face_dup_decisions",
+    "SELECT COUNT(*) AS a, MAX(id) AS b FROM manual_best_face",
+    "SELECT COUNT(*) AS a, MAX(id) AS b FROM manual_face_constraints",
+    "SELECT COUNT(*) AS a, MAX(id) AS b FROM manual_person_assignments",
+    # кто в какой персоне и кто лучший кадр (перекластеризация, перенос, объединение)
+    "SELECT COUNT(*) AS a, SUM(face_id * person_id) AS b, SUM(is_best * face_id) AS c FROM face_person",
+    # какие именно лица скрыты, а не только сколько
+    "SELECT SUM(face_id) AS a, SUM(face_id * face_id % 1000003) AS b FROM excluded_faces",
+)
+
+
+def decisions_fingerprint(db: Any) -> str:
+    """Отпечаток ручных решений о дублях и личности, персон и лучших кадров (для пересчёта вердиктов).
+
+    Если в ``face_groups`` есть общий ``manual_decisions_fingerprint`` — он тоже входит в отпечаток."""
+    parts = []
+    for sql in _DECISION_SQL:
+        try:
+            row = db.query_one(sql)
+            parts.append("|".join(str(row[k]) for k in row.keys()))
+        except Exception:  # noqa: BLE001 — таблицы нет в старой базе
+            parts.append("-")
+    try:
+        from . import face_groups
+
+        shared = getattr(face_groups, "manual_decisions_fingerprint", None)
+        if shared is not None:
+            parts.append(str(shared(db)))
+    except Exception:  # noqa: BLE001 — общий отпечаток необязателен
+        pass
     return hashlib.sha256("#".join(parts).encode()).hexdigest()[:12]
 
 
@@ -437,6 +480,71 @@ def recompute(db: Any, cfg: Any, *, collector_path: Optional[str] = None, file: 
 def stale(db: Any, file: Optional[str] = None) -> bool:
     row = db.query_one("SELECT criteria_key FROM face_verdicts LIMIT 1")
     return row is None or row["criteria_key"] != stamp(db, load(file))
+
+
+def refresh_if_stale(db: Any, cfg: Any = None, *, collector_path: Optional[str] = None,
+                     file: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Вердикты устарели (поменялись критерии, замеры, решения о дублях или лучший кадр) — пересчитать сейчас.
+
+    Для выгрузки и ручных решений в дашборде: не ждать следующего прохода анализа. ``db`` — на запись.
+    Вернуть сводку пересчёта или None, если пересчитывать было нечего."""
+    try:
+        if not stale(db, file):
+            return None
+    except Exception:  # noqa: BLE001 — таблицы вердиктов нет (старая база): пересчёт её не создаст
+        return None
+    if cfg is None:
+        from .config import load_config
+
+        cfg = load_config(warn=lambda _m: None)
+    return recompute(db, cfg, collector_path=collector_path, file=file)
+
+
+_refresh_lock = threading.Lock()
+_refresh_state = {"running": False, "again": False}
+
+
+def refresh_soon(analysis_path: str, collector_path: Optional[str] = None) -> Optional[threading.Thread]:
+    """Пересчитать устаревшие вердикты в фоне (после ручного решения в дашборде: ответ — сразу, вердикты —
+    через секунду-две). Несколько решений подряд сливаются в один-два пересчёта. Вернуть поток (или None,
+    если пересчёт уже идёт — он повторится по его окончании)."""
+    with _refresh_lock:
+        if _refresh_state["running"]:
+            _refresh_state["again"] = True
+            return None
+        _refresh_state["running"] = True
+
+    def run() -> None:
+        from ..db.connection import Database
+
+        while True:
+            try:
+                db = Database(analysis_path)
+                try:
+                    refresh_if_stale(db, collector_path=collector_path)
+                finally:
+                    db.close()
+            except Exception:  # noqa: BLE001 — не вышло сейчас: пересчитает проход анализа или выгрузка
+                pass
+            with _refresh_lock:
+                if not _refresh_state["again"]:
+                    _refresh_state["running"] = False
+                    return
+                _refresh_state["again"] = False
+
+    thread = threading.Thread(target=run, name="criteria-refresh", daemon=True)
+    thread.start()
+    return thread
+
+
+def accepted_definition(file: Optional[str] = None) -> dict[str, Any]:
+    """Что значит «годно» (столбец ``accepted`` выгрузки): критерии владельца, если включены, иначе правила анализа."""
+    data = load(file)
+    if data["good"]["enabled"]:
+        return {"source": "criteria", "criteria_key": key(data), "values": data["good"]["values"],
+                "text": "вердикт «Критериев годных» владельца (face_verdicts.good = 1) и лицо не скрыто дублем"}
+    return {"source": "analysis_rules", "criteria_key": None, "values": {},
+            "text": "reject_reason IS NULL (правила анализа) и лицо не скрыто дублем"}
 
 
 # --- удаление из базы ----------------------------------------------------------------------------
@@ -531,4 +639,5 @@ def view(db: Optional[Any], collector_path: Optional[str] = None) -> dict[str, A
 
 
 __all__ = ["FIELDS", "load", "save", "defaults", "custom_good", "recompute", "drop_candidates", "drop_now", "view",
-           "good_verdict", "drop_match", "check", "CRITERIA_REASON", "RELAXED", "HARD"]
+           "good_verdict", "drop_match", "check", "CRITERIA_REASON", "RELAXED", "HARD", "stale", "refresh_if_stale",
+           "fingerprint", "decisions_fingerprint", "accepted_definition", "refresh_soon"]
