@@ -231,9 +231,14 @@ def main(argv: list[str]) -> int:
             break
     seconds = time.monotonic() - started
     stop_file = f"{base}.stop"
-    stopped = os.path.isfile(stop_file) or stopping["flag"]
+    # «Остановить» в дашборде оставляет <id>.stop; сигнал без него — извне (выключение сервера, kill):
+    # такой сбор после перезагрузки поднимается снова (collect_resume.resume_after_boot)
+    stopped = os.path.isfile(stop_file)
     if stopped:
         status = "stopped"
+    elif stopping["flag"]:
+        status = "interrupted"
+        _say(log, "── остановлено сигналом извне (не кнопкой «Остановить»): выключение сервера или kill")
     elif code < 0:
         # шаг убит сигналом не кнопкой (OOM, kill из терминала, рестарт службы) — не «ошибка» без пояснения
         status = "interrupted"

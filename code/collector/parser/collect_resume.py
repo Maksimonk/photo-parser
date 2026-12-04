@@ -9,6 +9,11 @@
 * ``resume_saved(data_dir)`` — поднять записанное задачами дашборда (как кнопкой: те же проверки и
   конфликты) и удалить файл. Возвращает строки «что запущено» для журнала обновления.
 
+После перезагрузки сервера (решение владельца 05.12.2026) — то же без файла: ``resume_after_boot`` при
+старте службы вскоре после загрузки ищет в журнале задач сборы и бесконечный парсинг, оборванные
+выключением (статус «прервано извне», начаты до загрузки), и поднимает их как кнопкой. Сбор, остановленный
+кнопкой, — «остановлено» и не поднимается.
+
 Сборы из терминала (``scraper run`` в чужом окне) не перезапускаются — их только перечисляем в журнале.
 Файл старше суток не поднимается: обновление, видимо, прервалось давно, и сбор уже запускали сами.
 """
@@ -151,7 +156,7 @@ def resume_saved(data_dir: str) -> list[str]:
         return _resume(doc)
 
 
-def _resume(doc: dict[str, Any]) -> list[str]:
+def _resume(doc: dict[str, Any], event: str = "resume_after_update") -> list[str]:
     from . import monitor
     from .activity import log as activity_log
     from .dashboard import control_api
@@ -180,16 +185,95 @@ def _resume(doc: dict[str, Any]) -> list[str]:
                 continue
         except control_api.ApiError as exc:
             out.append(f"[!] {title}: не перезапущен — {exc.message}")
-            activity_log("resume_after_update", kind, exc.message[:300], level="warn")
+            activity_log(event, kind, exc.message[:300], level="warn")
             continue
         except Exception as exc:  # noqa: BLE001 — одна задача не мешает остальным
             out.append(f"[!] {title}: не перезапущен — {type(exc).__name__}: {exc}")
-            activity_log("resume_after_update", kind, f"{type(exc).__name__}: {exc}"[:300], level="error")
+            activity_log(event, kind, f"{type(exc).__name__}: {exc}"[:300], level="error")
             continue
         out.append(f"[+] {title}: перезапущен (задача {task.get('id')})")
-        activity_log("resume_after_update", kind, f"task={task.get('id')}", level="ok")
+        activity_log(event, kind, f"task={task.get('id')}", level="ok")
     for holder in doc.get("terminal") or []:
         if isinstance(holder, dict):
             argv = " ".join(str(a) for a in (holder.get("argv") or []))[:200]
             out.append(f"[*] сбор из терминала (pid {holder.get('pid')}) сам не перезапускается: {argv or 'run'}")
     return out
+
+
+# --- после перезагрузки сервера ----------------------------------------------------------------------
+BOOT_MARKER = "boot_resume.json"
+BOOT_RECENT_SECONDS = 30 * 60.0  # служба стартовала не позже — это старт после загрузки, а не перезапуск
+SHUTDOWN_WINDOW_SECONDS = 3600.0  # итог «прервано» записан не раньше — сбор шёл до самого выключения
+
+
+def boot_time() -> float | None:
+    """Время загрузки системы (epoch): Linux — /proc/stat, macOS — sysctl; не узнать — None."""
+    try:
+        with open("/proc/stat", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import re
+        import subprocess
+
+        out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
+                             timeout=5).stdout
+        match = re.search(r"sec\s*=\s*(\d+)", out)
+        return float(match.group(1)) if match else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _interrupted_by_boot(boot: float) -> list[dict[str, Any]]:
+    """Задачи сбора, которые шли, когда сервер выключили: «прервано извне», начаты до загрузки, итог —
+    около выключения или уже после загрузки (посредник убит, итог дописан при чтении журнала)."""
+    from .dashboard import control_api
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for task in control_api.list_tasks(control_api.KEEP_TASKS):  # новые — первыми
+        kind = task.get("kind")
+        if kind not in (*RESUME_KINDS, "monitor") or task.get("status") != "interrupted":
+            continue
+        started = float(task.get("started_at") or 0)
+        finished = float(task.get("finished_at") or 0)
+        if not started or started >= boot or finished < boot - SHUTDOWN_WINDOW_SECONDS:
+            continue
+        raw = control_api._read_json(control_api._base(task["id"]) + ".json")
+        request = raw.get("request")
+        if kind == "collect" and not isinstance(request, dict):
+            continue  # задача старой версии: ссылок запуска не сохранено
+        key = "monitor" if kind == "monitor" else f"{kind}:{json.dumps(request, sort_keys=True, default=str)}"
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"key": key, "kind": kind, "task_id": task["id"],
+                      "title": task.get("title") or kind,
+                      "request": request if isinstance(request, dict) else {}})
+    return items
+
+
+def resume_after_boot(data_dir: str, *, now: float | None = None, boot: float | None = None) -> list[str]:
+    """Служба стартовала после загрузки сервера: поднять сборы, оборванные выключением. Один раз на загрузку
+    (отметка ``run/boot_resume.json``); перезапуск службы позже в ту же загрузку ничего не поднимает."""
+    now = time.time() if now is None else now
+    boot = boot_time() if boot is None else boot
+    if boot is None or now - boot > BOOT_RECENT_SECONDS:
+        return []
+    with _data_env(data_dir):
+        marker = os.path.join(config.run_dir(), BOOT_MARKER)
+        done = _read(marker)
+        if abs(float(done.get("boot") or 0) - boot) < 5:
+            return []
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        tmp = f"{marker}.tmp{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"boot": boot, "at": now}, fh)
+        os.replace(tmp, marker)  # отметка — до запуска: второй старт службы не поднимет сборы дважды
+        items = _interrupted_by_boot(boot)
+        if not items:
+            return []
+        return _resume({"items": items}, event="resume_after_boot")

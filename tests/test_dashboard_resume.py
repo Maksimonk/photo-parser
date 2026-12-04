@@ -120,3 +120,61 @@ def test_resume_with_other_data_dir(tmp_path, dataset, monkeypatch):
     path = collect_resume.resume_path(str(other))
     assert path == os.path.join(str(other), "database", "run", collect_resume.FILENAME)
     assert os.environ["PHOTO_PARSER_DATA_DIR"] == str(dataset)  # окружение вернулось
+
+
+# --- после перезагрузки сервера (решение владельца 05.12.2026) -----------------------------------------
+
+def _task_file(task_id: str, kind: str, status: str, started: float, finished: float, request=None) -> None:
+    os.makedirs(control_api.tasks_dir(), exist_ok=True)
+    control_api._write_json(control_api._base(task_id) + ".json", {
+        "id": task_id, "kind": kind, "title": kind, "status": status, "started_at": started,
+        "running_at": started, "finished_at": finished, "exit_code": -15, "request": request or {}})
+
+
+def test_after_boot_resumes_only_collects_cut_by_shutdown(dataset, monkeypatch):
+    boot = time.time() - 60
+    _task_file("20261205-010000-aaaaaa", "queue", "interrupted", boot - 3600, boot - 30, {"depth": 2})
+    _task_file("20261205-010001-bbbbbb", "monitor", "interrupted", boot - 3600, boot + 20)  # итог дописан после
+    _task_file("20261205-010002-cccccc", "watch", "stopped", boot - 3600, boot - 30)  # кнопкой — не поднимаем
+    _task_file("20261205-010003-dddddd", "collect", "interrupted", boot - 9 * 3600, boot - 8 * 3600,
+               {"urls": "https://a.ru"})  # оборвался задолго до выключения
+    _task_file("20261205-010004-eeeeee", "doctor", "interrupted", boot - 3600, boot - 30)  # не сбор
+    monitor.save_sites(monitor.parse_lines("https://a.ru 15 60")[0])
+    seen = []
+    monkeypatch.setattr(control_api, "start_task",
+                        lambda kind, params, ctx, **kw: seen.append((kind, dict(params), kw)) or {"id": "x"})
+    monkeypatch.setattr(collect_resume, "_monitor_running", lambda: False)
+    lines = collect_resume.resume_after_boot(str(dataset), now=boot + 60, boot=boot)
+    assert sorted(k for k, _, _ in seen) == ["monitor", "queue"], lines
+    assert ("queue", {"depth": 2}, {"resuming": True}) in seen
+    # вторая попытка в ту же загрузку (служба перезапустилась) — ничего
+    assert collect_resume.resume_after_boot(str(dataset), now=boot + 120, boot=boot) == []
+    assert len(seen) == 2
+
+
+def test_after_boot_skips_late_service_start(dataset, monkeypatch):
+    boot = time.time() - 3 * 3600
+    _task_file("20261205-020000-aaaaaa", "queue", "interrupted", boot - 3600, boot - 30)
+    monkeypatch.setattr(control_api, "start_task", lambda *a, **k: (_ for _ in ()).throw(AssertionError("start")))
+    # служба стартовала через 3 ч после загрузки — это перезапуск, а не загрузка
+    assert collect_resume.resume_after_boot(str(dataset), now=time.time(), boot=boot) == []
+
+
+def test_signal_without_stop_button_is_interrupted(dataset, monkeypatch):
+    import signal
+
+    _long_steps(monkeypatch)
+    try:
+        ext = control_api.start_task("queue", {}, _ctx())
+        path = control_api._base(ext["id"]) + ".json"
+        _wait(lambda: control_api._read_json(path).get("child_pid"))  # шаг запущен — сигналы перехвачены
+        os.kill(int(control_api._read_json(path)["runner_pid"]), signal.SIGTERM)  # как systemd при выключении
+        _wait(lambda: control_api.task_state(ext["id"])["status"] not in ("running", "stopping"))
+        assert control_api.task_state(ext["id"])["status"] == "interrupted"
+        btn = control_api.start_task("queue", {}, _ctx())
+        _wait(lambda: control_api._read_json(control_api._base(btn["id"]) + ".json").get("child_pid"))
+        control_api.stop_task(btn["id"], "soft")
+        _wait(lambda: control_api.task_state(btn["id"])["status"] not in ("running", "stopping"))
+        assert control_api.task_state(btn["id"])["status"] == "stopped"
+    finally:
+        _kill_all()

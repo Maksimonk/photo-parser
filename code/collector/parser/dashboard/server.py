@@ -149,6 +149,7 @@ def start_dashboard(
         _start_domains_checker(db_path)
         _start_completeness()
         _start_quarantine(ctx)
+        _start_boot_resume(data_dir)
         handle = DashboardHandle(
             url=f"http://{_url_host()}:{bound}/",
             port=bound,
@@ -190,6 +191,28 @@ def _start_quarantine(ctx: Any) -> None:
     from .control_api import QuarantineResumer
 
     _quarantine = QuarantineResumer(ctx).start()
+
+
+BOOT_RESUME_DELAY = 20.0  # после загрузки сервера: дать сети и сеансу подняться
+
+
+def _start_boot_resume(data_dir: str) -> None:
+    """Служба после перезагрузки сервера — поднять сборы, оборванные выключением (collect_resume)."""
+    if os.environ.get("PHOTO_PARSER_SERVICE") != "1" or os.environ.get("PHOTO_PARSER_BOOT_RESUME", "1") == "0":
+        return
+
+    def run() -> None:
+        time.sleep(BOOT_RESUME_DELAY)
+        try:
+            from ..collect_resume import resume_after_boot
+
+            lines = resume_after_boot(data_dir)
+        except Exception as exc:  # noqa: BLE001 — дашборд работает и без этого
+            lines = [f"[!] после перезагрузки сборы не подняты: {type(exc).__name__}: {exc}"]
+        for line in lines:
+            print(f"[*] После перезагрузки: {line}", flush=True)
+
+    threading.Thread(target=run, name="boot-resume", daemon=True).start()
 
 
 def _start_autocalibrate(analysis_path: str) -> None:
