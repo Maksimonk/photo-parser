@@ -468,6 +468,46 @@ class ModelError(RuntimeError):
     """Модель не найдена в реестре, не скачалась или не прошла проверку."""
 
 
+# --- сессии ONNX Runtime (ревью 4.12 п. 9) ---------------------------------------------------------
+# Без настроек ORT берёт все ядра и крутит их в ожидании работы (spinning): фоновый анализ отнимал
+# процессор у сбора. Потоки — ``PHOTO_PARSER_ORT_THREADS`` (0 — как решит ORT), иначе ``OMP_NUM_THREADS``
+# (фоновый анализ ставит половину ядер); в фоне (``PHOTO_PARSER_ORT_BACKGROUND=1``) — без spinning.
+
+
+def ort_threads() -> int:
+    for var in ("PHOTO_PARSER_ORT_THREADS", "OMP_NUM_THREADS"):
+        raw = (os.environ.get(var) or "").strip()
+        if raw:
+            try:
+                return max(0, int(raw))
+            except ValueError:
+                continue
+    return 0
+
+
+def ort_options():  # -> onnxruntime.SessionOptions
+    """Настройки сессии ONNX Runtime для всех моделей анализа."""
+    import onnxruntime as ort
+
+    options = ort.SessionOptions()
+    options.log_severity_level = 3
+    threads = ort_threads()
+    if threads:
+        options.intra_op_num_threads = threads
+        options.inter_op_num_threads = 1
+    if os.environ.get("PHOTO_PARSER_ORT_BACKGROUND") == "1":
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    return options
+
+
+def ort_session(path: str):  # -> onnxruntime.InferenceSession
+    """Сессия ONNX Runtime на CPU с ``ort_options``."""
+    import onnxruntime as ort
+
+    return ort.InferenceSession(path, ort_options(), providers=["CPUExecutionProvider"])
+
+
 def get_spec(name: str) -> ModelSpec:
     try:
         return REGISTRY[name]

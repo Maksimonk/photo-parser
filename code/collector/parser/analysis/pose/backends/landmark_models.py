@@ -125,7 +125,9 @@ def _insight_landmark():
     path = models.model_path("landmark3d68")
 
     def build():
-        net = Landmark(model_file=path)
+        from ...models import ort_session
+
+        net = Landmark(model_file=path, session=ort_session(path))
         net.prepare(ctx_id=-1)
         return net
 

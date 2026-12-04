@@ -51,7 +51,12 @@ _SETTINGS_SKIP = frozenset({
     "retry_max_seconds", "lease_seconds", "export_jpeg_quality", "cutout_min_share", "face_crop_margin",
     "auto_calibrate", "auto_calibrate_every", "probe_auto", "probe_auto_min_new_labels",
     "probe_auto_min_interval_minutes", "probe_auto_time_budget_seconds", "pose_tolerance",
-    "auto_delete_no_face"})
+    "auto_delete_no_face",
+    # ключ и адрес сервиса фона: ключ не должен попадать открытым текстом в analysis_state (и в её копии),
+    # а тот же движок на другом адресе даёт тот же результат (ревью 4.12)
+    "face_bg_service_key", "face_bg_service"})
+# секреты, которые прежние версии успели записать в отпечаток (``scrub_secrets`` убирает их из базы)
+_SECRET_SETTINGS = ("face_bg_service_key",)
 # библиотеки, от которых зависят версии ответов (OpenCV — в версии SFace/YuNet, open_clip — CLIP…)
 _LIBS = ("opencv-python", "opencv-python-headless", "opencv-contrib-python", "onnxruntime", "numpy", "torch",
          "open_clip_torch", "mediapipe", "facenet-pytorch", "timm", "insightface")
@@ -117,6 +122,22 @@ def read_manifest(db: Database) -> dict[str, Any]:
         return json.loads(row["value_json"]) if row else {}
     except ValueError:
         return {}
+
+
+def scrub_secrets(db: Database, now: float) -> bool:
+    """Убрать из записи прохода секреты, записанные прежними версиями (ключ сервиса фона). Вернуть, было ли что.
+
+    Без своей транзакции не вызывать посреди чужой; повтор ничего не меняет."""
+    data = read_manifest(db)
+    settings = (data.get("fingerprint") or {}).get("settings") or {}
+    found = [k for k in _SECRET_SETTINGS if k in settings]
+    if not found:
+        return False
+    for k in found:
+        settings.pop(k, None)
+    db.execute("UPDATE analysis_state SET value_json = ?, updated_at = ? WHERE key = ?",
+               (json.dumps(data, ensure_ascii=False, sort_keys=True), now, STATE_KEY))
+    return True
 
 
 def write_manifest(db: Database, changes: dict[str, Any], now: float) -> dict[str, Any]:
@@ -252,6 +273,24 @@ def _scalar(db: Database, sql: str, params: tuple = ()) -> int:
     return int(row[0] or 0) if row else 0
 
 
+def eligible_without_person(db: Database, model: str) -> list[tuple[int, str]]:
+    """Годные для персон лица с вектором модели личности, но без персоны: (face_id, sha256).
+
+    Так оставалось лицо, ставшее годным после кластеризации снимка (снижен порог, «всё же годное»):
+    этап персон по снимку уже выполнен. Проход анализа ставит такие снимки на этап персон заново."""
+    from .quality import CLUSTER_EXCLUDED
+
+    excluded = sorted(CLUSTER_EXCLUDED)
+    rows = db.query_all(
+        f"SELECT f.face_id, f.sha256 FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 "
+        f"WHERE a.status != 'rejected' AND a.near_dup_of IS NULL "
+        f"AND (f.reject_reason IS NULL OR f.reject_reason NOT IN ({','.join('?' * len(excluded))})) "
+        f"AND NOT EXISTS (SELECT 1 FROM face_person fp WHERE fp.face_id = f.face_id) "
+        f"AND EXISTS (SELECT 1 FROM face_embeddings e WHERE e.face_id = f.face_id AND e.model_name = ?)",
+        (*excluded, model))
+    return [(int(r["face_id"]), str(r["sha256"])) for r in rows]
+
+
 def _plural_faces(faces: list[tuple[int, str]]) -> tuple[int, str]:
     images = len({sha for _, sha in faces})
     return images, f"лиц {len(faces)}" if faces else ""
@@ -371,7 +410,10 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
         faces = pose_store.faces_missing_pose(db, flt.version(), tags())
         images, detail = _plural_faces(faces)
         return [Item("pose", "Поворот головы не посчитан или посчитан прежним фильтром", images, "pose",
-                     detail=detail)]
+                     detail=detail),
+                # пороги позы сменились: решения — по сохранённым ответам, модели не перезапускаются (F13)
+                Item("pose_rules", "Решения о повороте головы по прежним порогам", pose_store.rules_stale(db, flt),
+                     "pose", unit="лиц", detail="пересчёт по сохранённым ответам, без моделей")]
 
     def attribute_items() -> list[Item]:
         from . import multimodel
@@ -421,13 +463,28 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
         for model, reason in sorted((manifest.get("embedders_skipped") or {}).items()):
             out.append(Item(f"model:{model}", f"Не удаётся: модель {model} не загружается", 1, "embed",
                             unit="модель", detail=str(reason), kind="unable"))
+        wait = manifest.get("identity_wait") or {}
+        if wait:
+            # модель личности не загрузилась: лица ждут её (проход повторяет загрузку каждый раз)
+            waiting = _scalar(db, "SELECT COUNT(DISTINCT sha256) FROM analysis_jobs WHERE stage IN ('embed', 'cluster') "
+                                  "AND status IN ('pending', 'in_progress', 'failed')")
+            since = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(wait.get("since") or now)))
+            out.append(Item("identity_wait", f"Модель личности {wait.get('model')} не загрузилась — лица ждут её",
+                            waiting, "embed", detail=f"с {since}: {wait.get('error') or ''}", kind="unable"))
         return out
 
     def person_items() -> list[Item]:
         from . import cluster
 
+        loose = eligible_without_person(db, cfg.cluster_embedder)
+        images, detail = _plural_faces(loose)
         return [Item("persons", f"Персоны собраны не моделью личности ({cfg.cluster_embedder})",
                      cluster.persons_on_other_model(db, cfg.cluster_embedder), "cluster", unit="персон"),
+                Item("unclustered", "Годные лица без персоны", images, "cluster", detail=detail),
+                # контракт F1 (cluster.membership_problems): негодное лицо осталось в персоне — проход убирает
+                Item("ineligible_in_person", "Негодные лица в персонах",
+                     cluster.membership_problems(db, cfg.cluster_embedder)["ineligible_in_persons"], "cluster",
+                     unit="лиц"),
                 Item("best", "Лучший кадр персоны не пересчитан", cluster.best_shots_stale(db), "best",
                      unit="персон")]
 
@@ -453,8 +510,9 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
     def folder_items() -> list[Item]:
         if not cfg.photos_folders or not photos_dir:
             return []
-        return [folders_stale(db, cfg, photos_dir)] if os.path.isfile(
-            os.path.join(photos_dir, "faces", ".manifest.json")) else []
+        if not os.path.isfile(os.path.join(photos_dir, "faces", ".manifest.json")):
+            return []
+        return [folders_stale(db, cfg, photos_dir), accepted_without_bg(cfg, photos_dir)]
 
     def height_items() -> list[Item]:
         from .face_height import stale_count
@@ -472,7 +530,12 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
 
         return [Item("no_face_delete", "Фото без лиц ждут автоудаления (в карантин)",
                      len(auto_candidates(db, collector_path)), "best",
-                     detail="удаляются после прохода анализа; во время сбора — после него")]
+                     detail="удаляются после прохода анализа (во время сбора — после него) и суточной уборкой в 04:00 "
+                            "(она — и во время сбора, малыми пакетами)"),
+                # «лиц нет» по прежнему набору детекторов — в карантин только после перепроверки (F12)
+                Item("no_face_old_detector", "Фото без лиц разобраны прежним набором детекторов",
+                     len(auto_candidates(db, collector_path, stale=True)), "detect", kind="unable",
+                     detail="в карантин не уходят, пока их не перепроверит текущий набор: analyze --redetect")]
 
     def changed_items() -> list[Item]:
         changes = fingerprint_changes(manifest.get("fingerprint"), fingerprint(cfg))
@@ -522,6 +585,36 @@ def folders_stale(db: Database, cfg: Any, photos_dir: str) -> Item:
     detail = "; ".join(parts + [f"кропов {stale_faces}, фото с рамками {stale_ann}"]) if stale_faces or stale_ann else ""
     return Item("folders", "Папки фото: кропы и рамки прежней версии или не созданы", stale_faces + stale_ann,
                 "quality", unit="файлов", detail=detail)
+
+
+def accepted_without_bg(cfg: Any, photos_dir: str) -> Item:
+    """Годные лица (папка ``faces/accepted`` — «Критерии годных» владельца) без кропа на белом фоне текущих
+    настроек. Белый фон считается только годным: новые лица и смена критериев досчитываются проходом."""
+    from .background import BgSettings
+    from .layout import ACCEPTED
+
+    if not BgSettings.from_config(cfg).enabled:
+        return Item("faces_bg", "Годные лица без белого фона", 0, "quality", unit="лиц")
+
+    def manifest(name: str) -> dict[str, Any]:
+        try:
+            with open(os.path.join(photos_dir, name, ".manifest.json"), encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    faces, bg = manifest("faces"), manifest("faces_bg")
+    key = str(bg.get("params") or "").split(":bg=", 1)[-1] if bg.get("params") else ""
+    have = bg.get("files") or {}
+    missing = 0
+    for rel, sig in (faces.get("files") or {}).items():
+        if not rel.startswith(ACCEPTED + os.sep) and not rel.startswith(ACCEPTED + "/"):
+            continue
+        png = os.path.splitext(rel)[0] + ".png"
+        if not key or have.get(png) != f"{sig}:bg={key}":
+            missing += 1
+    return Item("faces_bg", "Годные лица без белого фона", missing, "quality", unit="лиц",
+                detail="белый фон — только годным (критерии владельца); досчитает проход" if missing else "")
 
 
 def earliest_stage(items: list[Item]) -> str:

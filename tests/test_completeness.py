@@ -167,7 +167,9 @@ def test_settings_change_marks_pose_crops_and_changed(env):
     flt = _filter(cone=10.0)
     report = check(env, cfg, flt)
     got = nonzero(report)
-    assert got["pose"] == 3 and got["folders"] == 4 and got["changed"] == 1  # 4 кропа прежних параметров
+    # порог позы: модели не перезапускаются (F13), решения — по сохранённым ответам
+    assert "pose" not in got and got["pose_rules"] >= 3
+    assert got["folders"] == 4 and got["changed"] == 1  # 4 кропа прежних параметров
     assert "pose_max_cone" in report.get("changed").detail and "face_crop_expand" in report.get("changed").detail
     assert cm.earliest_stage(report.todo) == cm.ALL
     run(env, cfg, flt)

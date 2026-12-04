@@ -9,7 +9,8 @@
 3. есть что досчитать, анализ и сбор не идут (замки ``analysis.follow.lock``, ``analysis.lock``,
    сбора свободны), режим анализа ``background`` — фоновый проход ``analyze --follow`` тем же
    механизмом, что запускает сбор (пониженный приоритет, журнал ``analysis.log``), только по нужным
-   этапам (``--only``); идёт анализ или сбор — ничего, проверим в следующий раз. ``analysis_mode =
+   этапам (``--only``); идёт анализ или сбор — ничего, проверим в следующий раз. Режим ``idle`` — то же,
+   когда не идёт ни сбор, ни бесконечный парсинг (``analyze --follow --idle``). ``analysis_mode =
    manual`` — только показ (кнопка «Досчитать сейчас» в дашборде запускает и тогда: это решение человека).
 
 Состояние — ``<database>/completeness.json`` (пишет только этот модуль; базы не пишутся). Журнал —
@@ -76,8 +77,13 @@ def busy() -> Optional[str]:
         return "идёт фоновый анализ"
     if is_locked(lock_path(base_config.analysis_db_path())):
         return "идёт анализ (команда или задача дашборда)"
+    from ..analysis_background import collection_running, configured_mode
     from ..locks import any_collecting
 
+    if configured_mode() == "idle":
+        # режим idle: анализ — только когда сбор (и бесконечный парсинг) не идёт
+        why = collection_running()
+        return f"{why} — режим idle: досчёт после него" if why else None
     if any_collecting():
         return "идёт сбор — он сам запускает анализ"
     return None
@@ -187,7 +193,7 @@ def check(*, launch: bool = True, force: bool = False, cfg: Any = None, now: Opt
                 if retry:
                     args += ["--retry-failed-hours", f"{retry_hours:g}"]
                 start = starter or start_background_analysis
-                pid = start(mode="background", log=log, extra_args=args)
+                pid = start(mode="idle" if mode == "idle" else "background", log=log, extra_args=args)
                 if pid:
                     launched = {"at": now, "pid": pid, "args": args, "stage": stage,
                                 "items": {i.key: i.count for i in wanted}, "evaluated": False}
@@ -268,5 +274,13 @@ class Watcher:
             except Exception as exc:  # noqa: BLE001 — фон не роняет сайт; попробуем позже
                 self.log(f"[!] проверка полноты: {type(exc).__name__}: {exc}")
                 first = False
+            try:
+                # суточная уборка 04:00 (ревью 4.12 п. 7): «лиц нет» и мелкие фото — в карантин пакетами,
+                # и во время сбора (база занята — отступает); журнал — analysis.log
+                from . import housekeeping
+
+                housekeeping.run_if_due()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"[!] уборка 04:00: {type(exc).__name__}: {exc}")
             if self._stop.wait(self.tick):
                 return

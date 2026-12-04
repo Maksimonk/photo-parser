@@ -13,6 +13,12 @@
 
 Выключить: настройка ``analysis_mode = manual`` (меню → Настройки) или флаг
 ``--analysis manual``; тогда анализ — только командой ``analyze`` / пунктом меню.
+
+``analysis_mode = idle`` (задача владельца 4.12: «анализ не должен тормозить сбор») — фоновый анализ
+и поиск дублей фото идут, только пока сбор не идёт (замки ``collector.lock*``, бесконечный парсинг
+``monitor.lock``): начался сбор — анализ после текущего снимка встаёт на паузу (ждёт вне транзакции,
+замок записи базы не держит, процессор не занимает), сбор кончился — продолжает сам. Запускают его
+сбор (процесс сразу ждёт конца сбора) и проверка полноты дашборда, когда сбор не идёт.
 Модуль лёгкий: без OpenCV/torch (их грузит сам процесс анализа).
 """
 
@@ -29,6 +35,9 @@ from .activity import log as activity_log
 from .locks import is_locked, locked_holder_pid
 
 FOLLOW_INTERVAL = 20.0  # секунд между проходами, пока идёт сбор
+MODES = ("background", "idle", "manual")
+AUTO_MODES = ("background", "idle")  # режимы, в которых анализ запускается сам
+IDLE_POLL_SECONDS = 5.0  # режим idle: как часто смотреть, не кончился ли сбор
 _REQUIRED = ("cv2", "numpy", "onnxruntime")
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -81,7 +90,24 @@ def configured_mode() -> str:
         mode = load_settings().analysis_mode
     except Exception:  # noqa: BLE001 — битые настройки не мешают сбору
         mode = None
-    return mode if mode in ("background", "manual", "idle") else "background"
+    return mode if mode in MODES else "background"
+
+
+def collection_running() -> Optional[str]:
+    """Что из сбора идёт сейчас (режим idle ждёт его конца) или None: обычный сбор, параллельные сборы
+    (D-082), бесконечный парсинг."""
+    from .locks import any_collecting
+
+    if any_collecting():
+        return "идёт сбор"
+    try:
+        from .monitor import lock_path as monitor_lock_path
+
+        if is_locked(monitor_lock_path()):
+            return "идёт бесконечный парсинг"
+    except Exception:  # noqa: BLE001 — нет модуля / каталога: бесконечного парсинга нет
+        pass
+    return None
 
 
 def start_background_analysis(*, mode: Optional[str] = None, log: Callable[[str], None] = print,
@@ -89,11 +115,15 @@ def start_background_analysis(*, mode: Optional[str] = None, log: Callable[[str]
     """Запустить фоновый анализ, если нужно и можно. Вернуть pid или None.
 
     ``extra_args`` — к ``analyze --follow`` (проверка полноты: ``--only …``, ``--retry-failed-hours``).
+    Режим ``idle`` — ``analyze --follow --idle``: проходы только пока сбор не идёт.
     """
     if os.environ.get("PHOTO_PARSER_BACKGROUND_ANALYSIS", "1") == "0":
         return None
-    if (mode or configured_mode()) != "background":
+    mode = mode or configured_mode()
+    if mode not in AUTO_MODES:
         return None
+    if mode == "idle" and "--idle" not in extra_args:
+        extra_args = [*extra_args, "--idle"]
     missing = missing_dependency()
     if missing:
         log(f"[*] Анализ лиц в фоне не запущен: нет модуля {missing} "

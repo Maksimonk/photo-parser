@@ -115,6 +115,11 @@ PREFILTER_REJECTS = (REASON_MISSING_FILE, REASON_DECODE_ERROR, REASON_IMAGE_TOO_
                      REASON_DUPLICATE, REASON_SOURCE_DELETED)
 
 _SYNC_CHUNK = 1000
+# модель личности (ArcFace) не загрузилась: столько повторов с такой паузой, потом — ждать следующего прохода
+IDENTITY_LOAD_RETRIES = 2
+# белый фон в папках фото — не дольше стольких секунд за проход: остальное следующим (новые фото не ждут часами)
+FOLDERS_BG_SECONDS = 300.0
+IDENTITY_RETRY_PAUSE = 5.0
 
 
 @dataclass
@@ -163,6 +168,18 @@ def _detection_from_row(row: Any) -> Detection:
         face_height_px=_row_get(row, "face_height_px"),
         frame_height_px=_row_get(row, "frame_height_px"),
     )
+
+
+def _frame_ms(capture: Any, index: int, fps: float) -> int:
+    """Время кадра видео, мс: метка самого кадра (``CAP_PROP_POS_MSEC`` после ``grab``) — у видео с
+    переменной частотой кадров номер / fps врёт (ревью 4.12 п. 10); метки нет — номер / fps."""
+    try:
+        pos = float(capture.get(cv2.CAP_PROP_POS_MSEC))
+    except Exception:  # noqa: BLE001
+        pos = 0.0
+    if pos > 0:
+        return int(round(pos))
+    return int(round(index * 1000.0 / fps))
 
 
 def _row_get(row: Any, key: str) -> Any:
@@ -219,6 +236,9 @@ class Pipeline:
         force_models: Optional[Iterable[str]] = None,
         pose_filter: Optional[Any] = None,
         height_meter: Optional[Any] = None,
+        redetect: bool = False,
+        identity_wait: str = "",
+        gate: Optional[Callable[[], None]] = None,
     ):
         self.db = db
         self.cfg = cfg
@@ -243,6 +263,12 @@ class Pipeline:
         self.pose_filter = pose_filter  # analysis/pose: None — создаётся по настройкам при первом лице
         # высота лица (D-078, face_height.Meter): None — высота по рамке, измерит следующий проход с весами
         self.height_meter = height_meter
+        # analyze --redetect: этап поиска лиц ищет заново и там, где лица уже есть (F12, ``redetect.py``)
+        self.redetect = redetect
+        # модель личности профиля (ArcFace) не загрузилась: векторы и персоны ждут её (не подменяем SFace)
+        self.identity_wait = identity_wait
+        # режим idle (задача владельца 4.12): перед каждым снимком — подождать, пока идёт сбор (вне транзакции)
+        self.gate = gate
 
     @property
     def primary(self) -> str:
@@ -453,6 +479,10 @@ class Pipeline:
             # задания остаются pending: появится модель — продолжим с того же места
             stats.note = self.detector_message or "детектор недоступен"
             return stats
+        if stage in (STAGE_EMBED, STAGE_CLUSTER) and self.identity_wait:
+            # задания остаются pending: модель личности загрузится — продолжим с того же места
+            stats.note = self.identity_wait
+            return stats
         if stage == STAGE_EMBED and self.embedder is not None:
             requeued = self.queue.requeue_skipped(STAGE_EMBED)
             if requeued:
@@ -471,6 +501,8 @@ class Pipeline:
                 break
             for job in jobs:
                 stats.claimed += 1
+                if self.gate is not None:
+                    self.gate()  # начался сбор — пауза после текущего снимка, база не занята
                 try:
                     # попытка засчитывается только начатому заданию, не всей пачке
                     job = self.queue.start(job)
@@ -685,16 +717,28 @@ class Pipeline:
     def _detect(self, job: Job, stats: StageStats) -> None:
         assert self.detector is not None
         row = self._image_row(job.sha256)
-        if row is None or row["status"] == IMAGE_REJECTED:
+        # --redetect (F12): «лиц нет» — перепроверить текущими детекторами
+        recheck = self.redetect and row is not None and row["reject_reason"] == REASON_NO_FACE
+        if row is None or (row["status"] == IMAGE_REJECTED and not recheck):
             self._complete(job)
             stats.done += 1
             return
         existing = self.db.query_one(
             "SELECT COUNT(*) AS n FROM faces WHERE sha256 = ?", (job.sha256,)
         )
-        if existing and int(existing["n"]):
-            # лица уже записаны (сюда не попасть без ручной правки) — не дублируем
-            self._complete(job)
+        if existing and int(existing["n"]) and not self.redetect:
+            # лица уже записаны — не дублируем (повторный поиск — только командой ``analyze --redetect``).
+            # Сюда приходит повторный prefilter (файл вернулся, копия стала каноном, перепроверка дублей):
+            # он поставил снимку pending — снимок закрыть, иначе он навсегда «ждёт анализа»
+            now = self.now()
+            with self.db.transaction():
+                self.db.execute(
+                    "UPDATE analysis_images SET status = ?, reject_reason = NULL, face_count = ?, "
+                    "analyzed_at = COALESCE(analyzed_at, ?) WHERE sha256 = ? AND status = ?",
+                    (IMAGE_DONE, int(existing["n"]), now, job.sha256, IMAGE_PENDING))
+                self.queue.enqueue(job.sha256, STAGE_POSE)
+                self.queue.enqueue(job.sha256, STAGE_ATTRIBUTES)
+                self.queue.complete(job)
             stats.done += 1
             return
         image = self._load_image(job, row, stats)
@@ -735,6 +779,10 @@ class Pipeline:
             det_name, det_version = self.detector.name, self.detector.version
             faces = [(det, self._relevance_reason(det, bgr)) for det in detections]
         now = self.now()
+        if self.redetect and existing and int(existing["n"]):
+            self._merge_redetected(job, row, faces, heights, consensus, per_model, det_name, det_version, now,
+                                   stats)
+            return
         face_ids: list[int] = []
         with self.db.transaction():
             for (det, reason), (height, height_src) in zip(faces, heights, strict=True):
@@ -801,6 +849,103 @@ class Pipeline:
         for _, reason in faces:
             stats.faces[reason or "ok"] += 1
 
+    def _insert_face(self, job: Job, row: Any, det: Detection, reason: Optional[str], height: Optional[float],
+                     height_src: Optional[str], det_name: str, det_version: str, now: float) -> int:
+        cursor = self.db.execute(
+            "INSERT INTO faces (sha256, image_id, x, y, w, h, landmarks_json, det_score, detector, "
+            "detector_version, reject_reason, created_at, face_height_px, face_height_src, frame_height_px) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (job.sha256, row["image_id"], det.x, det.y, det.w, det.h,
+             json.dumps(det.landmarks_list()) if det.landmarks is not None else None, det.score, det_name,
+             det_version, reason, now, None if height is None else round(height, 1), height_src,
+             det.frame_height_px))
+        return int(cursor.lastrowid)
+
+    def _merge_redetected(self, job: Job, row: Any, faces: list[tuple[Detection, Optional[str]]],
+                          heights: list[tuple[Optional[float], Optional[str]]], consensus: Any,
+                          per_model: dict[str, tuple[str, list[Detection]]], det_name: str, det_version: str,
+                          now: float, stats: StageStats) -> None:
+        """``analyze --redetect`` (F12): новые рамки — к старым лицам по IoU, ручное не трогается."""
+        from . import redetect
+
+        old = self.db.query_all("SELECT face_id, x, y, w, h, reject_reason, detector FROM faces "
+                                "WHERE sha256 = ? ORDER BY face_id", (job.sha256,))
+        manual = redetect.manual_faces(self.db, job.sha256)
+        pairs = dict((j, i) for i, j in redetect.match(
+            [(r["x"], r["y"], r["w"], r["h"]) for r in old], [(d.x, d.y, d.w, d.h) for d, _ in faces]))
+        face_ids: list[int] = []
+        counts = {"kept": 0, "added": 0, "gone": 0, "manual": 0}
+        with self.db.transaction():
+            for j, ((det, reason), (height, height_src)) in enumerate(zip(faces, heights, strict=True)):
+                if j not in pairs:
+                    face_ids.append(self._insert_face(job, row, det, reason, height, height_src, det_name,
+                                                      det_version, now))
+                    counts["added"] += 1
+                    continue
+                prev = old[pairs[j]]
+                face_id = int(prev["face_id"])
+                face_ids.append(face_id)
+                counts["kept"] += 1
+                if prev["detector"] == "manual":
+                    continue  # нарисовано человеком — рамка его
+                current = prev["reject_reason"]
+                if face_id in manual:
+                    new_reason = current  # ручные метки и решения — причина не меняется
+                else:
+                    new_reason = most_severe(None if current in redetect.DETECTION_REASONS else current, reason)
+                self.db.execute(
+                    "UPDATE faces SET x = ?, y = ?, w = ?, h = ?, landmarks_json = ?, det_score = ?, detector = ?, "
+                    "detector_version = ?, reject_reason = ?, face_height_px = ?, face_height_src = ?, "
+                    "frame_height_px = ? WHERE face_id = ?",
+                    (det.x, det.y, det.w, det.h,
+                     json.dumps(det.landmarks_list()) if det.landmarks is not None else None, det.score,
+                     det_name, det_version, new_reason, None if height is None else round(height, 1), height_src,
+                     det.frame_height_px, face_id))
+            matched_old = set(pairs.values())
+            gone = []
+            for i, prev in enumerate(old):
+                if i in matched_old or prev["detector"] == "manual":
+                    continue
+                if int(prev["face_id"]) in manual:
+                    counts["manual"] += 1  # текущие детекторы его не видят, но человек его размечал — оставить
+                    continue
+                if prev["reject_reason"] != REASON_NOT_FACE:
+                    gone.append(int(prev["face_id"]))
+            for face_id in gone:
+                # не удаляется: текущие детекторы лица не видят — «не лицо» (вернуть можно разметкой)
+                self.db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (REASON_NOT_FACE, face_id))
+                multimodel.close_face_flags(self.db, face_id, now)
+            counts["gone"] = len(gone)
+            clustering.sync_eligibility(self.db, [int(r["face_id"]) for r in old] + face_ids, now,
+                                        model=self.primary)
+            if consensus is not None:
+                matched = list(zip(face_ids, consensus, strict=True))
+                multimodel.store_detections(self.db, job.sha256, per_model, matched, now)
+            real = self.db.query_one(
+                f"SELECT COUNT(*) AS n FROM faces WHERE sha256 = ? AND COALESCE(reject_reason, '') NOT IN "
+                f"({','.join('?' * len(NOT_REAL_FACES))})", (job.sha256, *sorted(NOT_REAL_FACES)))
+            total = self.db.query_one("SELECT COUNT(*) AS n FROM faces WHERE sha256 = ?", (job.sha256,))
+            has_real = bool(real and int(real["n"]))
+            self.db.execute(
+                "UPDATE analysis_images SET face_count = ?, detector = ?, detector_version = ?, status = ?, "
+                "reject_reason = ?, analyzed_at = ? WHERE sha256 = ?",
+                (int(total["n"]) if total else 0, det_name, det_version, IMAGE_DONE,
+                 None, now, job.sha256))
+            # позы и ответы моделей новых лиц, годность всех — заново (выполненные задания тоже)
+            for stage in (STAGE_POSE, STAGE_ATTRIBUTES, STAGE_QUALITY):
+                self.queue.requeue_one(job.sha256, stage)
+            self.queue.complete(job)
+        stats.done += 1
+        for key, value in counts.items():
+            if value:
+                stats.faces[f"redetect_{key}"] += value
+        if not has_real:
+            stats.faces["redetect_no_real_face"] += 1
+        if counts["gone"] or counts["added"]:
+            self.log(f"[*] redetect {job.sha256[:12]}: лица остались {counts['kept']}, новые {counts['added']}, "
+                     f"не найдены текущими детекторами {counts['gone']}"
+                     + (f", с ручной разметкой оставлены {counts['manual']}" if counts["manual"] else ""))
+
     # --- video: кадры с лицами → картинки анализа ---------------------------------------------
 
     def _video(self, job: Job, stats: StageStats) -> None:
@@ -858,7 +1003,7 @@ class Pipeline:
                     continue  # практически неподвижный кадр — повтор предыдущего, в следы не идёт
                 last_hash = frame_hash
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                ms = int(round(current * 1000.0 / fps))
+                ms = _frame_ms(capture, current, fps)
                 tracker.update(ms, [video_tracks.Sighting(ms, (d.x, d.y, d.w, d.h), video_tracks.frame_score(gray, d),
                                                           float(d.score)) for d in found])
         finally:
@@ -880,7 +1025,7 @@ class Pipeline:
                     if not ok:
                         break
                     current, index = index, index + 1
-                    ms = int(round(current * 1000.0 / fps))
+                    ms = _frame_ms(capture, current, fps)
                     if ms > last:
                         break
                     if ms not in wanted:
@@ -1074,7 +1219,10 @@ class Pipeline:
             now = self.now()
             rules = self.rules or multimodel.load_rules(self.db)
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            contexts = [(int(f["face_id"]), FaceContext(bgr, _detection_from_row(f), face_count=len(faces)))
+            # «несколько лиц» — только настоящие лица (ревью 4.12 п. 8): ложные срабатывания детектора
+            # (узор, экран, «не лицо») и убранные вручную не считаются
+            real_count = sum(1 for f in faces if (f["reject_reason"] or "") not in NOT_REAL_FACES)
+            contexts = [(int(f["face_id"]), FaceContext(bgr, _detection_from_row(f), face_count=max(1, real_count)))
                         for f in faces]
             # модели «ворот» (разбор лица, окклюзия) — первыми: по видимой доле лица ложное
             # лицо отсеивается до остальных моделей
@@ -1356,8 +1504,13 @@ class Pipeline:
                 flags = [FlagSpec("pose_uncertain", 0.7, pose_store.flag_text(uncertain))] if uncertain else []
                 multimodel.sync_flags(self.db, face_id=face_id, check=pose_store.POSE_CHECK, flags=flags,
                                       details=uncertain or {}, now=now, reasons=("pose_uncertain",))
+            # лица ↔ персоны (контракт F1, ревью 4.12 п. 10): стало негодным (не живое, мелкое…) — из персоны
+            # выходит (лучший кадр пересчитает этап best); годное без персоны (снижен порог, «всё же годное»)
+            # — снимок снова на embed / cluster (requeue_one: выполненное задание enqueue не тронул бы)
+            synced = clustering.sync_eligibility(self.db, [int(face["face_id"]) for face, _, _ in results], now,
+                                                 model=self.primary)
             # сводка по картинке (люди, качество) — представление v_image_summary, не таблица (D-067)
-            if eligible:
+            if eligible and job.sha256 not in synced["queued"]:  # type: ignore[operator]
                 self.queue.enqueue(job.sha256, STAGE_EMBED)
             self.queue.complete(job)
         stats.done += 1
@@ -1419,7 +1572,14 @@ class Pipeline:
                 (job.sha256, self.embedder.name),
             )
             if ready and int(ready["n"]):
-                self.queue.enqueue(job.sha256, STAGE_CLUSTER)
+                # годное лицо с вектором, но без персоны (стало годным после кластеризации) — cluster заново
+                # (контракт F1: requeue_one и для выполненного задания)
+                # только лица с вектором: без него sync_eligibility вернул бы снимок на этот же этап embed
+                have = set(done.get(self.embedder.name) or ()) | {fid for fid, _ in vectors}
+                synced = clustering.sync_eligibility(self.db, [fid for fid in ids if fid in have], now,
+                                                     model=self.primary)
+                if job.sha256 not in synced["queued"]:  # type: ignore[operator]
+                    self.queue.enqueue(job.sha256, STAGE_CLUSTER)
             self.queue.complete(job)
         stats.done += 1
         stats.faces["embedded"] += len(vectors)
@@ -1563,6 +1723,25 @@ class Pipeline:
         return clustering.update_best_shots(self.db, self.now())
 
 
+def close_stuck_pending(db: Database, now: float) -> int:
+    """Разовая правка (ревью 4.12, п. 9): снимки «ждут анализа», хотя лица найдены и поиск лиц выполнен.
+
+    Так оставлял их повторный prefilter до исправления ``Pipeline._detect`` (ветка «лица уже есть»).
+    Без своей транзакции не вызывать посреди чужой; повтор ничего не меняет. Вернуть, сколько закрыто."""
+    cursor = db.execute(
+        """
+        UPDATE analysis_images
+           SET status = 'done', reject_reason = NULL, analyzed_at = COALESCE(analyzed_at, ?),
+               face_count = (SELECT COUNT(*) FROM faces f WHERE f.sha256 = analysis_images.sha256)
+         WHERE status = 'pending'
+           AND EXISTS (SELECT 1 FROM faces f WHERE f.sha256 = analysis_images.sha256)
+           AND EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.sha256 = analysis_images.sha256
+                       AND j.stage = 'detect' AND j.status = 'done')
+        """,
+        (now,))
+    return cursor.rowcount or 0
+
+
 def _hamming(a: str, b: str) -> int:
     try:
         return bin(int(a, 16) ^ int(b, 16)).count("1")
@@ -1608,6 +1787,8 @@ def run_analysis(
     pose_filter: Optional[Any] = None,
     retry_failed_hours: Optional[float] = None,
     height_meter: Optional[Any] = None,
+    gate: Optional[Callable[[], None]] = None,
+    redetect: bool = False,
 ) -> dict[str, Any]:
     """Прогнать этапы анализа и вернуть сводку (словарь, пригодный для JSON).
 
@@ -1619,6 +1800,9 @@ def run_analysis(
     готовый фильтр (тесты). ``retry_failed_hours`` — задания с кончившимися попытками, последняя
     раньше стольких часов назад, — ещё одна попытка (проверка полноты, D-069). ``height_meter`` —
     измеритель высоты лица (D-078, тесты); не передан — MediaPipe, если модели не подставлены.
+    ``gate`` — режим idle: вызывается перед каждым снимком и перед поиском дублей фото и папками; ждёт,
+    пока идёт сбор (вне транзакций — замок записи базы не держится). ``redetect`` — ``analyze --redetect``
+    (F12): снимки, разобранные другим набором детекторов, и «лиц нет» — поиск лиц заново (``redetect.py``).
 
     В конце проход записывает в ``analysis_state``, какими моделями он шёл, а полный — ещё и
     отпечаток кода, весов и настроек (``completeness``): по нему проверка полноты видит правки.
@@ -1653,6 +1837,7 @@ def run_analysis(
         # отпечаток — до работы: правка во время прохода должна дать новую сверку
         print_now = completeness.fingerprint(cfg) if full_pass else None
         skipped_models: dict[str, dict[str, str]] = {"attributes": {}, "embed": {}}
+        identity_wait = ""  # модель личности профиля не загрузилась — векторы и персоны ждут
         # модели — уже под замком: второй экземпляр не должен качать веса зря
         active_detector, active_embedder = detector, embedder
         detector_message = embedder_message = ""
@@ -1676,10 +1861,30 @@ def run_analysis(
                 loaded = zoo.load(wanted("detect"), log=log, reuse=reuse_models)
                 extra_detectors = list(loaded.instances.values())
             if STAGE_EMBED in stage_list or STAGE_CLUSTER in stage_list:
-                loaded = zoo.load(wanted("embed"), log=log, reuse=reuse_models)
-                extra_embedders = sorted(loaded.instances.values(),
-                                         key=lambda e: e.name != cfg.cluster_embedder)
+                want_embed = wanted("embed")
+                loaded = zoo.load(want_embed, log=log, reuse=reuse_models)
+                instances = dict(loaded.instances)
                 skipped_models["embed"] = dict(loaded.skipped)
+                identity = cfg.cluster_embedder
+                if identity in want_embed and identity not in instances:
+                    # модель личности профиля не загрузилась: ещё попытки с паузой; нет — лица ждут её,
+                    # а не уходят молча в шкалу SFace (персоны иначе пересобирались бы при каждой смене)
+                    for _attempt in range(IDENTITY_LOAD_RETRIES):
+                        time.sleep(IDENTITY_RETRY_PAUSE)
+                        again = zoo.load([identity], log=log, reuse=reuse_models)
+                        if identity in again.instances:
+                            instances[identity] = again.instances[identity]
+                            skipped_models["embed"].pop(identity, None)
+                            break
+                        skipped_models["embed"][identity] = again.skipped.get(identity, "не загрузилась")
+                    if identity not in instances:
+                        identity_wait = (f"модель личности {identity} не загрузилась "
+                                         f"({skipped_models['embed'].get(identity, '?')}): векторы лиц и персоны "
+                                         "ждут её; повтор — следующим проходом")
+                        log(f"[!] {identity_wait}")
+                        summary["messages"].append(identity_wait)
+                        report("analysis_identity_model", identity, identity_wait, quiet=True)
+                extra_embedders = sorted(instances.values(), key=lambda e: e.name != cfg.cluster_embedder)
             if STAGE_ATTRIBUTES in stage_list:
                 loaded = zoo.load(wanted("attributes"), log=log, reuse=reuse_models)
                 attr_models = loaded.instances
@@ -1695,7 +1900,7 @@ def run_analysis(
             choice = create_detector(detector_choice, cfg, download=download_models, log=log)
             active_detector, detector_message = choice.detector, choice.message
             note(detector_message)
-        if active_embedder is None and STAGE_EMBED in stage_list:
+        if active_embedder is None and STAGE_EMBED in stage_list and not identity_wait:
             made = create_embedder(cfg, download=download_models, log=log)
             active_embedder, embedder_message = made.embedder, made.message
             note(embedder_message)
@@ -1721,6 +1926,11 @@ def run_analysis(
                 released = queue.release_orphaned_leases()
                 if released:
                     note(f"осиротевших заданий после прошлого запуска: {released}")
+            with db.transaction():
+                completeness.scrub_secrets(db, now())  # ключ сервиса фона из прежних отпечатков
+                closed = close_stuck_pending(db, now())
+            if closed:
+                note(f"снимки с найденными лицами, навсегда «ждавшие анализа», закрыты: {closed}")
             if retry_failed_hours:
                 retried = queue.retry_exhausted(now() - float(retry_failed_hours) * 3600.0)
                 if retried:
@@ -1791,26 +2001,42 @@ def run_analysis(
                 if flt is None:
                     flt = PoseFilter.from_config(cfg, override=pose_backend, log=log)
                     note(f"поза: {flt.source}")
-                # базы до этапа позы и смена выбора/порогов — досчитать позу по сохранённым лицам
+                # базы до этапа позы и смена оценщиков — досчитать позу (пороги — без моделей, ниже)
                 missing = pose_store.images_missing_pose(db, flt.version(), iso_tags())
                 if missing:
                     note(f"поза головы: досчитать на {queue.requeue(missing, STAGE_POSE)} картинках")
-                # правила, решаемые по сохранённым ответам (единогласие оценщиков, D-062): без моделей
+                # пороги и правила решения (конус, наклон, «не уверен», единогласие D-062; F13) — по сохранённым
+                # ответам оценщиков, без моделей
                 with db.transaction():
                     redecided = pose_store.redecide(db, flt, now())
                     for sha in sorted(redecided):
                         queue.requeue_one(sha, STAGE_QUALITY)
                 if redecided:
                     note(f"поза головы: решение по сохранённым ответам сменилось на {len(redecided)} картинках "
-                         f"(единогласие оценщиков: {'да' if cfg.pose_unanimous else 'нет'})")
+                         f"(пороги и правила: {flt.rules_key()})")
             stage_embedders = list(extra_embedders) or ([active_embedder] if active_embedder is not None else [])
-            if STAGE_EMBED in stage_list and stage_embedders and not reanalyze:
+            if STAGE_EMBED in stage_list and stage_embedders and not reanalyze and not identity_wait:
                 # в профиль добавили эмбеддер — досчитать его векторы на старых лицах (D-069);
                 # основной вектор и векторы, что уже есть, не пересчитываются
                 missing = multimodel.missing_embeddings(db, [e.name for e in stage_embedders])
                 shas = sorted({sha for faces in missing.values() for _, sha in faces})
                 if shas:
                     note(f"векторы лиц новых моделей: досчитать на {queue.requeue(shas, STAGE_EMBED)} картинках")
+            if STAGE_CLUSTER in stage_list and not reanalyze and not identity_wait:
+                # годные лица с вектором, но без персоны (стали годными после кластеризации снимка, ревью 4.12
+                # п. 10) — этап персон по их снимкам заново; проверка полноты показывает их же
+                from .completeness import eligible_without_person
+
+                loose = sorted({sha for _, sha in eligible_without_person(db, cfg.cluster_embedder)})
+                if loose:
+                    note(f"годные лица без персоны: в персоны снова {queue.requeue(loose, STAGE_CLUSTER)} картинок")
+                # негодные лица, оставшиеся в персонах (причина сменилась мимо этапа качества) — убрать (F1)
+                if clustering.membership_problems(db, cfg.cluster_embedder)["ineligible_in_persons"]:
+                    with db.transaction():
+                        members = [int(r["face_id"]) for r in db.query_all("SELECT face_id FROM face_person")]
+                        gone = clustering.sync_eligibility(db, members, now(), model=cfg.cluster_embedder)
+                        clustering.update_best_shots(db, now())
+                    note(f"негодные лица убраны из персон: {len(gone['detached'])}")  # type: ignore[arg-type]
             if reanalyze:
                 # пересчитать этап заново; ответы моделей — новой строкой (версия модели),
                 # ручные метки и решения не трогаются никогда
@@ -1834,13 +2060,27 @@ def run_analysis(
                 force_models=force_models,
                 pose_filter=flt,
                 height_meter=meter,
+                identity_wait=identity_wait,
+                gate=gate,
+                redetect=redetect,
             )
+            if redetect and STAGE_DETECT in stage_list and pipeline.detector is not None:
+                from . import redetect as redetect_mod
+
+                again = redetect_mod.requeue(db, queue, redetect_mod.current_version(pipeline.detectors),
+                                             limit=limit)
+                note(f"redetect: поиск лиц текущими детекторами заново на {again} картинках "
+                     "(ручные лица и метки остаются)")
             if any(st in stage_list for st in (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
                                                  STAGE_EMBED)) and not os.path.isdir(dataset_root):
                 raise DataDirMissing(
                     f"нет каталога датасета {os.path.abspath(dataset_root)}: проверьте "
                     "PHOTO_PARSER_DATA_DIR — иначе все картинки отбраковались бы как missing_file"
                 )
+            if STAGE_PREFILTER in stage_list and limit is None and not reanalyze:
+                # фото меньше минимального размера (настройки min_image_width / min_image_height) — в карантин
+                # до разбора: владелец их не хранит (задача F2 от владельца, 4.12)
+                summary["small_photos"] = _quarantine_small(db, collector_path, dataset_root, now, log)
             if STAGE_PREFILTER in stage_list:
                 summary["sync"] = pipeline.sync(collector_path)
                 if "error" in summary["sync"]:
@@ -1848,7 +2088,9 @@ def run_analysis(
                 if cfg.phash_threshold >= 0:  # --skip dedup / порог < 0 — поиск дублей выключен
                     summary["photo_dups_revived"] = _photo_dups_recheck(db, queue, dataset_root, now, log)
             do_recluster = recluster
-            if STAGE_CLUSTER in stage_list and not do_recluster:
+            if identity_wait:
+                do_recluster = False  # перекластеризация — только моделью личности
+            if STAGE_CLUSTER in stage_list and not do_recluster and not identity_wait:
                 # сменился эмбеддер личности (D-064: SFace → ArcFace), порог или пороги вторых моделей
                 # (D-NEW): основной вектор — из уже посчитанных, персоны — пересобрать (сети не гоняются)
                 reason = clustering.recluster_reason(db, cfg, now=now())
@@ -1867,6 +2109,8 @@ def run_analysis(
             if do_recluster and STAGE_CLUSTER not in stage_list:
                 summary["recluster"] = pipeline.recluster()
                 log(f"[+] recluster: {summary['recluster']}")
+            if gate is not None:
+                gate()  # поиск дублей фото и папки — тоже только когда сбор не идёт
             if STAGE_PREFILTER in stage_list and cfg.photo_dups_auto and cfg.phash_threshold >= 0 and limit is None:
                 # полные дубли фото (D-076): после этапов — у лучшей копии уже найдены лица, ручное
                 # с худшей переносится на них; идёт сбор — в следующий проход
@@ -1934,7 +2178,7 @@ def run_analysis(
                     summary["folders"] = folders.sync(
                         db, data_dir=dataset_root, collector_path=collector_path, out_dir=photos_dir(),
                         crop=folders.CropSettings.from_config(cfg), log=log,
-                        bg=_bg_settings(cfg))
+                        bg=_bg_settings(cfg), bg_seconds=FOLDERS_BG_SECONDS)
                     log(f"[+] папки {photos_dir()}: {summary['folders']}")
                 except Exception as exc:  # noqa: BLE001 — папки не роняют анализ
                     note(f"папки фото не обновлены: {type(exc).__name__}: {exc}")
@@ -1946,12 +2190,25 @@ def run_analysis(
             record: dict[str, Any] = {"last_pass": {"at": now(), "stages": stage_list, "full": full_pass}}
             if any(st in stage_list for st in (STAGE_DETECT, STAGE_VIDEO, STAGE_ATTRIBUTES)):
                 record["face_height_meter"] = meter is not None  # D-078: есть чем мерить высоту лица
+            if STAGE_DETECT in stage_list and pipeline.detector is not None:
+                # каким набором детекторов разобраны снимки: «лиц нет» уходит в карантин, только если снимок
+                # перепроверен им (F12)
+                from .redetect import MANIFEST_KEY, current_version
+
+                record[MANIFEST_KEY] = current_version(pipeline.detectors)
             if STAGE_ATTRIBUTES in stage_list:
                 record["attributes"] = {name: m.version for name, m in sorted(pipeline.attribute_models.items())}
                 record["attributes_skipped"] = skipped_models["attributes"]
             if STAGE_EMBED in stage_list:
                 record["embedders"] = [e.name for e in pipeline.embedders]
                 record["embedders_skipped"] = skipped_models["embed"]
+            if STAGE_EMBED in stage_list or STAGE_CLUSTER in stage_list:
+                # дашборд и проверка полноты: модель личности не загрузилась (с какого времени и почему)
+                before = (completeness.read_manifest(db).get("identity_wait") or {})
+                record["identity_wait"] = ({"model": cfg.cluster_embedder, "error": identity_wait,
+                                            "since": before.get("since") or now(), "at": now()}
+                                           if identity_wait else None)
+            summary["identity_wait"] = identity_wait or None
             if print_now is not None:
                 record["fingerprint"] = print_now
                 record["verified_at"] = now()
@@ -1975,6 +2232,20 @@ def run_analysis(
         level="ok",
     )
     return summary
+
+
+def _quarantine_small(db: Database, collector_path: str, data_dir: str, now: Callable[[], float],
+                      log: Callable[[str], None]) -> dict[str, Any]:
+    """Старт прохода: мелкие фото — в карантин (``housekeeping``). База сбора занята — одна короткая попытка
+    отступить, остальное — суточной уборкой или следующим проходом. Ошибка не роняет анализ."""
+    from . import housekeeping
+
+    try:
+        return housekeeping.quarantine_small(db, collector_path, data_dir=data_dir, now=now(), skip_busy=False,
+                                             retries=1, log=log)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[!] мелкие фото не убраны: {type(exc).__name__}: {exc}")
+        return {"error": f"{type(exc).__name__}: {exc}"}
 
 
 def _photo_dups_recheck(db: Database, queue: JobQueue, data_dir: str, now: Callable[[], float],

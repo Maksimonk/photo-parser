@@ -17,7 +17,12 @@ from . import protocol
 
 
 class ServiceError(RuntimeError):
-    pass
+    """Ошибка вызова сервиса; ``transient`` — сервис недоступен (нет связи, таймаут, 5xx, ключ не принят, лимит),
+    а не плохой запрос одного снимка."""
+
+    def __init__(self, message: str, *, transient: bool = True):
+        super().__init__(message)
+        self.transient = transient
 
 
 class Client:
@@ -43,7 +48,7 @@ class Client:
                 detail = json.loads(exc.read()).get("error")
             except Exception:  # noqa: BLE001
                 detail = exc.reason
-            raise ServiceError(f"сервис фона: HTTP {exc.code}: {detail}") from None
+            raise ServiceError(f"сервис фона: HTTP {exc.code}: {detail}", transient=exc.code >= 500 or exc.code in (401, 403, 429)) from None
         except (urllib.error.URLError, OSError) as exc:
             raise ServiceError(f"сервис фона недоступен ({self.url}): {exc}") from None
 

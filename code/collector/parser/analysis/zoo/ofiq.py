@@ -58,11 +58,9 @@ def ofiq_aligned(ctx: FaceContext) -> Optional[np.ndarray]:
 
 
 def _session(path: str):
-    import onnxruntime as ort
+    from ..models import ort_session
 
-    options = ort.SessionOptions()
-    options.log_severity_level = 3
-    return ort.InferenceSession(path, options, providers=["CPUExecutionProvider"])
+    return ort_session(path)
 
 
 # --- 3DDFA_V2: поворот головы ---------------------------------------------------------------

@@ -114,8 +114,9 @@ def set_selection(db: Database, face_id: int, value: Optional[str], *, reviewer:
         # дальше этап качества пересчитает всё заново по текущим порогам
         if new != current:
             db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (new, int(face_id)))
+            # лицо ↔ персона сразу (контракт F1): негодное — из персоны, «всё же годное» — снова в персоны
+            clustering.sync_eligibility(db, [int(face_id)], now)
         if new is not None and current is None:
-            clustering.detach_faces(db, [int(face_id)], now)
             close_face_flags(db, int(face_id), now)
         if new is None and current is not None:
             # годное лицо без ответов моделей (отсеяно до них) — досчитать атрибуты и позу
@@ -214,7 +215,7 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
         if small and most_severe(reason, REASON_TOO_SMALL) == REASON_TOO_SMALL and reason != REASON_TOO_SMALL:
             with db.transaction():
                 db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (REASON_TOO_SMALL, face_id))
-                clustering.detach_faces(db, [face_id], now, model=cfg.cluster_embedder)
+                clustering.sync_eligibility(db, [face_id], now, model=cfg.cluster_embedder)
                 close_face_flags(db, face_id, now)
                 queue.requeue_one(r["sha256"], STAGE_QUALITY)
             out["too_small"] += 1
@@ -222,6 +223,8 @@ def refilter(db: Database, cfg: AnalysisConfig, queue: Any, now: float) -> dict[
         if reason == REASON_TOO_SMALL and not small:
             with db.transaction():
                 db.execute("UPDATE faces SET reject_reason = NULL WHERE face_id = ?", (face_id,))
+                # снова годное: вектор есть — сразу в очередь персон (контракт F1), нет — embed
+                clustering.sync_eligibility(db, [face_id], now, model=cfg.cluster_embedder)
                 queue.requeue_one(r["sha256"], STAGE_ATTRIBUTES)
                 queue.requeue_one(r["sha256"], STAGE_POSE)
             out["returned"] += 1
