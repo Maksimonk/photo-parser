@@ -656,6 +656,11 @@ def _010_queue_order(db: Database) -> None:
         db.execute("ALTER TABLE links ADD COLUMN penalty INTEGER NOT NULL DEFAULT 0")
     db.execute(_LINKS_TODO_INDEX)
     _revive_transient_dead(db)
+    # разовая правка данных при update: «не страницы» в очереди → blocked с причиной (обратимо;
+    # запреты владельца добавит первый сбор — LinkRepository.sync_queue_rules при старте)
+    from .repository import LinkRepository
+
+    LinkRepository(db).apply_queue_rules(None)
 
 
 MIGRATIONS: tuple[Migration, ...] = (

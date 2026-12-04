@@ -70,7 +70,12 @@ def test_queue_order_migration_adds_penalty_index_and_revives_transient_dead(tmp
         db.execute("UPDATE links SET last_error = 'Error: Protocol error: Cannot navigate to invalid URL' "
                    "WHERE link_id = 2")
         db.execute("UPDATE links SET last_error = 'renderer exploded' WHERE link_id = 3")
+        _link(db, 4, "https://a.ru/p?active-tab=2", "a.ru/p?active-tab=2", "a.ru")
+        _link(db, 5, "https://a.ru/news/1", "a.ru/news/1", "a.ru")
         apply_migrations(db)
+        junk = db.query_one("SELECT status, last_error FROM links WHERE link_id = 4")
+        assert junk["status"] == "blocked" and junk["last_error"].startswith("не страница: ")
+        assert db.query_one("SELECT status FROM links WHERE link_id = 5")["status"] is None
         cols = {r["name"] for r in db.query_all("PRAGMA table_info(links)")}
         assert "penalty" in cols
         assert db.query_one("SELECT 1 AS x FROM sqlite_master WHERE name = 'idx_links_todo'") is not None
