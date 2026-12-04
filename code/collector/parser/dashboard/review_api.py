@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import io
 import os
 import threading
 import re
@@ -282,7 +283,10 @@ def _analysis_config() -> Any:
     return load_config(warn=lambda _m: None)
 
 
-EXPORT_NAME = re.compile(r"^faces-export-[0-9]{8}-[0-9]{6}\.zip$")
+# что можно скачать из каталога выгрузок: zip выгрузки и PDF «Отчёт по фону» (F15)
+EXPORT_NAME = re.compile(r"^(faces-export-[0-9]{8}-[0-9]{6}\.zip|background-report-[0-9]{8}-[0-9]{6}\.pdf)$")
+EXPORT_TYPES = {".zip": "application/zip", ".pdf": "application/pdf"}
+BEST_ZIP = "best.zip"  # папка export/best целиком — zip на лету
 
 
 def export_search(db: Database, params: dict[str, Any], ctx: Any,
@@ -360,6 +364,60 @@ def export_file(name: str) -> Optional[str]:
         return None
     path = os.path.join(export_dir(), name)
     return path if os.path.isfile(path) else None
+
+
+def export_type(path: str) -> str:
+    return EXPORT_TYPES.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
+
+
+def best_dir() -> Optional[str]:
+    from ..analysis.config import export_dir
+
+    folder = os.path.join(export_dir(), "best")
+    return folder if os.path.isdir(folder) else None
+
+
+class _ZipSink(io.RawIOBase):
+    """Поток для zipfile без seek: куски забирает генератор ответа (архив не собирается в памяти)."""
+
+    def __init__(self) -> None:
+        self.parts: list[bytes] = []
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        self.parts.append(bytes(data))
+        return len(data)
+
+    def take(self) -> bytes:
+        out = b"".join(self.parts)
+        self.parts.clear()
+        return out
+
+
+def best_zip_chunks(folder: str) -> Any:
+    """``export/best`` (лучшие кадры людей + manifest) — zip кусками; снимки уже сжаты — без сжатия.
+
+    Символьные ссылки пропускаются (только файлы самой папки)."""
+    import zipfile
+
+    sink = _ZipSink()
+    with zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(root, d)))
+            for name in sorted(files):
+                full = os.path.join(root, name)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    continue
+                arc = os.path.join("best", os.path.relpath(full, folder)).replace(os.sep, "/")
+                with open(full, "rb") as src, zf.open(arc, "w", force_zip64=True) as dst:
+                    for chunk in iter(lambda: src.read(1 << 20), b""):
+                        dst.write(chunk)
+                        if sum(len(p) for p in sink.parts) >= 1 << 20:
+                            yield sink.take()
+                yield sink.take()
+    yield sink.take()
 
 
 def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple[int, Any]]:

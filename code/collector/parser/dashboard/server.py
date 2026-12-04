@@ -748,8 +748,39 @@ def _recent_counts(db: Any, key: str) -> dict[str, int]:
     return out
 
 
+QUARANTINE_TTL = 300.0  # с: объём карантина файлов пересчитывается в фоне не чаще
+_quarantine_files: dict[str, Any] = {}
+_quarantine_lock = threading.Lock()
+
+
+def _quarantine_volume(data_dir: str) -> Optional[dict[str, Any]]:
+    """Объём карантина файлов для «Обзора» (``parser.quarantine_files.summary``): обход папок — в фоне, раз в
+    5 минут; ответ главной не ждёт. Модуля нет — None."""
+    now = time.monotonic()
+    with _quarantine_lock:
+        hit = _quarantine_files.get(data_dir)
+        busy = _quarantine_files.get(("busy", data_dir))
+        if (hit is None or now - hit[0] > QUARANTINE_TTL) and not busy:
+            _quarantine_files[("busy", data_dir)] = True
+
+            def refresh() -> None:
+                try:
+                    from .. import quarantine_files
+
+                    value = quarantine_files.summary(data_dir)
+                except Exception:  # noqa: BLE001 — модуля нет / папка недоступна
+                    value = None
+                with _quarantine_lock:
+                    _quarantine_files[data_dir] = (time.monotonic(), value)
+                    _quarantine_files.pop(("busy", data_dir), None)
+
+            threading.Thread(target=refresh, name="quarantine-volume", daemon=True).start()
+    return hit[1] if hit else None
+
+
 def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, Any]:
     payload = _empty_overview(db_path, data_dir, analysis_path)
+    payload["quarantine_files"] = _quarantine_volume(data_dir)
     db = _open_collector(db_path)
     if db is None:
         payload["analysis"]["total"] = analysis_db.count_rows(analysis_path)
@@ -1573,6 +1604,14 @@ def _make_handler(ctx: _DashboardContext):
             if path.startswith("/export/"):
                 from . import review_api
 
+                if path == "/export/" + review_api.BEST_ZIP:  # папка export/best целиком (F15)
+                    folder = review_api.best_dir()
+                    if folder is None:
+                        self._send_error(404, "папки export/best ещё нет — задача «Выгрузить лучшие кадры людей»")
+                        return
+                    self._send_stream("application/zip", review_api.best_zip_chunks(folder), {
+                        "Content-Disposition": f'attachment; filename="best-{time.strftime("%Y%m%d-%H%M%S")}.zip"'})
+                    return
                 archive = review_api.export_file(path[len("/export/"):])
                 if archive is None:
                     self._send_error(404, "not found")
@@ -1582,7 +1621,7 @@ def _make_handler(ctx: _DashboardContext):
                     with open(target, "rb") as fh:
                         yield from iter(lambda: fh.read(1 << 20), b"")
 
-                self._send_stream("application/zip", chunks(), {
+                self._send_stream(review_api.export_type(archive), chunks(), {
                     "Content-Disposition": f'attachment; filename="{os.path.basename(archive)}"'})
                 return
             if path.startswith(("/face_bg/", "/face_mask/")) and path.endswith((".png", ".jpg")):

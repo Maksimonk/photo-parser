@@ -1613,6 +1613,7 @@ def exports() -> dict[str, Any]:
                 stat = os.stat(path)
                 items.append({"name": name, "bytes": stat.st_size, "mtime": stat.st_mtime,
                               "at": time.strftime("%d.%m.%Y %H:%M", time.localtime(stat.st_mtime)),
+                              "kind": "pdf" if name.endswith(".pdf") else "zip",
                               "download": f"/export/{name}"})
     except OSError:
         pass
@@ -1627,6 +1628,7 @@ def exports() -> dict[str, Any]:
     best = os.path.join(folder, "best")
     return {"items": items[:50], "dir": os.path.abspath(folder),
             "best_dir": os.path.abspath(best) if os.path.isdir(best) else None,
+            "best_download": "/export/best.zip" if os.path.isdir(best) else None,
             "domains": {"path": dpath, "exists": domains is not None, "count": len(domains or []),
                         "list": domains or []}}
 
@@ -2658,6 +2660,41 @@ class QuarantineResumer:
         return self
 
 
+# --- карантин файлов и «пустые» шаблоны адресов (модули других частей — ленивым импортом) -----------
+
+
+def quarantine_files_view() -> dict[str, Any]:
+    """Объём карантина файлов (``parser.quarantine_files.summary``) — показать до «Очистить карантин»."""
+    try:
+        from .. import quarantine_files
+    except ImportError as exc:
+        raise ApiError(501, f"учёт карантина файлов недоступен в этой версии: {exc}") from None
+    return {**quarantine_files.summary(config.data_root()), "min_days": 30}
+
+
+def empty_patterns_view(ctx: Any, domain: str = "", limit: Optional[str] = None) -> dict[str, Any]:
+    """Шаблоны адресов без фото (F2, ``repository.empty_patterns``): страницы этого вида уходят в конец очереди."""
+    from ..db import repository
+
+    fn = getattr(repository, "empty_patterns", None)
+    if fn is None:
+        raise ApiError(501, "учёт пустых шаблонов адресов недоступен в этой версии")
+    try:
+        count = max(1, min(int(limit or 100), 1000))
+    except ValueError:
+        raise ApiError(400, "limit — число") from None
+    if not ctx.db_path or not os.path.isfile(ctx.db_path):
+        return {"items": [], "domain": domain or None}
+    from ..db.connection import Database
+
+    db = Database(ctx.db_path, read_only=True)
+    try:
+        items = fn(db, domain=domain.strip().lower() or None, limit=count)
+    finally:
+        db.close()
+    return {"items": items, "domain": domain or None}
+
+
 def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tuple[int, Any]]:
     if not path.startswith("/api/control/"):
         return None
@@ -2695,6 +2732,10 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, criteria_view(ctx)
         if route == "external":  # внешние базы ссылок (D-089)
             return 200, external_view()
+        if route == "quarantine-files":  # объём карантина файлов до очистки
+            return 200, quarantine_files_view()
+        if route == "empty-patterns":  # шаблоны адресов без фото (F2)
+            return 200, empty_patterns_view(ctx, _one(query, "domain") or "", _one(query, "limit"))
     except ApiError as exc:
         return exc.status, {"error": exc.message}
     return 404, {"error": "not found"}
