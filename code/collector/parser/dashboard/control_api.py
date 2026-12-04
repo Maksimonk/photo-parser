@@ -148,6 +148,8 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
                                        ("frames", "кадры с лицами"))),
         Param("no_profile", "flag", "Одноразовый браузер", "без профиля ~/.photo-parser/chrome-profile "
               "(входы на сайты не сохранятся)", flag="--no-profile"),
+        Param("max_attempts", "int", "Попыток на страницу", "после стольких падений подряд страница — dead; "
+              "пусто — 3", flag="--max-attempts", minimum=1, maximum=50, placeholder="3"),
     ]
     if workers:
         out.append(Param("browsers", "int", "Браузеров", "сколько отдельных браузеров (режим «вкладки»); пусто — 1. "
@@ -159,6 +161,8 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
                          "ждёт вас в своей вкладке; одну ссылку двое не откроют. Нужны отдельные окна — браузеров "
                          "N, вкладок 1. Больше 8 — может подвисать",
                          flag="--workers", minimum=1, maximum=64))
+        out.append(Param("fixed_tabs", "flag", "Сразу все вкладки",
+                         "без подбора числа вкладок по скорости загрузки (как --fixed-tabs)", flag="--fixed-tabs"))
         out.append(Param("per_site", "int", "Страниц одного сайта одновременно",
                          "пусто — 1 (вежливо). Больше 1 — быстрее, но нагрузка на сайт выше; сайты с "
                          "crawl-delay всё равно ограничат скорость; после 429 / капчи на сайте — снова 1 "
@@ -449,7 +453,37 @@ KIND_LIST: tuple[Kind, ...] = (
                    "тон кожи, цвет глаз, этничность — оценка моделей", flag="--include-sensitive")),
          conflict="analysis"),
     Kind("export_best", "export", "Выгрузить лучшие кадры людей",
-         "export/best/ + manifest.csv / json (python -m scraper export)", ("export",), conflict="analysis"),
+         "export/best/ + manifest.csv / json (python -m scraper export); скачать папкой zip — в «Выгрузках»",
+         ("export",), conflict="analysis"),
+    # --- то, что раньше было только в терминале (F15) ---
+    Kind("redetect", "analysis", "Повторный поиск лиц",
+         "Заново искать лица на уже разобранных снимках текущими детекторами (python -m scraper analyze "
+         "--redetect): рамки сопоставляются с прежними, ручная разметка сохраняется. Только по кнопке.",
+         ("analyze", "--redetect"), params=(_PROFILE,), conflict="analysis", long=True),
+    Kind("dedup_photos", "analysis", "Склеить полные дубли фото",
+         "Тот же снимок в другом размере или сжатии: лучшая копия остаётся, файлы остальных — в карантин "
+         "collector/deleted/ (python -m scraper dedup photos). Анализ делает это сам после прохода; идёт сбор — "
+         "отказ.", ("dedup", "photos"),
+         params=(Param("dry_run", "flag", "Только показать план", "ничего не менять", flag="--dry-run"),),
+         conflict="analysis", ok_codes=(0,)),
+    Kind("restore_deleted", "analysis", "Вернуть фото из карантина «лиц нет»",
+         "Файлы из папки карантина collector/deleted/<время>/ — на место, строки сбора снова «скачано»; "
+         "автоудаление их больше не трогает, анализ разберёт их заново (python -m scraper restore-deleted). "
+         "Идёт сбор — отказ.", ("restore-deleted",),
+         params=(Param("folder", "choice", "Папка карантина", "дата удаления — число фото", choices_from="deleted",
+                       required=True),),
+         conflict="analysis", build=lambda v: [["restore-deleted", _deleted_folder(v["folder"])]]),
+    Kind("quarantine_list", "service", "Карантин файлов: сколько места",
+         "Сколько файлов и места в карантине и сколько из них старше 30 дней (python -m scraper quarantine list)",
+         ("quarantine", "list")),
+    Kind("quarantine_purge", "service", "Очистить карантин файлов",
+         "Безвозвратно удалить файлы карантина старше N дней (python -m scraper quarantine purge --yes). Объём — "
+         "задачей «Карантин файлов: сколько места» или в «Обзоре»; моложе 30 дней не удаляется.",
+         ("quarantine", "purge"),
+         params=(Param("days", "int", "Старше, дней", "не меньше 30", minimum=30, maximum=3650, default=30,
+                       placeholder="30"),),
+         confirm="удалить",
+         build=lambda v: [["quarantine", "purge", "--older-than", f"{int(v.get('days') or 30)}d", "--yes"]]),
     # --- выбор моделей на открытых наборах ---
     Kind("pose_select", "bench", "Выбрать оценщик поворота головы",
          "Замер на AFLW2000-3D и выбор → configs/pose_selected.yaml (python -m scraper pose select)",
@@ -518,7 +552,59 @@ GROUPS = (("collect", "Сбор"), ("analysis", "Анализ лиц"), ("export
           ("service", "Обслуживание"))
 
 
+_DELETED_NAME = re.compile(r"^[0-9]{8}-[0-9]{6}(-[a-z0-9-]{1,32})?$")
+DELETED_CHOICES = 60  # папок карантина в списке «Вернуть фото» (новые сверху)
+_manifest_cache: dict[str, tuple[int, Optional[int]]] = {}
+
+
+def _deleted_root() -> str:
+    return os.path.join(config.collector_dir(), "deleted")
+
+
+def _deleted_folder(name: str) -> str:
+    """Имя папки из списка → абсолютный путь (только папки карантина ``collector/deleted/<время>``)."""
+    if not _DELETED_NAME.match(name or ""):
+        raise ValueError("папка карантина: выберите из списка")
+    return os.path.join(os.path.abspath(_deleted_root()), name)
+
+
+def deleted_choices() -> tuple[tuple[str, str], ...]:
+    """Папки карантина «лиц нет» (``manifest.json`` со списком ``files``), которые можно вернуть."""
+    root = _deleted_root()
+    try:
+        names = sorted((n for n in os.listdir(root) if _DELETED_NAME.match(n)), reverse=True)
+    except OSError:
+        return ()
+    out = []
+    for name in names:
+        path = os.path.join(root, name, "manifest.json")
+        try:
+            stamp = os.stat(path).st_mtime_ns
+        except OSError:
+            continue
+        hit = _manifest_cache.get(path)
+        if hit is None or hit[0] != stamp:  # списки бывают по мегабайту — разбирать один раз
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            files = doc.get("files") if isinstance(doc, dict) else None
+            hit = _manifest_cache[path] = (stamp, len(files) if isinstance(files, list) else None)
+        photos = hit[1]
+        if photos is None:
+            continue  # склеенные копии (D-076) так не возвращаются
+        when = name[6:8] + "." + name[4:6] + "." + name[:4] + " " + name[9:11] + ":" + name[11:13]
+        why = "автоматически" if name.endswith("-no-face") else "вручную"
+        out.append((name, f"{when} — {photos} фото ({why})"))
+        if len(out) >= DELETED_CHOICES:
+            break
+    return tuple(out)
+
+
 def _registry_choices(source: str) -> tuple[tuple[str, str], ...]:
+    if source == "deleted":
+        return deleted_choices()
     try:
         if source == "models":
             from ..analysis import models
@@ -790,7 +876,7 @@ def _runner_alive(task_id: str) -> bool:
 
 _PUBLIC = ("id", "kind", "title", "group", "conflict", "display", "status", "started_at", "running_at",
            "finished_at", "exit_code", "seconds", "stoppable", "soft_stop", "stop", "skipped_urls", "urls_count",
-           "params", "long", "error")
+           "params", "long", "error", "unit")
 
 
 def task_state(task_id: str) -> Optional[dict[str, Any]]:
@@ -815,6 +901,8 @@ def task_state(task_id: str) -> Optional[dict[str, Any]]:
     out["status"] = status
     out["stop"] = stop
     out["running"] = status in ("starting", "running", "stopping")
+    # «Повторить» (F14): параметры запуска сохранены (задачи с 04.12.2026)
+    out["retryable"] = isinstance(state.get("request"), dict) and state.get("kind") in KINDS
     try:
         out["log_size"] = os.path.getsize(base + ".log")
     except OSError:
@@ -868,7 +956,7 @@ def _prune() -> None:
     for task_id in ids[KEEP_TASKS:]:
         if _runner_alive(task_id):
             continue
-        for suffix in (".json", ".log", ".lock", ".stop", ".urls.txt"):
+        for suffix in (".json", ".log", ".lock", ".stop", ".urls.txt", ".input", ".env.json"):
             try:
                 os.remove(os.path.join(folder, task_id + suffix))
             except OSError:
@@ -963,19 +1051,136 @@ def _child_env(ctx: Any, values: dict[str, Any], kind: Kind) -> dict[str, str]:
     return env
 
 
-def start_task(kind_id: str, raw_params: Any, ctx: Any) -> dict[str, Any]:
+# --- сборы отдельным юнитом systemd (F11): рестарт службы дашборда их не гасит ---------------------------
+
+DETACHED_CONFLICTS = frozenset({"collector", "monitor"})  # сборы и бесконечный парсинг
+UNIT_PREFIX = "photo-parser-collect-"
+_systemd_probe: dict[str, Any] = {}
+
+
+def unit_name(task_id: str) -> str:
+    return UNIT_PREFIX + task_id
+
+
+def systemd_run_available() -> bool:
+    """Linux и сеанс systemd пользователя доступен (``systemctl --user``): сборы — отдельными юнитами.
+
+    ``PHOTO_PARSER_SYSTEMD_RUN=0`` — выключить (как раньше: дочерний процесс дашборда). На Mac и без
+    systemd — всегда как раньше. Ответ запоминается на 5 минут.
+    """
+    if os.environ.get("PHOTO_PARSER_SYSTEMD_RUN", "") == "0" or not sys.platform.startswith("linux"):
+        return False
+    hit = _systemd_probe.get("ok")
+    if hit is not None and time.monotonic() - hit[0] < 300:
+        return hit[1]
+    ok = False
+    if shutil.which("systemd-run") and shutil.which("systemctl"):
+        try:
+            ok = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True,
+                                timeout=10, stdin=subprocess.DEVNULL).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+    _systemd_probe["ok"] = (time.monotonic(), ok)
+    return ok
+
+
+def _launch_unit(unit: str, task_id: str, env: dict[str, str], title: str, log: Any) -> bool:
+    """Посредник задачи — юнитом ``systemd-run --user`` (свой cgroup: рестарт службы его не трогает).
+
+    Окружение задачи — файлом ``<id>.env.json`` (0600): ``systemd-run`` не передаёт окружение вызвавшего,
+    а в аргументах (и в ``systemctl show``) были бы видны ключи из .env. Не вышло — False (запуск как раньше).
+    """
+    base = os.path.join(tasks_dir(), task_id)
+    env_path = base + ".env.json"
+    try:
+        fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(env, fh, ensure_ascii=False)
+    except OSError:
+        return False
+    cmd = ["systemd-run", "--user", f"--unit={unit}", "--collect", "--quiet",
+           f"--description=photo-parser: {title}"[:200], "--", sys.executable, RUNNER, tasks_dir(), task_id]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = None
+        why = str(exc)
+    if proc is not None and proc.returncode == 0:
+        return True
+    if proc is not None:
+        why = (proc.stderr or proc.stdout or f"код {proc.returncode}").strip()[:300]
+    try:
+        os.remove(env_path)
+    except OSError:
+        pass
+    try:
+        log.write(f"[*] systemd-run не запустил задачу отдельным юнитом ({why}) — запускаю как обычно\n".encode())
+        log.flush()
+    except (OSError, ValueError):
+        pass
+    _systemd_probe.pop("ok", None)
+    return False
+
+
+def _kill_unit(unit: str) -> None:
+    """«Прервать» задачу-юнит: SIGKILL всему её cgroup (и браузерам в своих группах процессов)."""
+    try:
+        subprocess.run(["systemctl", "--user", "kill", "--signal=SIGKILL", unit], capture_output=True,
+                       timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _merge_monitor_sites(params: dict[str, Any]) -> dict[str, Any]:
+    """Список бесконечного парсинга из формы — слиянием, а не заменой (п. 5 ревью 04.12).
+
+    ``_merge: true`` — сайты формы добавляются к текущему списку (тот же домен — новые интервалы).
+    ``_base`` — список, который форма показала при открытии: убираются только сайты, которые вы убрали
+    из этого списка; добавленные с главной за это время (``quick-links``) остаются. Без обоих — как
+    раньше: список формы заменяет текущий.
+    """
+    from .. import monitor
+
+    merge, base = params.pop("_merge", None), params.pop("_base", None)
+    if merge is not True and not isinstance(base, str):
+        return params
+    given, _bad = monitor.parse_lines(str(params.get("sites") or ""))
+    if _bad:
+        return params  # validate объяснит, какая строка непонятна
+    current = monitor.load_sites()
+    given_by = {s.domain: s for s in given}
+    if merge is True:
+        removed: set[str] = set()
+    else:
+        before, _ = monitor.parse_lines(base)
+        removed = {s.domain for s in before} - set(given_by)
+    out = [given_by.pop(s.domain, s) for s in current if s.domain not in removed]
+    out += list(given_by.values())
+    params["sites"] = monitor.format_lines(out)
+    return params
+
+
+def start_task(kind_id: str, raw_params: Any, ctx: Any, *, resuming: bool = False) -> dict[str, Any]:
+    """Запустить задачу из белого списка. ``resuming`` — перезапуск после обновления (collect_resume): идущее
+    обновление (задача «Обновить программу», из которой это и вызвано) не мешает."""
     kind = KINDS.get(str(kind_id or ""))
     if kind is None:
         raise ApiError(400, "такой задачи нет в списке")
     if kind.confirm and (not isinstance(raw_params, dict) or raw_params.get("_confirm") != kind.confirm):
         raise ApiError(400, f"подтвердите: введите «{kind.confirm}»")
     params = {k: v for k, v in raw_params.items() if k != "_confirm"} if isinstance(raw_params, dict) else raw_params
+    if kind.id in ("monitor", "monitor_sites") and isinstance(params, dict):
+        params = _merge_monitor_sites(params)
+    request = json.loads(json.dumps(params, ensure_ascii=False, default=str)) if isinstance(params, dict) else {}
     try:
         values = validate(kind, params)
     except ValueError as exc:
         raise ApiError(400, str(exc)) from None
     with _start_lock:
-        reason = conflict_reason(kind, running_tasks())
+        running = running_tasks()
+        if resuming:
+            running = [t for t in running if t.get("conflict") != "upgrade"]
+        reason = conflict_reason(kind, running)
         if reason:
             raise ApiError(409, reason)
         os.makedirs(tasks_dir(), exist_ok=True)
@@ -1001,16 +1206,26 @@ def start_task(kind_id: str, raw_params: Any, ctx: Any) -> dict[str, Any]:
             "stoppable": kind.stoppable, "soft_stop": kind.soft_stop, "long": kind.long,
             "ok_codes": list(kind.ok_codes), "warn_codes": list(kind.warn_codes),
             "params": shown, "urls_count": len(links or []), "skipped_urls": skipped[:50],
+            "request": request,
         }
+        env = _child_env(ctx, values, kind)
+        unit = unit_name(task_id) if kind.conflict in DETACHED_CONFLICTS and systemd_run_available() else None
+        if unit:
+            state["unit"] = unit
         _write_json(base + ".json", state)
         try:
             log = open(base + ".log", "ab")
         except OSError as exc:
             raise ApiError(500, f"журнал задачи: {exc}") from None
         try:
-            subprocess.Popen([sys.executable, RUNNER, tasks_dir(), task_id], cwd=PROJECT_ROOT,
-                             env=_child_env(ctx, values, kind), stdin=subprocess.DEVNULL, stdout=log,
-                             stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+            if unit and not _launch_unit(unit, task_id, env, kind.title, log):
+                unit = None
+                state.pop("unit", None)
+                _write_json(base + ".json", state)
+            if not unit:
+                subprocess.Popen([sys.executable, RUNNER, tasks_dir(), task_id], cwd=PROJECT_ROOT,
+                                 env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                 stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
         except OSError as exc:
             state.update(status="failed", finished_at=time.time(), exit_code=127, error=str(exc))
             _write_json(base + ".json", state)
@@ -1023,6 +1238,34 @@ def start_task(kind_id: str, raw_params: Any, ctx: Any) -> dict[str, Any]:
     _prune()
     _status_cache.clear()
     return task_state(task_id) or state
+
+
+def retry_task(task_id: str, body: dict[str, Any], ctx: Any) -> dict[str, Any]:
+    """«Повторить задачу» (F14): та же задача с теми же параметрами — новой задачей (проверки — как у формы).
+
+    Бесконечный парсинг: сайты прежнего запуска добавляются к текущему списку, а не заменяют его. Задача с
+    подтверждением (обновление, очистка карантина) — снова нужно слово: ``{"confirm": "…"}``."""
+    state = task_state(task_id)
+    if state is None:
+        raise ApiError(404, "нет такой задачи")
+    if state["running"]:
+        raise ApiError(409, "задача ещё идёт")
+    raw = _read_json(_base(task_id) + ".json")
+    kind = KINDS.get(str(raw.get("kind") or ""))
+    request = raw.get("request")
+    if kind is None or not isinstance(request, dict):
+        raise ApiError(409, "у этой задачи не сохранены параметры запуска (запущена до обновления) — "
+                            "запустите её формой")
+    params = dict(request)
+    if kind.id in ("monitor", "monitor_sites"):
+        params["_merge"] = True
+    if kind.confirm:
+        params["_confirm"] = body.get("confirm")
+    out = start_task(kind.id, params, ctx)
+    from ..activity import log as activity_log
+
+    activity_log("control_retry", kind.id, f"{task_id} → {out.get('id')}", level="info")
+    return out
 
 
 def task_input(task_id: str, text: Any) -> dict[str, Any]:
@@ -1067,6 +1310,8 @@ def stop_task(task_id: str, mode: str) -> dict[str, Any]:
             pass
     elif mode == "kill":
         _kill_task_tree(runner)
+        if raw.get("unit"):
+            _kill_unit(str(raw["unit"]))
         _finalize_after_kill(task_id)
         if state.get("soft_stop") == "collector":
             # «Прервать» сбор — и его фоновый анализ (отдельная сессия: killpg до него не доходит),
@@ -2141,17 +2386,21 @@ def _update_worker(ctx: Any, wait_seconds: float, tick: float = 3.0) -> None:
 
 def update_view() -> dict[str, Any]:
     with _update_lock:
-        if _update.get("phase") in ("done", "failed") and time.time() - float(_update.get("started_at") or 0) > 3 * 3600:
+        if _update.get("phase") in ("done", "failed") and time.time() - float(
+                _update.get("finished_at") or _update.get("started_at") or 0) > 3 * 3600:
             _update.clear()
             _update["phase"] = "idle"  # итог старше трёх часов в шапке не висит
         view = dict(_update)
     task_id = view.get("task_id")
-    if view.get("phase") == "upgrading" and task_id:
+    if view.get("phase") in ("upgrading", "done", "failed") and task_id:
         state = task_state(task_id)
         if state is not None:
             view["task"] = {k: state.get(k) for k in ("id", "status", "running", "exit_code", "title")}
-            if not state.get("running"):
+            if view["phase"] == "upgrading" and not state.get("running"):
                 view["phase"] = "done" if state.get("status") in ("done", "warn") else "failed"
+                with _update_lock:  # итог — в состояние: через 3 часа он сам уйдёт из шапки
+                    if _update.get("task_id") == task_id and _update.get("phase") == "upgrading":
+                        _update.update(phase=view["phase"], finished_at=time.time())
     return view
 
 
@@ -2167,6 +2416,15 @@ def update_start(body: dict[str, Any], ctx: Any, *, wait_seconds: Optional[float
         _update.clear()
         _update.update(phase="stopping", started_at=time.time(), waiting=_busy_now())
     from ..activity import log as activity_log
+
+    try:  # что шло — перезапустит само обновление в конце (collect_resume, F11)
+        from ..collect_resume import save_running
+
+        saved = save_running(config.data_root())
+        with _update_lock:
+            _update["resume"] = saved
+    except Exception as exc:  # noqa: BLE001 — запись списка не мешает обновлению
+        activity_log("dashboard_update", "save_running", f"{type(exc).__name__}: {exc}"[:300], level="warn")
 
     activity_log("dashboard_update", "stop_all", ", ".join(_update.get("waiting") or [])[:300], level="info")
     threading.Thread(target=_update_worker, args=(ctx, UPDATE_WAIT_SECONDS if wait_seconds is None else wait_seconds),
@@ -2225,14 +2483,17 @@ def quick_links(body: dict[str, Any], ctx: Any) -> dict[str, Any]:
 # --- категории сайтов (D-099) ------------------------------------------------------------------
 
 
-def _categories_db(ctx: Any):
-    """База сбора для вкладки; таблиц категорий нет (база до обновления) — ApiError 409."""
+def _categories_db(ctx: Any, *, write: bool = True):
+    """База сбора для вкладки; таблиц категорий нет (база до обновления) — ApiError 409.
+
+    Просмотр — только на чтение (D-027: базу сбора пишет сбор; соединение на запись при закрытии могло
+    делать checkpoint посреди записи сбора)."""
     from ..db.connection import Database
     from .. import site_categories as sc
 
     if not ctx.db_path or not os.path.isfile(ctx.db_path):
         raise ApiError(409, "базы сбора ещё нет — сначала соберите что-нибудь")
-    db = Database(ctx.db_path)
+    db = Database(ctx.db_path, read_only=not write)
     if not sc._has_tables(db):
         db.close()
         raise ApiError(409, "база ещё не переведена на новую схему — запустите обновление или сбор")
@@ -2242,9 +2503,8 @@ def _categories_db(ctx: Any):
 def categories_view(ctx: Any, category: str = "", query: str = "") -> dict[str, Any]:
     from .. import site_categories as sc
 
-    db = _categories_db(ctx)
+    db = _categories_db(ctx, write=False)  # прежние списки вкладки (D-083) переносит запуск дашборда
     try:
-        sc.import_legacy(db)  # прежние списки вкладки (D-083) — один раз
         return {**sc.view(db, category=category or None, query=query), "doubt_below": sc.DOUBT_BELOW}
     finally:
         db.close()
@@ -2315,26 +2575,41 @@ def quarantine_view(ctx: Any) -> dict[str, Any]:
 
 def quarantine_resume(domain: Any, ctx: Any, *, wait_captcha: bool = True) -> dict[str, Any]:
     """Снять карантин домена и продолжить его сбор с места остановки (новый браузер, весь сайт)."""
+    out = quarantine_resume_many([domain], ctx, wait_captcha=wait_captcha)
+    return {"domain": out["domains"][0], "start_urls": out["start_urls"], "task": out["task"]}
+
+
+def quarantine_resume_many(domains: list[Any], ctx: Any, *, wait_captcha: bool = True,
+                           only_given: bool = False) -> dict[str, Any]:
+    """Снять карантин нескольких доменов и продолжить их сбор **одной** задачей (весь сайт).
+
+    ``only_given`` — без прежней очереди (``run --only-given``): только эти сайты; так идёт автопродолжение —
+    раньше оно запускало отдельный сбор с браузером на каждый домен и ещё дочищало всю очередь."""
     from ..captcha import quarantine
     from ..db.connection import Database
 
-    domain = str(domain or "").strip().lower()
+    names = [str(d or "").strip().lower() for d in domains]
     known = {d["domain"]: d for d in quarantine.view(ctx.db_path)}
-    if domain not in known:
-        raise ApiError(404, "этого домена нет в карантине")
+    missing = [d for d in names if d not in known]
+    if missing or not names:
+        raise ApiError(404, "этого домена нет в карантине" + (f": {missing[0]}" if missing else ""))
+    start: list[str] = []
     db = Database(ctx.db_path)
     try:
-        urls = quarantine.release(db, domain)
+        for domain in dict.fromkeys(names):
+            urls = quarantine.release(db, domain)
+            start += urls[:quarantine.MAX_START_URLS] or [known[domain]["stopped_url"] or f"https://{domain}/"]
     finally:
         db.close()
-    start = urls[:quarantine.MAX_START_URLS] or [known[domain]["stopped_url"] or f"https://{domain}/"]
     params: dict[str, Any] = {"urls": "\n".join(start), "whole_site": True, "wait_captcha": bool(wait_captcha)}
+    if only_given:
+        params["old_queue"] = False
     if not wait_captcha:
         # в фоне (автопродолжение, кнопка без «я у компьютера») — ни одного окна: браузер без окна, капча
         # не ждёт человека и не выводит окно вперёд — домен просто снова уходит в карантин
         params["window"] = "headless"
     task = start_task("collect", params, ctx)
-    return {"domain": domain, "start_urls": len(start), "task": task}
+    return {"domains": list(dict.fromkeys(names)), "start_urls": len(start), "task": task}
 
 
 class QuarantineResumer:
@@ -2351,21 +2626,21 @@ class QuarantineResumer:
 
         if load_settings().captcha_auto_resume is False:
             return []
-        started = []
         running = {t.get("id") for t in running_tasks()}
-        for d in quarantine.due(self.ctx.db_path):
-            if self.launched.get(d["domain"]) in running:
-                continue  # прошлый запуск ещё идёт
-            try:
-                out = quarantine_resume(d["domain"], self.ctx, wait_captcha=False)
-            except ApiError as exc:
-                from ..activity import log as activity_log
+        if any(task_id in running for task_id in self.launched.values()):
+            return []  # прошлое автопродолжение ещё идёт — новые истёкшие домены возьмёт следующее
+        due = [d["domain"] for d in quarantine.due(self.ctx.db_path)]
+        if not due:
+            return []
+        try:
+            out = quarantine_resume_many(due, self.ctx, wait_captcha=False, only_given=True)
+        except ApiError as exc:
+            from ..activity import log as activity_log
 
-                activity_log("captcha_quarantine_auto", d["domain"], exc.message, level="warn")
-                continue
-            self.launched[d["domain"]] = out["task"].get("id")
-            started.append(d["domain"])
-        return started
+            activity_log("captcha_quarantine_auto", ", ".join(due)[:200], exc.message, level="warn")
+            return []
+        self.launched = {d: out["task"].get("id") for d in out["domains"]}
+        return out["domains"]
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval):
@@ -2436,6 +2711,9 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
         match = re.fullmatch(r"tasks/([0-9a-f-]+)/input", route)
         if match:
             return 200, task_input(match.group(1), body.get("text"))
+        match = re.fullmatch(r"tasks/([0-9a-f-]+)/retry", route)
+        if match:
+            return 200, retry_task(match.group(1), body, ctx)
         if route == "background/stop":
             return 200, stop_background_analysis()
         if route == "parse-list":

@@ -103,7 +103,15 @@ def start_dashboard(
 
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
         bootstrap = initialize_database(db_path)
-        bootstrap.close()
+        try:  # прежние списки вкладки «Категории» (D-083) — один раз; сама вкладка читает базу только на чтение
+            from .. import site_categories
+
+            if site_categories._has_tables(bootstrap):
+                site_categories.import_legacy(bootstrap)
+        except Exception:  # noqa: BLE001 — перенос старого списка не мешает дашборду
+            pass
+        finally:
+            bootstrap.close()
         # схема анализа — один раз при старте: запросы страниц читают базу только на чтение
         from ..analysis_db import initialize_analysis_database
 
