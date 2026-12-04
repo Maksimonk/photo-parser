@@ -246,6 +246,7 @@ def acquire_collector(purpose: str, *, parallel: bool = True) -> "ProcessLock":
     try:
         lock = ProcessLock(base, purpose=purpose).acquire()
         os.environ["PHOTO_PARSER_COLLECTOR_LOCK"] = base
+        _forget_live(base)
         _tidy_quietly()
         return lock
     except LockBusy:
@@ -259,11 +260,19 @@ def acquire_collector(purpose: str, *, parallel: bool = True) -> "ProcessLock":
         except LockBusy:
             continue
         os.environ["PHOTO_PARSER_COLLECTOR_LOCK"] = path
+        _forget_live(path)
         print(f"[*] Уже идёт другой сбор — этот запускаю параллельно (сбор {n}, свои браузеры)", flush=True)
         _ = config  # путь своего сбора — config.collector_lock_path() в этом процессе и потомках
         _tidy_quietly()
         return lock
     raise first_busy  # type: ignore[misc]
+
+
+def _forget_live(path: str) -> None:
+    """Новый сбор с этим замком: параметры на ходу прошлого сбора (D-103) не наследуются."""
+    from .live_tune import clear
+
+    clear(path)
 
 
 # --- уборка run/ ---------------------------------------------------------------------------------
@@ -272,8 +281,9 @@ def acquire_collector(purpose: str, *, parallel: bool = True) -> "ProcessLock":
 # До папки ``run/`` всё это лежало рядом с базами (``database/``).
 _LOCK_NAMES = ("collector.lock", "dashboard.lock", "monitor.lock", "env_sync.lock", "analysis.lock",
                "analysis.follow.lock", "probes.lock")
-# ``.pace.jsonl`` / ``.tabs.json`` — скорость загрузки страниц и разрешённое число вкладок (D-101)
-_PLAIN_SUFFIXES = (".cdp.json", ".captcha", ".stop", ".pace.jsonl", ".tabs.json")
+# ``.pace.jsonl`` / ``.tabs.json`` — скорость загрузки страниц и разрешённое число вкладок (D-101);
+# ``.live.json`` — параметры сбора, изменённые на ходу (D-103)
+_PLAIN_SUFFIXES = (".cdp.json", ".captcha", ".stop", ".pace.jsonl", ".tabs.json", ".live.json")
 
 
 def _remove_if_free(path: str) -> bool:

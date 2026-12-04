@@ -1981,6 +1981,43 @@ class SiteRepository:
         row = self.get(domain)
         return float(row["backoff_until"] or 0) if row else until
 
+    def pause_manual(self, domain: str, seconds: float, *, reason: str) -> float:
+        """Пауза сайта вручную (D-103, ``scraper tune pause_domains=…``): надолго, до снятия; счётчики
+        ошибок не трогает. Метка — ``status='paused'``. Возвращает срок."""
+        if not domain:
+            return 0.0
+        self.ensure(domain)
+        until = _now() + max(0.0, float(seconds))
+        self.db.execute(
+            "UPDATE sites SET backoff_until = MAX(COALESCE(backoff_until, 0), ?), status = 'paused', "
+            "updated_at = ? WHERE domain = ?",
+            (until, _now(), domain),
+        )
+        activity_log("site_pause_manual", domain, reason, level="warn")
+        return until
+
+    def resume_manual(self, domain: str) -> bool:
+        """Снять паузу сайта (ручную и любую другую): ``backoff_until`` — нет. True — сайт был на паузе."""
+        if not domain:
+            return False
+        row = self.get(domain)
+        if row is None:
+            return False
+        was = float(row["backoff_until"] or 0) > _now() or row["status"] == "paused"
+        self.db.execute(
+            "UPDATE sites SET backoff_until = NULL, status = 'active', updated_at = ? WHERE domain = ?",
+            (_now(), domain),
+        )
+        if was:
+            activity_log("site_resume_manual", domain, "пауза снята вручную", level="ok")
+        return was
+
+    def manual_paused(self) -> list[str]:
+        """Сайты на паузе вручную (ещё действует)."""
+        rows = self.db.query_all(
+            "SELECT domain FROM sites WHERE status = 'paused' AND backoff_until > ? ORDER BY domain", (_now(),))
+        return [r["domain"] for r in rows]
+
     def paused_for(self, domain: str) -> float:
         """Сколько секунд ещё длится пауза домена (0 — не на паузе)."""
         if not domain:

@@ -276,13 +276,20 @@ def test_crawl_waits_out_locked_database(db, monkeypatch):
         calls["n"] += 1
         if calls["n"] == 2:  # первый выбор ссылки в цикле (1-й — проверка «есть ли что разбирать»)
             raise sqlite3.OperationalError("database is locked")
+        if calls["n"] == 3:  # так её отдаёт Database.execute: обёрнутой в свою DatabaseError
+            from parser.db.connection import DatabaseError
+
+            try:
+                raise sqlite3.OperationalError("database is locked")
+            except sqlite3.OperationalError as exc:
+                raise DatabaseError("SQL error: database is locked") from exc
         return real(*a, **kw)
 
     monkeypatch.setattr(links, "next_unparsed", flaky)
     seen = []
     crawl_site("https://a.ru/", visit=lambda u, d, f, record_hrefs=None: seen.append(u) or [],
                links=links, crawl_depth=1, resume=True, idle_wait_seconds=0)
-    assert seen == ["https://a.ru/1"] and calls["n"] >= 3
+    assert seen == ["https://a.ru/1"] and calls["n"] >= 4
 
 
 def test_browser_restart_limit_is_per_window(monkeypatch):

@@ -116,6 +116,23 @@ class DomainThrottle:
             self._state[domain] = state
         return state
 
+    def set_min_delay(self, value: float) -> None:
+        """Пауза между страницами сайта изменена на ходу (D-103): нижняя граница всех доменов пересчитывается
+        (crawl-delay robots.txt по-прежнему сильнее), выученная пауза домена — не ниже новой границы и не
+        выше прежней, если границу опустили."""
+        with self._lock:
+            old = self.min_delay
+            self.min_delay = max(0.0, float(value))
+            self.max_delay = max(self.max_delay, self.min_delay)
+            self._floor.clear()
+            for domain, state in self._state.items():
+                floor = self._floor_for(domain, f"https://{domain}/")
+                if self.min_delay < old:
+                    state.delay = max(floor, min(state.delay, floor + max(0.0, state.delay - old)))
+                else:
+                    state.delay = max(floor, state.delay)
+            self._lock.notify_all()
+
     def snapshot(self) -> dict[str, dict[str, float]]:
         with self._lock:
             return {

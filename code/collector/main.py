@@ -18,7 +18,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Optional
 
-from parser import config, tabs_pace
+from parser import config, live_tune, tabs_pace
 from parser.block import load_policy, notify_blocked
 from parser.browser import (
     _run_capture_on_page,
@@ -1111,6 +1111,20 @@ def _run_capture_locked(args, images, runs, links) -> int:
         print(f"[*] Вкладка {pace_slot + 1}: сейчас работают {allowed} вкладок (подбор по скорости загрузки) "
               "— уступаю место; при разгоне координатор поднимет её снова", flush=True)
         return True
+
+    # параметры на ходу (D-103): файл ``<замок>.live.json`` своего сбора — перед каждой страницей;
+    # бесконечный парсинг (stop_override) — отдельная история, общий файл сбора его не трогает
+    defaults = build_parser()
+    tuner = live_tune.RunTuner(
+        None if getattr(args, "stop_override", None) else live_tune.LiveReader(),
+        page_kwargs=page_kwargs, throttle=throttle, per_site=per_site, max_pages=max_pages,
+        max_images=int(args.max_images or 0), depth=crawl_depth, whole_site=same_domain_only,
+        time_limit=time_limit, run_started_at=run_started_at, started=started,
+        page_defaults={"settle_ms": defaults.get_default("settle_ms"), "wait_ms": defaults.get_default("wait_ms"),
+                       "quiet_ms": defaults.get_default("quiet_ms"),
+                       "scroll_passes": defaults.get_default("scroll_passes")},
+        log=lambda line: print(line, flush=True),
+    )
     page_seconds: list[float] = []
     browser_memory_mb: list[float] = []
     crawl_stats = None
@@ -1135,14 +1149,14 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 raise DiskLow(f"свободно {free} МБ < {min_free_mb} МБ на {store.all_dir}")
 
         def visit(url: str, depth: int, is_first: bool, record_hrefs=None):
-            if time_limit is not None and time.monotonic() - started >= time_limit:
+            if tuner.timed_out():
                 raise TimeLimitReached("лимит времени прогона исчерпан")
             check_disk()
             capture.page_url = url
             # глубина обхода: «1/3» — ссылка первого уровня из трёх; «весь сайт» — без предела глубины
             # (внутри это 1 000 000 — UNLIMITED_DEPTH, человеку число ни к чему)
-            level = (f"глубина {depth}, весь сайт" if crawl_depth >= UNLIMITED_DEPTH
-                     else f"глубина {depth}/{crawl_depth}")
+            level = (f"глубина {depth}, весь сайт" if tuner.depth >= UNLIMITED_DEPTH
+                     else f"глубина {depth}/{tuner.depth}")
             print(f"[*] Страница ({level}): {url}")
 
             def remember(next_page) -> None:
@@ -1298,11 +1312,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     ),
                     stop=lambda: bool(
                         stop_or_orphan()
-                        or (args.max_images and len(store.saved) >= args.max_images)
-                        or (
-                            time_limit is not None
-                            and time.monotonic() - started >= time_limit
-                        )
+                        or (tuner.max_images and len(store.saved) >= tuner.max_images)
+                        or tuner.timed_out()
                     ),
                     owner=owner,
                     lease_seconds=_page_deadline(args) + 300,
@@ -1317,6 +1328,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     batch_id=batch_id,
                     yield_turn=yield_turn if worker_mode else None,
                     follow_queue=follow_queue,
+                    tune=tuner.refresh,
                 )
         # страницы разобраны: браузер больше не нужен (загрузки идут по HTTP) — окно / вкладка
         # закрываются сейчас, а не после докачки
@@ -1343,8 +1355,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
         if yielded:
             exit_code = EXIT_YIELDED
         elif worker_mode and crawl_stats is not None and (
-            crawl_stats.pages >= max(1, max_pages)
-            or (args.max_images and len(store.saved) >= args.max_images)
+            crawl_stats.limit_reached
+            or (tuner.max_images and len(store.saved) >= tuner.max_images)
         ):
             exit_code = EXIT_LIMIT  # свой лимит исчерпан: координатор это место не поднимает
     except (CrawlInterrupted, KeyboardInterrupt) as exc:
