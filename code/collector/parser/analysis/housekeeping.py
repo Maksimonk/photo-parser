@@ -320,7 +320,13 @@ def quarantine_small(adb: Optional[Database], collector_path: str, *, data_dir: 
 def quarantine_no_face(adb: Database, collector_path: str, *, data_dir: str, now: float,
                        quarantine_root: Optional[str] = None, sleep: Callable[[float], None] = time.sleep,
                        log: Callable[[str], None] = lambda _m: None) -> dict[str, Any]:
+    from .photo_base import auto_candidates
+
     picked = no_face_candidates(adb, collector_path, data_dir=data_dir, now=now)
+    stale = len(auto_candidates(adb, collector_path, stale=True)) if os.path.isfile(collector_path) else 0
+    if stale:
+        log(f"[*] уборка: лиц нет: {stale} снимков разобраны прежним набором детекторов — ждут перепроверки "
+            "(analyze --redetect), не тронуты")
     res = quarantine_in_batches(collector_path, picked.shas, data_dir=data_dir, now=now, tag=NO_FACE_TAG,
                                 reason=NO_FACE_REASON, quarantine_root=quarantine_root, sleep=sleep,
                                 log=log) if picked.shas else {}

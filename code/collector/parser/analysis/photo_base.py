@@ -198,12 +198,31 @@ _AUTO_ONLY = f"""
 """
 
 
-def auto_candidates(db: Database, collector_path: str) -> list[int]:
-    """Номера снимков, которые автоудаление (D-078) убрало бы сейчас."""
+# «лиц нет» — только перепроверенные текущим набором детекторов (F12): разобранные прежним набором ждут
+# ``analyze --redetect``
+_CHECKED = "(SELECT a.detector_version FROM analysis_images a WHERE a.sha256 = p.sha256) IS ?"
+
+
+def auto_candidates(db: Database, collector_path: str, *, detector_version: Optional[str] = None,
+                    stale: bool = False) -> list[int]:
+    """Номера снимков, которые автоудаление (D-078) убрало бы сейчас.
+
+    ``detector_version`` — текущий набор детекторов (не задан — записанный последним проходом с поиском
+    лиц; прохода не было — без проверки). ``stale`` — наоборот: «лиц нет» по прежнему набору детекторов."""
     if not _attach(db, collector_path):
         return []
-    rows = db.query_all(f"SELECT p.image_id FROM ({_BASE}) p WHERE {KINDS['no_face'][1]} AND {_AUTO_ONLY} "
-                        "ORDER BY p.image_id")
+    if detector_version is None:
+        from .redetect import checked_version
+
+        detector_version = checked_version(db)
+    where = f"{KINDS['no_face'][1]} AND {_AUTO_ONLY}"
+    params: list[Any] = []
+    if detector_version:
+        where += f" AND {'NOT ' if stale else ''}{_CHECKED}"
+        params.append(detector_version)
+    elif stale:
+        return []
+    rows = db.query_all(f"SELECT p.image_id FROM ({_BASE}) p WHERE {where} ORDER BY p.image_id", params)
     return [int(r["image_id"]) for r in rows]
 
 

@@ -705,7 +705,9 @@ class Pipeline:
     def _detect(self, job: Job, stats: StageStats) -> None:
         assert self.detector is not None
         row = self._image_row(job.sha256)
-        if row is None or row["status"] == IMAGE_REJECTED:
+        # --redetect (F12): «лиц нет» — перепроверить текущими детекторами
+        recheck = self.redetect and row is not None and row["reject_reason"] == REASON_NO_FACE
+        if row is None or (row["status"] == IMAGE_REJECTED and not recheck):
             self._complete(job)
             stats.done += 1
             return
@@ -765,6 +767,10 @@ class Pipeline:
             det_name, det_version = self.detector.name, self.detector.version
             faces = [(det, self._relevance_reason(det, bgr)) for det in detections]
         now = self.now()
+        if self.redetect and existing and int(existing["n"]):
+            self._merge_redetected(job, row, faces, heights, consensus, per_model, det_name, det_version, now,
+                                   stats)
+            return
         face_ids: list[int] = []
         with self.db.transaction():
             for (det, reason), (height, height_src) in zip(faces, heights, strict=True):
@@ -830,6 +836,103 @@ class Pipeline:
             stats.rejected[REASON_NO_FACE] += 1
         for _, reason in faces:
             stats.faces[reason or "ok"] += 1
+
+    def _insert_face(self, job: Job, row: Any, det: Detection, reason: Optional[str], height: Optional[float],
+                     height_src: Optional[str], det_name: str, det_version: str, now: float) -> int:
+        cursor = self.db.execute(
+            "INSERT INTO faces (sha256, image_id, x, y, w, h, landmarks_json, det_score, detector, "
+            "detector_version, reject_reason, created_at, face_height_px, face_height_src, frame_height_px) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (job.sha256, row["image_id"], det.x, det.y, det.w, det.h,
+             json.dumps(det.landmarks_list()) if det.landmarks is not None else None, det.score, det_name,
+             det_version, reason, now, None if height is None else round(height, 1), height_src,
+             det.frame_height_px))
+        return int(cursor.lastrowid)
+
+    def _merge_redetected(self, job: Job, row: Any, faces: list[tuple[Detection, Optional[str]]],
+                          heights: list[tuple[Optional[float], Optional[str]]], consensus: Any,
+                          per_model: dict[str, tuple[str, list[Detection]]], det_name: str, det_version: str,
+                          now: float, stats: StageStats) -> None:
+        """``analyze --redetect`` (F12): новые рамки — к старым лицам по IoU, ручное не трогается."""
+        from . import redetect
+
+        old = self.db.query_all("SELECT face_id, x, y, w, h, reject_reason, detector FROM faces "
+                                "WHERE sha256 = ? ORDER BY face_id", (job.sha256,))
+        manual = redetect.manual_faces(self.db, job.sha256)
+        pairs = dict((j, i) for i, j in redetect.match(
+            [(r["x"], r["y"], r["w"], r["h"]) for r in old], [(d.x, d.y, d.w, d.h) for d, _ in faces]))
+        face_ids: list[int] = []
+        counts = {"kept": 0, "added": 0, "gone": 0, "manual": 0}
+        with self.db.transaction():
+            for j, ((det, reason), (height, height_src)) in enumerate(zip(faces, heights, strict=True)):
+                if j not in pairs:
+                    face_ids.append(self._insert_face(job, row, det, reason, height, height_src, det_name,
+                                                      det_version, now))
+                    counts["added"] += 1
+                    continue
+                prev = old[pairs[j]]
+                face_id = int(prev["face_id"])
+                face_ids.append(face_id)
+                counts["kept"] += 1
+                if prev["detector"] == "manual":
+                    continue  # нарисовано человеком — рамка его
+                current = prev["reject_reason"]
+                if face_id in manual:
+                    new_reason = current  # ручные метки и решения — причина не меняется
+                else:
+                    new_reason = most_severe(None if current in redetect.DETECTION_REASONS else current, reason)
+                self.db.execute(
+                    "UPDATE faces SET x = ?, y = ?, w = ?, h = ?, landmarks_json = ?, det_score = ?, detector = ?, "
+                    "detector_version = ?, reject_reason = ?, face_height_px = ?, face_height_src = ?, "
+                    "frame_height_px = ? WHERE face_id = ?",
+                    (det.x, det.y, det.w, det.h,
+                     json.dumps(det.landmarks_list()) if det.landmarks is not None else None, det.score,
+                     det_name, det_version, new_reason, None if height is None else round(height, 1), height_src,
+                     det.frame_height_px, face_id))
+            matched_old = set(pairs.values())
+            gone = []
+            for i, prev in enumerate(old):
+                if i in matched_old or prev["detector"] == "manual":
+                    continue
+                if int(prev["face_id"]) in manual:
+                    counts["manual"] += 1  # текущие детекторы его не видят, но человек его размечал — оставить
+                    continue
+                if prev["reject_reason"] != REASON_NOT_FACE:
+                    gone.append(int(prev["face_id"]))
+            for face_id in gone:
+                # не удаляется: текущие детекторы лица не видят — «не лицо» (вернуть можно разметкой)
+                self.db.execute("UPDATE faces SET reject_reason = ? WHERE face_id = ?", (REASON_NOT_FACE, face_id))
+                multimodel.close_face_flags(self.db, face_id, now)
+            counts["gone"] = len(gone)
+            clustering.sync_eligibility(self.db, [int(r["face_id"]) for r in old] + face_ids, now,
+                                        model=self.primary)
+            if consensus is not None:
+                matched = list(zip(face_ids, consensus, strict=True))
+                multimodel.store_detections(self.db, job.sha256, per_model, matched, now)
+            real = self.db.query_one(
+                f"SELECT COUNT(*) AS n FROM faces WHERE sha256 = ? AND COALESCE(reject_reason, '') NOT IN "
+                f"({','.join('?' * len(NOT_REAL_FACES))})", (job.sha256, *sorted(NOT_REAL_FACES)))
+            total = self.db.query_one("SELECT COUNT(*) AS n FROM faces WHERE sha256 = ?", (job.sha256,))
+            has_real = bool(real and int(real["n"]))
+            self.db.execute(
+                "UPDATE analysis_images SET face_count = ?, detector = ?, detector_version = ?, status = ?, "
+                "reject_reason = ?, analyzed_at = ? WHERE sha256 = ?",
+                (int(total["n"]) if total else 0, det_name, det_version, IMAGE_DONE,
+                 None, now, job.sha256))
+            # позы и ответы моделей новых лиц, годность всех — заново (выполненные задания тоже)
+            for stage in (STAGE_POSE, STAGE_ATTRIBUTES, STAGE_QUALITY):
+                self.queue.requeue_one(job.sha256, stage)
+            self.queue.complete(job)
+        stats.done += 1
+        for key, value in counts.items():
+            if value:
+                stats.faces[f"redetect_{key}"] += value
+        if not has_real:
+            stats.faces["redetect_no_real_face"] += 1
+        if counts["gone"] or counts["added"]:
+            self.log(f"[*] redetect {job.sha256[:12]}: лица остались {counts['kept']}, новые {counts['added']}, "
+                     f"не найдены текущими детекторами {counts['gone']}"
+                     + (f", с ручной разметкой оставлены {counts['manual']}" if counts["manual"] else ""))
 
     # --- video: кадры с лицами → картинки анализа ---------------------------------------------
 
@@ -1670,6 +1773,7 @@ def run_analysis(
     retry_failed_hours: Optional[float] = None,
     height_meter: Optional[Any] = None,
     gate: Optional[Callable[[], None]] = None,
+    redetect: bool = False,
 ) -> dict[str, Any]:
     """Прогнать этапы анализа и вернуть сводку (словарь, пригодный для JSON).
 
@@ -1682,7 +1786,8 @@ def run_analysis(
     раньше стольких часов назад, — ещё одна попытка (проверка полноты, D-069). ``height_meter`` —
     измеритель высоты лица (D-078, тесты); не передан — MediaPipe, если модели не подставлены.
     ``gate`` — режим idle: вызывается перед каждым снимком и перед поиском дублей фото и папками; ждёт,
-    пока идёт сбор (вне транзакций — замок записи базы не держится).
+    пока идёт сбор (вне транзакций — замок записи базы не держится). ``redetect`` — ``analyze --redetect``
+    (F12): снимки, разобранные другим набором детекторов, и «лиц нет» — поиск лиц заново (``redetect.py``).
 
     В конце проход записывает в ``analysis_state``, какими моделями он шёл, а полный — ещё и
     отпечаток кода, весов и настроек (``completeness``): по нему проверка полноты видит правки.
@@ -1942,7 +2047,15 @@ def run_analysis(
                 height_meter=meter,
                 identity_wait=identity_wait,
                 gate=gate,
+                redetect=redetect,
             )
+            if redetect and STAGE_DETECT in stage_list and pipeline.detector is not None:
+                from . import redetect as redetect_mod
+
+                again = redetect_mod.requeue(db, queue, redetect_mod.current_version(pipeline.detectors),
+                                             limit=limit)
+                note(f"redetect: поиск лиц текущими детекторами заново на {again} картинках "
+                     "(ручные лица и метки остаются)")
             if any(st in stage_list for st in (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
                                                  STAGE_EMBED)) and not os.path.isdir(dataset_root):
                 raise DataDirMissing(
@@ -2062,6 +2175,12 @@ def run_analysis(
             record: dict[str, Any] = {"last_pass": {"at": now(), "stages": stage_list, "full": full_pass}}
             if any(st in stage_list for st in (STAGE_DETECT, STAGE_VIDEO, STAGE_ATTRIBUTES)):
                 record["face_height_meter"] = meter is not None  # D-078: есть чем мерить высоту лица
+            if STAGE_DETECT in stage_list and pipeline.detector is not None:
+                # каким набором детекторов разобраны снимки: «лиц нет» уходит в карантин, только если снимок
+                # перепроверен им (F12)
+                from .redetect import MANIFEST_KEY, current_version
+
+                record[MANIFEST_KEY] = current_version(pipeline.detectors)
             if STAGE_ATTRIBUTES in stage_list:
                 record["attributes"] = {name: m.version for name, m in sorted(pipeline.attribute_models.items())}
                 record["attributes_skipped"] = skipped_models["attributes"]

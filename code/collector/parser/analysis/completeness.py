@@ -531,7 +531,11 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
         return [Item("no_face_delete", "Фото без лиц ждут автоудаления (в карантин)",
                      len(auto_candidates(db, collector_path)), "best",
                      detail="удаляются после прохода анализа (во время сбора — после него) и суточной уборкой в 04:00 "
-                            "(она — и во время сбора, малыми пакетами)")]
+                            "(она — и во время сбора, малыми пакетами)"),
+                # «лиц нет» по прежнему набору детекторов — в карантин только после перепроверки (F12)
+                Item("no_face_old_detector", "Фото без лиц разобраны прежним набором детекторов",
+                     len(auto_candidates(db, collector_path, stale=True)), "detect", kind="unable",
+                     detail="в карантин не уходят, пока их не перепроверит текущий набор: analyze --redetect")]
 
     def changed_items() -> list[Item]:
         changes = fingerprint_changes(manifest.get("fingerprint"), fingerprint(cfg))

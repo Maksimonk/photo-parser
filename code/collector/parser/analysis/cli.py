@@ -85,6 +85,10 @@ def register(subparsers: Any) -> None:
                          help="следить за сбором: проходить по новым фото, пока он идёт, затем "
                               "последний проход и выход (так сбор запускает фоновый анализ); "
                               "--only/--skip — только для первого прохода")
+    analyze.add_argument("--redetect", action="store_true",
+                         help="искать лица заново текущими детекторами там, где снимок разобран другим их набором, "
+                              "и на снимках «лиц нет»: рамки сопоставляются со старыми (IoU ≥ 0.5), ручные лица и "
+                              "метки остаются, лица, которых детекторы больше не видят, — «не лицо» (не удаляются)")
     analyze.add_argument("--idle", action="store_true",
                          help="с --follow: режим idle — проходы только пока сбор не идёт; начался сбор — пауза "
                               "после текущего снимка, кончился — продолжить (так запускает настройка "
@@ -428,6 +432,7 @@ def cmd_analyze(args: argparse.Namespace, *, out: Callable[[str], None] = print)
             analysis_db=analysis_db,
             log=human,
             retry_failed_hours=getattr(args, "retry_failed_hours", None),
+            redetect=bool(getattr(args, "redetect", False)),
         )
     except AnalysisLockedError as exc:
         human(f"[!] {exc}")
