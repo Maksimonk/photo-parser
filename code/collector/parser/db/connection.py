@@ -93,6 +93,8 @@ class Database:
             ("temp_store", "MEMORY"),
             # 64 МБ страничного кэша: хватает на индексы при десятках млн строк
             ("cache_size", "-65536"),
+            # после контрольной точки -wal обрезается до 64 МБ, а не остаётся размером с пик записи
+            ("journal_size_limit", "67108864"),
         ]
         for name, value in pragmas:
             try:
@@ -170,6 +172,10 @@ class Database:
         with self._lock:
             outermost = self._depth == 0
             if outermost:
+                if self.conn.in_transaction:
+                    # хвост прошлой неудачи (COMMIT упал вне этого объекта, ручной BEGIN): иначе
+                    # «cannot start a transaction within a transaction» до перезапуска процесса
+                    self._rollback_quietly()
                 self.conn.execute("BEGIN IMMEDIATE")
             self._depth += 1
             try:
@@ -177,12 +183,30 @@ class Database:
             except BaseException:
                 self._depth -= 1
                 if outermost:
-                    self.conn.execute("ROLLBACK")
+                    # SQLite сам откатывает транзакцию при «database or disk is full», I/O-ошибке и
+                    # т. п.: ROLLBACK без открытой транзакции дал бы «cannot rollback» и подменил бы
+                    # настоящую причину
+                    self._rollback_quietly()
                 raise
             else:
                 self._depth -= 1
                 if outermost:
-                    self.conn.execute("COMMIT")
+                    try:
+                        self.conn.execute("COMMIT")
+                    except sqlite3.Error as e:
+                        # COMMIT не прошёл (отложенный внешний ключ, диск полон, база занята): транзакция
+                        # может остаться открытой — откатить, чтобы соединение могло начинать новые
+                        self._rollback_quietly()
+                        raise DatabaseError(f"COMMIT не прошёл: {e}") from e
+
+    def _rollback_quietly(self) -> None:
+        """Откатить, только если транзакция открыта; ошибка отката не заслоняет исходную."""
+        if not self.conn.in_transaction:
+            return
+        try:
+            self.conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
 
     # --- жизненный цикл ------------------------------------------------------
 
@@ -191,7 +215,9 @@ class Database:
             if not self.read_only:
                 try:
                     # даёт планировщику свежую статистику для следующих запусков
-                    # (только у пишущего соединения: чтение базу не трогает)
+                    # (только у пишущего соединения: чтение базу не трогает); analysis_limit — на
+                    # SQLite < 3.46 без него optimize мог запустить полный ANALYZE под замком записи
+                    self.conn.execute("PRAGMA analysis_limit=400")
                     self.conn.execute("PRAGMA optimize")
                 except sqlite3.Error:
                     pass
