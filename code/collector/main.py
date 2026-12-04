@@ -61,7 +61,7 @@ from parser.menu import run_clean_all, run_menu, run_set_clean_password
 from parser.network_capture import NetworkImageCapture
 from parser.settings import UNLIMITED_DEPTH, default_min_image_size, load_settings
 from parser.activity import log as activity_log
-from parser.queuefile import begin_queue_run, import_queue, print_import_result
+from parser.queuefile import QueueFileFollower, begin_queue_run, import_queue, print_import_result
 from parser.console import install as install_console
 from parser.dashboard import launch_dashboard, wait_until_interrupt
 from parser.errors import dump_to_terminal, report, report_exc
@@ -1268,6 +1268,9 @@ def _run_capture_locked(args, images, runs, links) -> int:
             else:
                 visit(args.url, 0, True)
         else:
+            # разбор очереди без пачки: queue.txt, дописанный во время сбора, — в этот же сбор (D-102)
+            follow_queue = (QueueFileFollower(links) if getattr(args, "resume", False) and batch_id is None
+                            and not queue_only else None)
             stopper = PageStop()
             with stopper:
                 crawl_stats = crawl_site(
@@ -1307,6 +1310,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     solo_since=run_started_at,
                     batch_id=batch_id,
                     yield_turn=yield_turn if worker_mode else None,
+                    follow_queue=follow_queue,
                 )
         # страницы разобраны: браузер больше не нужен (загрузки идут по HTTP) — окно / вкладка
         # закрываются сейчас, а не после докачки
@@ -1445,8 +1449,13 @@ def _config_snapshot(args) -> str:
         "channel", "scroll_passes", "settle_ms", "wait_ms", "quiet_ms", "idle_rounds",
         "max_scrolls", "max_scroll_seconds", "humanize", "captcha_assist", "max_attempts",
         "min_image_side", "min_image_width", "min_image_height", "max_image_mb", "unattended", "queue_only",
+        # пачка --only-given: досбор другого сбора не забирает ссылки идущей пачки (D-102)
+        "batch_id",
     )
-    return json.dumps({k: getattr(args, k, None) for k in keys}, ensure_ascii=False, default=str)
+    data = {k: getattr(args, k, None) for k in keys}
+    # замок своего сбора (collector.lock / .runN) — по нему дашборд сопоставляет прогон и сбор
+    data["collect_lock"] = os.path.basename(config.collector_lock_path())
+    return json.dumps(data, ensure_ascii=False, default=str)
 
 
 def _percentile(values: list[float], q: float) -> Optional[float]:

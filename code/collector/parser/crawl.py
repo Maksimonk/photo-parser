@@ -28,6 +28,8 @@ from .stopkey import pause_keys
 RETRY_BASE_SECONDS = 60.0
 # сколько раз подряд можно перезапустить упавший браузер на одной странице
 MAX_CRASH_RETRIES_PER_PAGE = 2
+# «весь сайт» при возобновлении: список своих сайтов (домены стартовых ссылок) — заново раз в столько с
+SEED_DOMAINS_REFRESH_SECONDS = 60.0
 
 # не уводить залогиненную сессию
 _SKIP_PATH_MARKERS = (
@@ -249,6 +251,8 @@ def crawl_site(
     solo_since: Optional[float] = None,
     batch_id: Optional[int] = None,
     yield_turn: Optional[Callable[[], bool]] = None,
+    follow_queue: Optional[Callable[..., int]] = None,
+    domains_refresh_seconds: float = SEED_DOMAINS_REFRESH_SECONDS,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -295,6 +299,12 @@ def crawl_site(
     ``resume`` — продолжить очередь без стартовой страницы: все не разобранные
     ссылки глубиной 0…``crawl_depth`` (включая прерванные стартовые), новые
     ссылки в пределах глубины тоже берутся — до пустой очереди.
+    ``follow_queue`` (разбор очереди без пачки, D-102) — перед выбором ссылки: подхватить
+    ``queue.txt``, дописанный во время сбора (сам решает, пора ли; ``force=True`` — проверить сейчас,
+    когда очередь кончилась). Возвращает, сколько ссылок добавлено. Ссылки, добавленные в базу
+    другими (дашборд, ``scraper add``, соседние сборы), берутся и так — выбор идёт по базе.
+    Режим «весь сайт» при возобновлении: список «своих» сайтов (домены стартовых ссылок)
+    обновляется раз в ``domains_refresh_seconds`` — сайты, введённые во время сбора, тоже идут.
     ``CrawlInterrupted`` (диск, лимит времени) возвращает ссылку в очередь и
     останавливает обход. ``BrowserCrashed`` передаётся в ``on_browser_crash``:
     True — браузер перезапущен, продолжаем; иначе обход останавливается.
@@ -324,6 +334,8 @@ def crawl_site(
             (seed["domain"] if seed is not None else "") or page_domain(start_url)
         )
     elif resume:
+        if follow_queue is not None:
+            follow_queue(True)  # дописанное в queue.txt между стартом прогона и этим местом
         resume_domains = links.seed_domains(batch_id) if same_domain_only else None
         seed = links.next_unparsed("", max_depth=max(crawl_depth, 0), min_depth=0,
                                    allowed_domains=resume_domains, batch_id=batch_id)
@@ -613,6 +625,40 @@ def crawl_site(
         if maybe_abort_after_page():
             return stats
 
+    domains_at = time.monotonic()
+
+    def refresh_domains(force: bool = False) -> bool:
+        """«Весь сайт» при возобновлении: стартовые ссылки, добавленные во время сбора, — тоже свои
+        сайты. True — список изменился."""
+        nonlocal resume_domains, domains_at
+        if resume_domains is None:
+            return False
+        if not force and time.monotonic() - domains_at < domains_refresh_seconds:
+            return False
+        domains_at = time.monotonic()
+        try:
+            fresh = links.seed_domains(batch_id)
+        except sqlite3.OperationalError as exc:
+            report("seed_domains", current_domain, f"{type(exc).__name__}: {exc}")
+            return False
+        if set(fresh) == set(resume_domains):
+            return False
+        added = len(set(fresh) - set(resume_domains))
+        resume_domains = fresh
+        if added:
+            print(f"[*] Новых сайтов в очереди: {added} — тоже обхожу целиком")
+        return True
+
+    def follow_new(force: bool = False) -> bool:
+        """Новые ссылки во время сбора: queue.txt и новые сайты. True — что-то добавилось."""
+        found = False
+        if follow_queue is not None:
+            try:
+                found = bool(follow_queue(force))
+            except Exception as exc:  # noqa: BLE001 — подхват файла не роняет сбор
+                report("queue_follow", current_domain, f"{type(exc).__name__}: {exc}")
+        return refresh_domains(force=force or found) or found
+
     def pick_next() -> Optional[Mapping[str, Any]]:
         if queue_only:
             return links.next_queued(current_domain, planned or (), attempted)
@@ -645,6 +691,8 @@ def crawl_site(
         if yield_turn is not None and yield_turn():
             stats.yielded = True  # подбор числа вкладок: лишняя сейчас вкладка уступает (D-101)
             break
+        if resume:
+            follow_new()
         try:
             nxt = pick_next()
         except sqlite3.OperationalError as exc:
@@ -661,6 +709,8 @@ def crawl_site(
                 continue
             # сосед мог дописать ссылки и закончить между двумя запросами — взглянуть ещё раз
             nxt = pick_next()
+        if nxt is None and resume and follow_new(force=True):
+            nxt = pick_next()  # очередь кончилась, но в queue.txt / в базе появились новые сайты
         if nxt is None:
             break
         url = nxt["url"]
