@@ -51,7 +51,12 @@ _SETTINGS_SKIP = frozenset({
     "retry_max_seconds", "lease_seconds", "export_jpeg_quality", "cutout_min_share", "face_crop_margin",
     "auto_calibrate", "auto_calibrate_every", "probe_auto", "probe_auto_min_new_labels",
     "probe_auto_min_interval_minutes", "probe_auto_time_budget_seconds", "pose_tolerance",
-    "auto_delete_no_face"})
+    "auto_delete_no_face",
+    # ключ и адрес сервиса фона: ключ не должен попадать открытым текстом в analysis_state (и в её копии),
+    # а тот же движок на другом адресе даёт тот же результат (ревью 4.12)
+    "face_bg_service_key", "face_bg_service"})
+# секреты, которые прежние версии успели записать в отпечаток (``scrub_secrets`` убирает их из базы)
+_SECRET_SETTINGS = ("face_bg_service_key",)
 # библиотеки, от которых зависят версии ответов (OpenCV — в версии SFace/YuNet, open_clip — CLIP…)
 _LIBS = ("opencv-python", "opencv-python-headless", "opencv-contrib-python", "onnxruntime", "numpy", "torch",
          "open_clip_torch", "mediapipe", "facenet-pytorch", "timm", "insightface")
@@ -117,6 +122,22 @@ def read_manifest(db: Database) -> dict[str, Any]:
         return json.loads(row["value_json"]) if row else {}
     except ValueError:
         return {}
+
+
+def scrub_secrets(db: Database, now: float) -> bool:
+    """Убрать из записи прохода секреты, записанные прежними версиями (ключ сервиса фона). Вернуть, было ли что.
+
+    Без своей транзакции не вызывать посреди чужой; повтор ничего не меняет."""
+    data = read_manifest(db)
+    settings = (data.get("fingerprint") or {}).get("settings") or {}
+    found = [k for k in _SECRET_SETTINGS if k in settings]
+    if not found:
+        return False
+    for k in found:
+        settings.pop(k, None)
+    db.execute("UPDATE analysis_state SET value_json = ?, updated_at = ? WHERE key = ?",
+               (json.dumps(data, ensure_ascii=False, sort_keys=True), now, STATE_KEY))
+    return True
 
 
 def write_manifest(db: Database, changes: dict[str, Any], now: float) -> dict[str, Any]:
@@ -485,8 +506,9 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
     def folder_items() -> list[Item]:
         if not cfg.photos_folders or not photos_dir:
             return []
-        return [folders_stale(db, cfg, photos_dir)] if os.path.isfile(
-            os.path.join(photos_dir, "faces", ".manifest.json")) else []
+        if not os.path.isfile(os.path.join(photos_dir, "faces", ".manifest.json")):
+            return []
+        return [folders_stale(db, cfg, photos_dir), accepted_without_bg(cfg, photos_dir)]
 
     def height_items() -> list[Item]:
         from .face_height import stale_count
@@ -554,6 +576,36 @@ def folders_stale(db: Database, cfg: Any, photos_dir: str) -> Item:
     detail = "; ".join(parts + [f"кропов {stale_faces}, фото с рамками {stale_ann}"]) if stale_faces or stale_ann else ""
     return Item("folders", "Папки фото: кропы и рамки прежней версии или не созданы", stale_faces + stale_ann,
                 "quality", unit="файлов", detail=detail)
+
+
+def accepted_without_bg(cfg: Any, photos_dir: str) -> Item:
+    """Годные лица (папка ``faces/accepted`` — «Критерии годных» владельца) без кропа на белом фоне текущих
+    настроек. Белый фон считается только годным: новые лица и смена критериев досчитываются проходом."""
+    from .background import BgSettings
+    from .layout import ACCEPTED
+
+    if not BgSettings.from_config(cfg).enabled:
+        return Item("faces_bg", "Годные лица без белого фона", 0, "quality", unit="лиц")
+
+    def manifest(name: str) -> dict[str, Any]:
+        try:
+            with open(os.path.join(photos_dir, name, ".manifest.json"), encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    faces, bg = manifest("faces"), manifest("faces_bg")
+    key = str(bg.get("params") or "").split(":bg=", 1)[-1] if bg.get("params") else ""
+    have = bg.get("files") or {}
+    missing = 0
+    for rel, sig in (faces.get("files") or {}).items():
+        if not rel.startswith(ACCEPTED + os.sep) and not rel.startswith(ACCEPTED + "/"):
+            continue
+        png = os.path.splitext(rel)[0] + ".png"
+        if not key or have.get(png) != f"{sig}:bg={key}":
+            missing += 1
+    return Item("faces_bg", "Годные лица без белого фона", missing, "quality", unit="лиц",
+                detail="белый фон — только годным (критерии владельца); досчитает проход" if missing else "")
 
 
 def earliest_stage(items: list[Item]) -> str:

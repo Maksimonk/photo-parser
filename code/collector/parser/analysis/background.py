@@ -245,19 +245,71 @@ class Tools:
 # --- отделение фона: сервис / BiRefNet здесь / MediaPipe ---------------------------------------------
 
 
-class _Service:
-    """Сервис bgremove по HTTP: туда кроп, точки, соседи, поле за краем; назад — маска."""
+class ServiceDown(RuntimeError):
+    """Сервис фона недоступен (предохранитель разомкнут): белый фон — следующим проходом, без ожидания."""
 
-    def __init__(self, url: str, key: str):
+
+SERVICE_TIMEOUT = 90.0  # на одно лицо (было 300 с: лёгший сервис держал проход часами)
+SERVICE_HEALTH_TIMEOUT = 10.0
+SERVICE_FAILS_TO_OPEN = 3  # столько сбоев связи подряд — предохранитель размыкается
+SERVICE_PAUSE = 600.0  # на столько секунд; потом — проверка /health и снова в работу
+
+
+class _Service:
+    """Сервис bgremove по HTTP: туда кроп, точки, соседи, поле за краем; назад — маска.
+
+    Предохранитель (ревью 4.12): сервис не отвечает (нет связи, 5xx, таймаут) ``SERVICE_FAILS_TO_OPEN`` раз
+    подряд — на ``SERVICE_PAUSE`` секунд все вызовы сразу ``ServiceDown`` (папки откладывают белый фон, а не
+    ждут на каждом лице); пауза кончилась — короткая проверка ``/health``, ответил — снова в работу."""
+
+    def __init__(self, url: str, key: str, *, clock=None):
+        import time as _time
+
         _bgremove()
         from bgremove.client import Client
 
-        self.client = Client(url, key)
+        self.client = Client(url, key, timeout=SERVICE_TIMEOUT)
+        self._probe = Client(url, key, timeout=SERVICE_HEALTH_TIMEOUT)
         self.name = "birefnet"
         self.where = url
+        self.clock = clock or _time.monotonic
+        self.fails = 0
+        self.open_until = 0.0
+        self.checked = False  # /health проверен (первый вызов и после паузы)
+        self.last_error = ""
+
+    def _trip(self, error: str) -> None:
+        self.fails = 0
+        self.checked = False
+        self.open_until = self.clock() + SERVICE_PAUSE
+        self.last_error = error
+
+    def _down(self) -> ServiceDown:
+        return ServiceDown(f"сервис фона {self.where} недоступен ({self.last_error}); следующая попытка через "
+                           f"{max(0, round(self.open_until - self.clock()))} с")
 
     def mask(self, bgr, points, neighbours, outside, trim):
-        mask, _info = self.client.mask(bgr, points, neighbours=neighbours, outside=outside, trim=trim)
+        from bgremove.client import ServiceError
+
+        if self.clock() < self.open_until:
+            raise self._down()
+        if not self.checked:
+            try:
+                self._probe.health()
+            except (ServiceError, ValueError) as exc:
+                self._trip(str(exc))
+                raise self._down() from None
+            self.checked = True
+        try:
+            mask, _info = self.client.mask(bgr, points, neighbours=neighbours, outside=outside, trim=trim)
+        except ServiceError as exc:
+            if getattr(exc, "transient", True):
+                self.fails += 1
+                if self.fails >= SERVICE_FAILS_TO_OPEN:
+                    self._trip(str(exc))
+                    raise self._down() from None
+            raise
+        self.fails = 0
         return mask
 
 
@@ -519,6 +571,6 @@ def _box_in_crop(frame: Any, box: tuple[float, float, float, float]) -> Optional
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-__all__ = ["frame_outside", "BgSettings", "MODES", "MODE_LABELS", "Tools", "compose", "metrics", "passport_version",
+__all__ = ["ServiceDown", "frame_outside", "BgSettings", "MODES", "MODE_LABELS", "Tools", "compose", "metrics", "passport_version",
            "check_cut", "acceptable", "CHECK_ACTIONS", "ENGINES", "Cut", "cutter_for", "neighbour_boxes", "parse_color",
            "oval_mask", "head_zone", "silhouette", "FACE_OVAL", "BG_CODE_VERSION"]

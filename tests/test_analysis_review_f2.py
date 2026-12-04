@@ -11,7 +11,8 @@ from analysis_fakes import FakeFace  # noqa: E402
 from parser.analysis.jobs import JobQueue  # noqa: E402
 from parser.analysis.pipeline import close_stuck_pending  # noqa: E402
 from parser.analysis_db import initialize_analysis_database  # noqa: E402
-from test_analysis_pipeline import GOOD_BOX, add_photo, env, faces_of, image_state, query, run  # noqa: E402,F401
+from test_analysis_pipeline import GOOD_BOX, add_photo, faces_of, image_state, query, run  # noqa: E402
+from test_analysis_pipeline import env as env  # noqa: E402,F401  (фикстура конвейера)
 
 
 def _adb():

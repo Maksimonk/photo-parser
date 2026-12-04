@@ -610,8 +610,18 @@ def cmd_photos(args: argparse.Namespace, *, out: Callable[[str], None] = print) 
     if args.save and overrides:
         out(f"[*] параметры кропа сохранены: {save_settings(overrides)}")
     collector_db, analysis_db = db_paths(args)
-    result = folders.run(cfg, rebuild=args.rebuild, analysis_path=analysis_db, collector_path=collector_db,
-                         out_dir=args.out, log=out)
+    from .. import config as base_config
+    from .config import lock_path
+    from .lock import AnalysisLockedError, analysis_lock
+
+    try:
+        # под замком анализа: фоновый проход пишет те же папки и их .manifest.json (ревью 4.12)
+        with analysis_lock(lock_path(analysis_db or base_config.analysis_db_path())):
+            result = folders.run(cfg, rebuild=args.rebuild, analysis_path=analysis_db, collector_path=collector_db,
+                                 out_dir=args.out, log=out)
+    except AnalysisLockedError as exc:
+        out(f"[!] папки фото: {exc}")
+        return 2
     from .config import photos_dir
 
     out(f"[+] {args.out or photos_dir()}: новых исходников {result['raw']}, лиц {result['faces']}, "

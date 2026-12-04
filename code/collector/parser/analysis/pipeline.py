@@ -118,6 +118,8 @@ PREFILTER_REJECTS = (REASON_MISSING_FILE, REASON_DECODE_ERROR, REASON_IMAGE_TOO_
 _SYNC_CHUNK = 1000
 # модель личности (ArcFace) не загрузилась: столько повторов с такой паузой, потом — ждать следующего прохода
 IDENTITY_LOAD_RETRIES = 2
+# белый фон в папках фото — не дольше стольких секунд за проход: остальное следующим (новые фото не ждут часами)
+FOLDERS_BG_SECONDS = 300.0
 IDENTITY_RETRY_PAUSE = 5.0
 
 
@@ -1813,6 +1815,7 @@ def run_analysis(
                 if released:
                     note(f"осиротевших заданий после прошлого запуска: {released}")
             with db.transaction():
+                completeness.scrub_secrets(db, now())  # ключ сервиса фона из прежних отпечатков
                 closed = close_stuck_pending(db, now())
             if closed:
                 note(f"снимки с найденными лицами, навсегда «ждавшие анализа», закрыты: {closed}")
@@ -2042,7 +2045,7 @@ def run_analysis(
                     summary["folders"] = folders.sync(
                         db, data_dir=dataset_root, collector_path=collector_path, out_dir=photos_dir(),
                         crop=folders.CropSettings.from_config(cfg), log=log,
-                        bg=_bg_settings(cfg))
+                        bg=_bg_settings(cfg), bg_seconds=FOLDERS_BG_SECONDS)
                     log(f"[+] папки {photos_dir()}: {summary['folders']}")
                 except Exception as exc:  # noqa: BLE001 — папки не роняют анализ
                     note(f"папки фото не обновлены: {type(exc).__name__}: {exc}")

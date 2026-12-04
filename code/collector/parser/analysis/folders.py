@@ -46,6 +46,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import unicodedata
 from typing import Any, Callable, Optional
 
@@ -59,6 +60,7 @@ from .decode import ALPHA_FILL_TAG, DecodeError, MissingFileError, load_bgr
 from .quality import NOT_REAL_FACES
 
 FOLDERS = ("raw", "faces", "annotated")
+SAVE_EVERY_SECONDS = 60.0  # манифесты папок — по ходу прохода (обрыв не теряет сделанное, ревью 4.12)
 FALSE_FACES = NOT_REAL_FACES
 CROP_CODE_VERSION = 10  # 10: соседи по умолчанию размыты по Гауссу до «детектор не видит лица» (D-070); 9: соседние лица закрыты целиком (голова с волосами, cover/trim/blur, D-063); 8: запас не дальше max_margin лица, соседние лица размыты; 7: общая рамка моделей +expand, 3:4, без сдвига, за краем — чёрное; 6: выпрямление голосованием (глаза + оценщики позы), кадр сдвигается/сужается у края; 5: выпрямление по линии глаз; 4: голова +50 % со всех сторон; 2: tight — голова целиком (head_box); 3: tight без дорисовки краёв
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
@@ -401,12 +403,17 @@ def _collector_rows(collector_path: str) -> dict[str, dict[str, Any]]:
 
 
 def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, crop: CropSettings,
-         rebuild: bool = False, log: Callable[[str], None] = print, bg: Any = None) -> dict[str, int]:
+         rebuild: bool = False, log: Callable[[str], None] = print, bg: Any = None,
+         bg_seconds: Optional[float] = None) -> dict[str, int]:
     """Досчитать папки; ``rebuild`` — переписать всё своё заново.
 
     ``bg`` (``background.BgSettings``, включено) — ещё ``faces_bg/``: те же кропы на белом фоне (D-091, D-093;
     PNG без потерь — пиксели человека как на кропе) и ``faces_mask/`` — маски выреза (чёрно-белый PNG: белое —
-    человек); выключено — эти папки не трогаются (что было — остаётся)."""
+    человек); выключено — эти папки не трогаются (что было — остаётся). Белый фон (BiRefNet, секунды на лицо)
+    — только годным лицам (папка ``accepted``: «Критерии годных» владельца, ревью 4.12); у остальных уже
+    сделанное остаётся, новое не считается. Критерии сменились или лицо новое — недостающее досчитает проход.
+    ``bg_seconds`` — сколько секунд на белый фон за этот вызов (остаток — следующим проходом, чтобы фон не
+    задерживал разбор новых фото). Манифесты пишутся по ходу (``SAVE_EVERY_SECONDS``): обрыв не теряет работу."""
     collector = _collector_rows(collector_path)
     stats = {"raw": 0, "faces": 0, "annotated": 0, "removed": 0, "errors": 0, "leveled": 0}
     bg_tools = None
@@ -464,7 +471,8 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
             # склеенная худшая копия снимка (D-076): файла нет (карантин), её лица есть у лучшей копии;
             # удалённый снимок (кнопка, автоудаление фото без лиц): файл в карантине collector/deleted/ —
             # не читать его на каждом проходе («не читается: MissingFileError»), его кропы — убрать из папки
-            "WHERE COALESCE(a.reject_reason, '') NOT IN ('merged', 'source_deleted') "
+            # файла нет / не читается — не пытаться каждый проход (в журнале повторялось «не читается»)
+            "WHERE COALESCE(a.reject_reason, '') NOT IN ('merged', 'source_deleted', 'missing_file', 'decode_error') "
             "AND COALESCE(f.reject_reason, '') != 'source_deleted' ORDER BY f.sha256, f.x, f.face_id"):
         face = dict(r)
         # «под вопросом» — итог фильтра позы (ручная метка «поворот головы» сильнее)
@@ -502,7 +510,26 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
     want_faces: dict[str, str] = {}
     want_ann: dict[str, str] = {}
     cropped: list[int] = []
+    # белый фон по подписи: лицо перешло в другую папку (сменились критерии) — файл переносится, а не считается
+    bg_by_sig = {sig: rel for rel, sig in bg_man.files.items()} if bg_man is not None else {}
+    bg_started = time.monotonic()
+    bg_paused = ""  # почему белый фон в этом вызове больше не считается (сервис недоступен, кончилось время)
+    last_save = time.monotonic()
+
+    def save_progress(force: bool = False) -> None:
+        """Манифесты — по ходу (атомарно): SIGTERM посреди прохода не теряет сделанное и не оставляет сирот.
+        Фото с рамками — с прежней версией вида: их подпись версии не содержит."""
+        nonlocal last_save
+        if not force and time.monotonic() - last_save < SAVE_EVERY_SECONDS:
+            return
+        for man_, params in ((face_man, crop_key), (ann_man, ann_man.params), (bg_man, f"{crop_key}:bg={bg_key}"),
+                             (mask_man, f"{crop_key}:bg={bg_key}")):
+            if man_ is not None:
+                man_.save(params)
+        last_save = time.monotonic()
+
     for sha, faces in faces_by_sha.items():
+        save_progress()
         row = collector.get(sha)
         # имена — только номера (D-096): фото с рамками — номер фото, кроп — номер лица (face_id)
         if row is not None:
@@ -541,15 +568,28 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
                       if redo_faces or face_man.files.get(rel) != sig or not os.path.isfile(os.path.join(face_root, rel))]
         need_bg: list[str] = []  # имена кропов (faces/…jpg), для которых пересчитать белый фон / маску
         if bg_man is not None:
+            bucket_of = {os.path.join(f["bucket"], folder, f"{f['face_id']}.jpg"): f["bucket"] for _n, f in good}
             bg_rels = {png_name(rel): f"{sig}:bg={bg_key}" for rel, sig in face_rels.items()}
+            for rel in face_rels:
+                name = png_name(rel)
+                if _move_bg(bg_root, mask_root, bg_man, mask_man, bg_by_sig, name, bg_rels[name]):
+                    stats["bg_moved"] = stats.get("bg_moved", 0) + 1
+                if bucket_of[rel] != ACCEPTED and bg_man.files.get(name) != bg_rels[name]:
+                    del bg_rels[name]  # не годное и версии с фоном нет — не считаем (сделанное раньше — остаётся)
             want_bg.update(bg_rels)
             if mask_man is not None:
                 want_mask.update(bg_rels)
-            need_bg = [rel for rel in face_rels
-                       if rebuild or bg_man.files.get(png_name(rel)) != bg_rels[png_name(rel)]
+            need_bg = [rel for rel in face_rels if png_name(rel) in bg_rels and (
+                       rebuild or bg_man.files.get(png_name(rel)) != bg_rels[png_name(rel)]
                        or not os.path.isfile(os.path.join(bg_root, png_name(rel)))
                        or (mask_man is not None and (mask_man.files.get(png_name(rel)) != bg_rels[png_name(rel)]
-                                                     or not os.path.isfile(os.path.join(mask_root, png_name(rel)))))]
+                                                     or not os.path.isfile(os.path.join(mask_root, png_name(rel))))))]
+            if bg_paused:
+                need_bg = []
+            elif need_bg and bg_seconds is not None and time.monotonic() - bg_started > bg_seconds:
+                bg_paused = f"на белый фон в этом проходе ушло больше {bg_seconds:g} с — остальное следующим проходом"
+                log(f"[*] photos/faces_bg: {bg_paused}")
+                need_bg = []
         if not need_ann and not need_faces and not need_bg:
             continue
         try:
@@ -574,18 +614,25 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
             face_man.files[rel] = face_rels[rel]
             stats["faces"] += 1
             if rel in need_bg:
-                _write_bg(bg_root, mask_root, rel, image, face, crop, bg, bg_tools, bg_man, mask_man, want_bg,
-                          stats, log, bgr.shape)
                 need_bg.remove(rel)
+                if not bg_paused:
+                    bg_paused = _write_bg(bg_root, mask_root, rel, image, face, crop, bg, bg_tools, bg_man, mask_man,
+                                          want_bg, stats, log, bgr.shape)
             cropped.append(int(face["face_id"]))
             rotated, note = face["level_done"]
             leveled.append((int(face["face_id"]), face["level"], rotated, note))
             stats["leveled"] += int(bool(rotated))
+            save_progress()
         for rel in need_bg:  # кроп не менялся, а версии с фоном нет (включили / сменили параметры фона)
+            if bg_paused:
+                break
             face = by_rel[rel]
             image, _ = face_crop(bgr, face, crop)
-            _write_bg(bg_root, mask_root, rel, image, face, crop, bg, bg_tools, bg_man, mask_man, want_bg,
-                      stats, log, bgr.shape)
+            bg_paused = _write_bg(bg_root, mask_root, rel, image, face, crop, bg, bg_tools, bg_man, mask_man,
+                                  want_bg, stats, log, bgr.shape)
+    if bg_paused:
+        stats["bg_paused"] = bg_paused  # type: ignore[assignment]
+    save_progress(force=True)
     if bg_man is not None:
         stats["removed"] += _drop_stale(bg_root, bg_man, want_bg)
         bg_man.save(f"{crop_key}:bg={bg_key}")
@@ -594,8 +641,6 @@ def sync(adb: Database, *, data_dir: str, collector_path: str, out_dir: str, cro
         mask_man.save(f"{crop_key}:bg={bg_key}")
     _close_crop_flags(adb, cropped)
     if leveled:
-        import time
-
         with adb.transaction():
             lv.store(adb, leveled, time.time())
     stats["removed"] += _drop_stale(face_root, face_man, want_faces)
@@ -667,9 +712,11 @@ def bg_settings_key(bg: Any) -> str:
 
 def _write_bg(bg_root: str, mask_root: str, rel: str, image: Any, face: dict[str, Any], crop: CropSettings, bg: Any,
               tools: Any, man: "_Manifest", mask_man: Optional["_Manifest"], wanted: dict[str, str],
-              stats: dict[str, int], log: Callable[[str], None], photo_shape: Optional[tuple[int, ...]] = None) -> None:
-    """Кроп на белом фоне (D-091, D-093): ``faces_bg/<то же имя>.png`` и маска ``faces_mask/<то же имя>.png``."""
-    from .background import acceptable, frame_outside, neighbour_boxes, passport_version
+              stats: dict[str, int], log: Callable[[str], None], photo_shape: Optional[tuple[int, ...]] = None) -> str:
+    """Кроп на белом фоне (D-091, D-093): ``faces_bg/<то же имя>.png`` и маска ``faces_mask/<то же имя>.png``.
+
+    Вернуть причину остановки белого фона в этом проходе (сервис недоступен — предохранитель) или «»."""
+    from .background import ServiceDown, acceptable, frame_outside, neighbour_boxes, passport_version
 
     name = png_name(rel)
     try:
@@ -677,10 +724,14 @@ def _write_bg(bg_root: str, mask_root: str, rel: str, image: Any, face: dict[str
         outside = frame_outside(frame, photo_shape) if photo_shape is not None else None
         cut = passport_version(image, bg, tools, neighbour_boxes(frame, face, face.get("others") or []),
                                outside=outside)
+    except ServiceDown as exc:
+        # сервис фона лёг: не ждать его на каждом лице — одна строка в журнал, остальное следующим проходом
+        log(f"[!] photos/faces_bg: {exc} — белый фон отложен до следующего прохода")
+        return str(exc)
     except Exception as exc:  # noqa: BLE001 — одно лицо не роняет папки
         stats["errors"] += 1
         log(f"[!] photos/faces_bg: {rel}: {type(exc).__name__}: {exc}")
-        return
+        return ""
     if not (cut.info.get("check") or {}).get("ok", True):
         stats["bg_suspicious"] = stats.get("bg_suspicious", 0) + 1
     if mask_man is not None:  # маска — всегда (и у сомнительного выреза: по ней видно, что не так)
@@ -692,10 +743,29 @@ def _write_bg(bg_root: str, mask_root: str, rel: str, image: Any, face: dict[str
         dst = os.path.join(bg_root, name)
         if os.path.isfile(dst):
             os.remove(dst)  # своя прежняя версия (манифест)
-        return
+        return ""
     _write_png(os.path.join(bg_root, name), cut.image)
     man.files[name] = wanted[name]
     stats["faces_bg"] += 1
+    return ""
+
+
+def _move_bg(bg_root: str, mask_root: str, man: "_Manifest", mask_man: Optional["_Manifest"],
+             by_sig: dict[str, str], name: str, sig: str) -> bool:
+    """Тот же кроп (та же подпись) уже посчитан под другим именем (лицо перешло в другую папку) — перенести
+    файлы белого фона и маски, а не считать BiRefNet заново. Вернуть, перенесено ли."""
+    old = by_sig.get(sig)
+    if not old or old == name or man.files.get(name) == sig or not os.path.isfile(os.path.join(bg_root, old)):
+        return False
+    pairs = [(bg_root, man)] + ([(mask_root, mask_man)] if mask_man is not None else [])
+    for root, m in pairs:
+        src, dst = os.path.join(root, old), os.path.join(root, name)
+        if m.files.get(old) == sig and os.path.isfile(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.replace(src, dst)
+            m.files[name] = m.files.pop(old)
+    by_sig[sig] = name
+    return True
 
 
 def _write_png(path: str, image: np.ndarray) -> None:
