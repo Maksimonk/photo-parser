@@ -893,7 +893,7 @@ def cmd_watch(ns: argparse.Namespace) -> int:
         with graceful_signals():
             code = watch_loop(due=due, run_once=run_once, import_queue=import_file, started=started,
                               interval=max(1.0, float(ns.interval)), until=until, recrawl=recrawl,
-                              housekeeping=_daily_backups)
+                              housekeeping=lambda: (_daily_backups(), _drain_due_downloads(db, started)))
     except KeyboardInterrupt:
         print("\n[*] Автосбор остановлен (Ctrl+C / сигнал); недоразобранное — в очереди")
     finally:
@@ -902,6 +902,14 @@ def cmd_watch(ns: argparse.Namespace) -> int:
         lock.release()
         activity_log("watch_stop", config.queue_file_path(), "", level="ok")
     return code
+
+
+def _drain_due_downloads(db: Any, started: float) -> None:
+    """Между прогонами автосбора: повторы загрузок, срок которых настал (до 10 за ~сутки)."""
+    from .downloader import drain_due
+    from .watch import stop_requested
+
+    drain_due(db, seconds=120.0, should_stop=lambda: stop_requested(started))
 
 
 def _daily_backups() -> None:

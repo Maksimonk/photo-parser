@@ -49,7 +49,8 @@ def test_statuses_and_validation(setup):
         (u("/special/icon.png"), "img"),
     ], page_url=page, run_id=1)
     t0 = time.monotonic()
-    assert dl.drain(timeout=60)
+    # обрыв (truncated) повторяется через минуту по расписанию — его здесь не ждём
+    assert dl.drain(timeout=60, retry_within=30)
     elapsed = time.monotonic() - t0
     assert _status(repo, u("/img/dl-ok.jpg"))["status"] == "done"
     assert images.find_by_url(u("/img/dl-ok.jpg"))["download_status"] == "downloaded"
@@ -105,6 +106,7 @@ def test_abandoned_in_progress_returns_to_queue(db):
     claimed = repo.claim(dead_owner, lease_seconds=3600)
     assert claimed is not None and repo.claim("me:2") is None  # живая аренда
     assert repo.release_stale("me:2") == 1
+    db.execute("UPDATE download_hosts SET next_at = 0")  # общая пауза хоста между запросами — не о том
     again = repo.claim("me:2")
     assert again is not None and again["attempts"] == 2
 

@@ -30,8 +30,7 @@ from urllib.parse import parse_qsl, urlparse
 from . import netguard
 from . import urls
 from .activity import log as activity_log
-from .db import DEFAULT_MAX_ATTEMPTS, DownloadRepository, ImageRepository
-from .db.repository import backoff_delay
+from .db import DownloadRepository, ImageRepository
 from .db.connection import is_transient_db_error
 from .filters import is_image, is_svg, is_tracker, is_video
 from .outcomes import parse_retry_after
@@ -52,7 +51,20 @@ VIDEO_SECONDS = 300.0
 # не-браузерные клиенты: в этом прогоне его больше не трогаем, потоки — другим
 DEAD_DOMAIN_FAILURES = 3
 DEFAULT_WORKERS = 4
-RETRY_BASE_SECONDS = 30.0
+# фото не забываем (владелец, 4.12.2026): до 10 попыток за ~сутки, только после 10-й — dead.
+# Пауза перед повтором после k-й неудачи — RETRY_SCHEDULE_SECONDS[k-1] (±10 %); Retry-After сервера
+# (429/503) важнее расписания. Страницы считают попытки по-своему (DEFAULT_MAX_ATTEMPTS).
+DOWNLOAD_MAX_ATTEMPTS = 10
+RETRY_SCHEDULE_SECONDS = (60, 300, 900, 1800, 3600, 7200, 10800, 14400, 21600, 25200)
+
+
+def retry_delay(attempts: int, *, rng: Any = None) -> float:
+    """Пауза после ``attempts``-й неудачи: 1, 5, 15, 30 мин, 1, 2, 3, 4, 6, 7 ч (≈ 24 ч на 10 попыток)."""
+    import random
+
+    idx = min(max(int(attempts or 1), 1), len(RETRY_SCHEDULE_SECONDS)) - 1
+    return RETRY_SCHEDULE_SECONDS[idx] * (rng or random).uniform(0.9, 1.1)
+
 # картинка, которую браузер получил (ответ 200), но тело не прочиталось (вкладка закрылась, буфер
 # Chrome очищен): докачиваем здесь с адресом страницы как Referer и куками домена. Тип ответа не
 # решает (браузер уже видел картинку) — решают байты; ошибки — повтор с паузой, а не «failed» сразу
@@ -63,6 +75,16 @@ LEASE_RENEW_SECONDS = 60.0
 # «в этом прогоне не трогаем» (догадки на хосте без попаданий, папка без картинок) — не навсегда:
 # задание откладывается на сутки без расхода попытки, следующий прогон попробует снова
 RUN_SKIP_RETRY_SECONDS = 24 * 3600.0
+# общий на все процессы предел загрузок с хоста (download_hosts, AIMD): после HOST_GROW_EVERY успехов
+# подряд — +1, до HOST_CAP (у общего CDN — картинки ≥ SHARED_CDN_SITES сайтов — до HOST_CAP_SHARED_CDN);
+# 429/503/таймаут — вдвое и пауза хоста (Retry-After или HOST_PAUSE_SECONDS). Страница его не ждёт:
+# кандидаты сразу в очереди, предел проверяет только захват задания
+HOST_GROW_EVERY = 10
+HOST_CAP = 8
+HOST_CAP_SHARED_CDN = 16
+SHARED_CDN_SITES = 3
+HOST_PAUSE_SECONDS = 30.0
+HOST_TIMEOUT_PAUSE_SECONDS = 5.0
 # столько ответов «не картинка» подряд из одной папки сайта (хост + 2 первых сегмента пути) без
 # единой картинки — остальное из этой папки в этом прогоне не запрашиваем
 NONIMAGE_PREFIX_LIMIT = 5
@@ -147,7 +169,7 @@ class HttpDownloader:
         connect_timeout: float = 10.0,
         read_timeout: float = 30.0,
         max_redirects: int = 5,
-        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        max_attempts: int = DOWNLOAD_MAX_ATTEMPTS,
         user_agent: Optional[str] = None,
         client_factory: Optional[Callable[[], Any]] = None,
     ):
@@ -189,6 +211,8 @@ class HttpDownloader:
         # «папка» сайта → ответы «не картинка» подряд; папки, отдавшие хоть одну картинку
         self._folder_misses: dict[str, int] = {}
         self._folder_hits: set[str] = set()
+        # хост → (успехов подряд в этом процессе, с какого времени серия) — для общего роста предела
+        self._host_streak: dict[str, tuple[int, float]] = {}
         self.lease_seconds = LEASE_SECONDS
         self.lease_renew_seconds = LEASE_RENEW_SECONDS
 
@@ -508,6 +532,9 @@ class HttpDownloader:
         domain = self.throttle.acquire(url)
         ok = False
         throttled = False
+        retry = None
+        fetched = False
+        status_throttled = False  # 429/503 (а не таймаут)
         try:
             # пока ждали очередь домена, загрузчик могли остановить (stop закрыл клиент):
             # задание — обратно в очередь, а не «failed: 'NoneType' has no attribute 'stream'»
@@ -530,7 +557,7 @@ class HttpDownloader:
                         ok = True  # сервер ответил штатно — домен не тормозим
                         return
                     if status in (429, 503):
-                        throttled = True
+                        throttled = status_throttled = True
                         retry = parse_retry_after(resp.headers.get("retry-after"))
                         self._failed(row, status, f"HTTP {status}", throttled=True, retry_in=retry)
                         return
@@ -620,8 +647,11 @@ class HttpDownloader:
             else:
                 self._store(row, bytes(body), content_type, status, etag, last_modified, speculative)
             ok = True
+            fetched = True
         finally:
             self.throttle.release(domain, ok=ok, throttled=throttled)
+            self._host_result(row["domain"], fetched=fetched, throttled=throttled, retry_after=retry,
+                              status_throttle=status_throttled)
 
     def _note_network(self, domain: Optional[str], *, ok: bool) -> None:
         if not domain:
@@ -642,6 +672,36 @@ class HttpDownloader:
             print(f"[!] {domain}: {n} отказа подряд, ни одного фото — загрузчику не отвечает; "
                   "его фото остаются в очереди до следующего прогона", flush=True)
             activity_log("download_domain_dead", domain, f"failures={n}", level="warn")
+
+    # --- общий на все процессы темп хоста (download_hosts) -------------------------------------
+
+    def _host_result(self, host: Optional[str], *, fetched: bool, throttled: bool,
+                     retry_after: Optional[float], status_throttle: bool = False) -> None:
+        """Итог загрузки — в общий темп хоста: тормоз сразу, рост — после серии своих успехов."""
+        if not host:
+            return
+        try:
+            if throttled:
+                with self._guess_lock:
+                    self._host_streak[host] = (0, time.time())
+                # Retry-After сервера; без него 429/503 — HOST_PAUSE_SECONDS, таймаут — короче
+                pause = retry_after if retry_after is not None else (
+                    HOST_PAUSE_SECONDS if status_throttle else HOST_TIMEOUT_PAUSE_SECONDS)
+                self.repo.host_throttle(host, pause_seconds=max(1.0, float(pause)))
+                return
+            if not fetched:
+                return
+            with self._guess_lock:
+                count, since = self._host_streak.get(host, (0, time.time()))
+                count += 1
+                grow = count >= HOST_GROW_EVERY
+                self._host_streak[host] = (0, time.time()) if grow else (count, since)
+            if grow:
+                cap = HOST_CAP_SHARED_CDN if self.repo.host_page_domains(host) >= SHARED_CDN_SITES else HOST_CAP
+                self.repo.host_grow(host, successes=count, since=since, cap=cap,
+                                    floor_delay=float(getattr(self.throttle, "min_delay", 0.0) or 0.0))
+        except Exception:  # noqa: BLE001 — темп хоста не повод ронять загрузку (база занята — в другой раз)
+            pass
 
     def _store_video(self, row, body: bytes, content_type: str, status: int) -> None:
         from .videos import store_video
@@ -687,7 +747,7 @@ class HttpDownloader:
     def _failed(self, row, http_status: Optional[int], error: str, *, throttled: bool,
                 retry_in: Optional[float] = None) -> None:
         attempts = int(row["attempts"] or 1)
-        delay = retry_in if retry_in is not None else backoff_delay(attempts, RETRY_BASE_SECONDS)
+        delay = retry_in if retry_in is not None else retry_delay(attempts)
         final = self.repo.mark_failed(
             row["download_id"], attempts=attempts, http_status=http_status, error=error,
             retry_in=delay, max_attempts=self.max_attempts,
@@ -695,3 +755,43 @@ class HttpDownloader:
         self._count("dead" if final == "dead" else "failed")
         activity_log("download_fail", row["source_url"], f"{error} → {final}",
                      level="warn" if throttled else "info")
+
+
+def drain_due(db, *, seconds: float = 120.0, workers: int = 4, log: Callable[[str], None] = print,
+              should_stop: Optional[Callable[[], bool]] = None) -> dict[str, int]:
+    """Докачать загрузки, срок повтора которых уже настал, — между проходами автосбора (``watch``) и
+    бесконечного парсинга (``monitor``), когда своего прогона с загрузчиком нет. Повторы по расписанию
+    (1 мин … 7 ч) так действительно происходят, а не ждут следующей открытой страницы.
+
+    Не дольше ``seconds``; пусто — сразу выход без потоков и сети. Те же правила, что у загрузчика
+    прогона: темп хоста общий для всех процессов, байты проверяет ``ImageStore`` (порог размера — из
+    настроек), sha256 и подписи — как всегда."""
+    from .locks import owner_id
+    from .storage import ImageStore
+
+    repo = DownloadRepository(db)
+    try:
+        due = repo.remaining(retry_within=0.0)
+    except Exception as exc:  # noqa: BLE001 — база занята: в следующий раз (вызывающий не падает)
+        log(f"[!] Загрузки: очередь не прочиталась ({type(exc).__name__}) — повторю позже")
+        return {"due": 0, "done": 0, "left": 0}
+    if not due:
+        return {"due": 0, "done": 0, "left": 0}
+    store = ImageStore(run_no=None, images=ImageRepository(db))
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.1, start_concurrency=2, max_concurrency=8),
+                        owner=owner_id(), workers=workers)
+    log(f"[*] Загрузки: докачиваю {due} с наступившим сроком повтора (до {int(seconds)} с)")
+    dl.start()
+    try:
+        dl.drain(timeout=seconds, retry_within=0.0, stall_seconds=min(60.0, seconds), should_stop=should_stop)
+    finally:
+        dl.stop()
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
+    left = repo.remaining(retry_within=0.0)
+    st = dl.stats
+    if st["done"] or st["dead"]:
+        log(f"[+] Загрузки: докачано {st['done']}, окончательно не удалось {st['dead']}, ждут срока/повтора {left}")
+    return {"due": due, "done": st["done"], "left": left}

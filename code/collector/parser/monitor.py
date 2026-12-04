@@ -392,6 +392,10 @@ def run(ns: Any, *, log: Callable[[str], None] = _say) -> int:
                         now = time.time()
                         site = pick_next(sites, state, now)
                         if site is None:
+                            # между опросами — повторы загрузок, срок которых настал (до 10 за ~сутки)
+                            from .downloader import drain_due
+
+                            drain_due(db, seconds=60.0, log=log, should_stop=lambda: stop["flag"])
                             _sleep(TICK_SECONDS, stop)
                             continue
                         st = state[site.domain]

@@ -2209,33 +2209,47 @@ class DownloadRepository:
     def claim(self, owner: str, *, lease_seconds: float = 300.0,
               exclude_domains: Sequence[str] = ()) -> Optional[sqlite3.Row]:
         """Взять задание. ``exclude_domains`` — домены, к которым сейчас нельзя
-        (заняты, пауза темпа, не отвечают): поток берёт работу на других, а не ждёт."""
+        (заняты, пауза темпа, не отвечают): поток берёт работу на других, а не ждёт.
+
+        Хост картинок, у которого во ВСЕХ процессах уже идёт ``download_hosts.concurrency``
+        загрузок, на паузе после 429/503 или ещё не прошла пауза между запросами, — тоже мимо
+        (общий на все вкладки предел, проверяется в том же UPDATE, что и захват)."""
         now = _now()
         skip = ""
-        params: list[Any] = [owner, now + lease_seconds, now, now, now]
         excluded = [d for d in exclude_domains if d]
         if excluded:
             skip = f" AND (domain IS NULL OR domain NOT IN ({','.join('?' * len(excluded))}))"
-            params.extend(excluded)
+        hosts = self._hosts_table()
+        host_sql = _HOST_FREE_SQL if hosts else ""
+        host_params: list[Any] = [now, HOST_START_CONCURRENCY, now] if hosts else []
         # сначала — чтение без записи: пустая очередь (частый случай: 8 потоков на вкладку опрашивают
         # её 4 раза в секунду) больше не берёт замок записи у всей базы
         candidate = self.db.query_one(
-            f"SELECT download_id FROM downloads WHERE {self._CLAIMABLE_SQL}{skip} "
+            f"SELECT download_id FROM downloads WHERE {self._CLAIMABLE_SQL}{skip}{host_sql} "
             "ORDER BY (status = 'pending') DESC, download_id LIMIT 1",
-            params[3:],
+            [now, now, *excluded, *host_params],
         )
         if candidate is None:
             return None
-        rows = self.db.execute_returning(
-            f"""
-            UPDATE downloads
-               SET status = 'in_progress', lease_owner = ?, lease_expires_at = ?,
-                   attempts = attempts + 1, updated_at = ?
-             WHERE download_id = ? AND {self._CLAIMABLE_SQL}
-            RETURNING *
-            """,
-            [*params[:3], candidate["download_id"], now, now],
-        )
+        with self.db.transaction():
+            rows = self.db.execute_returning(
+                f"""
+                UPDATE downloads
+                   SET status = 'in_progress', lease_owner = ?, lease_expires_at = ?,
+                       attempts = attempts + 1, updated_at = ?
+                 WHERE download_id = ? AND {self._CLAIMABLE_SQL}{host_sql}
+                RETURNING *
+                """,
+                [owner, now + lease_seconds, now, candidate["download_id"], now, now, *host_params],
+            )
+            if rows and hosts and rows[0]["domain"]:
+                # пауза между началами загрузок с хоста — общая: следующий не раньше next_at
+                host = rows[0]["domain"]
+                self.db.execute(
+                    "INSERT OR IGNORE INTO download_hosts (host, concurrency, delay_s, next_at, updated_at) "
+                    "VALUES (?, ?, ?, 0, ?)", (host, HOST_START_CONCURRENCY, HOST_MIN_DELAY_S, now))
+                self.db.execute("UPDATE download_hosts SET next_at = MAX(next_at, ?) + delay_s WHERE host = ?",
+                                (now, host))
         return rows[0] if rows else None  # успел взять сосед — поток спросит снова
 
     def remaining(self, *, retry_within: float = 0.0, exclude_domains: Sequence[str] = ()) -> int:
@@ -2247,6 +2261,11 @@ class DownloadRepository:
         if excluded:
             skip = f" AND (domain IS NULL OR domain NOT IN ({','.join('?' * len(excluded))}))"
             params.extend(excluded)
+        if self._hosts_table():
+            # хост на паузе дольше retry_within (429/503) — его задания ждут в очереди, докачку не держат
+            skip += (" AND (domain IS NULL OR COALESCE((SELECT h.pause_until FROM download_hosts h"
+                     " WHERE h.host = downloads.domain), 0) <= ?)")
+            params.append(now + retry_within)
         row = self.db.query_one(
             "SELECT COUNT(*) AS n FROM downloads WHERE (status IN ('pending', 'in_progress')"
             " OR (status = 'failed' AND (next_retry_at IS NULL OR next_retry_at <= ?)))" + skip,
@@ -2379,6 +2398,96 @@ class DownloadRepository:
         )
         return cursor.rowcount or 0
 
+
+    # --- общий на все процессы темп хоста картинок (download_hosts) --------------------------------
+
+    def _hosts_table(self) -> bool:
+        has = getattr(self, "_has_hosts", None)
+        if has is None:
+            has = self.db.query_one(
+                "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'download_hosts'") is not None
+            self._has_hosts = has
+        return has
+
+    def host_state(self, host: str) -> Optional[sqlite3.Row]:
+        if not host or not self._hosts_table():
+            return None
+        return self.db.query_one("SELECT * FROM download_hosts WHERE host = ?", (host,))
+
+    def host_in_flight(self, host: str) -> int:
+        row = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM downloads WHERE domain = ? AND status = 'in_progress' "
+            "AND lease_expires_at >= ?", (host, _now()))
+        return int(row["n"]) if row else 0
+
+    def host_grow(self, host: str, *, successes: int, since: float, cap: int,
+                  floor_delay: float = 0.0, step: float = 0.05) -> None:
+        """Серия ``successes`` успехов этого процесса без замедления хоста (никто не тормозил с
+        ``since``): предел +1 (до ``cap``), пауза короче. Иначе — только счётчик успехов."""
+        if not host or not self._hosts_table():
+            return
+        now = _now()
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT OR IGNORE INTO download_hosts (host, concurrency, delay_s, next_at, updated_at) "
+                "VALUES (?, ?, ?, 0, ?)", (host, HOST_START_CONCURRENCY, max(HOST_MIN_DELAY_S, floor_delay), now))
+            self.db.execute(
+                "UPDATE download_hosts SET ok = ok + ?, updated_at = ?, "
+                "concurrency = CASE WHEN COALESCE(throttled_at, 0) < ? AND COALESCE(pause_until, 0) <= ? "
+                "  THEN MIN(MAX(concurrency, ?), concurrency + 1) ELSE concurrency END, "
+                "delay_s = CASE WHEN COALESCE(throttled_at, 0) < ? THEN MAX(?, delay_s - ?) ELSE delay_s END "
+                "WHERE host = ?",
+                (successes, now, since, now, cap, since, floor_delay, step * successes, host),
+            )
+
+    def host_throttle(self, host: str, *, pause_seconds: float, max_delay: float = 30.0) -> None:
+        """429/503/таймаут: предел вдвое (не чаще раза в HOST_HALVE_WINDOW_S — сто процессов, получивших
+        429 одновременно, не обрушат его до 1 разом), пауза между запросами вдвое, и пауза хоста."""
+        if not host or not self._hosts_table():
+            return
+        now = _now()
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT OR IGNORE INTO download_hosts (host, concurrency, delay_s, next_at, updated_at) "
+                "VALUES (?, ?, ?, 0, ?)", (host, HOST_START_CONCURRENCY, HOST_MIN_DELAY_S, now))
+            self.db.execute(
+                "UPDATE download_hosts SET concurrency = MAX(1, concurrency / 2), "
+                "delay_s = MIN(?, MAX(delay_s, 0.5) * 2), throttled_at = ? "
+                "WHERE host = ? AND COALESCE(throttled_at, 0) < ?",
+                (max_delay, now, host, now - HOST_HALVE_WINDOW_S),
+            )
+            self.db.execute(
+                "UPDATE download_hosts SET pause_until = MAX(COALESCE(pause_until, 0), ?), "
+                "throttled = throttled + 1, updated_at = ? WHERE host = ?",
+                (now + pause_seconds, now, host),
+            )
+
+    def host_page_domains(self, host: str, limit: int = 500) -> int:
+        """У скольких сайтов (доменов страниц) встречались картинки этого хоста: общий CDN — ≥ 3."""
+        seen = set()
+        for row in self.db.query_all(
+                "SELECT DISTINCT page_url FROM downloads WHERE domain = ? AND page_url IS NOT NULL LIMIT ?",
+                (host, limit)):
+            domain = urls.normalize_domain(row["page_url"])
+            if domain:
+                seen.add(domain)
+        return len(seen)
+
+
+# общий на все процессы предел загрузок с хоста картинок: старт, пауза между началами, окно «вдвое»
+HOST_START_CONCURRENCY = 2
+HOST_MIN_DELAY_S = 0.1
+HOST_HALVE_WINDOW_S = 5.0
+# хост свободен: идущих загрузок (живые аренды во всех процессах) меньше его предела и пауза прошла.
+# Параметры: now (аренда жива), старт предела (строки хоста ещё нет), now (next_at/pause_until)
+_HOST_FREE_SQL = (
+    " AND (domain IS NULL OR ("
+    "(SELECT COUNT(*) FROM downloads d2 WHERE d2.domain = downloads.domain AND d2.status = 'in_progress'"
+    " AND d2.lease_expires_at >= ?)"
+    " < COALESCE((SELECT h.concurrency FROM download_hosts h WHERE h.host = downloads.domain), ?)"
+    " AND COALESCE((SELECT MAX(h.next_at, COALESCE(h.pause_until, 0)) FROM download_hosts h"
+    " WHERE h.host = downloads.domain), 0) <= ?))"
+)
 
 # повторная постановка уже известного адреса возвращает его в очередь, только если прошлый
 # вердикт был временным: «в этом прогоне не гадаем» (раньше писался навсегда как skipped) или

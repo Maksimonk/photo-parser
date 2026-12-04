@@ -1037,7 +1037,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
             ),
             owner=owner,
             workers=int(getattr(args, "download_workers", 8) or 8),
-            max_attempts=max_attempts,
+            # попытки загрузок — свои (DOWNLOAD_MAX_ATTEMPTS = 10 за ~сутки), не страничные max_attempts
         )
     page_kwargs = dict(
         scroll=not args.no_scroll,

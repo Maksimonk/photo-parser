@@ -137,6 +137,23 @@ class _Pending:
     occurrence_page: Optional[str] = None
 
 
+def configured_min_image_size() -> tuple[int, int]:
+    """(ширина, высота) — меньше по ЛЮБОЙ стороне фото не сохраняется: settings.json
+    (min_image_width / min_image_height), иначе значение по умолчанию (settings.default_min_image_size)."""
+    from .settings import default_min_image_size, load_settings
+
+    width, height = default_min_image_size()
+    try:
+        conf = load_settings()
+        if conf.min_image_width is not None:
+            width = int(conf.min_image_width)
+        if conf.min_image_height is not None:
+            height = int(conf.min_image_height)
+    except Exception:  # noqa: BLE001 — битый settings.json: порог по умолчанию, а не падение сбора
+        pass
+    return max(0, width), max(0, height)
+
+
 def next_run_number(runs: Optional[RunRepository] = None) -> int:
     """Следующий run_id: MAX из таблицы runs + 1. Папок прогона больше нет."""
     if runs is None:
@@ -271,8 +288,8 @@ class ImageStore:
         batch_size: int = DEFAULT_BATCH_SIZE,
         min_side: int = DEFAULT_MIN_SIDE,
         max_bytes: int = imageinfo.DEFAULT_MAX_BYTES,
-        min_width: int = 0,
-        min_height: int = 0,
+        min_width: Optional[int] = None,
+        min_height: Optional[int] = None,
     ):
         self.all_dir = all_dir or config.raw_all_dir()
         self.run_no = run_no
@@ -282,6 +299,12 @@ class ImageStore:
         self.min_side = max(0, int(min_side))
         self.max_bytes = max(0, int(max_bytes))
         # фото меньше этой ширины / высоты не сохраняется (0 — не проверять); прогон ставит из настроек
+        # не задано — порог из настроек (min_image_width / min_image_height, по умолчанию 300 × 300): так
+        # его получают все пути сохранения, а не только прогон, который передал порог явно
+        if min_width is None or min_height is None:
+            conf_w, conf_h = configured_min_image_size()
+            min_width = conf_w if min_width is None else min_width
+            min_height = conf_h if min_height is None else min_height
         self.min_width = max(0, int(min_width or 0))
         self.min_height = max(0, int(min_height or 0))
         self.page_title: Optional[str] = None

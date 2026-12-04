@@ -189,6 +189,19 @@ _COLLECTOR: dict[str, dict[str, Any]] = {
         "created_at": _c("Создано", E),
         "updated_at": _c("Изменено", E),
     },
+    "download_hosts": {
+        "_": "Темп загрузок с хоста картинок — общий для всех процессов-вкладок (AIMD, выученный).",
+        "host": _c("Хост картинок (как downloads.domain)"),
+        "concurrency": _c("Сколько загрузок с хоста одновременно во всех процессах",
+                          note="старт 2; +1 после серии успехов, до 8 (общий CDN — до 16); 429/503/таймаут — вдвое"),
+        "delay_s": _c("Пауза между началами загрузок с хоста", "s"),
+        "next_at": _c("Следующую загрузку с хоста можно начать не раньше", E),
+        "pause_until": _c("Пауза после 429/503/таймаута до", E),
+        "throttled_at": _c("Когда хост последний раз тормозил (429/503/таймаут)", E),
+        "ok": _c("Успешных загрузок"),
+        "throttled": _c("Сколько раз тормозил"),
+        "updated_at": _c("Изменено", E),
+    },
     "sites": {
         "_": "Домены: robots.txt, выученный темп, паузы после ошибок, счётчики.",
         "domain": _c("Домен"),
@@ -908,7 +921,7 @@ TIME_COLUMNS: dict[str, dict[str, str]] = {
         "links": "discovered_at", "image_files": "first_seen_at", "downloads": "updated_at",
         "sites": "updated_at", "image_occurrences": "first_seen_at", "videos": "created_at",
         "feed_pages": "updated_at", "site_categories": "updated_at", "link_labels": "updated_at",
-        "site_titles": "seen_at",
+        "site_titles": "seen_at", "download_hosts": "updated_at",
         "schema_migrations": "applied_at",
     },
     ANALYSIS: {
