@@ -975,12 +975,16 @@ def cmd_watch(ns: argparse.Namespace) -> int:
             return 1
 
     recrawl = (lambda: requeue_stale_seeds(links, ns.recrawl_days)) if ns.recrawl_days else None
+    from . import live_tune
+
+    live = live_tune.LiveReader(live_tune.live_path(config.collector_lock_path()))
     code = EXIT_OK
     try:
         with graceful_signals():
             code = watch_loop(due=due, run_once=run_once, import_queue=import_file, started=started,
                               interval=max(1.0, float(ns.interval)), until=until, recrawl=recrawl,
-                              housekeeping=_daily_backups)
+                              housekeeping=_daily_backups,
+                              time_limit=lambda: live.values().get("time_limit"))
     except KeyboardInterrupt:
         print("\n[*] Автосбор остановлен (Ctrl+C / сигнал); недоразобранное — в очереди")
     finally:

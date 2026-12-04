@@ -155,18 +155,45 @@ def watch_loop(
     clock: Callable[[], float] = time.time,
     log: Callable[[str], None] = print,
     max_cycles: Optional[int] = None,
+    time_limit: Optional[Callable[[], Optional[float]]] = None,
 ) -> int:
-    """Сессия автосбора. Блокировку держит вызывающий; код выхода — 0 (остановлено штатно)."""
+    """Сессия автосбора. Блокировку держит вызывающий; код выхода — 0 (остановлено штатно).
+
+    ``time_limit`` — лимит сессии на ходу (``tune time_limit=…``, секунды от ``started``; 0/None — без
+    лимита): истёк — автосбор заканчивается, в том числе пока ждёт новых ссылок.
+    """
+    from .outcomes import stop_pending
+
     queue_path = queue_path or config.queue_file_path()
     seen_mtime: Optional[float] = None
     cycles = 0
     idle_announced = False
+
+    def limit_passed() -> bool:
+        if time_limit is None:
+            return False
+        try:
+            limit = time_limit()
+        except Exception:  # noqa: BLE001 — файл на ходу не роняет автосбор
+            return False
+        return bool(limit) and float(limit) > 0 and clock() >= started + float(limit)
+
+    def should_end() -> bool:
+        return (stop_requested(started) or stop_pending()
+                or (until is not None and clock() >= until) or limit_passed())
+
     while True:
         if stop_requested(started):
             log("[*] Автосбор: остановка по просьбе (scraper stop)")
             return 0
+        if stop_pending():
+            log("[*] Автосбор: остановка по сигналу")
+            return 0
         if until is not None and clock() >= until:
             log("[*] Автосбор: наступило время окончания (--until)")
+            return 0
+        if limit_passed():
+            log("[*] Автосбор: истёк лимит времени (tune time_limit)")
             return 0
         if max_cycles is not None and cycles >= max_cycles:
             return 0
@@ -190,7 +217,7 @@ def watch_loop(
             code = run_once()
             # во время прогона в queue.txt могли дописать строки: перечитать в любом случае
             seen_mtime = None
-            if stop_requested(started):
+            if should_end():
                 continue  # наверху цикла — штатный выход
             after = due()
             if code == 0 and after < before:
@@ -207,7 +234,7 @@ def watch_loop(
             step = min(IDLE_STEP_SECONDS, interval - waited)
             sleep(step)
             waited += step
-            if stop_requested(started) or (until is not None and clock() >= until):
+            if should_end():
                 break
             if file_mtime(queue_path) != seen_mtime:
                 log("[*] Автосбор: queue.txt изменился")

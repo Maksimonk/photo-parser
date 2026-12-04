@@ -201,3 +201,40 @@ def test_stage_seconds_without_marks():
     from parser import tabs_pace
 
     assert tabs_pace.stage_seconds(tabs_pace.PageTiming(), total=3)["load"] is None
+
+
+def test_watch_idle_wait_ends_on_signal(tmp_path):
+    """SIGTERM автосбору, который ждёт новых ссылок: выйти, а не спать до следующей проверки."""
+    from parser.watch import watch_loop
+
+    slept: list[float] = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 3:
+            outcomes.STOP["since"] = time.time()  # пришёл сигнал
+
+    logs: list[str] = []
+    code = watch_loop(due=lambda: 0, run_once=lambda: 0, import_queue=lambda: None, started=time.time(),
+                      interval=3600, queue_path=str(tmp_path / "q.txt"), sleep=sleep, log=logs.append)
+    assert code == 0 and len(slept) == 3
+    assert any("по сигналу" in line for line in logs)
+
+
+def test_watch_live_time_limit_ends_idle_session(tmp_path):
+    from parser.watch import watch_loop
+
+    clock = [1000.0]
+    limit = {"value": None}
+
+    def sleep(seconds):
+        clock[0] += seconds
+        if clock[0] >= 1010:
+            limit["value"] = 30  # tune time_limit=30s на ходу
+
+    logs: list[str] = []
+    code = watch_loop(due=lambda: 0, run_once=lambda: 0, import_queue=lambda: None, started=1000.0,
+                      interval=3600, queue_path=str(tmp_path / "q.txt"), sleep=sleep, clock=lambda: clock[0],
+                      log=logs.append, time_limit=lambda: limit["value"])
+    assert code == 0 and 1030 <= clock[0] <= 1032
+    assert any("лимит времени" in line for line in logs)
