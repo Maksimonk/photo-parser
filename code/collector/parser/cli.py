@@ -112,6 +112,22 @@ def _last_run_config(db) -> dict[str, Any]:
     return last_run_config(db)
 
 
+def start_collect_analysis(mode: Optional[str]) -> None:
+    """Анализ лиц при сборе — своим процессом: ``background`` — сразу следом за сбором; ``idle`` —
+    ``analyze --follow --idle`` сам ждёт, пока сбор не кончится (замки ``collector.lock*``, ``monitor.lock``);
+    ``manual`` — не запускать."""
+    if mode not in ("background", "idle"):
+        return
+    from .analysis_background import start_background_analysis
+
+    try:
+        start_background_analysis(mode=mode)
+    except TypeError:
+        # старая подпись без ``mode``: она знает только «фоновый» режим
+        if mode == "background":
+            start_background_analysis()
+
+
 def _has_tty() -> bool:
     try:
         return bool(sys.stdin) and sys.stdin.isatty()
@@ -541,10 +557,7 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         return collector_main.EXIT_BUSY
     analysis_mode = getattr(ns, "analysis_mode", None) or getattr(args, "analysis_mode", None) \
         or "background"
-    if analysis_mode == "background":  # manual / idle — координатор анализ не запускает
-        from .analysis_background import start_background_analysis
-
-        start_background_analysis(mode="background")
+    start_collect_analysis(analysis_mode)  # manual — координатор анализ не запускает
     host = None
     if mode == "tabs":
         host = _open_shared_browser(args, workers)
@@ -936,11 +949,7 @@ def cmd_watch(ns: argparse.Namespace) -> int:
     from . import upkeep
 
     upkeep.start(restart=None, label="автосбор")
-    mode = ns.analysis_mode or None
-    if (mode or _configured_analysis_mode()) == "background":
-        from .analysis_background import start_background_analysis
-
-        start_background_analysis(mode="background")
+    start_collect_analysis(ns.analysis_mode or _configured_analysis_mode())
 
     def import_file() -> None:
         result = import_queue(links)
@@ -1725,7 +1734,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--analysis", dest="analysis_mode", choices=ANALYSIS_MODES, default=None,
                        help="анализ лиц: background (по умолчанию) — фоновым процессом параллельно "
                             "со сбором | manual — только командой analyze | idle — когда сбор не идёт "
-                            "(сбор анализ не запускает)")
+                            "(анализ запускается и сам ждёт конца сбора)")
 
     def crawl_limits(p) -> None:
         p.add_argument("--depth", type=int, default=None, metavar="N",

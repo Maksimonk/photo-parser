@@ -442,7 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("background", "manual", "idle"),
         default="background",
         help="Анализ лиц: background (по умолчанию) — отдельный фоновый процесс параллельно со "
-             "сбором; manual — только командой analyze; idle — когда сбор не идёт (сбор анализ не запускает)",
+             "сбором; manual — только командой analyze; idle — когда сбор не идёт (анализ сам ждёт конца сбора)",
     )
     ap.add_argument(
         "--video",
@@ -932,11 +932,11 @@ def _run_capture_with_lock(args, images, runs, links) -> int:
         )
         activity_log("collector_busy", config.collector_lock_path(), str(holder), level="warn")
         return EXIT_BUSY
-    if slot is None and getattr(args, "analysis_mode", "background") == "background":
-        # анализ — своим процессом: сбор его не ждёт, он досчитывает новые фото сам
-        from parser.analysis_background import start_background_analysis
+    if slot is None:
+        # анализ — своим процессом: сбор его не ждёт; idle — сам ждёт конца сбора; manual — не запускаем
+        from parser.cli import start_collect_analysis
 
-        start_background_analysis(mode="background")  # manual / idle — сбор анализ не запускает
+        start_collect_analysis(getattr(args, "analysis_mode", "background"))
     forced = False
     try:
         with graceful_signals(safety_seconds=safety):
