@@ -249,3 +249,23 @@ def test_video_frames_with_faces_become_images_and_one_person(dataset, zoo_model
     again = run_analysis(cfg, stages=("prefilter",), log=lambda _m: None)
     assert again["sync"]["source_deleted"] == 0
     assert rows("SELECT COUNT(*) AS n FROM analysis_images WHERE reject_reason = 'source_deleted'")[0]["n"] == 0
+
+
+def test_video_frames_below_min_photo_size_are_not_kept(dataset, zoo_models, tmp_path, monkeypatch):
+    """Кадр видео мельче порога фото (min_image_width/height) не сохраняется — как и мелкие картинки."""
+    sys.path.insert(0, os.path.dirname(__file__))
+    from fixture_site import fixture_video
+
+    from parser.analysis import housekeeping
+    from parser.videos import store_video
+
+    monkeypatch.setenv("PHOTO_PARSER_ANALYSIS_SETTINGS", str(tmp_path / "no-settings.json"))
+    monkeypatch.setattr(housekeeping, "min_size", lambda: (10_000, 10_000))
+    db = initialize_database()
+    try:
+        store_video(db, body=fixture_video(), url="https://example.com/clip.mp4",
+                    page_url="https://example.com/v", content_type="video/mp4", run_id=1)
+    finally:
+        db.close()
+    run_analysis(AnalysisConfig(video_frame_interval=0.5, profile="balanced"), log=lambda _m: None)
+    assert rows("SELECT * FROM analysis_images WHERE source_kind = 'video_frame'") == []

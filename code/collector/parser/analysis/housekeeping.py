@@ -34,7 +34,7 @@ from .. import config as base_config
 from ..db.connection import Database, is_transient_db_error
 
 DAILY_HOUR = 4
-MIN_AGE_MINUTES = 30.0
+MIN_AGE_MINUTES = 24 * 60.0  # сутки: с файлом точно не работает идущий сбор (решение владельца 4.12)
 BATCH = 50
 RETRIES = 5  # попыток на пакет, когда база сбора занята
 BACKOFF_SECONDS = 20.0

@@ -1016,6 +1016,9 @@ class Pipeline:
         kept: list[tuple[str, str, int, int, int]] = []
         frame_sha: dict[int, str] = {}
         if wanted:
+            from .housekeeping import min_size
+
+            min_w, min_h = min_size()
             capture = cv2.VideoCapture(os.path.join(self.data_dir, row["path"]))
             index = 0
             try:
@@ -1033,6 +1036,8 @@ class Pipeline:
                     ok, frame = capture.retrieve()
                     if not ok or frame is None:
                         continue
+                    if frame.shape[1] < min_w or frame.shape[0] < min_h:
+                        continue  # кадр мельче порога фото (300×300 по умолчанию) — как и мелкие картинки, не берём
                     ok, encoded = cv2.imencode(".jpg", frame,
                                                [int(cv2.IMWRITE_JPEG_QUALITY), self.cfg.video_jpeg_quality])
                     if not ok:
