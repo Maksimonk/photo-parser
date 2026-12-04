@@ -23,7 +23,7 @@ def test_parse_values_and_errors():
     assert req.values == {"tabs": 4, "paused": True, "fast": False, "time_limit": 5400, "video": "frames",
                           "min_domain_delay": 1.5, "depth": None}
     assert req.pause_domains == ["a.ru", "b.ru"]
-    for bad, text in (("nope=1", "неизвестный параметр"), ("tabs=0", "не меньше 1"), ("tabs=65", "не больше 64"),
+    for bad, text in (("nope=1", "неизвестный параметр"), ("tabs=0", "не меньше 1"), ("tabs=101", "не больше 100"),
                       ("tabs=2.5", "целое"), ("paused=maybe", "on или off"), ("video=all", "ignore"),
                       ("tabs", "ключ=значение"), ("time_limit=soon", "30m"), ("pause_domains=", "домен")):
         with pytest.raises(ValueError, match=text):

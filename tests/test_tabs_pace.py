@@ -38,7 +38,8 @@ def test_ramps_up_while_pages_load_fine():
     clock = Clock()
     ctl = TabController(5, clock=clock)
     assert ctl.allowed == 2
-    steps = [fill(ctl, clock, 12, load=1.0) for _ in range(6)]
+    # страниц за окно — пропорционально числу вкладок: пропускная способность растёт с разгоном
+    steps = [fill(ctl, clock, 6 * ctl.allowed, load=1.0) for _ in range(6)]
     assert steps[:3] == ["up", "up", "up"] and ctl.allowed == 5
     assert steps[-1] == "hold" and "максимум" in ctl.note
 
@@ -47,13 +48,14 @@ def test_backs_off_when_loads_get_slower_and_on_timeouts():
     clock = Clock()
     ctl = TabController(8, start=6, clock=clock)
     fill(ctl, clock, 12, load=1.0)  # обычная скорость каждого сайта
-    assert ctl.allowed == 7
+    assert ctl.allowed == 8  # «медленный старт»: ×1.25 (6 → 8)
     assert fill(ctl, clock, 16, load=3.0) == "hold"  # втрое медленнее: одно окно — ещё не повод
-    assert ctl.allowed == 7 and "ещё окно" in ctl.note
+    assert ctl.allowed == 8 and "ещё окно" in ctl.note
     assert fill(ctl, clock, 16, load=3.0) == "down"  # второе окно подряд — сбавить
-    assert ctl.allowed == 4 and "медленнее" in ctl.note
-    assert fill(ctl, clock, 8, timeout=True) == "down"
-    assert ctl.allowed == 2 and "тайм-аут" in ctl.note
+    assert ctl.allowed == 5 and "медленнее" in ctl.note
+    assert ctl.state()["congested"] and ctl.state()["timeout_factor"] > 1  # ждать дольше, не бросать
+    assert fill(ctl, clock, 10, timeout=True) == "down"
+    assert ctl.allowed == 3 and "тайм-аут" in ctl.note
 
 
 def test_incomplete_pages_count_as_trouble():
@@ -412,7 +414,7 @@ def test_noisy_but_steady_loads_do_not_look_slow():
     ctl = TabController(8, start=2, clock=clock)
     decisions = []
     for _ in range(12):
-        for i in range(16):
+        for i in range(3 * ctl.allowed):
             ctl.feed(page(domain=f"s{i % 4}.ru", load=rng.lognormvariate(0, 0.5)))
         clock.t += 30
         decisions.append(ctl.decide())

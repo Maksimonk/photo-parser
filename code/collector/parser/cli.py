@@ -212,6 +212,18 @@ def _per_site_type(raw: str) -> int:
     return value
 
 
+def _tabs_type(raw: str) -> int:
+    from .tabs_pace import MAX_TABS
+
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("нужно целое число") from None
+    if not 1 <= value <= MAX_TABS:
+        raise argparse.ArgumentTypeError(f"от 1 до {MAX_TABS}")
+    return value
+
+
 def _read_urls_file(path: str) -> list[str]:
     """Ссылки из txt (по одной на строку, # — комментарий) — для ``run --urls-file``."""
     out: list[str] = []
@@ -370,13 +382,17 @@ def _adopt_unfinished(links, runs, batch_id: int, domains: list[str]) -> None:
           + (f"; ссылки идущих сейчас сборов (пачки {', '.join(map(str, sorted(busy)))}) — им" if busy else ""))
 
 
-MANY_PARALLEL = 8  # больше браузеров или вкладок в браузере — предупреждение (может подвисать)
+MANY_PARALLEL = 8  # больше браузеров — предупреждение (может подвисать)
+MANY_TABS = 32  # больше вкладок — подсказка: подбор сам сбавит при нехватке процессора, памяти, сети
 
 
 def _warn_many(browsers: int, tabs: int) -> None:
-    if browsers > MANY_PARALLEL or tabs > MANY_PARALLEL:
-        print(f"[!] Браузеров {browsers}, вкладок в каждом {tabs}: больше {MANY_PARALLEL} может вызвать "
-              "зависания (память, процессор, сайты отвечают медленнее)", flush=True)
+    if browsers > MANY_PARALLEL:
+        print(f"[!] Браузеров {browsers}: больше {MANY_PARALLEL} может вызвать зависания (память, процессор, "
+              "сайты отвечают медленнее)", flush=True)
+    if tabs > MANY_TABS:
+        print(f"[*] Вкладок до {tabs}: подбор начнёт с малого и добавит, пока хватает процессора, памяти и "
+              "скорости сети (--fixed-tabs — сразу все)", flush=True)
 
 
 def _run_browsers(ns: argparse.Namespace, args: argparse.Namespace, browsers: int, tabs: int) -> int:
@@ -503,7 +519,9 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     tabs_pace.remove_files(lock_path)  # журнал прошлого сбора с этим замком
     # подбор выключен — разрешено сразу все; файл разрешения пишется всегда: число вкладок можно
     # поменять на ходу (D-103), лишние вкладки уступают место по нему (over_limit)
-    controller = tabs_pace.TabController(workers, start=None if auto else workers)
+    # подбор смотрит и на машину: процессор и свободная память (до 100 вкладок)
+    controller = tabs_pace.TabController(workers, start=None if auto else workers,
+                                         resources=tabs_pace.machine_resources)
     if not auto:
         controller.note = "подбор выключен: работают все вкладки"
     tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
@@ -1639,10 +1657,11 @@ def build_parser() -> argparse.ArgumentParser:
     browser_mode(run)
     run.add_argument("--force", action="store_true", help="разобрать стартовые URL заново")
     def parallel(p) -> None:
-        p.add_argument("--workers", type=int, default=1,
-                       help="страниц параллельно: вкладок одного браузера (по умолчанию) или окон, см. --mode")
-        p.add_argument("--tabs", type=int, default=None, metavar="N",
-                       help="то же, что --workers N --mode tabs: N вкладок в одном браузере")
+        p.add_argument("--workers", type=_tabs_type, default=1,
+                       help="страниц параллельно (до 100): вкладок одного браузера (по умолчанию) или окон, "
+                            "см. --mode; это максимум — подбор учитывает скорость, процессор и память")
+        p.add_argument("--tabs", type=_tabs_type, default=None, metavar="N",
+                       help="то же, что --workers N --mode tabs: до N (≤ 100) вкладок в одном браузере")
         p.add_argument("--browsers", type=int, default=None, metavar="B",
                        help="браузеров параллельно (режим «вкладки»): у каждого --tabs вкладок; больше 8 — "
                             "может подвисать")
