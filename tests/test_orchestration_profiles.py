@@ -64,3 +64,30 @@ def test_new_profile_name_carries_pid(tmp_path, monkeypatch):
     except RuntimeError:
         pass
     assert host.temp_dir == "" and not os.listdir(tmp_path)  # при сбое старта — убран сразу
+
+
+def test_headless_board_prints_progress_every_few_minutes(monkeypatch, capsys):
+    calls: list = []
+
+    class FakePage:
+        context = type("C", (), {"pages": []})()
+
+        def evaluate(self, *_a):
+            calls.append("evaluate")
+
+    host = shared_browser.SharedBrowserHost.__new__(shared_browser.SharedBrowserHost)
+    host.page, host._closed, host.headed = FakePage(), False, False
+    host.first_run, host.started, host._board_at = 0, time.time(), 0.0
+    clock = [1000.0]
+    monkeypatch.setattr(shared_browser.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(shared_browser, "board_stats", lambda *_a: calls.append("stats") or {
+        "ok": True, "parsed": 5, "failed": 1, "saved": 40, "queue": 9, "elapsed": 600})
+    host.refresh_board(force=True)
+    host.refresh_board()
+    clock[0] += 10
+    host.refresh_board()  # 10 с — рано
+    clock[0] += shared_browser.HEADLESS_PROGRESS_SECONDS
+    host.refresh_board()
+    assert calls == ["stats", "stats"]
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if "Прогресс" in ln]
+    assert len(lines) == 2 and "фото 40" in lines[0] and "10 мин" in lines[0]

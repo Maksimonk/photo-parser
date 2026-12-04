@@ -252,12 +252,19 @@ class SharedBrowserHost:
         if self.page is None or self._closed:
             return
         now = time.monotonic()
-        if not force and now - self._board_at < BOARD_REFRESH_SECONDS:
+        headless = not self.headed
+        if headless and force:
+            return  # табличку без окна никто не видит — и сразу после старта печатать нечего
+        if not force and now - self._board_at < (HEADLESS_PROGRESS_SECONDS if headless else BOARD_REFRESH_SECONDS):
             return
         self._board_at = now
         stats = board_stats(config.db_path(), self.first_run, self.started)
         stats["tabs_open"] = self.worker_tabs()
         stats.update(pace or {})  # подбор числа вкладок и подъём упавших (D-101)
+        if headless:
+            # без окна табличка невидима: вместо запросов к базе раз в 3 с — строка прогресса раз в 5 мин
+            print(progress_line(stats), flush=True)
+            return
         try:
             self.page.evaluate("s => window.render && window.render(s)", stats)
         except Exception:  # noqa: BLE001
@@ -339,6 +346,8 @@ class SharedBrowserHost:
 # --- сводка на первой вкладке ---------------------------------------------------------------
 
 BOARD_REFRESH_SECONDS = 3.0
+# без окна (headless) — строка прогресса в вывод, а не табличка
+HEADLESS_PROGRESS_SECONDS = 300.0
 # перезапусков общего браузера — не больше max_restarts за столько секунд
 RESTART_WINDOW_SECONDS = 30 * 60
 BOARD_ACTIVE_LIMIT = 12
@@ -364,6 +373,15 @@ def last_run_id(db_path: str) -> int:
         return 0
     finally:
         conn.close()
+
+
+def progress_line(stats: dict[str, Any]) -> str:
+    """Строка прогресса сбора вкладками (headless): страницы, фото, очередь, вкладки, время."""
+    if not stats.get("ok"):
+        return f"[*] Сбор идёт {int(stats.get('elapsed') or 0) // 60} мин; вкладок открыто {stats.get('tabs_open', 0)}"
+    return (f"[*] Прогресс: страниц {stats.get('parsed', 0)} (без контента {stats.get('failed', 0)}), "
+            f"фото {stats.get('saved', 0)}, в очереди {stats.get('queue', 0)}, "
+            f"вкладок {stats.get('tabs_open', 0)}, {int(stats.get('elapsed') or 0) // 60} мин")
 
 
 def board_stats(db_path: str, first_run: int, started: float) -> dict[str, Any]:
