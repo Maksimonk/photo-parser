@@ -1935,6 +1935,21 @@ def dismiss_modals(page) -> dict:
     return found
 
 
+_AUTH_LABELS_PRESENT_JS = """(labels) => {
+  const want = labels.map((l) => l.toLowerCase());
+  const roots = [document];
+  for (const el of document.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"]')) {
+      const text = ((el.innerText || el.value || '') + ' ' + (el.getAttribute('aria-label') || '')
+        + ' ' + (el.getAttribute('title') || '')).toLowerCase();
+      if (text.trim() && want.some((w) => text.includes(w))) return true;
+    }
+  }
+  return false;
+}"""
+
+
 def try_dismiss_auth(page) -> int:
     """Закрыть оверлей входа (крестик / «Не сейчас»), не нажимая «Войти».
 
@@ -1944,10 +1959,20 @@ def try_dismiss_auth(page) -> int:
     clicked = 0
     frames = [page]
     try:
-        frames.extend(page.frames)
+        main = page.main_frame
+        # главный фрейм — это сама страница (раньше проверялся дважды); мелкие и скрытые
+        # фреймы (пиксели, счётчики) — мимо
+        frames.extend(f for f in page.frames if f is not main and consent._frame_visible(page, f))
     except Exception:  # noqa: BLE001
         pass
     for frame in frames:
+        # дёшево: есть ли во фрейме вообще кнопка с такой надписью (поиск по роли — 10 запросов
+        # на фрейм, 0,6–1,8 с на тяжёлой странице)
+        try:
+            if not frame.evaluate(_AUTH_LABELS_PRESENT_JS, list(AUTH_SKIP_LABELS)):
+                continue
+        except Exception:  # noqa: BLE001 — не проверили: как раньше, ищем по роли
+            pass
         for label in AUTH_SKIP_LABELS:
             try:
                 loc = frame.get_by_role("button", name=label, exact=False)

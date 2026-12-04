@@ -373,3 +373,31 @@ def test_page_navigation_uses_scaled_timeout(dataset, images, monkeypatch):
                               settle_ms=0, wait_ms=0, quiet_ms=100, timeout_ms=45000, pause_after_load=False,
                               idle_rounds=1, max_scrolls=1, max_seconds=1, max_images=0, attach=False)
     assert seen["timeout"] == 90000
+
+
+# --- окно входа: дешёвая предпроверка --------------------------------------------------------------
+
+def test_dismiss_auth_skips_role_search_without_labels():
+    """Нет ни одной кнопки «Не сейчас»/«Skip» — 10 поисков по роли на фрейм не делаются."""
+
+    class Frame:
+        def __init__(self):
+            self.checked = 0
+
+        def evaluate(self, script, arg=None):
+            if "want.some" in script:
+                self.checked += 1
+                return False
+            return None  # крестик окна входа не найден
+
+        def get_by_role(self, *_a, **_k):
+            raise AssertionError("поиск по роли без нужды")
+
+    class Page(Frame):
+        url = "https://example.com/"
+        frames: list = []
+        main_frame = object()
+
+    page = Page()
+    assert browser.try_dismiss_auth(page) == 0
+    assert page.checked == 1
