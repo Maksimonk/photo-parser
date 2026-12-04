@@ -494,6 +494,15 @@ def _background_priority() -> None:
     half = str(max(1, (os.cpu_count() or 2) // 2))
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         os.environ.setdefault(var, half)
+    # ONNX Runtime этих переменных не читает: потоки и «без spinning» — models.ort_options (ревью 4.12 п. 9)
+    os.environ.setdefault("PHOTO_PARSER_ORT_THREADS", half)
+    os.environ["PHOTO_PARSER_ORT_BACKGROUND"] = "1"
+    try:
+        import cv2
+
+        cv2.setNumThreads(int(half))
+    except Exception:  # noqa: BLE001 — без OpenCV анализ всё равно не пойдёт; сообщит сам
+        pass
 
 
 def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_error: type,

@@ -146,11 +146,9 @@ class Tools:
 
         self.parser = None
         if parsing_path:
-            import onnxruntime as ort
+            from .models import ort_session
 
-            options = ort.SessionOptions()
-            options.log_severity_level = 3
-            self.parser = ort.InferenceSession(parsing_path, options, providers=["CPUExecutionProvider"])
+            self.parser = ort_session(parsing_path)
 
         from ..quiet import quiet_native_stderr
 

@@ -86,7 +86,9 @@ class ScrfdDetector:
 
         if not os.path.isfile(model_path):
             raise FileNotFoundError(model_path)
-        self._net = SCRFD(model_file=model_path)
+        from ..models import ort_session
+
+        self._net = SCRFD(model_file=model_path, session=ort_session(model_path))
         self._net.prepare(ctx_id=-1, input_size=(input_size, input_size), det_thresh=score_threshold)
         self.version = f"det_10g/insightface-buffalo_l/in{input_size}"
 
@@ -169,7 +171,9 @@ class ArcFaceEmbedder:
 
         if not os.path.isfile(model_path):
             raise FileNotFoundError(model_path)
-        self._net = ArcFaceONNX(model_file=model_path)
+        from ..models import ort_session
+
+        self._net = ArcFaceONNX(model_file=model_path, session=ort_session(model_path))
         self._net.prepare(ctx_id=-1)
         self.version = "w600k_r50/insightface-buffalo_l"
 

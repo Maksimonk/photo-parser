@@ -93,9 +93,9 @@ class MagFaceQuality:
     X0, W = 23.0, 2.6  # параметры сигмоиды OFIQ (ofiq_config.jaxn)
 
     def __init__(self, model_path: str):
-        import onnxruntime as ort
+        from ..models import ort_session
 
-        self._session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        self._session = ort_session(model_path)
         self._input = self._session.get_inputs()[0].name
 
     def predict(self, ctx: FaceContext) -> list[Prediction]:

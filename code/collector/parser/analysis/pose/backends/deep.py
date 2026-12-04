@@ -36,9 +36,9 @@ def _session(path: str):
     import onnxruntime as ort
 
     def build():
-        opts = ort.SessionOptions()
-        opts.log_severity_level = 3
-        return ort.InferenceSession(path, sess_options=opts, providers=["CPUExecutionProvider"])
+        from ...models import ort_options  # потоки и spinning — общие для анализа (ревью 4.12 п. 9)
+
+        return ort.InferenceSession(path, sess_options=ort_options(), providers=["CPUExecutionProvider"])
 
     return _shared("onnx", path, build)
 
