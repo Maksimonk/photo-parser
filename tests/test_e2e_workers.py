@@ -65,7 +65,7 @@ def test_three_browsers_on_one_site_share_pages_and_crawl_delay(site, chromium, 
     Первый браузер открывает стартовую, остальные ждут найденных ссылок и разбирают их в
     своих окнах; каждая страница — ровно один раз; одновременно — не больше --per-site;
     начала загрузок страниц сайта всеми браузерами — не чаще Crawl-delay robots.txt (1 с).
-    Прежняя очередь (чужая ссылка, поставленная раньше) с --only-given не трогается.
+    Сайт, поставленный в очередь раньше и ни разу не разобранный, с --only-given входит в пачку (D-102).
     """
     from fixture_site import FAN_PAGES
 
@@ -98,7 +98,9 @@ def test_three_browsers_on_one_site_share_pages_and_crawl_delay(site, chromium, 
     # сервера с разной задержкой браузера, поэтому — в среднем и с запасом на каждый промежуток
     assert starts[-1] - starts[0] >= 0.9 * (len(starts) - 1), gaps
     assert min(gaps) >= 0.25, gaps
-    assert not any(k.startswith("localhost/") for k in hits)  # прежняя очередь не тронута
+    # D-102: сайт, введённый раньше, до которого не дошли (ни одной разобранной страницы), — тоже в
+    # пачке: владелец не вводит его заново; открыт один раз
+    assert hits.get("localhost/page/1.html") == 1, hits
     conn = sqlite3.connect(data / "database" / "database.sqlite")
     try:
         runs = conn.execute("SELECT status FROM runs").fetchall()
@@ -106,7 +108,8 @@ def test_three_browsers_on_one_site_share_pages_and_crawl_delay(site, chromium, 
         assert conn.execute("SELECT COUNT(*) FROM links WHERE status = 'parsing'").fetchone()[0] == 0
         old_rows = conn.execute("SELECT status, batch_id FROM links WHERE url LIKE 'http://localhost:%'"
                                 ).fetchall()
-        assert old_rows == [(None, None)]
+        # прежний не начатый сайт обойдён в той же пачке (D-102)
+        assert old_rows and {row for row in old_rows} == {("parsed", 1)}, old_rows
         browsers = conn.execute("SELECT COUNT(DISTINCT last_run_id) FROM links WHERE url LIKE '%/fan/%' "
                                 "AND status = 'parsed'").fetchone()[0]
         assert browsers >= 2  # статьи разошлись по разным браузерам
