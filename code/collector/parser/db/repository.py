@@ -858,6 +858,32 @@ def domain_has_room_sql(column: str = "domain") -> str:
     )
 
 
+# Очередь доменов (D-101): домен «отдохнул», если его последняя страница начата не меньше стольких
+# секунд назад; кандидатов на один выбор — столько (остальные домены ждут следующего)
+ROTATION_REST_SECONDS = 30.0
+ROTATION_CANDIDATES = 8
+
+
+def rotation_order(candidates: Sequence[dict], now: float, *, rng: Any = None) -> list[str]:
+    """Домены-кандидаты в порядке выбора: ``domain``, ``busy`` (страниц у соседей), ``min_depth``,
+    ``last_at`` (начало последней страницы, 0 — не было).
+
+    Сначала без соседей; среди отдохнувших — с самой неглубокой страницей, при равенстве случайно;
+    неотдохнувшие — после них, кого дольше не было — раньше.
+    """
+    import random
+
+    rng = rng or random
+
+    def key(c: dict) -> tuple:
+        last = float(c.get("last_at") or 0.0)
+        rested = now - last >= ROTATION_REST_SECONDS
+        return (int(c.get("busy") or 0), 0 if rested else 1,
+                int(c.get("min_depth") or 0) if rested else 0, 0.0 if rested else last, rng.random())
+
+    return [c["domain"] for c in sorted(candidates, key=key)]
+
+
 def owner_alive(owner: Optional[str]) -> bool:
     """Владелец аренды ``host:pid`` жив? Чужой хост считаем живым (не знаем)."""
     import os
@@ -1452,7 +1478,7 @@ class LinkRepository:
         include_keys: Iterable[str],
         exclude_keys: Iterable[str] = (),
     ) -> Optional[sqlite3.Row]:
-        """Следующая ссылка из снимка очереди: сначала тот же domain, любой depth."""
+        """Следующая ссылка из снимка очереди: по очереди доменов (D-101), внутри домена — по depth."""
         allowed = set(include_keys)
         skipped = set(exclude_keys)
         if not allowed:
@@ -1462,15 +1488,35 @@ class LinkRepository:
             f"""
             SELECT * FROM links
              WHERE {QUEUE_PREDICATE_SQL} AND {_DOMAIN_READY_SQL}
-             ORDER BY CASE WHEN domain = ? THEN 0 ELSE 1 END, depth, link_id
+             ORDER BY depth, link_id
             """,
-            (now, now, now, domain or ""),
+            (now, now, now),
         )
+        first: dict[str, sqlite3.Row] = {}
         for row in rows:
             key = row["url_key"]
             if key in allowed and key not in skipped:
-                return row
-        return None
+                first.setdefault(row["domain"] or "", row)
+        if not first:
+            return None
+        rested = self._last_page_times(list(first))
+        order = rotation_order(
+            [{"domain": d, "busy": 0, "min_depth": int(r["depth"]), "last_at": rested.get(d, 0.0)}
+             for d, r in first.items()], now)
+        return first[order[0]]
+
+    def _last_page_times(self, domains: Sequence[str]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for i in range(0, len(domains), 500):
+            part = [d for d in domains[i:i + 500] if d]
+            if not part:
+                continue
+            for r in self.db.query_all(
+                f"SELECT domain, last_page_at FROM sites WHERE domain IN ({','.join('?' * len(part))})",
+                part,
+            ):
+                out[r["domain"]] = float(r["last_page_at"] or 0.0)
+        return out
 
     def next_unparsed(
         self,
@@ -1488,7 +1534,14 @@ class LinkRepository:
         solo_since: Optional[float] = None,
         batch_id: Optional[int] = None,
     ) -> Optional[sqlite3.Row]:
-        """Следующая страница: сначала тот же domain, потом внешние.
+        """Следующая страница — по очереди доменов (D-101).
+
+        Домен выбирается так, чтобы один сайт не открывали сразу в нескольких вкладках и не
+        дёргали без перерыва: сначала домены, где у соседей нет страниц в работе; среди них —
+        «отдохнувшие» (последняя страница не меньше ``ROTATION_REST_SECONDS`` назад: случайный из
+        тех, у кого в очереди самая неглубокая страница), иначе — кого дольше всех не было. На
+        выбранном домене — его самая неглубокая страница (головная первой).
+        ``same_domain_only`` — только ``domain`` (обход одного сайта без возобновления).
 
         ``busy_owner`` (воркеры): домены, где у соседей уже ``per_site`` страниц в работе
         (1 — после 429/капчи с ``solo_since``), пропускаются. ``batch_id`` — только
@@ -1502,43 +1555,47 @@ class LinkRepository:
         ``parsed``, ``gone``, ``dead``, ``robots``, ``blocked``, ``popup_closed`` не берутся.
         ``blocked`` возвращает ``reopen_unblocked``.
         """
-        same = self._next_unparsed_row(
-            max_depth,
-            exclude_keys,
-            "domain = ?",
-            (domain,),
-            run_id,
-            min_depth,
-            allowed_domains,
-            busy_owner,
-            per_site,
-            solo_since,
-            batch_id,
+        where, params = self._queue_where(
+            max_depth, exclude_keys, run_id, min_depth, allowed_domains, busy_owner, per_site,
+            solo_since, batch_id,
         )
-        if same is not None:
-            return same
         if same_domain_only:
-            return None
-        return self._next_unparsed_row(
-            max_depth,
-            exclude_keys,
-            "domain != ?",
-            (domain,),
-            run_id,
-            min_depth,
-            allowed_domains,
-            busy_owner,
-            per_site,
-            solo_since,
-            batch_id,
+            return self._first_row("domain = ?", [domain], where, params)
+        now = _now()
+        candidates = self.db.query_all(
+            f"""
+            SELECT c.domain, c.min_depth, COALESCE(s.last_page_at, 0) AS last_at,
+                   (SELECT COUNT(*) FROM links b WHERE b.domain = c.domain AND b.status = 'parsing'
+                     AND b.lease_owner IS NOT ? AND b.lease_expires_at >= ?) AS busy
+              FROM (SELECT domain, MIN(depth) AS min_depth FROM links
+                     WHERE domain IS NOT NULL AND {where} GROUP BY domain) c
+              LEFT JOIN sites s ON s.domain = c.domain
+             ORDER BY busy, CASE WHEN COALESCE(s.last_page_at, 0) <= ? THEN 0 ELSE 1 END,
+                      CASE WHEN COALESCE(s.last_page_at, 0) <= ? THEN c.min_depth ELSE 0 END,
+                      CASE WHEN COALESCE(s.last_page_at, 0) <= ? THEN 0 ELSE s.last_page_at END,
+                      random()
+             LIMIT ?
+            """,
+            [busy_owner, now, *params, *([now - ROTATION_REST_SECONDS] * 3), ROTATION_CANDIDATES],
+        )
+        for chosen in rotation_order([dict(r) for r in candidates], now):
+            row = self._first_row("domain = ?", [chosen], where, params)
+            if row is not None:
+                return row
+        # ссылки без домена (старые строки) и гонка с соседом — как раньше, по depth
+        return self._first_row("1", [], where, params)
+
+    def _first_row(self, domain_sql: str, domain_params: Sequence[Any], where: str,
+                   params: Sequence[Any]) -> Optional[sqlite3.Row]:
+        return self.db.query_one(
+            f"SELECT * FROM links WHERE {domain_sql} AND {where} ORDER BY depth, link_id LIMIT 1",
+            [*domain_params, *params],
         )
 
-    def _next_unparsed_row(
+    def _queue_where(
         self,
         max_depth: int,
         exclude_keys: Iterable[str],
-        domain_sql: str,
-        domain_params: Sequence[Any],
         run_id: Optional[int] = None,
         min_depth: int = 1,
         allowed_domains: Optional[Sequence[str]] = None,
@@ -1546,45 +1603,33 @@ class LinkRepository:
         per_site: int = 1,
         solo_since: Optional[float] = None,
         batch_id: Optional[int] = None,
-    ) -> Optional[sqlite3.Row]:
+    ) -> tuple[str, list[Any]]:
+        """Условие «эту ссылку можно взять сейчас» (без выбора домена) и его параметры."""
         now = _now()
-        params: list[Any] = [*domain_params, now, now, now, max_depth, min_depth]
-        exclude_sql = ""
+        params: list[Any] = [now, now, now, max_depth, min_depth]
+        where = f"{QUEUE_PREDICATE_SQL} AND {_DOMAIN_READY_SQL} AND depth <= ? AND depth >= ?"
         if allowed_domains is not None:
             allowed = list(allowed_domains) or [""]
-            exclude_sql += f" AND domain IN ({','.join('?' * len(allowed))})"
+            where += f" AND domain IN ({','.join('?' * len(allowed))})"
             params.extend(allowed)
         if busy_owner is not None:
             # вежливость между воркерами: на домене не больше per_site страниц сразу
-            exclude_sql += " AND " + domain_has_room_sql()
+            where += " AND " + domain_has_room_sql()
             # без начала прогона «одна страница после 429» не включается: +inf — ни одна отметка
             params.extend([busy_owner, now, solo_since if solo_since is not None else float("inf"),
                            max(1, int(per_site or 1))])
         if batch_id is not None:
-            exclude_sql += " AND batch_id = ?"
+            where += " AND batch_id = ?"
             params.append(int(batch_id))
         exclude = list(exclude_keys or ())
         if run_id is not None:
             # «уже пробовали в этом прогоне» — колонкой, а не списком NOT IN на тысячи ключей
-            exclude_sql += " AND (last_run_id IS NULL OR last_run_id != ?)"
+            where += " AND (last_run_id IS NULL OR last_run_id != ?)"
             params.append(run_id)
         if exclude:
-            placeholders = ",".join("?" * len(exclude))
-            exclude_sql += f" AND url_key NOT IN ({placeholders})"
+            where += f" AND url_key NOT IN ({','.join('?' * len(exclude))})"
             params.extend(exclude)
-        return self.db.query_one(
-            f"""
-            SELECT * FROM links
-             WHERE {domain_sql}
-               AND {QUEUE_PREDICATE_SQL}
-               AND {_DOMAIN_READY_SQL}
-               AND depth <= ? AND depth >= ?
-             {exclude_sql}
-             ORDER BY depth, link_id
-             LIMIT 1
-            """,
-            params,
-        )
+        return where, params
 
     def others_busy(self, owner: Optional[str]) -> bool:
         """Есть ли страницы в работе у других живых воркеров (они могут найти ещё ссылки)."""

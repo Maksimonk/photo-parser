@@ -181,7 +181,7 @@ class SharedBrowserHost:
         self._board_at = 0.0
         self.refresh_board(force=True)
 
-    def refresh_board(self, *, force: bool = False) -> None:
+    def refresh_board(self, *, force: bool = False, pace: Optional[dict] = None) -> None:
         """Обновить числа сводки (из базы сбора, только чтение); ошибки не мешают сбору."""
         if self.page is None or self._closed:
             return
@@ -191,6 +191,7 @@ class SharedBrowserHost:
         self._board_at = now
         stats = board_stats(config.db_path(), self.first_run, self.started)
         stats["tabs_open"] = self.worker_tabs()
+        stats.update(pace or {})  # подбор числа вкладок и подъём упавших (D-101)
         try:
             self.page.evaluate("s => window.render && window.render(s)", stats)
         except Exception:  # noqa: BLE001
@@ -221,11 +222,16 @@ class SharedBrowserHost:
         self._close_session()
 
     def restart(self, reason: str = "") -> bool:
-        if self.restarts >= self.max_restarts:
+        # лимит — за окно, а не на весь сбор: ночью браузер может упасть и шестой раз (D-101)
+        now = time.monotonic()
+        self._recent = [t for t in getattr(self, "_recent", []) if now - t < RESTART_WINDOW_SECONDS]
+        if len(self._recent) >= self.max_restarts:
             return False
+        self._recent.append(now)
         self.restarts += 1
         print(f"[!] Общий браузер вкладок упал{f' ({reason})' if reason else ''} — перезапуск "
-              f"{self.restarts}/{self.max_restarts}; вкладки переподключатся и повторят свои страницы")
+              f"{len(self._recent)}/{self.max_restarts} за {RESTART_WINDOW_SECONDS // 60} мин; вкладки "
+              "переподключатся и повторят свои страницы")
         from .activity import log as activity_log
 
         activity_log("shared_browser_restart", "tabs", f"n={self.restarts} {reason}"[:200], level="warn")
@@ -267,6 +273,8 @@ class SharedBrowserHost:
 # --- сводка на первой вкладке ---------------------------------------------------------------
 
 BOARD_REFRESH_SECONDS = 3.0
+# перезапусков общего браузера — не больше max_restarts за столько секунд
+RESTART_WINDOW_SECONDS = 30 * 60
 BOARD_ACTIVE_LIMIT = 12
 
 
@@ -339,8 +347,8 @@ def board_html(tabs: int) -> str:
         ".n{font-size:26px;font-weight:600}.l{color:#666;font-size:13px}"
         "ol{max-width:900px;padding-left:20px;color:#444}li{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
         ".hint{color:#888;font-size:13px;margin-top:28px;max-width:900px}</style>"
-        f"<h2>photo-parser: сбор, вкладок параллельно — {int(tabs)}</h2>"
-        "<div class='sub' id='sub'>запуск…</div>"
+        f"<h2>photo-parser: сбор, вкладок параллельно — до {int(tabs)}</h2>"
+        "<div class='sub' id='sub'>запуск…</div><div class='sub' id='pace'></div>"
         "<div class='grid'>"
         "<div class='card'><div class='n' id='saved'>—</div><div class='l'>новых картинок</div></div>"
         "<div class='card'><div class='n' id='parsed'>—</div><div class='l'>страниц разобрано</div></div>"
@@ -361,6 +369,9 @@ def board_html(tabs: int) -> str:
         "document.getElementById(k).textContent=fmt(s[k])});"
         "document.getElementById('sub').textContent='идёт '+dur(s.elapsed||0)+"
         "' · открыто вкладок: '+(s.tabs_open||0)+(s.ok?'':' · база занята, числа обновятся');"
+        "var p=document.getElementById('pace');p.textContent=(s.tabs_allowed==null)?'':"
+        "('работают вкладок: '+s.tabs_allowed+' из '+s.tabs_max+(s.tabs_note?' — '+s.tabs_note:''))+"
+        "(s.tabs_respawned?' · упавших поднято заново: '+s.tabs_respawned:'');"
         "var ol=document.getElementById('active');ol.textContent='';"
         "(s.active||[]).forEach(function(u){var li=document.createElement('li');li.textContent=u;ol.appendChild(li)});"
         "if(!(s.active||[]).length){var li=document.createElement('li');li.textContent='—';ol.appendChild(li)}"

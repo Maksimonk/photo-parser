@@ -2468,6 +2468,9 @@ def _capture_page(
     print(f"[*] Открываю: {url}")
     activity_log("page_open", url)
     response = None
+    from . import tabs_pace
+
+    timing = tabs_pace.begin_page()  # скорость загрузки — для подбора числа вкладок (D-101)
     try:
         if new_tab:
             page = open_url_in_new_tab(
@@ -2483,12 +2486,14 @@ def _capture_page(
             # вперёд не выводим (D-087): окно сбора не всплывает поверх других программ
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as e:  # noqa: BLE001
+        timing.timeout = tabs_pace.is_timeout(e)
         report(
             "page_open",
             url,
             f"{type(e).__name__}: {e}; вкладка={getattr(page, 'url', '')}",
         )
         raise
+    tabs_pace.mark("opened")
     if on_page is not None:
         on_page(page)
     _check_document(page, response, captcha_assist=captcha_assist,
@@ -2516,13 +2521,16 @@ def _capture_page(
     grab_title()
     try:
         page.wait_for_load_state("load", timeout=timeout_ms)
+        tabs_pace.mark("load")  # всё загружено: картинки, стили, скрипты
     except Exception:  # noqa: BLE001
         pass
     grab_title()
     try:
         page.wait_for_load_state("networkidle", timeout=15000)
+        tabs_pace.mark("idle")
     except Exception:  # noqa: BLE001
         pass
+    tabs_pace.read_nav_timing(page)
     grab_title()
     # баннер согласия: ждём его появления (до 4 с, если на странице есть CMP)
     try_accept_cookies(page)

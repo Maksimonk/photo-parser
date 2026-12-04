@@ -270,7 +270,8 @@ def acquire_collector(purpose: str, *, parallel: bool = True) -> "ProcessLock":
 # До папки ``run/`` всё это лежало рядом с базами (``database/``).
 _LOCK_NAMES = ("collector.lock", "dashboard.lock", "monitor.lock", "env_sync.lock", "analysis.lock",
                "analysis.follow.lock", "probes.lock")
-_PLAIN_SUFFIXES = (".cdp.json", ".captcha", ".stop")
+# ``.pace.jsonl`` / ``.tabs.json`` — скорость загрузки страниц и разрешённое число вкладок (D-101)
+_PLAIN_SUFFIXES = (".cdp.json", ".captcha", ".stop", ".pace.jsonl", ".tabs.json")
 
 
 def _remove_if_free(path: str) -> bool:

@@ -9,10 +9,18 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional, Sequence
 
-DEFAULT_BUSY_TIMEOUT_MS = 10_000
+# десятки вкладок двух-трёх параллельных сборов, загрузчики и анализ пишут в одну базу: 10 с ожидания
+# записи не хватало — вкладка падала с «database is locked» и больше не поднималась (D-101)
+DEFAULT_BUSY_TIMEOUT_MS = 30_000
 
 # RETURNING появился в SQLite 3.35; ниже используем fallback-SELECT
 SUPPORTS_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
+
+
+def is_transient_db_error(exc: BaseException) -> bool:
+    """«База занята» (соседи пишут дольше busy_timeout) — проходит сама, повторить позже."""
+    text = str(exc).lower()
+    return isinstance(exc, sqlite3.OperationalError) and ("locked" in text or "busy" in text)
 
 
 class DatabaseError(RuntimeError):

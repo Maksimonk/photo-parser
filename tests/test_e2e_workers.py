@@ -43,7 +43,8 @@ def test_two_workers_share_queue_without_double_work(site, chromium, tmp_path):
     conn = sqlite3.connect(data / "database" / "database.sqlite")
     try:
         runs = conn.execute("SELECT status FROM runs").fetchall()
-        assert len(runs) == 2 and {r[0] for r in runs} == {"finished"}
+        # подбор числа вкладок (D-101): уступившая и снова поднятая вкладка — ещё один прогон
+        assert len(runs) >= 2 and {r[0] for r in runs} == {"finished"}
         parsing = conn.execute("SELECT COUNT(*) FROM links WHERE status = 'parsing'").fetchone()[0]
         assert parsing == 0
         dup_rows = conn.execute(
@@ -79,7 +80,7 @@ def test_three_browsers_on_one_site_share_pages_and_crawl_delay(site, chromium, 
     site.stats.reset()
     proc = subprocess.run(
         [sys.executable, "-m", "scraper", "run", site.url("/fan/index.html"), "--whole-site",
-         "--only-given", "--workers", "3", "--per-site", "3", "--fast", "--headless",
+         "--only-given", "--workers", "3", "--fixed-tabs", "--per-site", "3", "--fast", "--headless",
          "--analysis", "manual", "--time-limit", "400"],
         cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600,
     )

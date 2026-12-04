@@ -343,6 +343,8 @@ def _run_browsers(ns: argparse.Namespace, args: argparse.Namespace, browsers: in
         return 75
     common = worker_flags(ns, args)
     common = [c for c in common if c != "--no-profile"] + ["--no-profile", "--since", repr(time.time())]
+    if getattr(ns, "fixed_tabs", False):
+        common.append("--fixed-tabs")
     db_flag = ["--db", ns.db] if ns.db else []
     procs: list[subprocess.Popen] = []
 
@@ -401,6 +403,8 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     захват (одну ссылку не откроют двое); на домене — до ``--per-site`` страниц сразу (по
     умолчанию одна), начала загрузок домена — не чаще его паузы / crawl-delay на всех вместе.
     Настройки (глубина, лимиты, пачка --only-given) вычислены здесь один раз и переданы явно.
+    N — максимум: число работающих вкладок подбирается по скорости загрузки страниц, упавшие
+    вкладки поднимаются заново (D-101, ``worker_pool``, ``tabs_pace``).
     SIGTERM/SIGINT пересылаются воркерам; код выхода — худший из воркеров.
     """
     import signal
@@ -432,19 +436,61 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
             lock.release()
             return collector_main.EXIT_FAILED
     common = worker_flags(ns, args, cdp_file=host.path if host is not None else None)
-    common += ["--since", repr(time.time())]
-    procs: list[subprocess.Popen] = []
-    previous = {}
+    since = time.time()
+    common += ["--since", repr(since)]
     stopping = {"flag": False}
+    previous = {}
+    lock_path = config_lock_path()
+    auto = workers > 1 and not getattr(ns, "fixed_tabs", False) and getattr(args, "auto_tabs", True) is not False
+    controller = None
+    reader = None
+    from . import tabs_pace
+    from .worker_pool import WorkerPool
+
+    tabs_pace.remove_files(lock_path)  # журнал прошлого сбора с этим замком
+    if auto:
+        controller = tabs_pace.TabController(workers)
+        tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
+        reader = tabs_pace.PaceReader(tabs_pace.pace_path(lock_path))
+    deadline = None
+    if getattr(args, "time_limit_seconds", None):
+        deadline = time.monotonic() + float(args.time_limit_seconds)
+
+    def spawn(slot: int):
+        db_flag = ["--db", ns.db] if ns.db else []
+        cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *common]
+        return subprocess.Popen(cmd)
+
+    pool = WorkerPool(
+        workers, spawn,
+        allowed=(lambda: controller.allowed) if controller is not None else None,
+        has_work=_work_probe(ns, args, since),
+        deadline=deadline,
+        exit_interrupted=collector_main.EXIT_INTERRUPTED,
+    )
 
     def forward(signum, frame):  # noqa: ARG001
         stopping["flag"] = True
-        for proc in procs:
-            if proc.poll() is None:
-                try:
-                    proc.send_signal(signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+        pool.stopping = True
+        for proc in pool.alive():
+            try:
+                proc.send_signal(signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def step() -> None:
+        """Раз в полсекунды: скорость загрузки → разрешённые вкладки; упавшие — поднять."""
+        if controller is not None and reader is not None:
+            for record in reader.read():
+                controller.feed(record)
+            before = controller.allowed
+            if controller.decide() is not None:
+                tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
+                if controller.allowed != before:
+                    print(f"[*] Вкладок в работе: {controller.allowed} из {workers} — {controller.note}",
+                          flush=True)
+                    activity_log("tabs_pace", f"{before}->{controller.allowed}", controller.note[:200])
+        pool.poll()
 
     # вкладки: Ctrl+C тоже пересылается, а не прерывает вызов Playwright у общего браузера
     handled = [signal.SIGTERM, signal.SIGHUP] + ([signal.SIGINT] if host is not None else [])
@@ -452,35 +498,72 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         previous[sig] = signal.signal(sig, forward)
     per_site = clamp_per_site(getattr(args, "per_site", None))
     what = "вкладок в одном браузере" if host is not None else "браузеров (окон)"
-    print(f"[*] Запускаю {what}: {workers} (страниц одного сайта сразу — не больше {per_site}; "
-          "одну ссылку двое не откроют)")
-    activity_log("scraper_workers", "run", f"workers={workers} mode={mode} per_site={per_site}", level="ok")
+    pace_note = (f"; начинаю с {controller.allowed} и добавляю, пока страницы грузятся быстро и полностью "
+                 "(--fixed-tabs — сразу все)") if controller is not None else ""
+    print(f"[*] Запускаю {what}: до {workers} (страниц одного сайта сразу — не больше {per_site}; "
+          f"одну ссылку двое не откроют; сайты — по очереди){pace_note}")
+    activity_log("scraper_workers", "run", f"workers={workers} mode={mode} per_site={per_site} auto={auto}",
+                 level="ok")
     try:
-        for slot in range(workers):
-            db_flag = ["--db", ns.db] if ns.db else []
-            cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *common]
-            procs.append(subprocess.Popen(cmd))
+        pool.start()
         if host is not None:
-            codes = _supervise_tabs(procs, host, stopping, forward)
+            _supervise_tabs(pool, host, stopping, forward, step)
         else:
-            codes = []
-            for proc in procs:
-                while True:
-                    try:
-                        codes.append(proc.wait())
-                        break
-                    except KeyboardInterrupt:
-                        forward(signal.SIGTERM, None)
+            while pool.pending():
+                try:
+                    time.sleep(0.5)
+                    step()
+                except KeyboardInterrupt:
+                    forward(signal.SIGTERM, None)
+            for proc in list(pool.procs.values()):
+                proc.wait()
+            pool.poll()
     finally:
         for sig, old in previous.items():
             signal.signal(sig, old)
         if host is not None:
             host.close()
+        tabs_pace.remove_files(lock_path)
         lock.release()
+    if pool.respawned:
+        print(f"[*] Упавших вкладок поднято заново: {pool.respawned}")
+    codes = pool.final_codes()
     if any(code == collector_main.EXIT_INTERRUPTED for code in codes):
         return collector_main.EXIT_INTERRUPTED
     bad = [code for code in codes if code not in (0, collector_main.EXIT_INTERRUPTED)]
     return max(bad) if bad else 0
+
+
+def config_lock_path() -> str:
+    return config.collector_lock_path()
+
+
+def _work_probe(ns: argparse.Namespace, args: argparse.Namespace, since: float):
+    """«Новая вкладка найдёт ссылку прямо сейчас?» — те же условия, что у воркера (без захвата)."""
+    from .settings import UNLIMITED_DEPTH
+
+    whole = bool(getattr(args, "crawl_whole_site", False) or getattr(args, "same_domain_only", False))
+    depth = int(getattr(args, "crawl_depth", 0) or 0)
+    if whole and depth == 0:
+        depth = UNLIMITED_DEPTH
+    batch_id = getattr(args, "batch_id", None)
+    per_site = clamp_per_site(getattr(args, "per_site", None))
+
+    def probe() -> bool:
+        from .db import LinkRepository
+
+        db = _open_db_read_only(ns.db)
+        try:
+            links = LinkRepository(db)
+            allowed = links.seed_domains(batch_id) if whole else None
+            # владелец «никто»: все живые аренды считаются чужими
+            return links.next_unparsed("", depth, min_depth=0, allowed_domains=allowed,
+                                       busy_owner="coordinator:probe", per_site=per_site,
+                                       solo_since=since, batch_id=batch_id) is not None
+        finally:
+            db.close()
+
+    return probe
 
 
 def _open_shared_browser(args: argparse.Namespace, workers: int):
@@ -524,19 +607,21 @@ def _open_shared_browser(args: argparse.Namespace, workers: int):
 TABS_IDLE_CLOSE_SECONDS = 5.0
 
 
-def _supervise_tabs(procs, host, stopping: dict, forward) -> list[int]:
-    """Пока воркеры живы: держать общий браузер; упал — поднять заново (вкладки переподключатся).
+def _supervise_tabs(pool, host, stopping: dict, forward, step) -> None:
+    """Пока воркеры живы (или упавших скоро поднимем): держать общий браузер; упал — поднять заново
+    (вкладки переподключатся). ``step`` — подбор числа вкладок и подъём упавших (D-101).
 
-    Все вкладки закрыты (воркеры разобрали страницы и докачивают по HTTP) — браузер закрывается
-    сразу, не дожидаясь докачки.
+    Все вкладки закрыты (воркеры разобрали страницы и докачивают по HTTP) и поднимать некого —
+    браузер закрывается сразу, не дожидаясь докачки.
     """
     import signal
 
     seen_tabs = False
     idle_since: Optional[float] = None
-    while any(proc.poll() is None for proc in procs):
+    while pool.pending():
         if host.released:
             time.sleep(0.5)
+            step()
             continue
         if not host.pump(0.5):
             if stopping["flag"]:
@@ -547,16 +632,37 @@ def _supervise_tabs(procs, host, stopping: dict, forward) -> list[int]:
                 forward(signal.SIGTERM, None)
             seen_tabs, idle_since = False, None
             continue
-        host.refresh_board()  # сводка на первой вкладке (раз в несколько секунд)
-        if host.worker_tabs():
-            seen_tabs, idle_since = True, None
+        step()
+        host.refresh_board(pace=_pace_board(pool))  # сводка на первой вкладке (раз в несколько секунд)
+        if host.worker_tabs() or pool.respawn_at:
+            seen_tabs, idle_since = bool(host.worker_tabs()) or seen_tabs, None
         elif seen_tabs:
             idle_since = idle_since or time.monotonic()
             if time.monotonic() - idle_since >= TABS_IDLE_CLOSE_SECONDS:
                 print("[*] Вкладки разобрали свои страницы — закрываю общий браузер "
                       "(загрузки докачиваются без него)")
+                pool.spawning = False  # без браузера новой вкладке не к чему подключиться
                 host.release()
-    return [proc.wait() for proc in procs]
+    for proc in list(pool.procs.values()):
+        proc.wait()
+    pool.poll()
+
+
+def _pace_board(pool) -> dict:
+    """Для таблички общего браузера: сколько вкладок работает, сколько разрешено, почему."""
+    from . import tabs_pace
+
+    out = {"tabs_running": len(pool.alive()), "tabs_max": pool.maximum,
+           "tabs_respawned": pool.respawned}
+    allowed = tabs_pace.read_allowed(tabs_pace.tabs_path(config_lock_path()))
+    if allowed is not None:
+        out["tabs_allowed"] = allowed
+        try:
+            with open(tabs_pace.tabs_path(config_lock_path()), encoding="utf-8") as fh:
+                out["tabs_note"] = str(json.load(fh).get("note") or "")[:200]
+        except (OSError, ValueError):
+            pass
+    return out
 
 
 def worker_flags(ns: argparse.Namespace, args: argparse.Namespace, *,
@@ -1351,6 +1457,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--browsers", type=int, default=None, metavar="B",
                        help="браузеров параллельно (режим «вкладки»): у каждого --tabs вкладок; больше 8 — "
                             "может подвисать")
+        p.add_argument("--fixed-tabs", action="store_true",
+                       help="сразу все N вкладок, без подбора по скорости загрузки (auto_tabs в настройках)")
         p.add_argument("--mode", choices=("tabs", "windows"), default=None,
                        help="tabs — один браузер, вкладки (общие cookies, меньше памяти; по умолчанию); "
                             "windows — у каждого свой браузер в своём окне (parallel_mode в настройках)")

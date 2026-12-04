@@ -18,7 +18,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Optional
 
-from parser import config
+from parser import config, tabs_pace
 from parser.block import load_policy, notify_blocked
 from parser.browser import (
     _run_capture_on_page,
@@ -661,6 +661,8 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_BUSY = 3          # другой процесс уже собирает этот датасет
 EXIT_INTERRUPTED = 4   # остановлено (Ctrl+C, SIGTERM, лимит времени, диск) — можно продолжить
+EXIT_CRASHED = 5       # воркер: вкладка/браузер падали чаще лимита — координатор поднимет заново
+EXIT_YIELDED = 6       # воркер: координатор сбавил число вкладок — эта уступила место (D-101)
 # столько 5xx подряд на домене — уже признак перегрузки сайта, а не одной страницы
 SERVER_ERROR_STREAK = 3
 
@@ -672,11 +674,17 @@ class _BrowserHolder:
     мёртвую сессию и открыть новую посреди обхода.
     """
 
+    # лимит перезапусков — за окно, а не на всю жизнь процесса: вкладка ночного сбора переживает
+    # десятки зависших страниц и перезапусков общего браузера; раньше после 5-го за ночь она
+    # выходила навсегда, и вкладок становилось меньше (D-101)
+    RESTART_WINDOW_SECONDS = 15 * 60
+
     def __init__(self, factory, on_open=None, max_restarts: int = 5):
         self.factory = factory
         self.on_open = on_open
         self.max_restarts = max_restarts
         self.restarts = 0
+        self._recent: list[float] = []
         self.page = None
         self._stack: Optional[ExitStack] = None
 
@@ -704,12 +712,17 @@ class _BrowserHolder:
 
     def restart(self, reason: BaseException) -> bool:
         """Закрыть упавшую сессию, добить остатки Chromium, открыть новую."""
-        if self.restarts >= self.max_restarts:
+        now = time.monotonic()
+        self._recent = [t for t in self._recent if now - t < self.RESTART_WINDOW_SECONDS]
+        if len(self._recent) >= self.max_restarts:
             report("browser_restart_limit", "session",
-                   f"перезапусков {self.restarts}, последний сбой: {reason}")
+                   f"перезапусков за {self.RESTART_WINDOW_SECONDS // 60} мин: {len(self._recent)}, "
+                   f"последний сбой: {reason}")
             return False
+        self._recent.append(now)
         self.restarts += 1
-        print(f"[!] Браузер упал ({reason}) — перезапуск {self.restarts}/{self.max_restarts}")
+        print(f"[!] Браузер упал ({reason}) — перезапуск {len(self._recent)}/{self.max_restarts} "
+              f"за {self.RESTART_WINDOW_SECONDS // 60} мин")
         activity_log("browser_restart", "session", f"n={self.restarts} reason={reason}",
                      level="warn")
         self.close()
@@ -1085,6 +1098,18 @@ def _run_capture_locked(args, images, runs, links) -> int:
         check_stop_request()  # scraper stop: StopFileRequested
         if coordinator_gone():
             raise CoordinatorGone("координатор воркеров завершился — дособрал страницу и выхожу")
+
+    # вкладка/окно координатора: скорость загрузки — в журнал сбора, ссылки — только в свою очередь
+    # из разрешённого числа вкладок (D-101); без файла разрешения (подбор выключен) — как раньше
+    pace_slot = int(args.worker_slot) if worker_mode else None
+
+    def yield_turn() -> bool:
+        allowed = tabs_pace.over_limit(pace_slot)
+        if allowed is None:
+            return False
+        print(f"[*] Вкладка {pace_slot + 1}: сейчас работают {allowed} вкладок (подбор по скорости загрузки) "
+              "— уступаю место; при разгоне координатор поднимет её снова", flush=True)
+        return True
     page_seconds: list[float] = []
     browser_memory_mb: list[float] = []
     crawl_stats = None
@@ -1139,6 +1164,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
             page_started = time.monotonic()
             succeeded = False
             throttled = False
+            verdict_page = False
+            tabs_pace.current = tabs_pace.PageTiming()  # не записать прошлую страницу второй раз
             watchdog.arm(url)
             try:
                 page = _run_capture_on_page(
@@ -1158,11 +1185,14 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 throttled = isinstance(outcome, CaptchaBlocked) or bool(
                     getattr(outcome, "throttled", False)
                 )
+                verdict_page = True  # 4xx/5xx/капча — ответ сайта, а не скорость загрузки
                 raise
             finally:
                 watchdog.disarm()
                 throttle.release(domain, ok=succeeded, throttled=throttled)
                 page_seconds.append(time.monotonic() - page_started)
+                if pace_slot is not None and not verdict_page:
+                    tabs_pace.record_page(pace_slot, domain)
                 if downloader is not None:
                     # что делает фон, пока браузер идёт дальше
                     st = downloader.stats
@@ -1276,6 +1306,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     per_site=per_site,
                     solo_since=run_started_at,
                     batch_id=batch_id,
+                    yield_turn=yield_turn if worker_mode else None,
                 )
         # страницы разобраны: браузер больше не нужен (загрузки идут по HTTP) — окно / вкладка
         # закрываются сейчас, а не после докачки
@@ -1294,6 +1325,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 if left:
                     print("[+] Фоновая очередь загрузок докачана")
         store.flush()
+        if worker_mode and crawl_stats is not None and crawl_stats.yielded:
+            exit_code = EXIT_YIELDED
     except (CrawlInterrupted, KeyboardInterrupt) as exc:
         # мягкая остановка: всё собранное уже в БД, ссылка вернулась в очередь
         status = "interrupted"
@@ -1301,6 +1334,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
             "signal" if isinstance(exc, StopRequested) else "keyboard_interrupt"
         )
         exit_code = EXIT_INTERRUPTED
+        if worker_mode and stop_reason == "browser_crashed":
+            exit_code = EXIT_CRASHED  # вкладку координатор поднимет заново (D-101)
         pending_exc = exc
         print(f"\n[!] Прогон остановлен ({stop_reason}): {exc}")
     except BaseException as exc:

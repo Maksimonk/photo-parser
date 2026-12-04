@@ -187,9 +187,11 @@ def test_mark_parsing_reports_full_domain_and_solo_after_throttle(db):
     nxt = links.next_unparsed("wiki.example.org", max_depth=1, busy_owner="w3:1", per_site=2,
                               solo_since=since)
     assert nxt["url"] == "https://else.org/d"
-    # третий разрешён — домен не полон
+    # третий разрешён — домен не полон (свободный от соседей сайт всё равно раньше, D-101)
     assert links.next_unparsed("wiki.example.org", max_depth=1, busy_owner="w3:1", per_site=3,
-                               solo_since=since)["url"] == f"{SITE}/c"
+                               solo_since=since)["url"] == "https://else.org/d"
+    assert links.next_unparsed("wiki.example.org", max_depth=1, busy_owner="w3:1", per_site=3, solo_since=since,
+                               allowed_domains=["wiki.example.org"])["url"] == f"{SITE}/c"
     # 429 на домене в этом прогоне: до конца прогона одна страница за раз
     sites.mark_solo("wiki.example.org")
     links.mark_parsed(f"{SITE}/b")

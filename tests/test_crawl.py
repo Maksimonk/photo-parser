@@ -219,9 +219,7 @@ def test_crawl_visits_start_then_unparsed_children(db):
     )
     pages = [u for u, _, _ in visited]
     assert pages[0].rstrip("/") == "https://example.com"
-    keep_i = next(i for i, u in enumerate(pages) if u.rstrip("/").endswith("/keep"))
-    evil_i = next(i for i, u in enumerate(pages) if "evil.com" in u)
-    assert keep_i < evil_i  # свой сайт раньше внешнего
+    assert any(u.rstrip("/").endswith("/keep") for u in pages) and any("evil.com" in u for u in pages)
     assert not any("skip-me" in u for u in pages)
     assert stats.pages == 3
     assert links.is_parsed("https://example.com/")
@@ -455,24 +453,42 @@ def test_failed_start_is_not_marked_parsed(db):
     assert row is not None and row["status"] == "failed"
 
 
-def test_next_unparsed_prefers_same_domain(db):
+def test_next_unparsed_goes_to_rested_domain(db):
+    """D-101: сайт, где только что была страница, ждёт; сначала тот, которого дольше не было."""
+    from parser.db import SiteRepository
+
     links = LinkRepository(db)
     links.add_discovered(
         ["https://other.com/x", "https://example.com/a"],
         source_url="https://example.com/",
         depth=1,
     )
+    SiteRepository(db).reserve_page_start("example.com", 0.0)
     nxt = links.next_unparsed("example.com", max_depth=1)
-    assert nxt["url"].rstrip("/").endswith("/a")
-    assert nxt["domain"] == "example.com"
-    links.mark_parsed("https://example.com/a", domain="example.com", depth=1)
-    nxt = links.next_unparsed("example.com", max_depth=1)
-    assert "other.com" in nxt["url"]
     assert nxt["domain"] == "other.com"
+    # обход одного сайта — только он
+    nxt = links.next_unparsed("example.com", max_depth=1, same_domain_only=True)
+    assert nxt["url"].rstrip("/").endswith("/a")
+    links.mark_parsed("https://other.com/x", domain="other.com", depth=1)
+    assert links.next_unparsed("example.com", max_depth=1)["domain"] == "example.com"
 
 
-def test_same_site_finished_before_external(db):
-    """Даже более глубокие страницы своего сайта раньше внешних с меньшей глубиной."""
+def _visit_with_pace(db, tree, visited):
+    from parser.db import SiteRepository
+    from parser.crawl import page_domain
+
+    sites = SiteRepository(db)
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        sites.reserve_page_start(page_domain(url), 0.0)  # как DomainThrottle(shared_pace=True)
+        visited.append(url.rstrip("/"))
+        return tree.get(url.rstrip("/"), [])
+
+    return visit
+
+
+def test_sites_take_turns(db):
+    """D-101: страницы разных сайтов чередуются — кого дольше не было, тот следующий."""
     links = LinkRepository(db)
     tree = {
         "https://example.com": [
@@ -483,23 +499,19 @@ def test_same_site_finished_before_external(db):
         "https://other.com": ["https://other.com/inner"],
     }
     visited: list[str] = []
-
-    def visit(url, depth, is_first, record_hrefs=None):
-        visited.append(url.rstrip("/"))
-        return tree.get(url.rstrip("/"), [])
-
-    crawl_site("https://example.com/", visit=visit, links=links, crawl_depth=2)
+    crawl_site("https://example.com/", visit=_visit_with_pace(db, tree, visited), links=links, crawl_depth=2)
     assert visited == [
         "https://example.com",
-        "https://example.com/a",
-        "https://example.com/a/b",
         "https://other.com",
+        "https://example.com/a",
         "https://other.com/inner",
+        "https://example.com/a/b",
     ]
     assert links.get("https://other.com/")["domain"] == "other.com"
 
 
-def test_exhaust_second_site_before_third(db):
+def test_unvisited_sites_head_pages_first(db):
+    """Отдохнувшие сайты: сначала самые неглубокие страницы (головные), между сайтами — случайно."""
     links = LinkRepository(db)
     tree = {
         "https://example.com": [
@@ -516,13 +528,23 @@ def test_exhaust_second_site_before_third(db):
         return tree.get(url.rstrip("/"), [])
 
     crawl_site("https://example.com/", visit=visit, links=links, crawl_depth=2)
-    assert visited == [
-        "https://example.com",
-        "https://b.test",
-        "https://b.test/inner",
-        "https://c.test",
-        "https://c.test/inner",
+    assert visited[0] == "https://example.com"
+    assert set(visited[1:3]) == {"https://b.test", "https://c.test"}
+    assert set(visited[3:]) == {"https://b.test/inner", "https://c.test/inner"}
+
+
+def test_rotation_order_prefers_free_then_rested_then_oldest():
+    from parser.db.repository import ROTATION_REST_SECONDS, rotation_order
+
+    now = 10_000.0
+    cands = [
+        {"domain": "busy.ru", "busy": 1, "min_depth": 0, "last_at": 0},
+        {"domain": "fresh.ru", "busy": 0, "min_depth": 0, "last_at": now - 1},
+        {"domain": "older.ru", "busy": 0, "min_depth": 2, "last_at": now - 5},
+        {"domain": "deep.ru", "busy": 0, "min_depth": 3, "last_at": now - ROTATION_REST_SECONDS - 1},
+        {"domain": "head.ru", "busy": 0, "min_depth": 0, "last_at": 0},
     ]
+    assert rotation_order(cands, now) == ["head.ru", "deep.ru", "older.ru", "fresh.ru", "busy.ru"]
 
 
 def test_external_stored_but_not_followed_at_depth_zero(db):

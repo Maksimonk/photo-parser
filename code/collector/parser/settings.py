@@ -194,6 +194,13 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         group="browser", default="tabs",
     ),
     SettingSpec(
+        "auto_tabs", "auto_tabs", "bool",
+        "Подбор числа вкладок (--workers / --tabs N — это максимум): сбор начинает с 2 и добавляет по "
+        "одной, пока страницы грузятся полностью и не медленнее обычного; при замедлении, "
+        "недогруженных страницах и тайм-аутах сбавляет. false — сразу все N (флаг --fixed-tabs).",
+        group="browser", default="true",
+    ),
+    SettingSpec(
         "analysis_mode", "analysis_mode", "str",
         "Анализ лиц: background — отдельным фоновым процессом параллельно со сбором (по "
         "умолчанию): сам досчитывает новые фото, сбор не ждёт, журнал — "
@@ -452,6 +459,7 @@ class RunSettings:
     captcha_auto_resume: Optional[bool] = None
     video_mode: Optional[str] = None
     parallel_mode: Optional[str] = None
+    auto_tabs: Optional[bool] = None
     analysis_mode: Optional[str] = None
     humanize: Optional[bool] = None
     consent_llm: Optional[bool] = None
@@ -533,6 +541,8 @@ class RunSettings:
             args.analysis_mode = self.analysis_mode
         if self.parallel_mode in ("tabs", "windows"):
             args.parallel_mode = self.parallel_mode
+        if self.auto_tabs is not None:
+            args.auto_tabs = self.auto_tabs
         if self.captcha_timeout is not None:
             args.captcha_timeout = self.captcha_timeout
         if self.humanize is not None:

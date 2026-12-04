@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 
 import time
 from collections import Counter
@@ -14,6 +15,7 @@ from . import urls
 from .activity import log as activity_log
 from .block import BlockPolicy, notify_blocked
 from .db import DEFAULT_MAX_ATTEMPTS, BlockedAttemptRepository, LinkRepository
+from .db.connection import is_transient_db_error
 from .db.repository import DOMAIN_FULL, backoff_delay
 from .errors import report
 from .filters import IMAGE_EXT
@@ -96,6 +98,7 @@ class CrawlStats:
     blocked_warned: int = 0
     aborted: bool = False
     rolled_back: int = 0
+    yielded: bool = False  # вкладка уступила место: координатор сбавил число вкладок (D-101)
     browser_restarts: int = 0
     visited: list[str] = field(default_factory=list)
     # вердикты без контента: gone / failed(HTTP) / captcha / robots
@@ -245,12 +248,14 @@ def crawl_site(
     per_site: int = 1,
     solo_since: Optional[float] = None,
     batch_id: Optional[int] = None,
+    yield_turn: Optional[Callable[[], bool]] = None,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
-    Пока на текущем ``page_domain`` есть хотя бы одна ссылка со ``status IS NULL``,
-    ходим только по ним. На внешние домены — только когда свой сайт (доступный
-    в пределах ``crawl_depth``) исчерпан. Новый сайт сам становится page_domain.
+    Ссылки берутся по очереди доменов (D-101): сайт, которого дольше не было и который не открыт
+    в соседней вкладке, раньше; на нём — самая неглубокая страница. ``same_domain_only`` без
+    возобновления — только свой сайт. ``yield_turn`` (воркер) — перед каждой ссылкой: True —
+    координатор сбавил число вкладок, эта вкладка заканчивает (``stats.yielded``).
 
     ``visit(url, depth, is_first)`` возвращает сырые href со страницы.
     ``crawl_depth=0`` — только старт; ``1`` — старт и ссылки с него, и т.д.
@@ -637,7 +642,18 @@ def crawl_site(
         if stop and stop():
             activity_log("crawl_stop", current_domain, "остановлено")
             break
-        nxt = pick_next()
+        if yield_turn is not None and yield_turn():
+            stats.yielded = True  # подбор числа вкладок: лишняя сейчас вкладка уступает (D-101)
+            break
+        try:
+            nxt = pick_next()
+        except sqlite3.OperationalError as exc:
+            if not is_transient_db_error(exc):
+                raise
+            # база занята соседями дольше busy_timeout: подождать, а не ронять вкладку
+            report("queue_busy", current_domain, f"{type(exc).__name__}: {exc}")
+            time.sleep(idle_wait_seconds)
+            continue
         if nxt is None and worker_mode:
             if links.others_busy(owner):
                 # соседи ещё разбирают страницы и могут добавить ссылки — подождём
@@ -653,12 +669,8 @@ def crawl_site(
         if nxt_domain and nxt_domain != current_domain:
             if same_domain_only and not queue_only and not resume:
                 break
-            print(
-                f"[*] Домен {current_domain} исчерпан, переход на {nxt_domain}"
-            )
-            activity_log(
-                "domain_switch", nxt_domain, f"from={current_domain}"
-            )
+            # домены идут по очереди (D-101): смена домена — обычный шаг, не «домен исчерпан»
+            print(f"[*] Следующий сайт: {nxt_domain}")
             current_domain = nxt_domain
         if links.is_parsed(url):
             stats.skipped_parsed += 1
