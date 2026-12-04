@@ -1102,7 +1102,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
     )
     throttle = DomainThrottle(
         min_delay=page_min_delay,
-        # человеческий темп: между страницами сайта ещё случайные 2…6 с «чтения» (D-083)
+        # человеческий темп: после страницы сайта случайные 6…15 с «чтения» до следующей его страницы (D-083);
+        # от конца прошлой страницы — при чередовании сайтов обычно уже прошли
         human_gap=config.human_page_gap(page_min_delay,
                                         fast=getattr(args, "humanize", True) is False),
         sites=sites,

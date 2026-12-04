@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import random
 
+from parser import config
 from parser.throttle import DomainThrottle
 
 
@@ -22,18 +23,18 @@ class Clock:
 
 
 def _throttle(clock):
-    return DomainThrottle(min_delay=1.0, human_gap=(2.0, 6.0), rng=random.Random(3),
+    return DomainThrottle(min_delay=1.0, human_gap=config.human_page_gap(1.0), rng=random.Random(3),
                           clock=clock, sleep=clock.sleep)
 
 
 def test_rotating_domains_never_sleep():
     clock = Clock()
     t = _throttle(clock)
-    domains = [f"https://site{i}.ru/p" for i in range(8)]
+    domains = [f"https://site{i}.ru/p" for i in range(10)]
     for _round in range(5):
         for url in domains:
             d = t.acquire(url)
-            clock.now += 1.5  # страница грузится 1.5 с; за круг из 8 сайтов проходит 12 с
+            clock.now += 2.0  # страница грузится 2 с; от конца страницы сайта до его следующей — 18 с > 15 с
             t.release(d, ok=True)
     assert clock.slept == []
 
@@ -50,7 +51,8 @@ def test_single_domain_honours_gap_after_page_end():
         t.release(d, ok=True)
         ends.append(clock.now)
     idle = [s - e for e, s in zip(ends, starts[1:], strict=False)]
-    assert all(1.99 <= g <= 6.01 for g in idle), idle
+    assert all(5.99 <= g <= 15.01 for g in idle), idle
+    assert len({round(g, 2) for g in idle}) > 2  # не ровный шаг
     assert clock.slept  # один сайт — пауза соблюдается
 
 
