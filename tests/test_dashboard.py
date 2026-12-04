@@ -526,3 +526,28 @@ def test_feature_scripts_are_served_from_static_only(dashboard):
             _get(dashboard.url.rstrip("/") + bad)
     status, _, body = _get(dashboard.url.rstrip("/") + "/review")
     assert b'<script src="/static/agegender.js">' in body
+
+
+def test_overview_counts_last_hour_and_day(db, images):
+    """Главная: «за час / за сутки» — по времени скачивания фото и разбора страниц (формат clock.stamp и ISO)."""
+    from datetime import timedelta
+
+    from parser import clock
+    from parser.dashboard import server
+    from parser.db import LinkRepository
+
+    now = clock.now_utc()
+    for i, age in enumerate((timedelta(minutes=5), timedelta(hours=3), timedelta(days=3))):
+        image_id = images.save(ImageRecord(source_url=f"https://cdn.example.com/{i}.png",
+                                           page_url="https://example.com/p", download_status="downloaded"))
+        db.execute("UPDATE images SET downloaded_at = ? WHERE image_id = ?", (clock.stamp(now - age), image_id))
+    from parser.queuefile import add_urls
+
+    add_urls(LinkRepository(db), ["https://example.com/a", "https://example.com/b"])
+    db.execute("UPDATE links SET status = 'parsed', parsed_at = ? WHERE url LIKE '%/a'",
+               ((now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S"),))  # старая запись — ISO
+    db.execute("UPDATE links SET status = 'parsed', parsed_at = ? WHERE url LIKE '%/b'",
+               (clock.stamp(now - timedelta(hours=5)),))
+    server._recent_cache.clear()
+    got = server._recent_counts(db, "t")
+    assert got == {"images_hour": 1, "images_day": 2, "pages_hour": 1, "pages_day": 2}

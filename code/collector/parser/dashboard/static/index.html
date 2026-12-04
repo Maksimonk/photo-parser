@@ -71,6 +71,18 @@
     .add-links .ql-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
     .add-links .ql-msg { margin-top: 6px; font-size: 12px; min-height: 1.4em; }
     .add-links .ql-msg.err { color: #b42318; }
+    .muted { color: var(--muted); }
+    .sect-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .sect-head h2 { margin: 0; }
+    .rate { color: var(--muted); font-size: 12px; }
+    .rate b { color: var(--ink); font-weight: 600; }
+    .groups { display: grid; grid-template-columns: max-content max-content 1fr; gap: 3px 10px; font-size: 12px; align-items: baseline; }
+    .groups .g-name { color: var(--muted); }
+    .groups .g-total { font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+    .groups .g-items { color: var(--muted); display: flex; flex-wrap: wrap; gap: 2px 12px; }
+    .groups .g-items span { cursor: help; white-space: nowrap; }
+    .groups .g-items b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .groups .g-items .zero { opacity: .55; }
     .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }
     @media (max-width: 900px) {
       .grid2, .grid3 { grid-template-columns: 1fr; }
@@ -230,17 +242,17 @@
       <div class="grid2">
         <div>
           <div class="card">
-            <h2>Статусы скачивания</h2>
+            <div class="sect-head"><h2>Фото</h2><span class="rate" id="img-rate"></span></div>
             <div class="bar" id="img-bar"></div>
-            <div class="legend" id="img-legend"></div>
-            <h2 style="margin-top:16px">Очередь ссылок</h2>
+            <div class="groups" id="img-groups"></div>
+            <div class="sect-head" style="margin-top:14px"><h2>Страницы сайтов (очередь ссылок)</h2><span class="rate" id="link-rate"></span></div>
             <div class="bar" id="link-bar"></div>
-            <div class="legend" id="link-legend"></div>
+            <div class="groups" id="link-groups"></div>
           </div>
           <div class="card" style="margin-top:8px">
-            <h2>Текущий прогон</h2>
+            <h2>Последний прогон</h2>
             <div id="current-run" class="runline">нет прогонов</div>
-            <h2 style="margin-top:16px">Домены</h2>
+            <h2 style="margin-top:14px">Больше всего фото — с сайтов</h2>
             <div id="domains" class="legend"></div>
           </div>
         </div>
@@ -564,6 +576,54 @@
       el.innerHTML = parts.map((p) =>
         `<i style="width:${(p.n / total) * 100}%;background:${p.color}"></i>`
       ).join("");
+    }
+    // главная: статусы фото и страниц — по смыслу (готово → ждут → отсеяно), по-русски, с пояснением в подсказке
+    const IMAGE_GROUPS = [
+      ["В базе", [
+        ["downloaded", "скачано", "#0b7a2b", "файл фото сохранён"],
+        ["duplicate", "дубли", "#7fb88f", "это фото уже есть (по содержимому): второй файл не хранится, строка ссылается на первый"]]],
+      ["Ждут", [
+        ["pending", "в очереди", "#7aa3ea", "найдены на странице, ещё не скачаны"],
+        ["downloading", "качаются", "#0b57d0", "скачиваются прямо сейчас"]]],
+      ["Отсеяно", [
+        ["deleted", "удалено", "#a3a3a3", "файл убран: без лица, слишком мелкое, худшая копия или по критериям удаления; строка осталась, чтобы не качать снова"],
+        ["failed", "ошибка скачивания", "#b42318", "сервер не отдал файл (сеть, HTTP-ошибка)"],
+        ["skipped", "не картинка", "#d29922", "по ссылке оказалась не картинка — качать нечего"]]],
+    ];
+    const LINK_GROUPS = [
+      ["Разобрано", [
+        ["parsed", "разобрано", "#0b7a2b", "страница открыта, фото и ссылки с неё собраны"],
+        ["parsing", "сейчас", "#0b57d0", "открыта прямо сейчас"]]],
+      ["Ждут", [
+        ["pending", "в очереди", "#7aa3ea", "найдены, ещё не открывались"],
+        ["failed", "ошибка — будет повтор", "#d29922", "вылет при разборе; повтор позже (до 3 попыток подряд)"],
+        ["captcha", "капча — повтор позже", "#e8b84a", "сайт показал капчу; домен на паузе, страница вернётся в очередь"]]],
+      ["Не разбираются", [
+        ["dead", "попытки исчерпаны", "#b42318", "3 вылета подряд — больше не берётся (вернуть: «Вернуть упавшие страницы»)"],
+        ["gone", "страницы нет (404/410)", "#d4614f", "сайт ответил, что страницы нет"],
+        ["robots", "запрет robots.txt", "#a3a3a3", "сайт просит роботов не открывать эту страницу"],
+        ["blocked", "в списке запретов", "#7a7a7a", "домен, ссылка или шаблон — в ваших запретах"],
+        ["popup_closed", "всплывающие вкладки", "#cfcfcf", "вкладку открыл сам сайт (реклама, окно) — закрыта без разбора"]]],
+    ];
+    const RUN_RU = { running: "идёт", finished: "завершён", interrupted: "прерван", failed: "с ошибкой" };
+    function num(n) { return Number(n || 0).toLocaleString("ru-RU"); }
+    function renderStatusGroups(prefix, groups, count, rate) {
+      const all = groups.flatMap(([, items]) => items.map(([k, label, color, help]) => ({ k, label, color, help, n: count(k) })));
+      const total = all.reduce((s, p) => s + p.n, 0);
+      const pct = (n) => (total ? ` (${(100 * n / total).toLocaleString("ru-RU", { maximumFractionDigits: n / total < 0.01 ? 1 : 0 })}%)` : "");
+      document.getElementById(`${prefix}-bar`).innerHTML = all.filter((p) => p.n).map((p) =>
+        `<i style="width:${(p.n / (total || 1)) * 100}%;background:${p.color}" title="${esc(p.label)}: ${num(p.n)}${pct(p.n)}"></i>`).join("");
+      let i = 0;
+      document.getElementById(`${prefix}-groups`).innerHTML = groups.map(([name, items]) => {
+        const part = all.slice(i, i + items.length); i += items.length;
+        const sum = part.reduce((s, p) => s + p.n, 0);
+        const shown = part.filter((p, j) => p.n || j === 0);  // нули не показываем, кроме главного в группе
+        return `<span class="g-name">${esc(name)}</span><span class="g-total">${num(sum)}</span><span class="g-items">`
+          + shown.map((p) => `<span class="${p.n ? "" : "zero"}" title="${esc(p.help)}${p.n ? " — " + num(p.n) + pct(p.n) : ""}">`
+            + `<i class="dot" style="background:${p.color}"></i>${esc(p.label)} <b>${num(p.n)}</b></span>`).join("") + "</span>";
+      }).join("");
+      const rateEl = document.getElementById(`${prefix}-rate`);
+      if (rateEl) rateEl.innerHTML = rate || "";
     }
     function legend(el, parts) {
       el.innerHTML = parts.map((p) =>
@@ -937,45 +997,38 @@
         const by = img.by_download_status || {};
         const errTotal = (overview.errors && overview.errors.total) || 0;
         const actTotal = (overview.activity && overview.activity.total) || 0;
+        const rec = overview.recent || {};
+        const kept = (by.downloaded || 0) + (by.duplicate || 0);
         document.getElementById("kpis").innerHTML = [
-          ["картинки", img.total, `дубли ${img.duplicates}`, ""],
-          ["скачано", by.downloaded || 0, `ждут phash ${img.need_phash}`, ""],
-          ["ссылки", links.total, `в очереди ${links.pending}`, ""],
-          ["разбор", links.parsed, `ошибки ${links.failed}`, ""],
-          ["запреты", (overview.blocklist && (overview.blocklist.domains + overview.blocklist.urls + overview.blocklist.patterns)) || 0, `попыток ${overview.blocked_attempts.total}`, ""],
-          ["прогоны", overview.runs_total, `анализ ${overview.analysis.total}`, ""],
-          ["журнал", actTotal, "вкладка Журнал", ""],
-          ["ошибки", errTotal, errTotal ? "вкладка Ошибки" : "нет записей", errTotal ? "warn" : ""],
+          ["фото в базе", num(kept), `скачано ${num(by.downloaded)} · дублей ${num(by.duplicate)}`, ""],
+          ["новых фото за сутки", "+" + num(rec.images_day), `за час +${num(rec.images_hour)}`, ""],
+          ["страниц разобрано", num(links.parsed), `за сутки +${num(rec.pages_day)}`, ""],
+          ["ссылок в очереди", num(links.pending), `всего найдено ${num(links.total)}`, ""],
+          ["запреты", num((overview.blocklist && (overview.blocklist.domains + overview.blocklist.urls + overview.blocklist.patterns)) || 0), `попыток ${num(overview.blocked_attempts.total)}`, ""],
+          ["прогоны", num(overview.runs_total), `анализ: ${num(overview.analysis.total)}`, ""],
+          ["журнал", num(actTotal), "вкладка «Журнал»", ""],
+          ["ошибки", num(errTotal), errTotal ? "вкладка «Ошибки»" : "нет записей", errTotal ? "warn" : ""],
         ].map(([l, n, s, extra]) =>
           `<div class="kpi${extra ? " " + extra : ""}"><div class="kpi-l">${l}</div><div class="kpi-n">${n}</div><div class="kpi-s">${s}</div></div>`
         ).join("");
 
-        const imgParts = Object.entries(by).map(([k, n]) => ({
-          label: k, n, color: COLORS[k] || "#888"
-        }));
-        bar(document.getElementById("img-bar"), imgParts);
-        legend(document.getElementById("img-legend"), imgParts);
-
-        const linkParts = [
-          ["pending", links.pending], ["parsing", links.parsing], ["parsed", links.parsed],
-          ["failed", links.failed], ["blocked", links.blocked],
-          ["popup_closed", links.popup_closed || 0],
-        ].map(([k, n]) => ({ label: k, n, color: COLORS[k] }));
-        bar(document.getElementById("link-bar"), linkParts);
-        legend(document.getElementById("link-legend"), linkParts);
+        renderStatusGroups("img", IMAGE_GROUPS, (k) => (k === "pending" ? (by.pending || 0) + (by.null || 0) : by[k] || 0),
+          overview.recent && `за час <b>+${num(overview.recent.images_hour)}</b> фото · за сутки <b>+${num(overview.recent.images_day)}</b>`);
+        renderStatusGroups("link", LINK_GROUPS, (k) => links[k] || 0,
+          overview.recent && `за час <b>+${num(overview.recent.pages_hour)}</b> стр. · за сутки <b>+${num(overview.recent.pages_day)}</b>`);
 
         const run = overview.current_run;
+        const runSt = run ? (RUN_RU[run.status] || run.status || "") : "";
         document.getElementById("current-run").innerHTML = run
-          ? `<strong>#${esc(run.run_id)}</strong> ${statusChip(run.status)}
-             ${run.status === "running" ? "· " + esc(elapsed(run.started_at)) : ""}<br>
-             ${esc(run.url || "")}<br>
-             сохранено ${esc(run.saved)} · дубли ${esc(run.skipped_duplicates)} · ошибки ${esc(run.capture_errors)}<br>
-             ${esc(run.started_at || "")}${run.finished_at ? " → " + esc(run.finished_at) : ""}`
-          : "нет прогонов";
+          ? `<strong>№ ${esc(run.run_id)}</strong> · ${esc(runSt)}${run.status === "running" ? ", " + esc(elapsed(run.started_at)) : ""}<br>
+             ${run.url ? `<span class="muted">${esc(run.url)}</span><br>` : ""}
+             сохранено фото <b>${num(run.saved)}</b> · дублей ${num(run.skipped_duplicates)} · ошибок ${num(run.capture_errors)}<br>
+             <span class="muted">${esc(run.started_at || "")}${run.finished_at ? " → " + esc(run.finished_at) : ""}</span>`
+          : "прогонов ещё не было";
 
         const domains = (img.top_domains || []).map(([d, n]) =>
-          `<span>${esc(d || "—")} <b>${n}</b></span>`
-        ).join("") || `<span class="empty">нет данных</span>`;
+          `<span>${esc(d || "—")} <b>${num(n)}</b></span>`
+        ).join("") || `<span class="empty">фото ещё нет</span>`;
         document.getElementById("domains").innerHTML = domains;
 
         const meta = document.getElementById("meta");

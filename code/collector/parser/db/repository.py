@@ -546,8 +546,9 @@ class ImageRepository:
         top_domains = [
             (row["domain"], row["n"])
             for row in self.db.query_all(
-                "SELECT domain, COUNT(*) AS n FROM images GROUP BY domain "
-                "ORDER BY n DESC LIMIT 10"
+                # сайты по собранным фото (скачано и дубли), без удалённых и ошибок — как на главной
+                "SELECT domain, COUNT(*) AS n FROM images WHERE download_status IN ('downloaded', 'duplicate') "
+                "GROUP BY domain ORDER BY n DESC LIMIT 10"
             )
         ]
         return {

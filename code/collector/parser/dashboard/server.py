@@ -662,6 +662,7 @@ def _empty_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str
             "blocked": 0,
             "popup_closed": 0,
         },
+        "recent": {"images_hour": 0, "images_day": 0, "pages_hour": 0, "pages_day": 0},
         "blocked_attempts": {
             "total": 0,
             "skipped": 0,
@@ -693,6 +694,42 @@ def _open_collector(db_path: str) -> Optional[Database]:
     return Database(db_path, read_only=True)
 
 
+# время в базе — «дд.мм.гггг ЧЧ:ММ:СС UTC» (clock.stamp); старые строки — ISO. Для сравнения — «гггг-мм-дд ЧЧ:ММ:СС»
+_SORTABLE = ("(CASE WHEN {c} LIKE '__.__.____%' THEN substr({c}, 7, 4) || '-' || substr({c}, 4, 2) || '-' || "
+             "substr({c}, 1, 2) || ' ' || substr({c}, 12, 8) ELSE substr(replace({c}, 'T', ' '), 1, 19) END)")
+_RECENT_TTL = 20.0  # с: главная опрашивает часто — счёт за час/сутки не чаще
+_RECENT_IMAGES = 50_000  # фото за сутки ищутся среди последних строк (номера растут со временем)
+_recent_cache: dict[str, tuple[float, dict[str, int]]] = {}
+
+
+def _recent_counts(db: Any, key: str) -> dict[str, int]:
+    """Сколько фото скачано и страниц разобрано за последний час и сутки (для главной)."""
+    import time as _time
+    from datetime import datetime, timedelta, timezone
+
+    hit = _recent_cache.get(key)
+    if hit and _time.monotonic() - hit[0] < _RECENT_TTL:
+        return hit[1]
+    now = datetime.now(timezone.utc)
+    hour = (now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+    day = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    img = _SORTABLE.format(c="downloaded_at")
+    page = _SORTABLE.format(c="parsed_at")
+    out = {"images_hour": 0, "images_day": 0, "pages_hour": 0, "pages_day": 0}
+    try:
+        row = db.query_one(
+            f"SELECT SUM({img} >= ?) AS h, SUM({img} >= ?) AS d FROM (SELECT downloaded_at FROM images "
+            f"WHERE downloaded_at IS NOT NULL ORDER BY image_id DESC LIMIT {_RECENT_IMAGES})", (hour, day))
+        out["images_hour"], out["images_day"] = int(row["h"] or 0), int(row["d"] or 0)
+        row = db.query_one(f"SELECT SUM({page} >= ?) AS h, SUM({page} >= ?) AS d FROM links "
+                           f"WHERE status = 'parsed' AND parsed_at IS NOT NULL", (hour, day))
+        out["pages_hour"], out["pages_day"] = int(row["h"] or 0), int(row["d"] or 0)
+    except Exception:  # noqa: BLE001 — счётчик скорости не должен ронять главную
+        pass
+    _recent_cache[key] = (_time.monotonic(), out)
+    return out
+
+
 def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, Any]:
     payload = _empty_overview(db_path, data_dir, analysis_path)
     db = _open_collector(db_path)
@@ -710,6 +747,7 @@ def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, 
         payload["images"] = images.stats()
         payload["links"] = links.stats()
         payload["blocked_attempts"] = blocked.stats()
+        payload["recent"] = _recent_counts(db, db_path)
         payload["runs_total"] = runs.max_run_id()
         latest = runs.recent(1)
         payload["current_run"] = (
