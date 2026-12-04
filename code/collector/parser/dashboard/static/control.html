@@ -6,6 +6,7 @@
   <title>Управление · photo-parser</title>
   <script>window.PP_CONTROL_PAGE = true;</script>
   <script src="/static/nav.js" defer></script>
+  <script src="/static/common.js" defer></script>
   <script src="/static/control.js" defer></script>
   <style>
     [hidden] { display: none !important; }
@@ -147,6 +148,16 @@
     .archives a { font-family: var(--mono); font-size: 12px; }
     .archives li { padding: 2px 0; }
     .empty { color: var(--muted); padding: 8px 0; }
+    /* узкий экран (телефон): таблицы прокручиваются вбок внутри карточки, а не раздвигают страницу */
+    @media (max-width: 760px) {
+      main { padding: 8px 6px 48px; }
+      .card { overflow-x: auto; overflow-wrap: anywhere; }
+      .card > table, #qList table, #crTable { min-width: 560px; }
+      select[data-cset] { min-width: 0 !important; max-width: 160px; }
+      details.task > summary .c { display: none; }
+      .tbody { padding-left: 10px; }
+      #catQ { min-width: 0 !important; }
+    }
   </style>
 </head>
 <body>
@@ -201,6 +212,22 @@
             <tbody id="cmpBody"><tr><td colspan="4" class="muted">загрузка…</td></tr></tbody></table>
           <div id="cmpUnable"></div>
         </div>
+        <div class="card" id="qfCard" hidden>
+          <div class="actions" style="justify-content: space-between; margin-bottom: 4px">
+            <h2 style="margin:0">Карантин файлов</h2>
+            <span><button class="btn" id="qfRefresh">Обновить</button>
+              <button class="btn danger" id="qfPurge" hidden title="Удалить с диска файлы карантина старше 30 дней — сначала покажет объём">Очистить карантин…</button></span>
+          </div>
+          <p class="small muted" style="margin:0 0 4px">Снимки, убранные из базы (без лиц, по критериям, дубли), лежат в
+            <code>collector/deleted/</code>: их можно вернуть. Очистка — только вручную и только старше 30 дней; удалённое
+            очисткой вернуть нельзя.</p>
+          <div id="qfLine" class="small"></div>
+        </div>
+        <div class="card" id="toolsCard" hidden>
+          <h2>Служебные задачи</h2>
+          <p class="small muted" style="margin:0 0 6px">То, что раньше делалось только в терминале: кнопка открывает форму задачи.</p>
+          <div class="actions small" id="toolsBtns"></div>
+        </div>
         <div class="card">
           <h2>Где лежит</h2>
           <div id="paths" class="small muted"></div>
@@ -213,6 +240,7 @@
         <div class="card">
           <div class="actions" style="justify-content: space-between; margin-bottom: 6px">
             <h2 style="margin:0">Последние задачи</h2>
+            <select id="histKind" style="width:auto;max-width:320px" title="Показать только задачи этого вида"></select>
             <span class="small muted" id="histDir"></span>
           </div>
           <table>
@@ -250,6 +278,17 @@
               <th>Категория</th><th>Откуда</th><th>Уверенность</th><th>Пояснение</th></tr></thead>
             <tbody id="catBody"><tr><td colspan="8" class="muted">загрузка…</td></tr></tbody>
           </table>
+        </div>
+        <div class="card" id="epCard" hidden>
+          <div class="actions" style="justify-content: space-between">
+            <h2 style="margin:0">Пустые шаблоны адресов</h2>
+            <span class="small"><input type="search" id="epDomain" placeholder="домен (пусто — все)" style="min-width:180px;width:auto">
+              <button class="btn" id="epGo">Показать</button></span>
+          </div>
+          <p class="small muted" style="margin:4px 0">Шаблоны адресов (например <code>/office/N?active-tab</code>), страницы которых
+            не дали ни одного фото. Такие страницы не пропускаются — они уходят в конец очереди своего домена.
+            Щелчок по домену в таблице выше — его шаблоны.</p>
+          <div id="epList" class="small muted"></div>
         </div>
         <div class="card">
           <h2>Пометить ссылки</h2>

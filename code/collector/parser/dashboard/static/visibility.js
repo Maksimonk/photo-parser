@@ -94,16 +94,19 @@
          <input type="number" id="fVisMin" min="0" max="100" step="5" placeholder="%" style="width:56px"> %
          <select id="fVisZone"><option value="total">итог</option><option value="key_min">самой закрытой главной зоны</option>
          ${ZONES.map(([z, ru]) => `<option value="${z}">${esc(ru)}</option>`).join("")}</select></label>`);
+    // ссылка с фильтрами «Лиц» главнее запомненного в браузере (как в strict.js); первая загрузка «Лиц»
+    // идёт после сводки и уже с этими значениями — отдельный запуск не нужен
+    const fromLink = window.foundLinkHasFilters ? foundLinkHasFilters() : false;
+    const [linkMin, linkZone] = ((window.readState ? readState() : {}).fVis || "").split(":");
+    const want = {fVisMin: fromLink ? linkMin || "" : lsGet("vis:fVisMin"), fVisZone: fromLink ? linkZone || "" : lsGet("vis:fVisZone")};
     for (const id of ["fVisMin", "fVisZone"]) {
       const el = document.getElementById(id);
-      const saved = lsGet("vis:" + id);
-      if (saved) el.value = saved;
+      if (want[id]) el.value = want[id];
       el.addEventListener("change", () => { lsSet("vis:" + id, el.value); loadFound(true); });
     }
-    if (lsGet("vis:fVisMin")) {
+    if (want.fVisMin) {
       const box = document.getElementById("fMoreBox");
       if (box) box.open = true;
-      setTimeout(() => loadFound(true), 0);
     }
   }
   window.visParams = () => {

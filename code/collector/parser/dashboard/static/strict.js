@@ -25,14 +25,17 @@
        <label id="fReviewBox" title="Отсеянные фильтрами можно вернуть вручную («всё же годное») или подтвердить отказ">Проверка
          <select id="fReview"><option value="">все</option><option value="unreviewed">вы ещё не смотрели</option>
          <option value="accept">вы вернули в годные</option><option value="reject">вы подтвердили отказ</option></select></label>`);
+    // ссылка с фильтрами «Лиц» (из «Баланса», сохранённая) главнее запомненного в браузере: открывается ровно
+    // то, что в ссылке. Значения ставятся сразу — первая загрузка «Лиц» (после сводки) уже идёт с ними.
+    const fromLink = window.foundLinkHasFilters ? foundLinkHasFilters() : false;
+    const st = window.readState ? readState() : {};
     const keep = (id) => {
       const el = document.getElementById(id);
-      const saved = lsGet("strict:" + id);
-      if (saved) el.value = saved;
+      const saved = fromLink ? (st[id] || "") : lsGet("strict:" + id);
+      if (saved && [...el.options].some((o) => o.value === saved)) el.value = saved;
       el.addEventListener("change", () => { lsSet("strict:" + id, el.value); loadFound(true); });
     };
     keep("fFrame"); keep("fSize"); keep("fSharp"); keep("fReview");
-    if (lsGet("strict:fFrame") || lsGet("strict:fSize") || lsGet("strict:fSharp") || lsGet("strict:fReview")) setTimeout(() => loadFound(true), 0);
   }
   const hint = document.getElementById("fHint");
   if (hint) hint.insertAdjacentHTML("beforeend", " Отсеянное — «Отклонённые»: причина, «всё же годное» / «подтвердить отказ».");

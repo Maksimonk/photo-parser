@@ -66,6 +66,8 @@
     .kpi-n { font-size: 22px; line-height: 1.15; margin-top: 2px; }
     .kpi-s { color: var(--muted); font-size: 12px; margin-top: 2px; }
     .kpi.warn .kpi-n { color: var(--bad); }
+    a.kpi { display: block; color: inherit; text-decoration: none; }
+    a.kpi:hover { border-color: var(--link); }
     .grid2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 8px; margin-top: 8px; }
     .add-links textarea { width: 100%; box-sizing: border-box; font: 12px/1.4 ui-monospace, Menlo, monospace; resize: vertical; }
     .add-links .ql-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
@@ -176,6 +178,7 @@
     #filter-pop .f-time label { margin-top: 6px; color: var(--muted); }
     #filter-pop .f-time input { width: 100%; margin-top: 2px; padding: 3px 6px; font: inherit; border: 1px solid var(--line); }
     #filter-pop .f-apply { margin-top: 8px; width: 100%; }
+    #filter-pop .f-note { font-size: 11px; margin-top: 6px; }
     .pager { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
     .pager button, .pager select {
       background: var(--paper); color: var(--ink); border: 1px solid var(--line);
@@ -449,8 +452,10 @@
       <label>Больше, чем<input class="f-gt" type="text" placeholder="12.09.2026 00:00:00 UTC" autocomplete="off"></label>
       <label>Меньше, чем<input class="f-lt" type="text" placeholder="12.09.2026 23:59:59 UTC" autocomplete="off"></label>
     </div>
+    <div class="f-note muted" hidden></div>
     <button type="button" class="f-apply">Применить</button>
   </div>
+  <script src="/static/common.js"></script>
   <script>
     const PREVIEW_ROWS = 5;
     const THUMB_MIN = 96;
@@ -529,12 +534,19 @@
       ],
     };
 
-    document.querySelectorAll("nav button").forEach((btn) => {
+    const TABS = [...document.querySelectorAll("nav button[data-tab]")].map((b) => b.dataset.tab);
+    function setTab(tab) {
+      if (!TABS.includes(tab)) tab = "overview";
+      state.tab = tab;
+      document.querySelectorAll("nav button[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+      document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === tab));
+      const want = tab === "overview" ? location.pathname + location.search : "#tab=" + tab;
+      if ((location.hash || "") !== (tab === "overview" ? "" : want)) history.replaceState(null, "", want);
+    }
+    document.querySelectorAll("nav button[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.tab = btn.dataset.tab;
-        document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b === btn));
-        document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === state.tab));
-        refresh({ force: true });  // терминал, журнал и ошибки грузятся только на своей вкладке
+        setTab(btn.dataset.tab);
+        refresh({ force: true });  // каждая вкладка грузит только свои данные
       });
     });
     document.querySelectorAll(".pager").forEach((pager) => {
@@ -546,13 +558,13 @@
           const next = pages[kind].offset + Number(btn.dataset.step) * size;
           if (next < 0 || next >= pages[kind].total) return;
           pages[kind].offset = next;
-          refresh();
+          refresh({ force: true });
         });
       });
       pager.querySelector(".page-size").addEventListener("change", (event) => {
         pages[kind].limit = parsePageLimit(event.target.value);
         pages[kind].offset = 0;
-        refresh();
+        refresh({ force: true });
       });
     });
 
@@ -561,10 +573,20 @@
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
       }[ch]));
     }
-    function statusChip(value) {
+    // статус по-русски (как в обзоре); исходное слово базы — в подсказке и в фильтре столбца
+    function statusChip(value, kind) {
       if (value === "очередь") return `<span class="st st-pending">очередь</span>`;
       const key = value == null || value === "" ? "null" : String(value);
-      return `<span class="st st-${esc(key)}">${esc(key === "null" ? "pending" : key)}</span>`;
+      return `<span class="st st-${esc(key)}" title="${esc(key === "null" ? "pending" : key)}">${esc(PP.statusRu(kind, key))}</span>`;
+    }
+    // столбцы со статусами: какой словарь подписей
+    const STATUS_COLS = { images: { download_status: "image" }, links: { status: "link" }, runs: { status: "run" },
+      activity: { level: "level" } };
+    function facetLabel(kind, key, item) {
+      const dict = (STATUS_COLS[kind] || {})[key];
+      if (!dict || item === EMPTY) return item;
+      const ru = PP.statusRu(dict, item);
+      return ru === item ? item : `${ru} (${item})`;
     }
     function bar(el, parts) {
       const total = parts.reduce((s, p) => s + p.n, 0) || 1;
@@ -644,19 +666,21 @@
     // окно фото в «Разметке» (рамки лиц, разбор, откуда снимок) — по номеру фото
     function photoWindow(id) { return `/review#tab=base&photo=${encodeURIComponent(id)}`; }
     function thumbs(el, items) {
-      if (!items.length) { el.innerHTML = `<div class="empty">нет фото</div>`; return; }
-      el.innerHTML = items.map((item) => {
+      const html = !items.length ? `<div class="empty">нет фото</div>` : items.map((item) => {
         const title = esc(item.page_title || item.source_url || item.image_id);
         if (item.thumb) {
           return `<a href="${photoWindow(item.image_id)}" title="${title}">
             <img src="${esc(item.thumb)}" alt=""></a>`;
         }
-        return `<a href="${photoWindow(item.image_id)}" title="${title}"><div class="miss">${esc(item.download_status || "нет файла")}</div></a>`;
+        return `<a href="${photoWindow(item.image_id)}" title="${title}"><div class="miss">${esc(PP.statusRu("image", item.download_status) || "нет файла")}</div></a>`;
       }).join("");
+      if (el.dataset.snap === html) return;  // ничего не изменилось — картинки не перестраиваем
+      el.dataset.snap = html;
+      el.innerHTML = html;
     }
     function filterActive(kind, key) {
       const spec = tableFilters[kind][key];
-      return Boolean(spec && (spec.in || spec.gt || spec.lt));
+      return Boolean(spec && (spec.in || spec.out || spec.gt || spec.lt));
     }
     function headerCell(kind, col) {
       if (!col.key) return `<th>${esc(col.title || "")}</th>`;
@@ -740,11 +764,8 @@
       pager.querySelector("[data-step='1']").disabled = !page.limit || page.offset + page.limit >= total;
       paintExportButtons();
     }
-    async function getJSON(url) {
-      const resp = await fetch(url, { cache: "no-store" });
-      if (!resp.ok) throw new Error(url);
-      return resp.json();
-    }
+    // ошибка несёт адрес, код и текст сервера (не «нет связи» на любой сбой)
+    const getJSON = (url) => PP.fetchJSON(url);
     function parseUtc(value) {
       const text = String(value || "").trim();
       if (!text) return NaN;
@@ -891,48 +912,43 @@
     }
     function paintFilterValues(query) {
       const spec = columnFilterSpec(filterPop.kind, filterPop.key);
-      const selected = spec.in
-        ? new Set(spec.in.map((v) => (v === "" ? EMPTY : v)))
-        : null;
-      const shown = filterPop.values.filter((item) => valueMatchesQuery(item, query));
+      const shown = filterPop.values.filter((item) =>
+        valueMatchesQuery(item, query) || valueMatchesQuery(facetLabel(filterPop.kind, filterPop.key, item), query));
       filterPop.el.querySelector(".f-values").innerHTML = shown.map((item) => {
-        const checked = !selected || selected.has(item);
-        return `<label><input type="checkbox" value="${esc(item)}"${checked ? " checked" : ""}> ${esc(item)}</label>`;
+        const checked = PP.facetChecked(spec.in ? { in: spec.in.map((v) => (v === "" ? EMPTY : v)) }
+          : spec.out ? { out: spec.out.map((v) => (v === "" ? EMPTY : v)) } : {}, item);
+        return `<label><input type="checkbox" value="${esc(item)}"${checked ? " checked" : ""}> ${esc(facetLabel(filterPop.kind, filterPop.key, item))}</label>`;
       }).join("") || `<div class="empty">нет значений</div>`;
       const boxes = [...filterPop.el.querySelectorAll(".f-values input")];
       filterPop.el.querySelector(".f-all").checked = boxes.length > 0 && boxes.every((box) => box.checked);
     }
+    // значений больше, чем сервер показывает (400): снятая галка — «кроме этого» (out), остальное остаётся
     function applyFilterPop() {
+      const toEmpty = (list) => list.map((v) => (v === EMPTY ? "" : v));
+      const fromEmpty = (list) => list && list.map((v) => (v === "" ? EMPTY : v));
+      const prev = columnFilterSpec(filterPop.kind, filterPop.key);
+      const picked = PP.facetSpec({
+        values: filterPop.values,
+        visible: [...filterPop.el.querySelectorAll(".f-values input")].map((box) => box.value),
+        checked: currentChecked(),
+        prev: { in: fromEmpty(prev.in), out: fromEmpty(prev.out) },
+        searching: Boolean(filterPop.el.querySelector(".f-search").value.trim()),
+        capped: filterPop.capped,
+      });
       const spec = {};
-      const checked = currentChecked();
-      const visible = [...filterPop.el.querySelectorAll(".f-values input")].map((box) => box.value);
-      if (filterPop.el.querySelector(".f-search").value.trim()) {
-        const previous = columnFilterSpec(filterPop.kind, filterPop.key).in;
-        const base = previous
-          ? previous.map((v) => (v === "" ? EMPTY : v))
-          : filterPop.values.slice();
-        const next = new Set(base);
-        visible.forEach((item) => {
-          if (checked.includes(item)) next.add(item);
-          else next.delete(item);
-        });
-        if (next.size !== filterPop.values.length) {
-          spec.in = [...next].map((v) => (v === EMPTY ? "" : v));
-        }
-      } else if (checked.length !== filterPop.values.length) {
-        spec.in = checked.map((v) => (v === EMPTY ? "" : v));
-      }
+      if (picked.in) spec.in = toEmpty(picked.in);
+      if (picked.out) spec.out = toEmpty(picked.out);
       if (filterPop.time) {
         const gt = filterPop.el.querySelector(".f-gt").value.trim();
         const lt = filterPop.el.querySelector(".f-lt").value.trim();
         if (gt) spec.gt = gt;
         if (lt) spec.lt = lt;
       }
-      if (spec.in || spec.gt || spec.lt) tableFilters[filterPop.kind][filterPop.key] = spec;
+      if (spec.in || spec.out || spec.gt || spec.lt) tableFilters[filterPop.kind][filterPop.key] = spec;
       else delete tableFilters[filterPop.kind][filterPop.key];
       if (pages[filterPop.kind]) pages[filterPop.kind].offset = 0;
       hideFilterPop();
-      refresh();
+      refresh({ force: true });
     }
     async function openFilterPop(btn) {
       const kind = btn.dataset.kind;
@@ -949,9 +965,16 @@
       filterPop.el.querySelector(".f-time").hidden = !filterPop.time;
       filterPop.el.querySelector(".f-gt").value = spec.gt || "";
       filterPop.el.querySelector(".f-lt").value = spec.lt || "";
-      const data = await getJSON(`/api/facets/${kind}`);
+      let data;
+      try { data = await getJSON(`/api/facets/${kind}`); }
+      catch (err) { if (filterPop.gen === gen) showMeta([[`facets/${kind}`, err, false]]); return; }
       if (filterPop.gen !== gen) return;
       filterPop.values = (data.facets && data.facets[key]) || [];
+      filterPop.capped = data.capped && key in data.capped ? Boolean(data.capped[key]) : filterPop.values.length >= PP.FACET_CAP;
+      const note = filterPop.el.querySelector(".f-note");
+      note.hidden = !filterPop.capped;
+      note.textContent = filterPop.capped ? `Показаны первые ${filterPop.values.length} значений: снятая галка исключает значение, `
+        + "остальные строки (и не показанные здесь) остаются." : "";
       paintFilterValues("");
       const rect = btn.getBoundingClientRect();
       filterPop.el.hidden = false;
@@ -959,6 +982,7 @@
       filterPop.el.style.left = `${Math.max(8, left)}px`;
       filterPop.el.style.top = `${rect.bottom + 4}px`;
     }
+
 
     document.addEventListener("click", (event) => {
       const reset = event.target.closest("[data-reset]");
@@ -997,147 +1021,145 @@
       if (event.key === "Escape") hideFilterPop();
     });
 
-    async function refresh(opts) {
-      const force = Boolean(opts && opts.force);
-      if (refreshing.busy) {
-        if (force) refreshing.again = true;
-        return;
+    // что грузить на каждой вкладке: только видимое (раньше — 9 запросов в секунду на любой вкладке)
+    const NEED = {
+      overview: ["overview", "preview"], activity: ["activity"], console: ["console"], errors: ["errors"],
+      images: ["images"], links: ["links"], runs: ["runs"], blocklist: ["blocked"], blocked: ["blocked"],
+    };
+    const PERIOD = { overview: 3000, console: 2000 };  // остальные вкладки — раз в 5 с
+    function partUrl(part) {
+      const pg = pages[part];
+      switch (part) {
+        case "overview": return "/api/overview";
+        case "preview": return `/api/images?limit=${previewLimit()}&offset=0&photos=1`;  // только настоящие фото
+        case "console": return "/api/console?limit=400";
+        case "errors": return "/api/errors?limit=200";
+        default: return `/api/${part}?limit=${apiLimit(pg)}&offset=${pg.offset}${filtersQuery(part)}`;
       }
-      if (!force && (document.hidden || hasTextSelection() || filterPopOpen())) return;
-      refreshing.busy = true;
-      try {
-        const imgPage = pages.images;
-        const linkPage = pages.links;
-        const runPage = pages.runs;
-        const blockPage = pages.blocked;
-        const actPage = pages.activity;
-        const [overview, previewResp, imagesResp, linksResp, runsResp, blockedResp, consoleResp, errorsResp, activityResp] = await Promise.all([
-          getJSON("/api/overview"),
-          getJSON(`/api/images?limit=${previewLimit()}&offset=0&photos=1`),  // только настоящие фото
-          getJSON(`/api/images?limit=${apiLimit(imgPage)}&offset=${imgPage.offset}${filtersQuery("images")}`),
-          getJSON(`/api/links?limit=${apiLimit(linkPage)}&offset=${linkPage.offset}${filtersQuery("links")}`),
-          getJSON(`/api/runs?limit=${apiLimit(runPage)}&offset=${runPage.offset}${filtersQuery("runs")}`),
-          getJSON(`/api/blocked?limit=${apiLimit(blockPage)}&offset=${blockPage.offset}${filtersQuery("blocked")}`),
-          state.tab === "console" ? getJSON("/api/console?limit=400") : null,
-          state.tab === "errors" ? getJSON("/api/errors?limit=200") : null,
-          state.tab === "activity"
-            ? getJSON(`/api/activity?limit=${apiLimit(actPage)}&offset=${actPage.offset}${filtersQuery("activity")}`)
-            : null,
-        ]);
-        const preview = previewResp.items || [];
-        const images = imagesResp.items || [];
-        const linkItems = linksResp.items || [];
-        const runItems = runsResp.items || [];
-        const blockedItems = blockedResp.items || [];
-        const consoleItems = consoleResp ? consoleResp.items || [] : [];
-        const errorItems = errorsResp ? errorsResp.items || [] : [];
-        const activityItems = activityResp ? activityResp.items || [] : [];
-        setPager("images", imagesResp.total || 0);
-        setPager("links", linksResp.total || 0);
-        setPager("runs", runsResp.total || 0);
-        setPager("blocked", blockedResp.total || 0);
-        if (activityResp) setPager("activity", activityResp.total || 0);
+    }
+    function kpi(label, n, sub, extra, href) {
+      const tag = href ? "a" : "div";
+      return `<${tag} class="kpi${extra ? " " + extra : ""}"${href ? ` href="${href}"` : ""}><div class="kpi-l">${label}</div>`
+        + `<div class="kpi-n">${n}</div><div class="kpi-s">${sub}</div></${tag}>`;
+    }
+    function renderOverview(overview) {
+      state.dbPath = overview.db_path || state.dbPath;
+      const img = overview.images;
+      const links = overview.links;
+      const by = img.by_download_status || {};
+      const errTotal = (overview.errors && overview.errors.total) || 0;
+      const actTotal = (overview.activity && overview.activity.total) || 0;
+      const rec = overview.recent || {};
+      const kept = (by.downloaded || 0) + (by.duplicate || 0);
+      const cards = [
+        kpi("фото в базе", num(kept), `скачано ${num(by.downloaded)} · дублей ${num(by.duplicate)}`, "", "#tab=images"),
+        kpi("новых фото за сутки", "+" + num(rec.images_day), `за час +${num(rec.images_hour)}`, "", "#tab=images"),
+        kpi("страниц разобрано", num(links.parsed), `за сутки +${num(rec.pages_day)}`, "", "#tab=links"),
+        kpi("ссылок в очереди", num(links.pending), `всего найдено ${num(links.total)}`, "", "#tab=links"),
+        kpi("запреты", num((overview.blocklist && (overview.blocklist.domains + overview.blocklist.urls + overview.blocklist.patterns)) || 0),
+          `попыток ${num(overview.blocked_attempts.total)}`, "", "#tab=blocklist"),
+        kpi("прогоны", num(overview.runs_total), `анализ: ${num(overview.analysis.total)}`, "", "#tab=runs"),
+        kpi("журнал", num(actTotal), "вкладка «Журнал»", "", "#tab=activity"),
+        kpi("ошибки", num(errTotal), errTotal ? "вкладка «Ошибки»" : "нет записей", errTotal ? "warn" : "", "#tab=errors"),
+      ];
+      // карантин файлов (удалённые снимки): объём и сколько можно очистить — очистка только вручную
+      const qf = overview.quarantine || overview.quarantine_files;
+      if (qf && qf.bytes != null) {
+        const old = (qf.older_than && (qf.older_than["30"] || qf.older_than[30])) || null;
+        cards.push(kpi("карантин файлов", esc(PP.bytes(qf.bytes)),
+          `${num(qf.files)} файлов` + (old ? ` · старше 30 дн. ${esc(PP.bytes(old.bytes))}` : ""),
+          old && old.bytes > 0 ? "warn" : "", "/control#tab=now&box=quarantine"));
+      }
+      document.getElementById("kpis").innerHTML = cards.join("");
 
-        const img = overview.images;
-        const links = overview.links;
-        const by = img.by_download_status || {};
-        const errTotal = (overview.errors && overview.errors.total) || 0;
-        const actTotal = (overview.activity && overview.activity.total) || 0;
-        const rec = overview.recent || {};
-        const kept = (by.downloaded || 0) + (by.duplicate || 0);
-        document.getElementById("kpis").innerHTML = [
-          ["фото в базе", num(kept), `скачано ${num(by.downloaded)} · дублей ${num(by.duplicate)}`, ""],
-          ["новых фото за сутки", "+" + num(rec.images_day), `за час +${num(rec.images_hour)}`, ""],
-          ["страниц разобрано", num(links.parsed), `за сутки +${num(rec.pages_day)}`, ""],
-          ["ссылок в очереди", num(links.pending), `всего найдено ${num(links.total)}`, ""],
-          ["запреты", num((overview.blocklist && (overview.blocklist.domains + overview.blocklist.urls + overview.blocklist.patterns)) || 0), `попыток ${num(overview.blocked_attempts.total)}`, ""],
-          ["прогоны", num(overview.runs_total), `анализ: ${num(overview.analysis.total)}`, ""],
-          ["журнал", num(actTotal), "вкладка «Журнал»", ""],
-          ["ошибки", num(errTotal), errTotal ? "вкладка «Ошибки»" : "нет записей", errTotal ? "warn" : ""],
-        ].map(([l, n, s, extra]) =>
-          `<div class="kpi${extra ? " " + extra : ""}"><div class="kpi-l">${l}</div><div class="kpi-n">${n}</div><div class="kpi-s">${s}</div></div>`
-        ).join("");
+      renderStatusGroups("img", IMAGE_GROUPS, (k) => (k === "pending" ? (by.pending || 0) + (by.null || 0) : by[k] || 0),
+        overview.recent && `за час <b>+${num(overview.recent.images_hour)}</b> фото · за сутки <b>+${num(overview.recent.images_day)}</b>`);
+      renderStatusGroups("link", LINK_GROUPS, (k) => links[k] || 0,
+        overview.recent && `за час <b>+${num(overview.recent.pages_hour)}</b> стр. · за сутки <b>+${num(overview.recent.pages_day)}</b>`);
 
-        renderStatusGroups("img", IMAGE_GROUPS, (k) => (k === "pending" ? (by.pending || 0) + (by.null || 0) : by[k] || 0),
-          overview.recent && `за час <b>+${num(overview.recent.images_hour)}</b> фото · за сутки <b>+${num(overview.recent.images_day)}</b>`);
-        renderStatusGroups("link", LINK_GROUPS, (k) => links[k] || 0,
-          overview.recent && `за час <b>+${num(overview.recent.pages_hour)}</b> стр. · за сутки <b>+${num(overview.recent.pages_day)}</b>`);
+      // идут сборы — карточка на каждый; ничего не идёт — «Последний прогон» как раньше
+      const collects = overview.active_collects || [];
+      const collectsEl = document.getElementById("collects");
+      const currentEl = document.getElementById("current-run");
+      document.getElementById("run-title").textContent = collects.length
+        ? `Идущие сборы · ${collects.length}` : "Последний прогон";
+      collectsEl.hidden = !collects.length;
+      currentEl.hidden = Boolean(collects.length);
+      collectsEl.innerHTML = collects.map(collectCard).join("");
+      const run = overview.current_run;
+      const runSt = run ? (RUN_RU[run.status] || run.status || "") : "";
+      currentEl.innerHTML = run
+        ? `<strong>№ ${esc(run.run_id)}</strong> · ${esc(runSt)}${run.status === "running" ? ", " + esc(elapsed(run.started_at)) : ""}<br>
+           ${run.url ? `<span class="muted">${esc(run.url)}</span><br>` : ""}
+           сохранено фото <b>${num(run.saved)}</b> · дублей ${num(run.skipped_duplicates)} · ошибок ${num(run.capture_errors)}<br>
+           <span class="muted">${esc(run.started_at || "")}${run.finished_at ? " → " + esc(run.finished_at) : ""}</span>`
+        : "прогонов ещё не было";
 
-        // идут сборы — карточка на каждый; ничего не идёт — «Последний прогон» как раньше
-        const collects = overview.active_collects || [];
-        const collectsEl = document.getElementById("collects");
-        const currentEl = document.getElementById("current-run");
-        document.getElementById("run-title").textContent = collects.length
-          ? `Идущие сборы · ${collects.length}` : "Последний прогон";
-        collectsEl.hidden = !collects.length;
-        currentEl.hidden = Boolean(collects.length);
-        collectsEl.innerHTML = collects.map(collectCard).join("");
-        const run = overview.current_run;
-        const runSt = run ? (RUN_RU[run.status] || run.status || "") : "";
-        currentEl.innerHTML = run
-          ? `<strong>№ ${esc(run.run_id)}</strong> · ${esc(runSt)}${run.status === "running" ? ", " + esc(elapsed(run.started_at)) : ""}<br>
-             ${run.url ? `<span class="muted">${esc(run.url)}</span><br>` : ""}
-             сохранено фото <b>${num(run.saved)}</b> · дублей ${num(run.skipped_duplicates)} · ошибок ${num(run.capture_errors)}<br>
-             <span class="muted">${esc(run.started_at || "")}${run.finished_at ? " → " + esc(run.finished_at) : ""}</span>`
-          : "прогонов ещё не было";
-
-        const domains = (img.top_domains || []).map(([d, n]) =>
-          `<span>${esc(d || "—")} <b>${num(n)}</b></span>`
-        ).join("") || `<span class="empty">фото ещё нет</span>`;
-        document.getElementById("domains").innerHTML = domains;
-
-        const meta = document.getElementById("meta");
-        meta.classList.remove("bad");
-        meta.textContent = `${overview.db_path} · ${new Date().toLocaleTimeString()}`;
-
-        if (consoleResp) fillConsole(document.getElementById("console-log"), consoleItems, true);
-        if (errorsResp) document.getElementById("errors-path").textContent =
-          `${errorsResp.path || ""} · ${errorsResp.total || 0}`;
-        if (activityResp) document.getElementById("activity-path").textContent =
-          `${activityResp.path || ""} · ${activityResp.total || 0}`;
-        if (activityResp) table(document.getElementById("activity-table"), "activity", COLS.activity,
-          activityItems.map((it) => `<tr>
-            <td class="mono">${esc(it.at)}</td>
-            <td class="lvl-${esc(it.level || "info")}">${esc(it.level)}</td>
-            <td class="mono">${esc(it.action)}</td>
-            <td class="url">${esc(it.where)}</td>
-            <td class="url">${esc(it.detail)}</td>
-          </tr>`));
-        if (errorsResp) table(document.getElementById("error-table"), "errors",
+      const domains = (img.top_domains || []).map(([d, n]) =>
+        `<span>${esc(d || "—")} <b>${num(n)}</b></span>`
+      ).join("") || `<span class="empty">фото ещё нет</span>`;
+      document.getElementById("domains").innerHTML = domains;
+    }
+    const RENDER = {
+      overview: renderOverview,
+      preview(resp) { thumbs(document.getElementById("overview-thumbs"), resp.items || []); },
+      console(resp) { fillConsole(document.getElementById("console-log"), resp.items || [], true); },
+      errors(resp) {
+        document.getElementById("errors-path").textContent = `${resp.path || ""} · ${resp.total || 0}`;
+        table(document.getElementById("error-table"), "errors",
           [{ title: "время" }, { title: "код" }, { title: "место" }, { title: "ошибка" }],
-          errorItems.map((it) => `<tr>
+          (resp.items || []).map((it) => `<tr>
             <td class="mono">${esc(it.at)}</td>
             <td class="mono">${esc(it.code)}</td>
             <td class="url">${esc(it.where)}</td>
             <td class="url">${esc(it.error)}</td>
           </tr>`));
-
-        thumbs(document.getElementById("overview-thumbs"), preview);
+      },
+      activity(resp) {
+        setPager("activity", resp.total || 0);
+        document.getElementById("activity-path").textContent = `${resp.path || ""} · ${resp.total || 0}`;
+        table(document.getElementById("activity-table"), "activity", COLS.activity,
+          (resp.items || []).map((it) => `<tr>
+            <td class="mono">${esc(it.at)}</td>
+            <td class="lvl-${esc(it.level || "info")}" title="${esc(it.level)}">${esc(PP.statusRu("level", it.level || "info"))}</td>
+            <td class="mono">${esc(it.action)}</td>
+            <td class="url">${esc(it.where)}</td>
+            <td class="url">${esc(it.detail)}</td>
+          </tr>`));
+      },
+      images(resp) {
+        setPager("images", resp.total || 0);
         table(document.getElementById("image-table"), "images", COLS.images,
-          images.map((it) => `<tr>
+          (resp.items || []).map((it) => `<tr>
             <td class="thumb-cell">${it.thumb
               ? `<a href="${photoWindow(it.image_id)}" title="окно фото"><img src="${esc(it.thumb)}" alt=""></a>`
               : `<div class="miss">нет</div>`}</td>
             <td class="mono">${esc(it.image_id)}</td>
-            <td>${statusChip(it.download_status)}</td>
+            <td>${statusChip(it.download_status, "image")}</td>
             <td>${esc(it.domain)}</td>
             <td class="mono">${esc(it.size || "—")}</td>
             <td class="url">${esc(it.page_url || it.source_url)}</td>
             <td class="mono">${esc(it.created_at || "")}</td>
           </tr>`));
+      },
+      links(resp) {
+        setPager("links", resp.total || 0);
         table(document.getElementById("link-table"), "links", COLS.links,
-          linkItems.map((it) => `<tr>
+          (resp.items || []).map((it) => `<tr>
             <td class="mono">${esc(it.link_id)}</td>
-            <td>${statusChip(it.status)}</td>
+            <td>${statusChip(it.status, "link")}</td>
             <td class="mono">${esc(it.depth)}</td>
             <td>${esc(it.domain)}</td>
             <td class="url">${esc(it.url)}</td>
             <td class="mono">${esc(it.discovered_at || "")}</td>
           </tr>`));
+      },
+      runs(resp) {
+        setPager("runs", resp.total || 0);
         table(document.getElementById("run-table"), "runs", COLS.runs,
-          runItems.map((it) => `<tr>
+          (resp.items || []).map((it) => `<tr>
             <td class="mono">${esc(it.run_id)}</td>
-            <td>${statusChip(it.status)}</td>
+            <td>${statusChip(it.status, "run")}</td>
             <td class="url">${esc(it.url)}</td>
             <td class="mono">${esc(it.saved)}</td>
             <td class="mono">${esc(it.skipped_duplicates)}</td>
@@ -1145,23 +1167,22 @@
             <td class="mono">${esc(it.started_at || "")}</td>
             <td class="mono">${esc(it.finished_at || "")}</td>
           </tr>`));
-        const lists = blockedResp.lists || { domains: [], urls: [], patterns: [] };
-        const allow = blockedResp.allow || {};
-        function allowText(value) {
-          return value === true ? "парсить" : "не парсить";
-        }
-        document.getElementById("blocklist-path").textContent = blockedResp.path || "";
+      },
+      blocked(resp) {
+        setPager("blocked", resp.total || 0);
+        const lists = resp.lists || { domains: [], urls: [], patterns: [] };
+        const allow = resp.allow || {};
+        const allowText = (value) => (value === true ? "парсить" : "не парсить");
+        document.getElementById("blocklist-path").textContent = resp.path || "";
         document.getElementById("blocklist-allow").textContent =
           `домены: ${allowText(allow.domains)} · ссылки: ${allowText(allow.urls)} · шаблоны: ${allowText(allow.patterns)}`;
-        function listRows(values) {
-          return values.map((item) => `<tr><td class="url">${esc(item)}</td></tr>`);
-        }
+        const listRows = (values) => values.map((item) => `<tr><td class="url">${esc(item)}</td></tr>`);
         const listCols = [{ title: "значение" }];
         table(document.getElementById("block-domains"), "blocklist", listCols, listRows(lists.domains || []));
         table(document.getElementById("block-urls"), "blocklist", listCols, listRows(lists.urls || []));
         table(document.getElementById("block-patterns"), "blocklist", listCols, listRows(lists.patterns || []));
         table(document.getElementById("blocked-table"), "blocked", COLS.blocked,
-          blockedItems.map((it) => `<tr>
+          (resp.items || []).map((it) => `<tr>
             <td class="mono">${esc(it.attempt_id)}</td>
             <td>${esc(it.domain)}</td>
             <td class="url">${esc(it.url)}</td>
@@ -1170,10 +1191,47 @@
             <td>${esc(it.anyway || "нет")}</td>
             <td class="mono">${esc(it.attempted_at || "")}</td>
           </tr>`));
-      } catch (err) {
-        const meta = document.getElementById("meta");
-        meta.classList.add("bad");
-        meta.textContent = "нет связи с дашбордом — перезапустите парсер";
+      },
+    };
+    // строка состояния: что именно не удалось; «не отвечает» — только когда сервер правда не ответил
+    function showMeta(failed) {
+      const meta = document.getElementById("meta");
+      if (!failed.length) {
+        meta.classList.remove("bad");
+        meta.title = "";
+        meta.textContent = `${state.dbPath ? state.dbPath + " · " : ""}${new Date().toLocaleTimeString()}`;
+        return;
+      }
+      meta.classList.add("bad");
+      if (failed.every(([, err, render]) => !render && err && err.status === 0)) {
+        meta.textContent = "сервер дашборда не отвечает — идёт перезапуск или программа остановлена";
+      } else {
+        meta.textContent = failed.map(([part, err, render]) => render
+          ? `ошибка показа «${part}»: ${(err && err.message) || err}`
+          : `ошибка ${PP.shortUrl(err && err.url) || part}: ${(err && err.message) || err}`).join("; ");
+      }
+      meta.title = meta.textContent;
+    }
+
+    async function refresh(opts) {
+      const force = Boolean(opts && opts.force);
+      if (refreshing.busy) {
+        if (force) refreshing.again = true;
+        return;
+      }
+      if (!force && (document.visibilityState === "hidden" || hasTextSelection() || filterPopOpen())) return;
+      refreshing.busy = true;
+      const tab = state.tab;
+      try {
+        const parts = NEED[tab] || NEED.overview;
+        const results = await Promise.allSettled(parts.map((part) => getJSON(partUrl(part))));
+        if (tab !== state.tab) return;  // вкладку сменили, пока шли запросы: ответ уже не для неё
+        const failed = [];
+        results.forEach((res, i) => {
+          if (res.status === "rejected") { failed.push([parts[i], res.reason, false]); return; }
+          try { RENDER[parts[i]](res.value); } catch (err) { failed.push([parts[i], err, true]); }
+        });
+        showMeta(failed);
       } finally {
         refreshing.busy = false;
         if (refreshing.again) {
@@ -1193,14 +1251,19 @@
         document.querySelector(`.pager[data-kind="${state.tab}"] [data-step='1']`).click();
       }
     });
-    refresh();
-    setInterval(refresh, 1000);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
-  
+    // вкладка — из адреса (#tab=errors): обновление страницы и ссылка открывают её же
+    setTab(PP.parseHash(location.hash).tab || "overview");
+    window.addEventListener("hashchange", () => {
+      const tab = PP.parseHash(location.hash).tab || "overview";
+      if (tab !== state.tab) { setTab(tab); refresh({ force: true }); }
+    });
+    // опрос — только пока вкладка браузера видна, и только данные открытой вкладки
+    PP.poll(() => refresh(), () => PERIOD[state.tab] || 5000).kick();
+
 // раздел «Разметка»: сколько ждёт человека (лица с вопросами + дубли)
 async function refreshReviewBadge() {
   try {
-    const r = await fetch("/api/review/summary"); const d = await r.json();
+    const d = await PP.fetchJSON("/api/review/summary");
     if (d.empty) return;
     // лица с вопросами (очередь «Разметить») + группы дублей, ждущие решения
     const faces = d.queue ? (d.queue.faces || 0) : (d.open_flags || 0);
@@ -1209,7 +1272,7 @@ async function refreshReviewBadge() {
     document.getElementById("foundBadge").textContent = d.found ? String(d.found) : "";
   } catch (e) { /* анализ ещё не запускался */ }
 }
-refreshReviewBadge(); setInterval(refreshReviewBadge, 30000);
+PP.poll(refreshReviewBadge, 30000).kick();
 
     // --- «Добавить ссылки» (D-100): разовый или бесконечный парсинг ---
     (function quickLinks() {
