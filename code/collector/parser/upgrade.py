@@ -567,6 +567,11 @@ def pull(root: str, report: Report) -> tuple[str, str, str, str]:
                GIT_SSH_COMMAND=os.environ.get("GIT_SSH_COMMAND") or "ssh -o BatchMode=yes")
     proc = _run(["git", "pull", "--ff-only"], cwd=root, report=report, check=False, timeout=300, env=env)
     if proc.returncode != 0:
+        if _run(["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], cwd=root, report=report,
+                check=False, timeout=30).returncode != 0:
+            raise RuntimeError(f"git pull --ff-only не прошёл: у ветки «{branch}» нет ветки на сервере (upstream) "
+                               f"или это не ветка (detached HEAD). Вернитесь на свою ветку: git switch main "
+                               f"(или git branch --set-upstream-to=origin/{branch})")
         raise RuntimeError("git pull --ff-only не прошёл: локальная ветка разошлась с сервером или нет сети. "
                            "История не переписывается — разберитесь вручную (git status, git log)")
     new = _git(["rev-parse", "HEAD"], root)

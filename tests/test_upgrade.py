@@ -242,3 +242,11 @@ def test_backups_never_land_in_git(repos, monkeypatch):
     (user / ".gitignore").write_text("backups/\n")
     status, _text, dest = upgrade.backup(str(user))
     assert status == "ok" and git(user, "status", "--porcelain", "--untracked-files=all") == "?? .gitignore"
+
+
+def test_pull_without_upstream_says_so(repos):
+    _server, _dev, user = repos
+    git(user, "switch", "-q", "-c", "local-only")
+    _out, report = lines()
+    with pytest.raises(RuntimeError, match="upstream"):
+        upgrade.pull(str(user), report)

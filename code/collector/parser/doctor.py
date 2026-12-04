@@ -611,6 +611,30 @@ def check_datasets(ctx: dict[str, Any]) -> tuple[str, str, str]:
             "python main.py --upgrade (или python -m scraper datasets download)")
 
 
+def _folder_sizes(database: str) -> str:
+    """Сколько занимают копии баз и журналы (на сервере растут незаметно)."""
+    def size_of(folder: str) -> int:
+        total = 0
+        for root, _dirs, files in os.walk(folder):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+        return total
+
+    backups = size_of(os.path.join(database, "backups"))
+    logs = 0
+    for folder in (database, os.path.join(database, "tasks")):
+        try:
+            logs += sum(os.path.getsize(os.path.join(folder, n)) for n in os.listdir(folder) if n.endswith(".log"))
+        except OSError:
+            pass
+    parts = [f"копии баз {backups / 2**30:.1f} ГБ" if backups else "",
+             f"журналы {logs / 2**20:.0f} МБ" if logs else ""]
+    return ", ".join(p for p in parts if p)
+
+
 def check_operations(ctx: dict[str, Any]) -> tuple[str, str, str]:
     """Прерванное обновление (run/upgrade.json), возраст ежедневных копий баз, служба — как в ``health``."""
     from parser import health
@@ -626,6 +650,9 @@ def check_operations(ctx: dict[str, Any]) -> tuple[str, str, str]:
             found.append({"name": fn.__name__, "level": "warn", "detail": f"{type(exc).__name__}: {exc}"})
     level = max((c["level"] for c in found), key=rank.__getitem__)
     detail = "; ".join(f"{c['name']}: {c['detail']}" for c in found)
+    sizes = _folder_sizes(paths.database)
+    if sizes:
+        detail += f"; {sizes}"
     hint = ""
     if any(c["name"] == "Обновление" and c["level"] == "fail" for c in found):
         hint = "./setup.sh (или python main.py --upgrade) — повторить обновление; копия баз — в строке выше"
