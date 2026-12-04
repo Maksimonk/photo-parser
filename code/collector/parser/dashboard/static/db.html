@@ -106,12 +106,9 @@ function fmtEpoch(v) {
   const p = (n) => String(n).padStart(2, "0");
   return `${p(d.getUTCDate())}.${p(d.getUTCMonth() + 1)}.${d.getUTCFullYear()} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} UTC`;
 }
-async function getJSON(url) {
-  const r = await fetch(url, {cache: "no-store"});
-  const data = await r.json().catch(() => ({error: "плохой ответ"}));
-  if (!r.ok) throw new Error(data.error || r.statusText);
-  return data;
-}
+async function getJSON(url) { return PP.fetchJSON(url); }
+// номер показа: при быстрой смене таблицы ответ прежней не ляжет под заголовок новой
+const SHOW_SEQ = PP.latest(), ROWS_SEQ = PP.latest();
 
 // --- состояние в адресе: #db=…&t=…&tab=rows&sort=…&dir=…&f.col=op:val ---------------------------
 function readState() {
@@ -178,10 +175,15 @@ async function render() {
     const p = new URLSearchParams(a.getAttribute("href").slice(1));
     a.classList.toggle("active", p.get("db") === st.db && p.get("t") === st.t);
   });
+  const seq = SHOW_SEQ.next();
+  ROWS_SEQ.next();  // строки прежней таблицы, если ещё идут, уже не нужны
   if (!st.db || !st.t) { $("#main").innerHTML = INTRO + dbOverview(); return; }
+  let schema;
   try {
-    SCHEMA = await getJSON(`/api/db/${encodeURIComponent(st.db)}/${encodeURIComponent(st.t)}/schema`);
-  } catch (e) { $("#main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+    schema = await getJSON(`/api/db/${encodeURIComponent(st.db)}/${encodeURIComponent(st.t)}/schema`);
+  } catch (e) { if (SHOW_SEQ.current(seq)) $("#main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+  if (!SHOW_SEQ.current(seq)) return;
+  SCHEMA = schema;
   const dep = SCHEMA.columns.filter((c) => c.deprecated).length;
   $("#main").innerHTML = `
     <div class="card">
@@ -303,9 +305,11 @@ async function renderRows(st, after) {
     $("#sSort").addEventListener("change", (e) => writeState({...readState(), sort: e.target.value}));
     $("#sDir").addEventListener("change", (e) => writeState({...readState(), dir: e.target.value}));
   }
+  const seq = ROWS_SEQ.next();
   let data;
   try { data = await getJSON(`${base}/rows?${rowsQuery(st, after)}`); }
-  catch (e) { $("#rowsBox").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  catch (e) { if (ROWS_SEQ.current(seq) && $("#rowsBox")) $("#rowsBox").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  if (!ROWS_SEQ.current(seq) || !$("#rowsBox")) return;  // таблицу или страницу уже сменили
   const depCols = new Set(cols.filter((c) => c.deprecated).map((c) => c.name));
   const desc = Object.fromEntries(cols.map((c) => [c.name, c.description || ""]));
   $("#rowsBox").outerHTML = `
@@ -321,20 +325,38 @@ async function renderRows(st, after) {
 
 function hintValue() {
   const c = SCHEMA.columns.find((x) => x.name === $("#fCol").value);
-  $("#fVal").placeholder = c && c.unit === "epoch" ? "дд.мм.гггг или число" : "значение";
+  $("#fVal").placeholder = c && (c.unit === "epoch" || c.unit === "stamp") ? "дд.мм.гггг [чч:мм] или от..до" : "значение";
 }
 
-function toEpoch(text) {
-  const m = /^(\d{2})\.(\d{2})\.(\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(text.trim());
-  if (!m) return text.trim();
-  return String(Date.UTC(+m[3], +m[2] - 1, +m[1], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)) / 1000);
+// дата «дд.мм.гггг [чч:мм[:сс]]» → граница: только дата у верхней границы (<, ≤, «до») — конец дня
+const UPPER = new Set(["lt", "le"]);
+function toEpoch(text, end) {
+  const d = PP.parseDay(text, end);
+  return d ? String(d.epoch) : text.trim();
+}
+// время строкой «дд.мм.гггг чч:мм:сс UTC» (база сбора): полный штамп; сравнивает его по времени сервер
+function toStamp(text, end) {
+  const d = PP.parseDay(text, end);
+  return d ? d.stamp : text.trim();
 }
 
 function addFilter() {
-  const col = $("#fCol").value, op = $("#fOp").value;
+  const col = $("#fCol").value;
+  let op = $("#fOp").value;
   let val = $("#fVal").value;
   const c = SCHEMA.columns.find((x) => x.name === col);
-  if (c && c.unit === "epoch" && op !== "like") val = op === "range" ? val.split("..").map(toEpoch).join("..") : toEpoch(val);
+  const conv = c && c.unit === "epoch" ? toEpoch : c && c.unit === "stamp" ? toStamp : null;
+  if (conv && op !== "like") {
+    if (op === "range") {
+      const [lo, hi = ""] = val.split("..");
+      val = `${lo.trim() ? conv(lo, false) : ""}..${hi.trim() ? conv(hi, true) : ""}`;
+    } else if (c.unit === "stamp" && op === "eq" && /^\s*\d{1,2}\.\d{1,2}\.\d{4}\s*$/.test(val)) {
+      // «= дата» по штампу-строке — весь день: строка начинается с этой даты
+      op = "like"; val = PP.parseDay(val).stamp.slice(0, 10) + " %";
+    } else {
+      val = conv(val, UPPER.has(op));
+    }
+  }
   if (op === "range" && !val.includes("..")) { alert("Диапазон: от..до (одна сторона может быть пустой)"); return; }
   const s = readState();
   s.f.push([col, op === "null" || op === "notnull" ? op : `${op}:${val}`]);

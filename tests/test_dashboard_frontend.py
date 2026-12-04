@@ -199,3 +199,11 @@ def test_quick_check_confirms_only_the_shown_set():
 def test_balance_keeps_changes_made_during_loading():
     js = _read("balance.js")
     assert "S.again = true" in js and "if (S.again) load();" in js
+
+
+def test_db_page_dates_and_stale_tables():
+    """«Базы»: дата в фильтре — граница времени (конец дня для «до»), «= дата» по строке-штампу — весь день;
+    строки прежней таблицы не попадают под заголовок новой."""
+    html = _read("db.html")
+    assert "PP.parseDay" in html and 'c.unit === "stamp"' in html and 'UPPER = new Set(["lt", "le"])' in html
+    assert "SHOW_SEQ.current(seq)" in html and "ROWS_SEQ.current(seq)" in html
