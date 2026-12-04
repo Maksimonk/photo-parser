@@ -265,7 +265,10 @@ def _comment_parsed_once(links: "LinkRepository", target: str, today: str) -> Op
     for raw in lines:
         line = raw.strip()
         if line and not line.startswith("#"):
-            url = normalize_listed_url(line)
+            from .site_categories import split_label
+
+            # «адрес #3» — метка категории (D-099): ключ — по адресу без метки
+            url = normalize_listed_url(split_label(line)[0])
             row = links.get(url) if url else None
             if row is not None and row["status"] == "parsed":
                 newline = "\n" if raw.endswith("\n") else ""
@@ -449,9 +452,11 @@ def pending_file_lines(links: Optional["LinkRepository"] = None,
     lines = read_queue_lines(path)
     if links is None:
         return len(lines), len(lines)
+    from .site_categories import split_label
+
     missing = 0
     for line in lines:
-        url = normalize_listed_url(line)
+        url = normalize_listed_url(split_label(line)[0])  # «адрес #3» — без метки категории
         if url and links.get(url) is None:
             missing += 1
     return len(lines), missing
