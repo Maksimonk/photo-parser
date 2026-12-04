@@ -171,6 +171,9 @@ def merge_tracks(db: Any, now: float, model: Optional[str] = None) -> dict[str, 
             continue
         person = next((f["person_id"] for f in faces if int(f["face_id"]) == fid), None)
         tracks.setdefault((r["video_sha256"], int(r["track_id"])), []).append((fid, person))
+    # ручные решения сильнее следа (D-NEW): перенесённое человеком лицо остаётся, где он решил; в
+    # персону, где есть лицо «другой человек» для этого лица, след его не переносит
+    cons = cluster.load_identity_constraints(db)
     moved, touched = 0, set()
     with db.transaction():
         for members in tracks.values():
@@ -178,13 +181,26 @@ def merge_tracks(db: Any, now: float, model: Optional[str] = None) -> dict[str, 
             if not persons:
                 continue
             target = max(set(persons), key=lambda p: (persons.count(p), -p))
+            target_faces: Optional[list[int]] = None
             for fid, p in members:
-                if p is not None and p != target:
-                    db.execute("UPDATE face_person SET person_id = ?, is_best = 0 WHERE face_id = ?", (target, fid))
-                    touched.update({p, target})
-                    moved += 1
+                if p is None or p == target:
+                    continue
+                if fid in cons.pins:
+                    continue
+                if cons:
+                    if target_faces is None:
+                        target_faces = [int(r["face_id"]) for r in db.query_all(
+                            "SELECT face_id FROM face_person WHERE person_id = ?", (target,))]
+                    if any(cons.cannot(fid, other) for other in target_faces):
+                        continue
+                db.execute("UPDATE face_person SET person_id = ?, is_best = 0 WHERE face_id = ?", (target, fid))
+                touched.update({p, target})
+                if target_faces is not None:
+                    target_faces.append(fid)
+                moved += 1
         if touched:
             cluster.refresh_persons(db, touched, now, model=model)
+            cluster.prune_empty_persons(db, touched)
     return {"tracks": len(tracks), "moved": moved}
 
 

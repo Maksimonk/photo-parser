@@ -929,28 +929,70 @@ def set_best_face(db: Database, person_id: int, face_id: int, *, reviewer: str, 
     update_best_shots(db, now)
 
 
+def _pin_person(db: Database, person_id: int, moved: set[int], *, reviewer: str, now: float) -> list[int]:
+    """Закрепить за персоной её лица (кроме переносимых); уже закреплённые человеком не трогаются.
+
+    Перенос — решение «эти лица — этот человек» (и «не тот, откуда их взяли»): без закрепления при
+    перекластеризации перенесённые лица собрались бы в отдельную персону под тем же номером, а
+    прежние лица человека — под другим, и объединение / разделение потерялось бы. Поэтому при
+    переносе закрепляются все лица обеих персон (их состав человек подтвердил своим решением)."""
+    rows = [int(r["face_id"]) for r in db.query_all("SELECT face_id FROM face_person WHERE person_id = ? "
+                                                    "ORDER BY face_id", (person_id,))]
+    rest = [f for f in rows if f not in moved]
+    if not rest:
+        return []
+    pinned = {int(r["face_id"]) for r in db.query_all(
+        f"SELECT face_id FROM manual_person_assignments WHERE superseded_by IS NULL "
+        f"AND face_id IN ({','.join('?' * len(rest))})", rest)}
+    out = []
+    for face_id in rest:
+        if face_id not in pinned:
+            _append_manual(db, "manual_person_assignments", "face_id", face_id,
+                           {"person_id": person_id, "reviewer": reviewer}, now)
+            out.append(face_id)
+    return out
+
+
 def move_faces(db: Database, face_ids: list[int], person_id: Optional[int], *, reviewer: str,
                now: float) -> int:
-    """Перенести лица к человеку (``None`` — новый человек: «разделить»)."""
-    from .cluster import update_best_shots
+    """Перенести лица к человеку (``None`` — новый человек: «разделить»).
 
+    Решение ручное и жёсткое (D-NEW): перенесённые лица закрепляются за персоной
+    (``manual_person_assignments``) вместе с остальными лицами персоны-получателя и персоны, откуда
+    их взяли, — перекластеризация оставит их, как решил человек. Персона, оставшаяся без лиц
+    (после «объединить»), убирается, у задетых персон пересчитываются число лиц и лучший кадр."""
+    from .cluster import prune_empty_persons, refresh_persons, update_best_shots
+
+    moved = {int(f) for f in face_ids}
     with db.transaction():
+        sources = {int(r["person_id"]) for r in db.query_all(
+            f"SELECT DISTINCT person_id FROM face_person WHERE face_id IN ({','.join('?' * len(moved))})",
+            sorted(moved))} if moved else set()
         if person_id is None:
             cursor = db.execute("INSERT INTO persons (n_faces, created_at, updated_at) VALUES (0, ?, ?)",
                                 (now, now))
             person_id = int(cursor.lastrowid)
+        else:
+            _pin_person(db, person_id, moved, reviewer=reviewer, now=now)
+        for source in sorted(sources - {person_id}):
+            _pin_person(db, source, moved, reviewer=reviewer, now=now)
         for face_id in face_ids:
             _append_manual(db, "manual_person_assignments", "face_id", face_id,
                            {"person_id": person_id, "reviewer": reviewer}, now)
             db.execute("UPDATE face_person SET person_id = ?, is_best = 0 WHERE face_id = ?",
                        (person_id, face_id))
+        refresh_persons(db, sources | {person_id}, now)
+        prune_empty_persons(db, sources - {person_id})
     update_best_shots(db, now)
     return person_id
 
 
 def merge_persons(db: Database, keep: int, other: int, *, reviewer: str, now: float) -> int:
+    """«Объединить»: все лица ``other`` — к ``keep``; ``other`` без лиц убирается."""
     faces = [int(r["face_id"]) for r in db.query_all("SELECT face_id FROM face_person WHERE person_id = ?",
                                                      (other,))]
+    if keep == other or not faces:
+        return keep
     move_faces(db, faces, keep, reviewer=reviewer, now=now)
     return keep
 
