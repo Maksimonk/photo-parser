@@ -1303,7 +1303,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
             paused = sites.paused_for(domain) if sites is not None else 0.0
             if paused > 0:
                 # пока ждали очереди к домену, сосед поймал 429/капчу: не открываем
-                throttle.release(domain, ok=False)
+                throttle.release(domain, ok=False, opened=False)
                 raise DomainPaused(domain, paused)
             if links is not None:
                 # учёт доменов для коллег (Excel/domains.xlsx): домен страницы в работе — в файл сразу

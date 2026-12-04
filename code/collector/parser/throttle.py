@@ -11,8 +11,12 @@
 Один экземпляр на процесс; потокобезопасен (страницы и загрузчик в разных потоках).
 
 ``shared_pace`` (страницы): несколько процессов-воркеров на одном сайте (``--per-site``)
-делят паузу домена через ``sites.last_page_at``: каждый занимает окно «прошлое начало +
+делят паузу домена через ``sites.last_page_at``: каждый занимает окно «прошлая страница +
 пауза» атомарным UPDATE, поэтому crawl-delay соблюдается на домен в целом, а не на воркера.
+
+Пауза домена и «человеческая» добавка считаются от КОНЦА прошлой страницы этого же домена, а не
+прибавляются к каждой странице: при чередовании многих доменов к следующей странице сайта они
+обычно уже прошли — ждать 0 с; один сайт подряд — ждёт max(пауза, добавка) после его страницы.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ class DomainState:
     throttled: int = 0
     ok: int = 0
     gap: float = 0.0  # случайная «человеческая» добавка к паузе до следующей страницы (D-083)
+    last_end: float = 0.0  # конец прошлой страницы домена (часы ``clock``), 0 — не было
 
 
 class DomainThrottle:
@@ -150,11 +155,11 @@ class DomainThrottle:
             state = self._get(domain, url)
             while True:
                 now = self.clock()
-                wait = state.last_request + state.delay + state.gap - now
+                wait = self._ready_at(state) - now
                 if state.in_flight < state.concurrency and wait <= 0:
                     state.in_flight += 1
                     state.last_request = now
-                    delay = state.delay + state.gap
+                    delay = max(state.delay, state.gap)
                     state.gap = self._draw_gap()
                     break
                 timeout = wait if wait > 0 else 0.5
@@ -170,6 +175,16 @@ class DomainThrottle:
         if self.shared_pace and domain != NO_DOMAIN:
             self._wait_shared(domain, delay)
         return domain
+
+    @staticmethod
+    def _ready_at(state: DomainState) -> float:
+        """Когда можно начать следующую страницу домена: между началами — не меньше паузы домена
+        (crawl-delay), после конца прошлой — не меньше max(пауза, «человеческая» добавка). Добавка —
+        не сверх паузы, а вместо неё, если больше: время прошлой страницы в счёт уже идёт."""
+        ready = state.last_request + state.delay
+        if state.last_end:
+            ready = max(ready, state.last_end + max(state.delay, state.gap))
+        return ready
 
     def _draw_gap(self) -> float:
         if self.human_gap is None:
@@ -196,15 +211,20 @@ class DomainThrottle:
         now = self.clock()
         with self._lock:
             return [d for d, s in self._state.items()
-                    if s.in_flight >= s.concurrency or s.last_request + s.delay + s.gap > now]
+                    if s.in_flight >= s.concurrency or self._ready_at(s) > now]
 
-    def release(self, domain: str, *, ok: bool, throttled: bool = False) -> None:
-        """Итог запроса: успех ускоряет домен, троттлинг — резко тормозит."""
+    def release(self, domain: str, *, ok: bool, throttled: bool = False, opened: bool = True) -> None:
+        """Итог запроса: успех ускоряет домен, троттлинг — резко тормозит.
+
+        ``opened`` — страница открывалась (конец её — точка отсчёта паузы до следующей); False —
+        не открывали (домен встал на паузу, пока ждали очереди)."""
         with self._lock:
             state = self._state.get(domain)
             if state is None:
                 return
             state.in_flight = max(0, state.in_flight - 1)
+            if opened:
+                state.last_end = self.clock()
             floor = self._floor.get(domain, self.min_delay)
             if throttled:
                 state.throttled += 1
@@ -219,7 +239,21 @@ class DomainThrottle:
                     state.concurrency += 1
                     state.successes = 0
             self._persist(domain, state)
+            if opened and self.shared_pace:
+                self._mark_shared_end(domain)
             self._lock.notify_all()
+
+    def _mark_shared_end(self, domain: str) -> None:
+        """Конец страницы — в общее окно домена (``sites.last_page_at``): пауза соседей считается от него."""
+        if domain == NO_DOMAIN:
+            return
+        try:
+            self.sites.db.execute(
+                "UPDATE sites SET last_page_at = MAX(COALESCE(last_page_at, 0), ?) WHERE domain = ?",
+                (time.time(), domain),
+            )
+        except Exception:  # noqa: BLE001 — БД занята: хватит паузы своего процесса
+            pass
 
     def _persist(self, domain: str, state: DomainState) -> None:
         if self.sites is None or domain == NO_DOMAIN:
