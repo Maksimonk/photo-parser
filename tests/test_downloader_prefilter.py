@@ -93,6 +93,13 @@ def test_url_heuristics():
     assert looks_like_tracker("https://cm.pxltag.com/rsync?platform_id=1&sync_url=https%3A%2F%2Fx")
     assert looks_like_tracker("https://x.example/match?sync_url=https%3A%2F%2Fy")
     assert not looks_like_tracker("https://cdn.example.com/photos/a.jpg")
+    # по данным базы (failed на 4.12.2026): синхронизация кук, счётчики показов
+    assert looks_like_tracker("https://yandex.ru/an/count/WOuejI_zOoVX2Laz0GKC")
+    assert looks_like_tracker("https://t.rtbwave.com/sync?vendor=60009&uid=3C14")
+    assert looks_like_tracker("https://match.example.bid/cm?dsp_id=113&uid=AGw")
+    assert looks_like_tracker("https://px1.telecid.ru/s.gif?ad_id=888")
+    assert not looks_like_tracker("https://img.uefa.com/match/2024/123/photo.jpg")
+    assert not looks_like_tracker("https://foto.mos.ru/api/download/abc.jpg")
     assert looks_like_svg("https://api.dicebear.com/7.x/avataaars/svg?seed=Bob")
     assert looks_like_svg("https://foto.mos.ru/storage/Status-Error%20_3_.svg")
     assert looks_like_svg("https://img.example/x?format=svg")

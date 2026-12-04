@@ -96,8 +96,18 @@ AD_TRACKER_HOST_SUFFIXES = (
     "betweendigital.com", "an.yandex.ru", "bs.yandex.ru", "aidata.io", "weborama-tech.ru",
     "csi.gstatic.com", "videonow.ru", "bumlam.com", "adriver.ru", "programmatica.com", "pxltag.com",
     "dvgroup.com", "buzzoola.com", "counter.yadro.ru", "adfox.ru", "smi2.ru", "smi2.net",
+    "telecid.ru", "digitaltarget.ru", "bidderstack.com", "ohmy.bid", "bidvol.com", "mediapunch.ru",
+    "serving-sys.ru", "smartcallback.ru", "sbermarketing.ru", "event-tracking.samsung.com", "targetads.io",
+    "kimberlite.io", "kraken.rambler.ru", "rmp.rakuten.com", "upravel.com", "rtbwave.com", "adx.opera.com",
+    "ns1pcdn.net", "compute-pipe.com", "amc.yandex.ru", "ad.mail.ru",
 )
 _SYNC_QUERY_KEYS = frozenset({"sync_url", "redirect_url_sync", "cookiesync"})
+# сегменты пути счётчиков и синхронизации кук: «сильные» — всегда, «слабые» — только у адреса без
+# расширения картинки (/match/123/photo.jpg на спортивном сайте — фото, /match?uid= — синхронизация)
+_TRACKER_SEGMENTS = frozenset({"sync", "rsync", "cm", "cm.gif", "s.gif", "set_cookie", "pagead",
+                               "1p-user-list", "adserver.bs", "cookiesync"})
+_WEAK_TRACKER_SEGMENTS = frozenset({"match", "pixel", "an", "count", "cnt", "event", "show"})
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".bmp", ".tif", ".tiff")
 _SVG_QUERY_KEYS = frozenset({"format", "fm", "output", "ext", "type"})
 
 
@@ -114,6 +124,11 @@ def looks_like_tracker(url: str) -> bool:
         return True
     path = parsed.path.lower()
     if "cookiesync" in path or path.rstrip("/").endswith("/rsync"):
+        return True
+    segments = [p for p in path.split("/") if p]
+    if any(p in _TRACKER_SEGMENTS for p in segments):
+        return True
+    if not path.endswith(_IMAGE_EXTS) and any(p in _WEAK_TRACKER_SEGMENTS for p in segments):
         return True
     return any(k.lower() in _SYNC_QUERY_KEYS for k, _v in parse_qsl(parsed.query, keep_blank_values=True))
 
