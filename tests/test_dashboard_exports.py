@@ -114,7 +114,11 @@ def test_stamp_bounds():
 
 
 def test_quarantine_files_view_501_without_module(dataset, monkeypatch):
+    import parser
+
     monkeypatch.setitem(sys.modules, "parser.quarantine_files", None)
+    # уже импортированный модуль — и атрибут пакета: «from .. import x» взял бы его, минуя sys.modules
+    monkeypatch.delattr(parser, "quarantine_files", raising=False)
     status, data = control_api.handle_get("/api/control/quarantine-files", {}, SimpleNamespace())
     assert status == 501 and "недоступен" in data["error"]
 

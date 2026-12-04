@@ -219,6 +219,8 @@ def test_health_checks_optional_and_501_without_module(dataset, monkeypatch):
 
     server._health_cache.clear()
     monkeypatch.setitem(sys.modules, "parser.health", None)  # модуля нет — ImportError
+    # уже импортированный модуль — и атрибут пакета: «from .. import health» взял бы его, минуя sys.modules
+    monkeypatch.delattr(parser, "health", raising=False)
     status, _, body = _get("/api/health")
     data = json.loads(body)
     assert status == 200 and data["app"] == server.APP_NAME and data["ok"] is True and "checks" not in data
