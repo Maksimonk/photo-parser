@@ -205,7 +205,8 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         "analysis_mode", "analysis_mode", "str",
         "Анализ лиц: background — отдельным фоновым процессом параллельно со сбором (по "
         "умолчанию): сам досчитывает новые фото, сбор не ждёт, журнал — "
-        "database/analysis.log; manual — только командой analyze / пунктом меню.",
+        "database/analysis.log; manual — только командой analyze / пунктом меню; idle — когда "
+        "сбор не идёт (сбор фоновый анализ не запускает).",
         group="browser", default="background",
     ),
     SettingSpec(
@@ -538,7 +539,7 @@ class RunSettings:
             args.captcha_assist = self.captcha_assist
         if self.video_mode in ("ignore", "frames"):
             args.video_mode = self.video_mode
-        if self.analysis_mode in ("background", "manual"):
+        if self.analysis_mode in ("background", "manual", "idle"):
             args.analysis_mode = self.analysis_mode
         if self.parallel_mode in ("tabs", "windows"):
             args.parallel_mode = self.parallel_mode

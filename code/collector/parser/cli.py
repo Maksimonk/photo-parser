@@ -54,6 +54,8 @@ from .activity import log as activity_log
 
 EXIT_OK = 0
 EXIT_PROBLEMS = 1
+# режимы анализа лиц: фоном вместе со сбором / только командой / когда сбор не идёт
+ANALYSIS_MODES = ("background", "manual", "idle")
 
 # все команды анализа: если пакет анализа не грузится, они всё равно есть и объясняют, что ставить
 ANALYSIS_COMMANDS = ("analyze", "reanalyze", "export", "photos", "compare-models", "calibrate",
@@ -502,10 +504,10 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         return collector_main.EXIT_BUSY
     analysis_mode = getattr(ns, "analysis_mode", None) or getattr(args, "analysis_mode", None) \
         or "background"
-    if analysis_mode == "background":
+    if analysis_mode == "background":  # manual / idle — координатор анализ не запускает
         from .analysis_background import start_background_analysis
 
-        start_background_analysis()
+        start_background_analysis(mode="background")
     host = None
     if mode == "tabs":
         host = _open_shared_browser(args, workers)
@@ -943,9 +945,14 @@ def _daily_backups() -> None:
 
 
 def _configured_analysis_mode() -> str:
-    from .analysis_background import configured_mode
+    """Режим анализа из настроек: background (по умолчанию) | manual | idle."""
+    try:
+        from .settings import load_settings
 
-    return configured_mode()
+        mode = load_settings().analysis_mode
+    except Exception:  # noqa: BLE001 — битые настройки не мешают сбору
+        mode = None
+    return mode if mode in ANALYSIS_MODES else "background"
 
 
 def _as_run_ns(ns: argparse.Namespace) -> argparse.Namespace:
@@ -1629,9 +1636,10 @@ def build_parser() -> argparse.ArgumentParser:
                            help="после первой страницы ждать Enter: войти, cookie, капча")
         p.add_argument("--video", dest="video_mode", choices=("ignore", "frames"), default=None,
                        help="видео: ignore (по умолчанию) | frames — кадры с лицами в анализ")
-        p.add_argument("--analysis", dest="analysis_mode", choices=("background", "manual"), default=None,
+        p.add_argument("--analysis", dest="analysis_mode", choices=ANALYSIS_MODES, default=None,
                        help="анализ лиц: background (по умолчанию) — фоновым процессом параллельно "
-                            "со сбором | manual — только командой analyze")
+                            "со сбором | manual — только командой analyze | idle — когда сбор не идёт "
+                            "(сбор анализ не запускает)")
 
     def crawl_limits(p) -> None:
         p.add_argument("--depth", type=int, default=None, metavar="N",

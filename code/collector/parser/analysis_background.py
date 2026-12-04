@@ -81,7 +81,7 @@ def configured_mode() -> str:
         mode = load_settings().analysis_mode
     except Exception:  # noqa: BLE001 — битые настройки не мешают сбору
         mode = None
-    return mode if mode in ("background", "manual") else "background"
+    return mode if mode in ("background", "manual", "idle") else "background"
 
 
 def start_background_analysis(*, mode: Optional[str] = None, log: Callable[[str], None] = print,
