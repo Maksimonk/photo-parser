@@ -71,6 +71,7 @@ class SiteState:
     revisit_active: bool = False
     polls: int = 0
     last_error: str = ""
+    head_at: float = 0.0  # когда головная страница последний раз ставилась на разбор заново
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -215,6 +216,12 @@ def pick_next(sites: list[Site], state: dict[str, SiteState], now: float) -> Opt
     if not ready:
         return None
     return min(ready, key=lambda s: state[s.domain].last_poll)
+
+
+def head_due(site: Site, st: SiteState, now: float) -> bool:
+    """Головную разобрать заново — не чаще раза в ``interval_min``: во время повторного обхода старых
+    ссылок опрос идёт каждый круг, но головная от этого не перечитывается каждые несколько секунд."""
+    return now - st.head_at >= site.interval_min * 60.0
 
 
 def start_revisit_if_due(site: Site, st: SiteState, now: float) -> bool:
@@ -454,7 +461,11 @@ def _poll(site: Site, page: Any, base: Any, images: Any, runs: Any, links: Any, 
 
     from .activity import log as activity_log
 
-    links.reset_links(url=site.url)  # головная — разобрать заново (новые ссылки на ней)
+    now = time.time()
+    refresh_head = head_due(site, state, now)
+    if refresh_head:
+        links.reset_links(url=site.url)  # головная — разобрать заново (новые ссылки на ней)
+        state.head_at = now
     args = copy.copy(base)
     args.url = site.url
     args.crawl_whole_site = True
@@ -464,7 +475,9 @@ def _poll(site: Site, page: Any, base: Any, images: Any, runs: Any, links: Any, 
     args.resume = False
     args.queue_only = False
     args.download_drain_seconds = 20
-    args.unattended = False
+    # головная не сброшена (круг повторного обхода) — она уже разобрана: без вопроса «парсить
+    # повторно?» обход сразу идёт по очереди домена
+    args.unattended = not refresh_head
     tab = SharedTab(page)
     args.shared_tab = tab
 
