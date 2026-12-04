@@ -49,7 +49,9 @@ EXT_KIND = {".jsonl": "jsonl", ".ndjson": "jsonl", ".json": "jsonl", ".csv": "cs
             ".db": "sqlite"}
 DEFAULT_REFRESH_MINUTES = 60
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?$")
-_LINK_RE = re.compile(r"(?:https?://[^\s\"'<>]+|(?<![\w@.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s\"'<>]*)?)", re.I)
+# адрес или голый домен; домен и по-русски (``сайт.рф``): ``\w`` — с кириллицей
+_LINK_RE = re.compile(r"(?:https?://[^\s\"'<>]+|(?<![\w@.-])(?:[^\W_](?:[\w-]*[^\W_])?\.)+(?:[a-z]{2,}|[^\W\d_]{2,})"
+                      r"(?:/[^\s\"'<>]*)?)", re.I)
 
 
 class SourceError(Exception):
@@ -594,7 +596,8 @@ def _signature(src: dict[str, Any]) -> str:
         st = os.stat(path)
     except OSError:
         return "missing"
-    return f"{st.st_size}:{int(st.st_mtime)}:{json.dumps(src, sort_keys=True)}"
+    # правила ключей (urls.py) — в подписи: поменялись (например, punycode доменов) — перечитать файл
+    return f"{st.st_size}:{int(st.st_mtime)}:{json.dumps(src, sort_keys=True)}:{urls.rules_fingerprint()}"
 
 
 def sync(*, source_id: Optional[str] = None, force: bool = False, file: Optional[str] = None,

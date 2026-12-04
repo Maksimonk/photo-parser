@@ -265,7 +265,10 @@ def _comment_parsed_once(links: "LinkRepository", target: str, today: str) -> Op
     for raw in lines:
         line = raw.strip()
         if line and not line.startswith("#"):
-            url = normalize_listed_url(line)
+            from .site_categories import split_label
+
+            # «адрес #3» — метка категории (D-099): ключ — по адресу без метки
+            url = normalize_listed_url(split_label(line)[0])
             row = links.get(url) if url else None
             if row is not None and row["status"] == "parsed":
                 newline = "\n" if raw.endswith("\n") else ""
@@ -328,16 +331,17 @@ def due_count(links: "LinkRepository", max_depth: int, *,
     повтора наступил, домен не на паузе. ``batch_id`` — только эта пачка (``--only-given``)."""
     import time
 
-    from .db.repository import _DOMAIN_READY_SQL, QUEUE_PREDICATE_SQL
+    import json
+
+    from .db.repository import _DOMAIN_READY_SQL, DOMAIN_IN_JSON_SQL, QUEUE_PREDICATE_SQL
 
     now = time.time()
     sql = (f"SELECT COUNT(*) AS n FROM links WHERE {QUEUE_PREDICATE_SQL} AND {_DOMAIN_READY_SQL} "
            "AND depth <= ?")
     params: list[Any] = [now, now, now, max_depth]
     if allowed_domains is not None:
-        allowed = list(allowed_domains) or [""]
-        sql += f" AND domain IN ({','.join('?' * len(allowed))})"
-        params.extend(allowed)
+        sql += " AND " + DOMAIN_IN_JSON_SQL  # тысячи сайтов — один параметр
+        params.append(json.dumps(list(allowed_domains)))
     if batch_id is not None:
         sql += " AND batch_id = ?"
         params.append(int(batch_id))
@@ -449,9 +453,11 @@ def pending_file_lines(links: Optional["LinkRepository"] = None,
     lines = read_queue_lines(path)
     if links is None:
         return len(lines), len(lines)
+    from .site_categories import split_label
+
     missing = 0
     for line in lines:
-        url = normalize_listed_url(line)
+        url = normalize_listed_url(split_label(line)[0])  # «адрес #3» — без метки категории
         if url and links.get(url) is None:
             missing += 1
     return len(lines), missing

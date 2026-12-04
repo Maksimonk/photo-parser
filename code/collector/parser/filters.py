@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 from urllib.parse import urlparse, unquote
 
@@ -55,14 +56,21 @@ def _path_lower(url: str) -> str:
     return path.split("?")[0]
 
 
+# расширение видео — только в конце пути (раньше — подстрокой: ``ivan.tsoy.jpg``, ``best.movies/1.jpg``
+# считались видео: транслит «Ц» → ts)
+_VIDEO_EXT_RE = re.compile(
+    r"(?:" + "|".join(re.escape(m) for m in VIDEO_MARKERS if m.startswith(".")) + r")/?$")
+
+
 def is_video(url: str, content_type: str) -> bool:
     ct = (content_type or "").lower().split(";")[0].strip()
     if ct.startswith("video/"):
         return True
-    low = _path_lower(url)
-    return any(m in low for m in VIDEO_MARKERS if m.startswith(".")) or any(
-        m in ct for m in ("application/vnd.apple.mpegurl", "application/x-mpegurl")
-    )
+    if ct.startswith("image/"):
+        return False  # сервер прямо сказал «картинка» — расширение в адресе не важно
+    if ct in ("application/vnd.apple.mpegurl", "application/x-mpegurl", "application/dash+xml"):
+        return True
+    return bool(_VIDEO_EXT_RE.search(_path_lower(url)))
 
 
 def is_tracker(url: str) -> bool:

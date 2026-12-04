@@ -72,6 +72,23 @@ def test_is_video_by_content_type_and_extension():
     assert not is_video("https://x/a.jpg", "image/jpeg")
 
 
+@pytest.mark.parametrize("url, ct", [
+    ("https://x/ivan.tsoy.jpg", "image/jpeg"),       # транслит «Ц» → ts — не .ts
+    ("https://x/mr.tsvetkov-portrait.webp", ""),
+    ("https://x/best.movies/1.jpg", "image/jpeg"),  # .mov в середине пути
+    ("https://x/a.mpdf/2.png", ""),
+    ("https://x/clip.mp4", "image/jpeg"),          # сервер прямо сказал «картинка»
+])
+def test_video_extension_only_at_path_end(url, ct):
+    assert not is_video(url, ct)
+
+
+@pytest.mark.parametrize("url", ["https://x/seg-12.ts", "https://x/a.MOV", "https://x/m/manifest.mpd",
+                                 "https://x/v.mp4?token=1"])
+def test_video_extension_at_path_end_is_video(url):
+    assert is_video(url, "")
+
+
 @pytest.mark.parametrize(
     "content_type, url, expected",
     [

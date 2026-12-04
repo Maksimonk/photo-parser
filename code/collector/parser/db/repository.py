@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any, Iterable, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
-from .. import urls
+from .. import link_rules, urls
 from ..activity import log as activity_log
 from .connection import SUPPORTS_RETURNING, Database, DatabaseError
 from .models import (
@@ -848,7 +848,10 @@ class RunRepository:
 # Что считается «ещё нужно разобрать». Параметр — текущее время (epoch).
 # parsing с живой арендой — в работе у другого исполнителя, его не трогаем;
 # parsing без аренды (старые строки, kill -9) или с просроченной — снова в очередь.
+# Первая часть — дословно условие частичного индекса idx_links_todo: без неё SQLite индекс не берёт.
+QUEUE_INDEX_SQL = "(status IS NULL OR status IN ('parsing', 'failed', 'captcha'))"
 QUEUE_PREDICATE_SQL = (
+    f"{QUEUE_INDEX_SQL} AND "
     "(status IS NULL"
     " OR (status = 'parsing' AND (lease_expires_at IS NULL OR lease_expires_at < ?))"
     " OR (status IN ('failed', 'captcha') AND (next_retry_at IS NULL OR next_retry_at <= ?)))"
@@ -866,6 +869,8 @@ ADOPTABLE_SQL = (
     " OR (status = 'parsing' AND (lease_expires_at IS NULL OR lease_expires_at < ?))"
     " OR status IN ('failed', 'captcha'))"
 )
+# «домен из списка» одним параметром — JSON-массив (json_each): без предела числа переменных
+DOMAIN_IN_JSON_SQL = "domain IN (SELECT value FROM json_each(?))"
 # столько значений в одном IN (…): предел переменных SQLite старых версий — 999
 SQL_CHUNK = 500
 MAX_BACKOFF_SECONDS = 6 * 3600
@@ -915,13 +920,7 @@ def rotation_order(candidates: Sequence[dict], now: float, *, rng: Any = None) -
 
 def _url_rules_fingerprint() -> str:
     """Отпечаток правил очистки адресов (модуль ``urls``): поменялись — проверить все ссылки заново."""
-    import hashlib
-
-    try:
-        with open(urls.__file__, "rb") as fh:
-            return hashlib.sha1(fh.read()).hexdigest()[:12]
-    except OSError:
-        return "unknown"
+    return urls.rules_fingerprint()
 
 
 def owner_alive(owner: Optional[str]) -> bool:
@@ -965,6 +964,150 @@ def _now() -> float:
     return time.time()
 
 
+POLICY_NOTE_PREFIX = "в запрете: "
+
+
+def _policy_note(hit: Any) -> str:
+    """Причина блокировки по запретам владельца — в ``links.last_error``."""
+    if getattr(hit, "external", None):
+        return f"{POLICY_NOTE_PREFIX}внешняя база «{hit.external}»"
+    lines = "; ".join(getattr(hit, "matched_lines", ()) or ())
+    return f"{POLICY_NOTE_PREFIX}{lines}"[:500]
+
+
+def policy_block_reason(policy: Any) -> Optional[Callable[[str], Optional[str]]]:
+    """Запреты владельца для ``add_discovered``: адрес → причина (в запрете, не парсить) или None."""
+    if policy is None:
+        return None
+
+    def reason(url: str) -> Optional[str]:
+        hit = policy.evaluate(url)
+        return _policy_note(hit) if hit.skip else None
+
+    return reason
+
+
+def _policy_fingerprint(policy: Any) -> str:
+    """Отпечаток запретов владельца: списки, флаги allow_*, файл индекса внешних баз."""
+    import hashlib
+    import os
+
+    if policy is None:
+        return "none"
+    blocklist = getattr(policy, "blocklist", None)
+    parts = [repr(getattr(policy, name, None)) for name in
+             ("allow_blocked_domains", "allow_blocked_urls", "allow_blocked_patterns")]
+    if blocklist is not None:
+        for name in ("domains", "urls", "patterns"):
+            parts.append("\n".join(sorted(getattr(blocklist, name, ()) or ())))
+    external = getattr(policy, "external", None)
+    path = getattr(external, "path", None)
+    if path:
+        try:
+            st = os.stat(path)
+            parts.append(f"{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append("missing")
+    return hashlib.sha1("\x00".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+# --- «выход» фото по шаблону адреса (F2) ------------------------------------------------------------
+# Шаблон (``link_rules.url_pattern``: числа → N, имена параметров) набрал столько разобранных страниц
+# и ни одного нового фото — его ссылки уходят в конец очереди домена (``links.penalty = 1``), но
+# не пропускаются. Появилось фото — шаблон снова на общих правах.
+EMPTY_PATTERN_MIN_PAGES = 10
+# «новое фото» страницы: картинка (не дубль по sha256), впервые встреченная на этой странице
+_PAGE_NEW_PHOTOS_SQL = """
+    SELECT l.url, l.url_key,
+           (SELECT COUNT(*) FROM image_occurrences o JOIN images i ON i.image_id = o.image_id
+             WHERE o.page_key = l.url_key AND i.duplicate_of IS NULL
+               AND NOT EXISTS (SELECT 1 FROM image_occurrences o2
+                                WHERE o2.image_id = o.image_id AND o2.first_seen_at < o.first_seen_at)
+           ) AS photos
+      FROM links l
+     WHERE l.domain = ? AND l.status = 'parsed'
+"""
+
+
+def refresh_patterns(db: Database, domain: str) -> dict[str, int]:
+    """Пересчитать «выход» шаблонов домена по базе и отодвинуть/вернуть ссылки очереди.
+
+    Чтение — без записи; запись (таблица шаблонов и ``penalty`` у затронутых ссылок) — короткими
+    транзакциями. → {"patterns": N, "deferred": M, "penalized": K, "restored": R}."""
+    if not domain:
+        return {"patterns": 0, "deferred": 0, "penalized": 0, "restored": 0}
+    stats: dict[str, list[int]] = {}
+    for row in db.query_all(_PAGE_NEW_PHOTOS_SQL, (domain,)):
+        pattern = link_rules.url_pattern(row["url"])
+        if not pattern:
+            continue
+        acc = stats.setdefault(pattern, [0, 0])
+        acc[0] += 1
+        acc[1] += int(row["photos"] or 0)
+    before = {r["pattern"]: int(r["deferred"] or 0) for r in db.query_all(
+        "SELECT pattern, deferred FROM url_patterns WHERE domain = ?", (domain,))}
+    now = _now()
+    deferred_now = {p for p, (pages, photos) in stats.items()
+                    if pages >= EMPTY_PATTERN_MIN_PAGES and photos == 0}
+    with db.transaction():
+        for pattern, (pages, photos) in stats.items():
+            db.execute(
+                "INSERT INTO url_patterns (domain, pattern, pages, photos, deferred, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(domain, pattern) DO UPDATE SET pages = excluded.pages, "
+                "photos = excluded.photos, deferred = excluded.deferred, updated_at = excluded.updated_at",
+                (domain, pattern, pages, photos, 1 if pattern in deferred_now else 0, now))
+    newly = deferred_now - {p for p, d in before.items() if d}
+    lifted = {p for p, d in before.items() if d} - deferred_now
+    penalized = restored = 0
+    if newly or lifted:
+        rows = db.query_all(
+            "SELECT link_id, url, penalty FROM links WHERE domain = ? AND depth > 0 AND "
+            "(status IS NULL OR status IN ('failed', 'captcha', 'parsing'))", (domain,))
+        up = [int(r["link_id"]) for r in rows if not r["penalty"] and link_rules.url_pattern(r["url"]) in newly]
+        down = [int(r["link_id"]) for r in rows if r["penalty"] and link_rules.url_pattern(r["url"]) in lifted]
+        for value, ids in ((1, up), (0, down)):
+            for i in range(0, len(ids), SQL_CHUNK):
+                part = ids[i:i + SQL_CHUNK]
+                db.execute(f"UPDATE links SET penalty = ? WHERE link_id IN ({','.join('?' * len(part))})",
+                           [value, *part])
+        penalized, restored = len(up), len(down)
+        if up or down:
+            activity_log("url_patterns", domain,
+                         f"в конец очереди: {sorted(newly)[:5]} ({len(up)}); вернул: {sorted(lifted)[:5]} "
+                         f"({len(down)})", level="ok")
+    return {"patterns": len(stats), "deferred": len(deferred_now), "penalized": penalized, "restored": restored}
+
+
+def empty_patterns(db: Database, *, domain: Optional[str] = None, limit: int = 100) -> list[dict]:
+    """Для дашборда: шаблоны адресов, которые не дают фото (``pages`` ≥ порога, ``photos`` = 0).
+
+    → [{"domain", "pattern", "pages", "photos", "deferred", "queued", "updated_at"}], больше страниц —
+    раньше. ``queued`` — сколько ссылок шаблона ждут в конце очереди (``penalty = 1``)."""
+    limit = max(1, min(int(limit), 1000))
+    sql = ("SELECT domain, pattern, pages, photos, deferred, updated_at FROM url_patterns "
+           "WHERE photos = 0 AND pages >= ?")
+    params: list[Any] = [EMPTY_PATTERN_MIN_PAGES]
+    if domain:
+        sql += " AND domain = ?"
+        params.append(urls.normalize_domain(domain) or domain.strip().lower())
+    sql += " ORDER BY pages DESC, domain, pattern LIMIT ?"
+    params.append(limit)
+    try:
+        rows = db.query_all(sql, params)
+    except DatabaseError:
+        return []
+    out = [dict(r) for r in rows]
+    queued: dict[str, Any] = {}
+    for item in out:
+        dom = item["domain"]
+        if dom not in queued:
+            queued[dom] = db.query_all(
+                "SELECT url FROM links WHERE domain = ? AND penalty = 1 AND "
+                "(status IS NULL OR status IN ('failed', 'captcha'))", (dom,))
+        item["queued"] = sum(1 for r in queued[dom] if link_rules.url_pattern(r["url"]) == item["pattern"])
+    return out
+
+
 class LinkRepository:
     """Очередь страниц.
 
@@ -974,8 +1117,206 @@ class LinkRepository:
     robots (запрещено robots.txt) / blocked / popup_closed.
     """
 
+    # основной язык домена и «пустые» шаблоны адресов пересчитываются не чаще (с)
+    DOMAIN_CACHE_SECONDS = 600.0
+    LANG_SAMPLE = 1000
+
     def __init__(self, db: Database):
         self.db = db
+        self._lang_cache: dict[str, tuple[float, Optional[str]]] = {}
+        self._deferred_cache: dict[str, tuple[float, frozenset]] = {}
+        self._pattern_refreshed: dict[str, tuple[float, int]] = {}
+        # сколько ссылок последний add_discovered сразу положил в blocked (не страница / запрет)
+        self.last_blocked = 0
+        self.last_blocked_urls: list[tuple[str, str]] = []
+
+    # --- правила «не страница» (D-NEW) ------------------------------------------------------------
+
+    def main_language(self, domain: str, extra: Iterable[str] = ()) -> Optional[str]:
+        """Основной язык домена (префикс ``/xx/``, ``""`` — без префикса) по его адресам в базе и ``extra``.
+
+        Стартовая страница сайта считается с весом: по ней видно, откуда начинал человек."""
+        if not domain:
+            return None
+        now = _now()
+        hit = self._lang_cache.get(domain)
+        if hit is not None and now - hit[0] < self.DOMAIN_CACHE_SECONDS:
+            return hit[1]
+        rows = self.db.query_all(
+            "SELECT url, depth, final_url FROM links WHERE domain = ? ORDER BY link_id LIMIT ?",
+            (domain, self.LANG_SAMPLE))
+        sample: list[str] = []
+        for r in rows:
+            seed = (r["final_url"] or r["url"]) if int(r["depth"] or 0) == 0 else r["url"]
+            sample.extend([seed] * (5 if int(r["depth"] or 0) == 0 else 1))
+        sample.extend(extra)
+        main = link_rules.main_language_prefix(sample)
+        self._lang_cache[domain] = (now, main)
+        return main
+
+    def not_page_reason(self, url: str, *, domain: Optional[str] = None,
+                        extra: Iterable[str] = ()) -> Optional[str]:
+        """Причина «не страница» для найденной обходом ссылки (с учётом основного языка домена)."""
+        reason = link_rules.not_page_reason(url)
+        if reason:
+            return reason
+        if link_rules.language_prefix(url):
+            host = domain or urls.normalize_domain(url)
+            if link_rules.is_language_copy(url, self.main_language(host, extra)):
+                return "языковая копия"
+        return None
+
+    QUEUE_RULES_META_KEY = "queue_rules"
+    QUEUE_RULES_CLAIM_SECONDS = 600.0
+
+    def sync_queue_rules(self, policy: Any = None, *, force: bool = False) -> dict[str, int]:
+        """Правила «не страница» и запреты владельца — к уже лежащей очереди (обратимо).
+
+        * ссылки в очереди (не начатые, с ошибкой, с капчей; найденные обходом), попавшие под правило
+          или запрет, → ``blocked`` с причиной; разобранные и взятые в работу не трогаются;
+        * ``blocked``, которые больше не под правилом и не в запрете (запрет сняли / ``allow_*``), →
+          снова в очередь (как ``reopen_unblocked``).
+
+        Проход по всей очереди — только когда правила или списки поменялись (отпечаток в
+        ``collector_meta``); один процесс из многих стартующих вкладок, остальные не ждут. Новые
+        ссылки проходят правила сразу при добавлении (``add_discovered``).
+        → {"blocked": N, "reopened": M} (пусто — проход не нужен)."""
+        fingerprint = f"{link_rules.RULES_VERSION}:{_policy_fingerprint(policy)}"
+        now = _now()
+        try:
+            mark = self.db.query_one("SELECT value FROM collector_meta WHERE key = ?", (self.QUEUE_RULES_META_KEY,))
+        except DatabaseError:
+            return {}
+        current = str(mark["value"]) if mark is not None else None
+        if not force and current is not None:
+            if current == fingerprint:
+                return {}
+            done, _, rest = current.partition("|running|")
+            if rest and done == fingerprint:
+                try:
+                    if now - float(rest) < self.QUEUE_RULES_CLAIM_SECONDS:
+                        return {}  # сосед уже проходит очередь
+                except ValueError:
+                    pass
+        claim = f"{fingerprint}|running|{now}"
+        with self.db.transaction():
+            if current is None:
+                self.db.execute("INSERT OR IGNORE INTO collector_meta (key, value) VALUES (?, ?)",
+                                (self.QUEUE_RULES_META_KEY, claim))
+                taken = self.db.query_one("SELECT value FROM collector_meta WHERE key = ?",
+                                          (self.QUEUE_RULES_META_KEY,))
+                if taken is None or str(taken["value"]) != claim:
+                    return {}
+            else:
+                cur = self.db.execute("UPDATE collector_meta SET value = ? WHERE key = ? AND value = ?",
+                                      (claim, self.QUEUE_RULES_META_KEY, current))
+                if not cur.rowcount:
+                    return {}
+        out = self.apply_queue_rules(policy)
+        self.db.execute("UPDATE collector_meta SET value = ? WHERE key = ?", (fingerprint, self.QUEUE_RULES_META_KEY))
+        if out["blocked"] or out["reopened"]:
+            activity_log("queue_rules", "links", f"blocked={out['blocked']} reopened={out['reopened']}", level="ok")
+        return out
+
+    def apply_queue_rules(self, policy: Any = None) -> dict[str, int]:
+        """Один проход ``sync_queue_rules`` без отметки (миграция, тесты). Запись — короткими пачками."""
+        self._lang_cache.clear()
+        to_block: list[tuple[str, int]] = []
+        to_open: list[int] = []
+        # правила «не страница» — только к найденным обходом (depth > 0); снятый запрет владельца
+        # открывает ссылку любой глубины (как прежний reopen_unblocked)
+        rows = self.db.query_all(
+            "SELECT link_id, url, domain, depth, status, last_error FROM links WHERE "
+            f"(depth > 0 AND (status IS NULL OR status IN ('failed', 'captcha'))) OR status = '{LINK_BLOCKED}'")
+        for row in rows:
+            url = row["url"]
+            reason = self.not_page_reason(url, domain=row["domain"]) if int(row["depth"] or 0) > 0 else None
+            note = link_rules.note(reason) if reason else None
+            if row["status"] == LINK_BLOCKED:
+                err = str(row["last_error"] or "")
+                if err.startswith(link_rules.NOT_PAGE_PREFIX):
+                    if note is None and not (policy is not None and policy.evaluate(url).skip):
+                        to_open.append(int(row["link_id"]))
+                elif err.startswith(POLICY_NOTE_PREFIX) or (not err and policy is not None):
+                    if policy is not None and not policy.evaluate(url).skip:
+                        to_open.append(int(row["link_id"]))  # запрет владельца снят (как reopen_unblocked)
+                continue
+            if note is None and policy is not None:
+                hit = policy.evaluate(url)
+                if hit.skip:
+                    note = _policy_note(hit)
+            if note:
+                to_block.append((note[:500], int(row["link_id"])))
+        for i in range(0, len(to_block), SQL_CHUNK):
+            part = to_block[i:i + SQL_CHUNK]
+            with self.db.transaction():
+                for note, link_id in part:
+                    self.db.execute(
+                        f"UPDATE links SET status = '{LINK_BLOCKED}', last_error = ?, next_retry_at = NULL "
+                        "WHERE link_id = ? AND (status IS NULL OR status IN ('failed', 'captcha'))",
+                        (note, link_id))
+        for i in range(0, len(to_open), SQL_CHUNK):
+            part = to_open[i:i + SQL_CHUNK]
+            self.db.execute(
+                f"UPDATE links SET status = NULL, parsed_at = NULL, last_error = NULL WHERE status = "
+                f"'{LINK_BLOCKED}' AND link_id IN ({','.join('?' * len(part))})", part)
+        # оригиналы языковых копий — в очередь (их фото не теряются)
+        twins: dict[tuple[str, int], list[str]] = {}
+        copy_note = link_rules.note("языковая копия")
+        for note, link_id in to_block:
+            if note != copy_note:
+                continue
+            row = self.db.query_one("SELECT url, domain, depth FROM links WHERE link_id = ?", (link_id,))
+            twin = link_rules.language_twin(row["url"], self.main_language(row["domain"])) if row else None
+            if twin:
+                twins.setdefault((row["url"], int(row["depth"])), []).append(twin)
+        for (source, depth), found in twins.items():
+            self.add_discovered(found, source_url=source, depth=depth, apply_rules=False)
+        return {"blocked": len(to_block), "reopened": len(to_open)}
+
+    # --- шаблоны адресов без фото (F2) --------------------------------------------------------------
+
+    def deferred_patterns(self, domain: str) -> frozenset:
+        """Шаблоны адресов домена, отодвинутые в конец очереди (кэш на ``DOMAIN_CACHE_SECONDS``)."""
+        if not domain:
+            return frozenset()
+        now = _now()
+        hit = self._deferred_cache.get(domain)
+        if hit is not None and now - hit[0] < self.DOMAIN_CACHE_SECONDS:
+            return hit[1]
+        try:
+            rows = self.db.query_all("SELECT pattern FROM url_patterns WHERE domain = ? AND deferred = 1",
+                                     (domain,))
+        except DatabaseError:
+            rows = []
+        out = frozenset(r["pattern"] for r in rows)
+        self._deferred_cache[domain] = (now, out)
+        return out
+
+    PATTERN_REFRESH_SECONDS = 300.0
+    PATTERN_REFRESH_PAGES = 20
+
+    def note_page_done(self, url: str) -> None:
+        """Страница домена разобрана: учёт «выхода» по шаблонам — не чаще раза в
+        ``PATTERN_REFRESH_SECONDS`` или ``PATTERN_REFRESH_PAGES`` страниц на домен (фото приходят и
+        позже — из фоновых загрузок, поэтому учёт пересчитывается по базе целиком)."""
+        domain = urls.normalize_domain(url)
+        if not domain:
+            return
+        now = _now()
+        last, pages = self._pattern_refreshed.get(domain, (0.0, 0))
+        pages += 1
+        if now - last < self.PATTERN_REFRESH_SECONDS and pages < self.PATTERN_REFRESH_PAGES:
+            self._pattern_refreshed[domain] = (last, pages)
+            return
+        self._pattern_refreshed[domain] = (now, 0)
+        try:
+            refresh_patterns(self.db, domain)
+        except DatabaseError as exc:
+            from ..errors import report
+
+            report("url_patterns", domain, f"{type(exc).__name__}: {exc}")
+        self._deferred_cache.pop(domain, None)
 
     def max_link_id(self) -> int:
         row = self.db.query_one("SELECT COALESCE(MAX(link_id), 0) AS n FROM links")
@@ -1049,6 +1390,8 @@ class LinkRepository:
         depth: int,
         domain: Optional[str] = None,
         batch_id: Optional[int] = None,
+        block_reason: Optional[Callable[[str], Optional[str]]] = None,
+        apply_rules: bool = True,
     ) -> int:
         """Добавить найденные ссылки. Уже известные не дублируются; статус не сбрасывается.
 
@@ -1060,24 +1403,66 @@ class LinkRepository:
         Так очередь может сначала исчерпать свой сайт, потом внешние.
         В ``url`` пишется адрес без tracking-меток: ``?ysclid=`` в любом месте query
         не создаёт вторую строку и не сохраняется.
+
+        Найденные обходом (``depth > 0``) ссылки сразу проходят правила «не страница»
+        (``link_rules``, ``apply_rules``) и запреты владельца (``block_reason(url)`` → причина или None):
+        такие ложатся в ``blocked`` с причиной в ``last_error`` (обратимо), а не ждут в очереди до
+        открытия. Языковая копия заменяется оригиналом (адрес на основном языке ставится в очередь).
+        Ссылка, вписанная человеком (``depth=0``), правилами не отсекается; её глубина у уже известной
+        строки понижается до 0 — головная страница сайта идёт первой (снятая обходом блокировка
+        «не страница» тоже снимается). Шаблон адреса без фото (F2) — ``penalty=1``: в конец очереди
+        домена. Возвращает число новых строк в очереди (без сразу отсечённых: ``self.last_blocked``).
         """
         from .. import urls as urlmod
 
         now = utcnow()
+        self.last_blocked = 0
+        self.last_blocked_urls = []
         # что пришло: (адрес, ключ, источник, домен); повтор ключа в одном вызове — один раз
         items: list[tuple[str, str, str, str]] = []
         keys_seen: set[str] = set()
-        for url in urls:
+
+        def push(url: str) -> Optional[tuple[str, str, str, str]]:
             stored, key, source = self._stored_page(url, source_url)
             if not key or key in keys_seen:
-                continue
+                return None
             host = urlmod.normalize_domain(stored) or domain or ""
             if not host:
-                continue
+                return None
             keys_seen.add(key)
-            items.append((stored, key, source, host))
+            item = (stored, key, source, host)
+            items.append(item)
+            return item
+
+        for url in urls:
+            push(url)
         if not items:
             return 0
+        # правила «не страница» и запреты — только для найденных обходом
+        verdict: dict[str, str] = {}
+        if depth > 0 and (apply_rules or block_reason is not None):
+            by_host: dict[str, list[str]] = {}
+            for stored, _k, _s, host in items:
+                by_host.setdefault(host, []).append(stored)
+            for stored, key, _s, host in list(items):
+                reason = None
+                if apply_rules:
+                    reason = self.not_page_reason(stored, domain=host, extra=by_host.get(host, ()))
+                    if reason == "языковая копия":
+                        twin = link_rules.language_twin(stored, self.main_language(host))
+                        if twin:
+                            push(twin)  # оригинал страницы — в очередь вместо копии
+                    reason = link_rules.note(reason) if reason else None
+                if reason is None and block_reason is not None:
+                    reason = block_reason(stored)
+                if reason:
+                    verdict[key] = reason[:500]
+        deferred = {host: self.deferred_patterns(host) for host in {it[3] for it in items}} if depth > 0 else {}
+
+        def penalty_of(stored: str, host: str) -> int:
+            patterns = deferred.get(host)
+            return 1 if patterns and link_rules.url_pattern(stored) in patterns else 0
+
         # Сначала — чтение без записи: на странице вызов идёт 5–10 раз (по ходу прокрутки), и почти все
         # ссылки уже известны и не меняются. Раньше каждая перезаписывалась под замком записи (1.8 МБ
         # в WAL на 300 ссылок), а два COUNT(*) по всей таблице считали добавленные.
@@ -1085,19 +1470,28 @@ class LinkRepository:
         for i in range(0, len(items), 500):
             chunk = [key for _s, key, _src, _h in items[i:i + 500]]
             for row in self.db.query_all(
-                    "SELECT url_key, depth, url, status, batch_id FROM links WHERE url_key IN "
+                    "SELECT url_key, depth, url, status, batch_id, last_error FROM links WHERE url_key IN "
                     f"({','.join('?' * len(chunk))})", chunk):
                 known[row["url_key"]] = row
 
-        def changes(row: sqlite3.Row, stored: str) -> bool:
+        def blocks(row: sqlite3.Row, key: str) -> bool:
+            return key in verdict and (row["status"] is None or row["status"] in ("failed", LINK_CAPTCHA))
+
+        def unblocks(row: sqlite3.Row) -> bool:
+            # человек вписал ссылку, которую обход отсёк правилом «не страница» — открыть
+            return depth == 0 and row["status"] == LINK_BLOCKED and \
+                str(row["last_error"] or "").startswith(link_rules.NOT_PAGE_PREFIX)
+
+        def changes(row: sqlite3.Row, stored: str, key: str) -> bool:
             return bool(
                 (row["depth"] is not None and row["depth"] > depth)
                 or row["url"] != stored
                 or row["status"] == LINK_POPUP_CLOSED
                 or (batch_id is not None and row["status"] != "parsed" and row["batch_id"] != batch_id)
+                or blocks(row, key) or unblocks(row)
             )
 
-        todo = [it for it in items if it[1] not in known or changes(known[it[1]], it[0])]
+        todo = [it for it in items if it[1] not in known or changes(known[it[1]], it[0], it[1])]
         if not todo:
             return 0
         inserted = 0
@@ -1105,32 +1499,48 @@ class LinkRepository:
             next_id = self.next_link_id()
             for stored, key, source, host in todo:
                 found = self.db.query_one(
-                    "SELECT link_id FROM links WHERE url_key = ?", (key,)
+                    "SELECT link_id, status, last_error FROM links WHERE url_key = ?", (key,)
                 )
                 if found:
+                    if blocks(found, key):
+                        self.db.execute(
+                            "UPDATE links SET status = ?, last_error = ?, next_retry_at = NULL WHERE url_key = ?",
+                            (LINK_BLOCKED, verdict[key], key))
+                        self.last_blocked += 1
+                        self.last_blocked_urls.append((stored, verdict[key]))
+                    elif unblocks(found):
+                        self.db.execute(
+                            "UPDATE links SET status = NULL, last_error = NULL WHERE url_key = ?", (key,))
                     self.db.execute(
                         """
                         UPDATE links
                            SET depth = MIN(depth, ?), url = ?,
                                status = CASE WHEN status = ? THEN NULL ELSE status END,
                                batch_id = CASE WHEN ? IS NOT NULL AND status IS NOT 'parsed'
-                                               THEN ? ELSE batch_id END
+                                               THEN ? ELSE batch_id END,
+                               penalty = CASE WHEN ? = 0 THEN 0 ELSE penalty END
                          WHERE url_key = ?
                         """,
-                        (depth, stored, LINK_POPUP_CLOSED, batch_id, batch_id, key),
+                        (depth, stored, LINK_POPUP_CLOSED, batch_id, batch_id, depth, key),
                     )
                     continue
+                reason = verdict.get(key)
                 self.db.execute(
                     """
                     INSERT INTO links
                         (link_id, url, source_url, status, url_key, domain, depth, discovered_at,
-                         batch_id)
-                    VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
+                         batch_id, last_error, penalty)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (next_id, stored, source, key, host, depth, now, batch_id),
+                    (next_id, stored, source, LINK_BLOCKED if reason else None, key, host, depth, now,
+                     batch_id, reason, penalty_of(stored, host)),
                 )
                 next_id += 1
-                inserted += 1
+                if reason:
+                    self.last_blocked += 1
+                    self.last_blocked_urls.append((stored, reason))
+                else:
+                    inserted += 1
         return inserted
 
     def mark_parsing(self, url: str, *, source_url: Optional[str] = None,
@@ -1280,17 +1690,28 @@ class LinkRepository:
         http_status: Optional[int] = None,
         retry_in: Optional[float] = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        transient: bool = False,
     ) -> str:
         """Вылет при разборе. Не трогает уже parsed. Возвращает итоговый статус.
 
         ``retry_in`` — не повторять раньше чем через столько секунд (429/503/5xx,
         Retry-After); без него ссылка вернётся в следующем запуске, как раньше.
         После ``max_attempts`` попыток подряд — ``dead`` (вернуть: retry-failed).
+
+        ``transient`` — временный сбой (сеть, тайм-аут, 5xx, 429, падение браузера; решение
+        владельца): ссылка никогда не становится ``dead``, а повторяется с растущей паузой
+        (``link_rules.transient_retry_seconds``: 10 мин ×2 до суток; ``retry_in`` — не меньше).
         """
         stored, key, _ = self._stored_page(url)
         row = self.db.query_one("SELECT attempts FROM links WHERE url_key = ?", (key,))
         attempts = int(row["attempts"] or 0) if row else 0
-        status = LINK_DEAD if max_attempts and attempts >= max_attempts else "failed"
+        # временный сбой узнаём и по тексту ошибки/HTTP — для всех, кто зовёт mark_failed
+        transient = transient or link_rules.error_kind(error, http_status) == link_rules.TRANSIENT
+        if transient:
+            status = "failed"
+            retry_in = max(float(retry_in or 0.0), link_rules.transient_retry_seconds(max(1, attempts)))
+        else:
+            status = LINK_DEAD if max_attempts and attempts >= max_attempts else "failed"
         retry_at = _now() + retry_in if retry_in and status == "failed" else None
         self.db.execute(
             """
@@ -1316,8 +1737,9 @@ class LinkRepository:
     ) -> str:
         """Внешний вердикт страницы: gone (404/410), captcha, robots.
 
-        captcha повторяется после ``retry_in`` (бэкофф домена), пока не кончатся
-        попытки; gone и robots — терминальные. Уже parsed не трогаем.
+        captcha — временная причина (решение владельца): никогда не ``dead``, повтор после
+        ``retry_in`` (пауза домена), но не раньше растущей паузы по числу попыток (до суток);
+        gone и robots — терминальные. Уже parsed не трогаем. ``max_attempts`` — для совместимости.
         """
         if status not in (LINK_GONE, LINK_CAPTCHA, LINK_ROBOTS):
             raise ValueError(f"неизвестный исход страницы: {status}")
@@ -1325,7 +1747,8 @@ class LinkRepository:
         row = self.db.query_one("SELECT attempts FROM links WHERE url_key = ?", (key,))
         attempts = int(row["attempts"] or 0) if row else 0
         if status == LINK_CAPTCHA and max_attempts and attempts >= max_attempts:
-            status = LINK_DEAD
+            # попытки кончились — не «мертва», а реже: растущая пауза до суток
+            retry_in = max(float(retry_in or 0.0), link_rules.transient_retry_seconds(attempts))
         retry_at = _now() + retry_in if retry_in and status == LINK_CAPTCHA else None
         self.db.execute(
             """
@@ -1338,6 +1761,15 @@ class LinkRepository:
             (status, stored, (error or status)[:500], http_status, retry_at, key),
         )
         return status
+
+    def mark_not_page(self, url: str, reason: str) -> None:
+        """Адрес оказался не страницей (вместо страницы — скачивание файла и т. п.): ``blocked`` с
+        причиной ``не страница: …`` сразу, без повторов. Обратимо; разобранные не трогаются."""
+        stored, key, _ = self._stored_page(url)
+        self.db.execute(
+            "UPDATE links SET status = ?, parsed_at = NULL, last_error = ?, next_retry_at = NULL, "
+            "lease_owner = NULL, lease_expires_at = NULL WHERE url_key = ? AND (status IS NULL OR status != 'parsed')",
+            (LINK_BLOCKED, link_rules.note(reason)[:500], key))
 
     def retry_failed(
         self,
@@ -1487,7 +1919,6 @@ class LinkRepository:
     ) -> int:
         """Вернуть в очередь (status NULL). Нужен domain или url."""
         from .. import urls as urlmod
-        from ..block.lists import domain_covers_host
 
         if url:
             cursor = self.db.execute(
@@ -1503,60 +1934,59 @@ class LinkRepository:
             if not host:
                 activity_log("link_reset", domain, "count=0")
                 return 0
-            rows = self.db.query_all("SELECT link_id, domain FROM links")
-            ids = [
-                row["link_id"]
-                for row in rows
-                if domain_covers_host(host, (row["domain"] or ""))
-            ]
-            if not ids:
-                activity_log("link_reset", domain, "count=0")
-                return 0
-            placeholders = ",".join("?" * len(ids))
+            # домен и его поддомены (как domain_covers_host) — одним UPDATE, без списка номеров: раньше
+            # IN (…) со всеми ссылками большого домена падал «too many SQL variables»
+            like = host.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             cursor = self.db.execute(
-                f"UPDATE links SET status = NULL, parsed_at = NULL, attempts = 0, "
-                f"next_retry_at = NULL WHERE link_id IN ({placeholders})",
-                ids,
+                "UPDATE links SET status = NULL, parsed_at = NULL, attempts = 0, next_retry_at = NULL "
+                "WHERE (domain = ? OR domain LIKE ? ESCAPE '\\') "
+                # отсечённые правилом «не страница» — не страницы и после сброса
+                "AND NOT (status = ? AND last_error LIKE ?)",
+                (host, f"%.{like}", LINK_BLOCKED, link_rules.NOT_PAGE_PREFIX + "%"),
             )
             n = cursor.rowcount or 0
             activity_log("link_reset", domain, f"count={n}")
             return n
         raise ValueError("нужен domain= или url=")
 
-    def drop_new_unparsed(self, keep_ids: Iterable[int]) -> int:
-        """Удалить ссылки, появившиеся после снимка и так и не ставшие parsed.
+    def drop_new_unparsed(self, after_id: Any) -> int:
+        """Откат «двумя пробелами»: удалить ссылки, найденные после снимка (``link_id > after_id``) и
+        ещё не тронутые (в очереди или сразу отсечённые). Разобранные, взятые в работу соседями и с
+        ошибкой — остаются.
 
-        Уже разобранные (и старая очередь с id из ``keep_ids``) не трогаем.
-        """
-        keep = {int(i) for i in keep_ids}
-        rows = self.db.query_all("SELECT link_id, status FROM links")
-        drop = [
-            int(row["link_id"])
-            for row in rows
-            if int(row["link_id"]) not in keep and row["status"] != "parsed"
-        ]
-        if not drop:
-            return 0
-        placeholders = ",".join("?" * len(drop))
-        self.db.execute(
-            f"DELETE FROM links WHERE link_id IN ({placeholders})",
-            drop,
-        )
-        activity_log("link_rollback", "links", f"count={len(drop)}", level="warn")
-        return len(drop)
+        ``after_id`` — ``max_link_id()`` на старте (номера только растут); для совместимости можно
+        передать и прежний набор номеров — берётся его максимум. Одним DELETE без списка номеров."""
+        if isinstance(after_id, (int, float)):
+            top = int(after_id)
+        else:
+            top = max((int(i) for i in after_id), default=0)
+        cursor = self.db.execute(
+            "DELETE FROM links WHERE link_id > ? AND (status IS NULL OR status = ?)", (top, LINK_BLOCKED))
+        n = cursor.rowcount or 0
+        if n:
+            activity_log("link_rollback", "links", f"count={n}", level="warn")
+        return n
 
     def reopen_unblocked(self, policy: Any) -> int:
-        """blocked, которые больше не в запрете (или allow=true) → снова очередь."""
+        """blocked, которые больше не в запрете (или allow=true) → снова очередь.
+
+        Отсечённые правилом «не страница» остаются, пока правило к ним относится; дубли ключа после
+        перевода домена в punycode — тоже."""
         rows = self.db.query_all(
-            "SELECT link_id, url FROM links WHERE status = ?", (LINK_BLOCKED,)
+            "SELECT link_id, url, domain, last_error FROM links WHERE status = ?", (LINK_BLOCKED,)
         )
         opened = 0
         for row in rows:
+            err = str(row["last_error"] or "")
+            if err and not err.startswith((link_rules.NOT_PAGE_PREFIX, POLICY_NOTE_PREFIX)):
+                continue
+            if err.startswith(link_rules.NOT_PAGE_PREFIX) and self.not_page_reason(row["url"], domain=row["domain"]):
+                continue
             hit = policy.evaluate(row["url"])
             if hit.skip:
                 continue
             self.db.execute(
-                "UPDATE links SET status = NULL, parsed_at = NULL WHERE link_id = ?",
+                "UPDATE links SET status = NULL, parsed_at = NULL, last_error = NULL WHERE link_id = ?",
                 (row["link_id"],),
             )
             opened += 1
@@ -1689,7 +2119,8 @@ class LinkRepository:
     def _first_row(self, domain_sql: str, domain_params: Sequence[Any], where: str,
                    params: Sequence[Any]) -> Optional[sqlite3.Row]:
         return self.db.query_one(
-            f"SELECT * FROM links WHERE {domain_sql} AND {where} ORDER BY depth, link_id LIMIT 1",
+            # penalty — шаблон адреса без фото (F2): такие ссылки домена — в конце его очереди
+            f"SELECT * FROM links WHERE {domain_sql} AND {where} ORDER BY penalty, depth, link_id LIMIT 1",
             [*domain_params, *params],
         )
 
@@ -1710,9 +2141,10 @@ class LinkRepository:
         params: list[Any] = [now, now, now, max_depth, min_depth]
         where = f"{QUEUE_PREDICATE_SQL} AND {_DOMAIN_READY_SQL} AND depth <= ? AND depth >= ?"
         if allowed_domains is not None:
-            allowed = list(allowed_domains) or [""]
-            where += f" AND domain IN ({','.join('?' * len(allowed))})"
-            params.extend(allowed)
+            # список доменов — одним параметром (JSON): тысячи стартовых сайтов не упираются в предел
+            # переменных SQLite (999 у старых версий)
+            where += " AND " + DOMAIN_IN_JSON_SQL
+            params.append(json.dumps(list(allowed_domains)))
         if busy_owner is not None:
             # вежливость между воркерами: на домене не больше per_site страниц сразу
             where += " AND " + domain_has_room_sql()

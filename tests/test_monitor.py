@@ -187,3 +187,38 @@ def test_e2e_monitor_polls_sites_in_tabs_and_stops_cleanly(site, chromium, tmp_p
         assert conn.execute("SELECT COUNT(*) FROM images").fetchone()[0] > 0
     finally:
         conn.close()
+
+
+def test_head_page_is_reset_at_most_once_per_interval_during_revisit(db, monkeypatch):
+    import types
+
+    import main as collector_main
+    from parser.db import LinkRepository
+
+    links = LinkRepository(db)
+    site = M.Site("https://a.ru/", interval_min=15, revisit_min=60)
+    links.add_discovered([site.url], source_url=site.url, depth=0)
+    links.mark_parsing(site.url, depth=0)
+    links.mark_parsed(site.url)
+    seen: list[tuple[str, bool]] = []
+
+    def fake_run(args, images, runs, links_):
+        seen.append((links_.get(site.url)["status"], args.unattended))
+        links_.mark_parsing(site.url, depth=0)
+        links_.mark_parsed(site.url)
+
+    monkeypatch.setattr(collector_main, "_run_capture_locked", fake_run)
+    st = M.SiteState(revisit_active=True)
+    base = types.SimpleNamespace()
+    clock = [1000.0]
+    monkeypatch.setattr(M.time, "time", lambda: clock[0])
+    for _ in range(3):  # круги повторного обхода — каждые 5 с
+        M._poll(site, None, base, None, None, links, stop={"flag": False}, old=0, log=lambda m: None,
+                unlimited_depth=99, state=st)
+        clock[0] += M.TICK_SECONDS
+    # головная сброшена один раз (в первом круге), дальше — без вопроса «парсить повторно?»
+    assert seen == [(None, False), ("parsed", True), ("parsed", True)]
+    clock[0] += site.interval_min * 60
+    M._poll(site, None, base, None, None, links, stop={"flag": False}, old=0, log=lambda m: None,
+            unlimited_depth=99, state=st)
+    assert seen[-1] == (None, False)

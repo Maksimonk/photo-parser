@@ -420,6 +420,13 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         "true — снова печатать.",
         group="page", default="false",
     ),
+    SettingSpec(
+        "pagination_same_depth", "pagination_same_depth", "bool",
+        "Страницы 2, 3, … одной ленты (?page=2, /page/3/, ?PAGEN_1=4) — на той же глубине, что и "
+        "первая: архив ленты обходится целиком при любой глубине. None и true — включено; "
+        "false — каждая следующая страница ленты на шаг глубже, как обычная ссылка.",
+        group="volume", default="true",
+    ),
 )
 
 SPECS_BY_KEY = {spec.key: spec for spec in SETTING_SPECS}
@@ -484,6 +491,7 @@ class RunSettings:
     device_scale_factor: Optional[float] = None
     db_batch_size: Optional[int] = None
     log_known_links: Optional[bool] = None
+    pagination_same_depth: Optional[bool] = None
     unattended: Optional[bool] = None
     max_attempts: Optional[int] = None
     min_image_side: Optional[int] = None

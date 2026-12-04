@@ -11,12 +11,18 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import urljoin, urlparse
 
-from . import urls
+from . import link_rules, urls
 from .activity import log as activity_log
 from .block import BlockPolicy, notify_blocked
 from .db import DEFAULT_MAX_ATTEMPTS, BlockedAttemptRepository, LinkRepository
 from .db.connection import DatabaseError, is_transient_db_error
-from .db.repository import DOMAIN_FULL, backoff_delay
+from .db.repository import (
+    DOMAIN_FULL,
+    POLICY_NOTE_PREFIX,
+    SiteRepository,
+    backoff_delay,
+    policy_block_reason,
+)
 from .errors import report
 from .filters import IMAGE_EXT
 from . import netguard
@@ -30,6 +36,13 @@ RETRY_BASE_SECONDS = 60.0
 MAX_CRASH_RETRIES_PER_PAGE = 2
 # «весь сайт» при возобновлении: список своих сайтов (домены стартовых ссылок) — заново раз в столько с
 SEED_DOMAINS_REFRESH_SECONDS = 60.0
+# сетевые ошибки домена подряд (тайм-аут, сброс, DNS, TLS) — с этой пауза всего домена (растущая)
+NETWORK_ERROR_STREAK = 3
+# robots.txt не скачался: пауза домена, если сам ответ не назвал срок
+ROBOTS_UNAVAILABLE_PAUSE_SECONDS = 600.0
+# наша сеть перегружена (много вкладок): страница не дождалась загрузки — вернуть в очередь без
+# попытки и чуть подождать, не наказывая сайт
+CONGESTION_PAUSE_SECONDS = 5.0
 
 # не уводить залогиненную сессию
 _SKIP_PATH_MARKERS = (
@@ -103,6 +116,8 @@ class CrawlStats:
     yielded: bool = False  # вкладка уступила место: координатор сбавил число вкладок (D-101)
     limit_reached: bool = False  # обход закончен своим --max-pages (не нехваткой работы)
     browser_restarts: int = 0
+    links_blocked: int = 0  # найденные ссылки, сразу отсечённые правилом «не страница» или запретом
+    congestion_released: int = 0  # тайм-ауты при перегрузке сети: в очередь без попытки
     visited: list[str] = field(default_factory=list)
     # вердикты без контента: gone / failed(HTTP) / captcha / robots
     outcomes: Counter = field(default_factory=Counter)
@@ -125,6 +140,31 @@ def announce_known_link(
         url,
         f"status={row['status'] or 'pending'}{extra}",
     )
+
+
+def resolve_pagination_same_depth(explicit: Optional[bool]) -> bool:
+    """F3: страницы 2, 3, … ленты — на той же глубине (по умолчанию включено)."""
+    if explicit is not None:
+        return bool(explicit)
+    from .settings import load_settings
+
+    return load_settings().pagination_same_depth is not False
+
+
+def network_congested() -> bool:
+    """Перегружена ли наша сеть/машина (много вкладок) — ``tabs_pace.congestion()``, если есть.
+
+    Нет такой функции или она упала — «не перегружено» (как раньше)."""
+    try:
+        from . import tabs_pace
+
+        probe = getattr(tabs_pace, "congestion", None)
+        if probe is None:
+            return False
+        state = probe()
+        return bool(state.get("congested")) if isinstance(state, Mapping) else bool(state)
+    except Exception:  # noqa: BLE001 — оценка перегрузки не роняет обход
+        return False
 
 
 def resolve_log_known_links(explicit: Optional[bool]) -> bool:
@@ -256,6 +296,8 @@ def crawl_site(
     domains_refresh_seconds: float = SEED_DOMAINS_REFRESH_SECONDS,
     tune: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None,
     pause_step_seconds: float = 2.0,
+    pagination_same_depth: Optional[bool] = None,
+    congested: Optional[Callable[[], bool]] = None,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -315,8 +357,20 @@ def crawl_site(
     ``crawl_depth``, ``time_left`` (секунд до лимита, None — без лимита), ``paused`` — пока True,
     новые ссылки не берутся (шаг ``pause_step_seconds``; ``stop``, лимит времени и уступка вкладки
     по-прежнему действуют).
+    ``pagination_same_depth`` (F3) — страницы 2, 3, … ленты на той же глубине; None — из
+    settings.json (по умолчанию включено).
+
+    Ошибки (решение владельца): временные (сеть, тайм-аут, 5xx, 429, капча, падение браузера) не
+    делают ссылку ``dead`` — растущая пауза до суток; серия сетевых ошибок домена — пауза домена;
+    недоступный robots.txt — пауза домена, ссылка не отмечается. ``congested()`` — наша сеть
+    перегружена (по умолчанию ``tabs_pace.congestion``): тайм-аут тогда не вина сайта — страница
+    возвращается в очередь без попытки.
     """
     show_known = resolve_log_known_links(log_known_links)
+    same_depth_pages = resolve_pagination_same_depth(pagination_same_depth)
+    is_congested = congested or network_congested
+    sites = SiteRepository(links.db)
+    add_block_reason = policy_block_reason(block_policy)
     start_url = urls.stored_http_url(start_url)
     cleaned = links.sanitize_stored_urls()
     if cleaned:
@@ -395,16 +449,35 @@ def crawl_site(
         announced.add(key)
         announce_known_link(url, row, verbose=show_known)
 
-    if block_policy is not None:
-        reopened = links.reopen_unblocked(block_policy)
-        if reopened:
-            print(f"[*] Снова в очереди после снятия запрета: {reopened}")
-            activity_log("queue_reopen", "links", f"count={reopened}", level="ok")
+    # правила «не страница» и запреты — к уже лежащей очереди; проход только когда правила или списки
+    # поменялись (один процесс из многих вкладок), снятые запреты возвращают ссылки в очередь
+    try:
+        ruled = links.sync_queue_rules(block_policy)
+    except (sqlite3.OperationalError, DatabaseError) as exc:
+        report("queue_rules", "links", f"{type(exc).__name__}: {exc}")
+        ruled = {}
+    if ruled.get("reopened"):
+        print(f"[*] Снова в очереди после снятия запрета: {ruled['reopened']}")
+        activity_log("queue_reopen", "links", f"count={ruled['reopened']}", level="ok")
+    if ruled.get("blocked"):
+        print(f"[*] Не страницы и ссылки в запрете убраны из очереди (обратимо): {ruled['blocked']}")
 
-    keep_ids = {
-        int(row["link_id"])
-        for row in links.db.query_all("SELECT link_id FROM links")
-    }
+    # откат «двумя пробелами»: всё, что найдено после этой отметки (номера только растут)
+    keep_upto = links.max_link_id()
+
+    def note_network_error(url: str, error: str) -> None:
+        """Серия сетевых ошибок домена — пауза всего домена (растущая), а не только этой ссылки."""
+        domain = page_domain(url)
+        if not domain:
+            return
+        try:
+            streak = sites.record_error(domain)
+            if streak >= NETWORK_ERROR_STREAK:
+                seconds = link_rules.transient_retry_seconds(streak - NETWORK_ERROR_STREAK + 1)
+                sites.backoff(domain, seconds, reason=f"сетевые ошибки подряд: {streak}; {error[:120]}")
+                print(f"[*] Домен {domain} на паузе {int(seconds) // 60} мин: {streak} сетевых ошибок подряд")
+        except (sqlite3.OperationalError, DatabaseError) as exc:
+            report("site_backoff", url, f"{type(exc).__name__}: {exc}")
 
     def maybe_abort_after_page() -> bool:
         if abort_requested is None or not abort_requested():
@@ -423,7 +496,7 @@ def crawl_site(
         if not yes:
             return False
         stats.aborted = True
-        stats.rolled_back = links.drop_new_unparsed(keep_ids)
+        stats.rolled_back = links.drop_new_unparsed(keep_upto)
         print(
             f"[*] Прогон остановлен. Новых неспарсенных ссылок откатил: "
             f"{stats.rolled_back}. Разобранные страницы и фото на месте."
@@ -453,25 +526,6 @@ def crawl_site(
                     return
                 print("[*] собираю повторно, те же фото не перезапишу")
                 activity_log("reparse_yes", url, "status=parsed", level="ok")
-        if robots is not None:
-            reason = robots(url)
-            if reason and getattr(reason, "temporary", False) and depth != 0:
-                # robots.txt не скачался (сайт не ответил): не навсегда «robots», а повтор
-                links.mark_failed(url, error=reason, retry_in=getattr(reason, "retry_in", None),
-                                  max_attempts=max_attempts)
-                stats.outcomes["failed"] += 1
-                print(f"[*] {url}: {reason} — повторю позже")
-                return
-            if reason:
-                if depth == 0:
-                    print(f"[!] {url}: {reason} — открываю, потому что URL задан явно")
-                    activity_log("robots_override", url, reason, level="warn")
-                else:
-                    links.mark_outcome(url, "robots", error=reason)
-                    stats.outcomes["robots"] += 1
-                    print(f"[*] {url}: {reason} — пропускаю")
-                    activity_log("robots_skip", url, reason)
-                    return
         if block_policy is not None:
             hit = block_policy.evaluate(url)
             notify_blocked(
@@ -483,6 +537,30 @@ def crawl_site(
                 return
             if hit.matched:
                 stats.blocked_warned += 1
+        if robots is not None:
+            reason = robots(url)
+            if reason and getattr(reason, "temporary", False) and depth != 0:
+                # robots.txt не скачался (сайт не ответил): пауза всего домена, ссылка не отмечается —
+                # остальные ссылки домена тоже ждут, а не получают каждая свою ошибку
+                pause = float(getattr(reason, "retry_in", None) or ROBOTS_UNAVAILABLE_PAUSE_SECONDS)
+                domain = page_domain(url)
+                try:
+                    sites.backoff(domain, pause, reason=str(reason))
+                except (sqlite3.OperationalError, DatabaseError) as exc:
+                    report("site_backoff", url, f"{type(exc).__name__}: {exc}")
+                stats.outcomes["robots_wait"] += 1
+                print(f"[*] {url}: {reason} — домен {domain} подождёт {int(pause) // 60} мин")
+                return
+            if reason:
+                if depth == 0:
+                    print(f"[!] {url}: {reason} — открываю, потому что URL задан явно")
+                    activity_log("robots_override", url, reason, level="warn")
+                else:
+                    links.mark_outcome(url, "robots", error=reason)
+                    stats.outcomes["robots"] += 1
+                    print(f"[*] {url}: {reason} — пропускаю")
+                    activity_log("robots_skip", url, reason)
+                    return
         attempt = links.mark_parsing(
             url,
             source_url=url,
@@ -525,9 +603,23 @@ def crawl_site(
                     "reparse_yes", found, f"from={url}", level="ok"
                 )
                 links.reset_links(url=found)
-            stored = links.add_discovered(
-                followable, source_url=url, depth=depth + 1, batch_id=batch_id
-            )
+            # F3: следующая страница той же ленты — не глубже (но не 0: глубина 0 — ссылки человека)
+            pages = [u for u in followable if link_rules.is_pagination_link(u, url)] if same_depth_pages else []
+            rest = [u for u in followable if u not in set(pages)] if pages else followable
+            stored = 0
+            for group, level in ((pages, max(depth, 1)), (rest, depth + 1)):
+                if group:
+                    stored += links.add_discovered(
+                        group, source_url=url, depth=level, batch_id=batch_id,
+                        block_reason=add_block_reason,
+                    )
+                    stats.links_blocked += links.last_blocked
+                    for blocked_url, why in getattr(links, "last_blocked_urls", ()):
+                        if block_policy is not None and why.startswith(POLICY_NOTE_PREFIX):
+                            # в запрете владельца: как раньше при открытии — сообщение и учёт попытки
+                            notify_blocked(blocked_url, block_policy.evaluate(blocked_url),
+                                           attempts=blocked_attempts, run_id=run_id)
+                            stats.blocked_skipped += 1
             stats.links_stored += stored
 
         failures_before = netguard.network_failures()
@@ -546,6 +638,10 @@ def crawl_site(
             if final_url and urls.page_url_key(final_url) != urls.page_url_key(url):
                 # редирект: конечный адрес — та же страница, второй раз не открываем
                 links.mark_parsed(final_url, source_url=url, depth=depth)
+            try:
+                links.note_page_done(url)  # F2: «выход» фото по шаблонам адресов домена
+            except (sqlite3.OperationalError, DatabaseError) as exc:
+                report("url_patterns", url, f"{type(exc).__name__}: {exc}")
         except PageOutcome as outcome:
             handle_outcome(url, outcome, attempt)
             return
@@ -566,10 +662,29 @@ def crawl_site(
                 # не страница сломалась — пропал интернет: без попытки, ждём связь
                 links.release(url, keep_attempt=False)
                 raise NetworkDown(f"{type(exc).__name__}: {exc}"[:300]) from exc
+            error = f"{type(exc).__name__}: {exc}"[:500]
+            if link_rules.is_timeout(error) and is_congested():
+                # не дождались загрузки, потому что перегружены мы сами (много вкладок): не вина
+                # сайта — в очередь без попытки, без серии ошибок домена; короткая передышка
+                links.release(url, keep_attempt=False, forget_run=True)
+                attempted.discard(urls.page_url_key(url))
+                stats.congestion_released += 1
+                print(f"[*] {url}: не загрузилась при перегрузке сети — вернул в очередь без попытки")
+                time.sleep(CONGESTION_PAUSE_SECONDS)
+                return
+            kind = link_rules.error_kind(error)
+            if kind == link_rules.NOT_PAGE:
+                # вместо страницы — скачивание файла: не страница, повторять незачем (обратимо)
+                links.mark_not_page(url, "скачивание файла")
+                stats.outcomes["blocked"] += 1
+                print(f"[*] {url}: не страница (скачивание файла) — убрал из очереди")
+                return
             stats.visit_errors += 1
-            links.mark_failed(
-                url, error=f"{type(exc).__name__}: {exc}"[:500], max_attempts=max_attempts
-            )
+            # временная ошибка (сеть, тайм-аут, падение браузера) — растущая пауза, никогда не dead
+            links.mark_failed(url, error=error, max_attempts=max_attempts,
+                              transient=kind == link_rules.TRANSIENT)
+            if link_rules.is_network_error(error):
+                note_network_error(url, error)
             raise
         stats.pages += 1
         stats.visited.append(url)

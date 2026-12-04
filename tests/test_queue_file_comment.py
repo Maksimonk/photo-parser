@@ -35,3 +35,23 @@ def test_parsed_links_are_commented_not_deleted(dataset, links):
     # повторно — ничего не меняется, комментарии не плодятся
     assert comment_parsed(links, path=path) == 0
     assert import_queue(links, path=path).known == 1
+
+
+def test_labelled_line_is_commented_and_counted_as_picked_up(dataset, links):
+    """Строка «URL #3» (метка категории, D-099): после разбора комментируется, «не подхваченной» не считается."""
+    import os
+
+    from parser.queuefile import pending_file_lines
+
+    path = config.queue_file_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("https://ria.ru/a #3\nhttps://ria.ru/b\n")
+    result = import_queue(links, path=path)
+    assert result.added == 2
+    assert pending_file_lines(links, path=path) == (2, 0)  # обе строки уже в базе
+    links.mark_parsed("https://ria.ru/a")
+    links.mark_parsed("https://ria.ru/b")
+    assert comment_parsed(links, path=path) == 2
+    text = open(path, encoding="utf-8").read().splitlines()
+    assert text[0].startswith(PARSED_MARK) and text[0].endswith(": https://ria.ru/a #3")
