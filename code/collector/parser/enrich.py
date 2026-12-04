@@ -84,6 +84,40 @@ def fill_page_titles(images: ImageRepository, *, verbose: bool = True) -> int:
     return n
 
 
+# Кандидаты в визуальные дубли: только реально лежащие на диске (не deleted/failed — иначе живое
+# фото привяжется к удалённому «оригиналу») и не однотонные: dHash 0…0 / f…f дают любые
+# сплошные заливки и градиенты, хоть 4410×2481, — это не «одна и та же картинка».
+_PHASH_ELIGIBLE_SQL = (
+    "phash IS NOT NULL AND duplicate_of IS NULL AND download_status = 'downloaded' "
+    "AND REPLACE(phash, '0', '') != '' AND REPLACE(LOWER(phash), 'f', '') != ''"
+)
+# оригинал группы — самый крупный по площади, при равенстве — самый ранний
+_ORIGINAL_ORDER_SQL = "COALESCE(width, 0) * COALESCE(height, 0) DESC, image_id"
+
+
+def _phash_groups(images: ImageRepository, batch_size: int = 200):
+    """Группы с одинаковым phash: (оригинал, копии). Считает SQLite, keyset по phash."""
+    last = ""
+    while True:
+        groups = images.db.query_all(
+            f"SELECT phash FROM images WHERE {_PHASH_ELIGIBLE_SQL} AND phash > ? "
+            "GROUP BY phash HAVING COUNT(*) > 1 ORDER BY phash LIMIT ?",
+            (last, batch_size),
+        )
+        if not groups:
+            return
+        for group in groups:
+            members = images.db.query_all(
+                f"SELECT image_id FROM images WHERE {_PHASH_ELIGIBLE_SQL} AND phash = ? "
+                f"ORDER BY {_ORIGINAL_ORDER_SQL}",
+                (group["phash"],),
+            )
+            ids = [int(row["image_id"]) for row in members]
+            if len(ids) > 1:
+                yield ids[0], ids[1:]
+        last = groups[-1]["phash"]
+
+
 def link_phash_duplicates(
     images: ImageRepository, *, max_distance: int = 0, verbose: bool = True
 ) -> int:
@@ -93,10 +127,13 @@ def link_phash_duplicates(
     (GROUP BY по индексу), в память ничего не грузится — работает на миллионах строк.
     Большие значения сравнивают хэши в Python (O(N × число оригиналов)),
     поэтому уместны на выборках, а не на всей базе.
+
+    Берутся только скачанные строки (не deleted) и не однотонные хэши; оригинал группы —
+    картинка с наибольшим ``width*height``.
     """
     linked = 0
     if max_distance <= 0:
-        for original, duplicates in images.iter_phash_duplicate_groups():
+        for original, duplicates in _phash_groups(images):
             with images.db.transaction():
                 for duplicate in duplicates:
                     images.mark_duplicate(duplicate, original, reason="duplicate")
@@ -104,8 +141,9 @@ def link_phash_duplicates(
     else:
         originals: list[tuple[int, str]] = []
         pairs: list[tuple[int, int]] = []
-        rows = images.iter_where(
-            "phash IS NOT NULL AND duplicate_of IS NULL", columns="image_id, phash"
+        rows = sorted(
+            images.iter_where(_PHASH_ELIGIBLE_SQL, columns="image_id, phash, width, height"),
+            key=lambda r: (-(int(r["width"] or 0) * int(r["height"] or 0)), int(r["image_id"])),
         )
         for row in rows:
             image_id = int(row["image_id"])

@@ -103,3 +103,41 @@ def test_saved_log_counts_all_keeps_tail():
     for i in range(10):
         log.append(i)
     assert len(log) == 10 and list(log) == [7, 8, 9] and log[-1] == 9 and log
+
+
+def test_phash_duplicates_skip_deleted_and_uniform_and_keep_largest(dataset, images):
+    """Визуальные дубли (п.6): удалённые строки не становятся «оригиналом», однотонные 0…0/f…f не
+    связываются, оригинал группы — самая крупная картинка, а не самый ранний image_id."""
+    from parser.enrich import link_phash_duplicates
+
+    store = ImageStore(run_no=1, images=images)
+    sizes = {"small": (20, 20), "big": (60, 50), "gone": (90, 90), "z1": (30, 30), "z2": (31, 30),
+             "f1": (32, 30), "f2": (33, 30)}
+    ids = {}
+    for i, (name, (w, h)) in enumerate(sizes.items()):
+        add(store, make_png(w, h, color=(i * 20, 3, 4)), f"https://cdn.example/{name}.png")
+        ids[name] = int(images.find_by_url(f"https://cdn.example/{name}.png")["image_id"])
+    store.flush()
+    same = "0f0f0f0f0f0f0f0f"
+    for name in ("small", "big", "gone"):
+        images.db.execute("UPDATE images SET phash = ? WHERE image_id = ?", (same, ids[name]))
+    images.db.execute("UPDATE images SET download_status = 'deleted' WHERE image_id = ?", (ids["gone"],))
+    images.db.execute("UPDATE images SET phash = '0000000000000000' WHERE image_id IN (?, ?)",
+                      (ids["z1"], ids["z2"]))
+    images.db.execute("UPDATE images SET phash = 'FFFFFFFFFFFFFFFF' WHERE image_id IN (?, ?)",
+                      (ids["f1"], ids["f2"]))
+
+    assert link_phash_duplicates(images, verbose=False) == 1
+    small = images.db.query_one("SELECT * FROM images WHERE image_id = ?", (ids["small"],))
+    assert int(small["duplicate_of"]) == ids["big"]          # крупнее, хотя image_id больше
+    gone = images.db.query_one("SELECT * FROM images WHERE image_id = ?", (ids["gone"],))
+    assert gone["duplicate_of"] is None and gone["download_status"] == "deleted"
+    assert images.count("duplicate_of IS NOT NULL") == 1     # однотонные не тронуты
+
+    # то же для поиска с допуском (max_distance > 0)
+    images.db.execute("UPDATE images SET duplicate_of = NULL, download_status = 'downloaded' "
+                      "WHERE image_id = ?", (ids["small"],))
+    images.db.execute("UPDATE images SET phash = '0f0f0f0f0f0f0f0e' WHERE image_id = ?", (ids["small"],))
+    assert link_phash_duplicates(images, max_distance=2, verbose=False) == 1
+    small = images.db.query_one("SELECT * FROM images WHERE image_id = ?", (ids["small"],))
+    assert int(small["duplicate_of"]) == ids["big"]
