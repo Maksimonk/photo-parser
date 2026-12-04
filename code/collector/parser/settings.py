@@ -195,16 +195,18 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec(
         "auto_tabs", "auto_tabs", "bool",
-        "Подбор числа вкладок (--workers / --tabs N — это максимум): сбор начинает с 2 и добавляет по "
-        "одной, пока страницы грузятся полностью и не медленнее обычного; при замедлении, "
-        "недогруженных страницах и тайм-аутах сбавляет. false — сразу все N (флаг --fixed-tabs).",
+        "Подбор числа вкладок (--workers / --tabs N до 100 — это максимум): сбор начинает с 2 и добавляет "
+        "(сначала ×1.25, после первого сбавления по одной), пока страницы грузятся полностью и не медленнее "
+        "обычного, растёт число страниц в минуту и хватает процессора и памяти; при замедлении, тайм-аутах, "
+        "нехватке ресурсов сбавляет, а страницы ждут дольше. false — сразу все N (флаг --fixed-tabs).",
         group="browser", default="true",
     ),
     SettingSpec(
         "analysis_mode", "analysis_mode", "str",
         "Анализ лиц: background — отдельным фоновым процессом параллельно со сбором (по "
         "умолчанию): сам досчитывает новые фото, сбор не ждёт, журнал — "
-        "database/analysis.log; manual — только командой analyze / пунктом меню.",
+        "database/analysis.log; manual — только командой analyze / пунктом меню; idle — когда "
+        "сбор не идёт (сбор запускает анализ, а тот ждёт конца сбора).",
         group="browser", default="background",
     ),
     SettingSpec(
@@ -321,8 +323,9 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec(
         "wait_ms", "wait_ms", "int",
-        "Пауза после прокрутки страницы, мс (не меньше; дальше — пока сеть не затихнет).",
-        minimum=0, group="page", default="3000",
+        "Наименьшее ожидание после прокрутки страницы, мс (0 — без постоянной паузы: ждём только "
+        "тишины сети; дальше — пока сеть не затихнет).",
+        minimum=0, group="page", default="0",
     ),
     SettingSpec(
         "in_page_budget_s", "in_page_budget_s", "int",
@@ -553,7 +556,7 @@ class RunSettings:
             args.captcha_assist = self.captcha_assist
         if self.video_mode in ("ignore", "frames"):
             args.video_mode = self.video_mode
-        if self.analysis_mode in ("background", "manual"):
+        if self.analysis_mode in ("background", "manual", "idle"):
             args.analysis_mode = self.analysis_mode
         if self.parallel_mode in ("tabs", "windows"):
             args.parallel_mode = self.parallel_mode
@@ -845,23 +848,72 @@ def help_text(key: Optional[str] = None) -> str:
     return "\n".join(lines)
 
 
+_BROKEN_WARNED: set[str] = set()
+
+
+def _read_json_dict(path: str) -> Optional[dict]:
+    """Словарь из JSON-файла; пустой/битый/не словарь — ``None``."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _newest_backup(path: str) -> Optional[tuple[str, dict]]:
+    """Последняя читаемая копия файла настроек (``<database>/settings_backups/<имя>-*``, пишет дашборд)."""
+    folder = os.path.join(config.database_dir(), "settings_backups")
+    stem, ext = os.path.splitext(os.path.basename(path))
+    try:
+        names = sorted((n for n in os.listdir(folder) if n.startswith(stem + "-") and n.endswith(ext or ".bak")),
+                       reverse=True)
+    except OSError:
+        return None
+    for name in names:
+        data = _read_json_dict(os.path.join(folder, name))
+        if data is not None:
+            return os.path.join(folder, name), data
+    return None
+
+
 def load_settings(path: Optional[str] = None) -> RunSettings:
+    """Настройки сбора. Пустой или битый файл (запись оборвалась) не роняет ``run``: берётся последняя
+    копия из ``settings_backups``, а нет её — умолчания; сам файл не трогаем (его можно поправить)."""
     path = path or settings_path()
     if not os.path.isfile(path):
         return RunSettings()
-    with open(path, encoding="utf-8") as f:
-        raw = json.load(f)
-    if not isinstance(raw, dict):
-        return RunSettings()
-    return RunSettings.from_json(raw)
+    raw = _read_json_dict(path)
+    if raw is not None:
+        return RunSettings.from_json(raw)
+    backup = _newest_backup(path)
+    if path not in _BROKEN_WARNED:
+        _BROKEN_WARNED.add(path)
+        where = f"беру последнюю копию {backup[0]}" if backup else "беру умолчания"
+        print(f"[!] Файл настроек пуст или испорчен: {path} — {where}. "
+              "Поправьте файл или пересохраните настройки в меню (python main.py) или дашборде", file=sys.stderr)
+    return RunSettings.from_json(backup[1]) if backup else RunSettings()
 
 
 def save_settings(settings: RunSettings, path: Optional[str] = None) -> str:
+    """Записать атомарно (временный файл + rename): оборванная запись не оставляет пустой settings.json."""
     path = path or settings_path()
     directory = os.path.dirname(os.path.abspath(path))
     if directory:
         os.makedirs(directory, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(settings.to_json(), f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    tmp = f"{path}.tmp{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(settings.to_json(), f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    _BROKEN_WARNED.discard(path)
     return path

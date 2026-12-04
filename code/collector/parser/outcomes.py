@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import signal
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 # HTTP-коды документа, после которых страницы нет (повторять бессмысленно)
 GONE_STATUSES = frozenset({404, 410})
@@ -136,60 +136,189 @@ def parse_retry_after(value: Optional[str]) -> Optional[float]:
         return None
 
 
-# Остановка по сигналу (D-079): первый SIGTERM/SIGHUP только ставит отметку — сбор останавливается
-# между страницами (``stop_pending``), браузер закрывается штатно. Исключение посреди вызова
-# Playwright ломает его сессию: закрытие браузера потом висит навсегда, окно Chrome остаётся.
-# Второй сигнал — сразу; не остановились за ``STOP_FALLBACK_SECONDS`` — свой браузер и драйвер
-# добиваются, процесс выходит (код 4 — «остановлено, можно продолжить»).
-STOP: dict[str, Optional[float]] = {"since": None}
+# Остановка по сигналу (D-079, мягкая остановка D-NEW). Первый SIGTERM/SIGHUP (и Ctrl+C) только ставит
+# отметку и флаг ``stopflag``: прокрутка, ожидание капчи и докачка выходят по флагу, собранное сохраняется,
+# сбор останавливается между страницами (``stop_pending``), браузер закрывается штатно. Исключение посреди
+# вызова Playwright ломает его сессию: закрытие браузера потом висит навсегда, окно Chrome остаётся.
+# Жёсткий срок ``STOP_FALLBACK_SECONDS`` отсчитывается от выхода из обхода (``crawl_finished``), а не от
+# сигнала: страница с долгой прокруткой успевает дособраться. Не уложились — последнее средство: сохранить
+# прогон (``last_resort``), вернуть терминал, добить свой браузер и драйвер, ``os._exit`` (код 4).
+# Второй сигнал — сразу, но не раньше ``SECOND_SIGNAL_GAP_SECONDS``: systemd шлёт SIGTERM всем процессам
+# службы, а координатор пересылает его вкладкам ещё раз — это один и тот же «стоп», а не два.
+STOP: dict[str, Any] = {"since": None, "crawl_done": False}
 STOP_FALLBACK_SECONDS = 60.0
+# обход так и не вышел (зависание вне сторожа страницы): от сигнала — с запасом над сторожем
+STOP_SAFETY_SECONDS = 45 * 60.0
+SECOND_SIGNAL_GAP_SECONDS = 3.0
 STOP_EXIT_CODE = 4
+# вкладки (воркеры) и дочерние сборы: сигналы им пересылает родитель; свои SIGINT/SIGHUP от терминала —
+# не в счёт (иначе один Ctrl+C приходит дважды и прерывает вызов Playwright)
+SIGNALS_FROM_PARENT_ENV = "PHOTO_PARSER_SIGNALS_FROM_PARENT"
+# сколько ждать каждое сохранение перед os._exit (база может быть занята)
+LAST_RESORT_SAVE_SECONDS = 15.0
+
+_timer: dict[str, Any] = {"t": None}
+_depth = [0]
+_savers: list[Callable[[], None]] = []
 
 
 def stop_pending() -> bool:
     return STOP["since"] is not None
 
 
-def _fallback_exit() -> None:
+def crawl_started() -> None:
+    """Обход начался: жёсткий срок по сигналу — пока только страховочный (``STOP_SAFETY_SECONDS``)."""
+    STOP["crawl_done"] = False
+
+
+def crawl_finished() -> None:
+    """Обход вышел (страницы разобраны или остановка): с этого момента — ``STOP_FALLBACK_SECONDS``.
+    Повторный вызов срок не продлевает."""
+    if STOP["crawl_done"]:
+        return
+    STOP["crawl_done"] = True
+    if stop_pending():
+        _arm(STOP_FALLBACK_SECONDS)
+
+
+def add_saver(save: Callable[[], None]) -> None:
+    """``save()`` вызовется перед аварийным ``os._exit`` (статистика прогона и т. п.)."""
+    _savers.append(save)
+
+
+def remove_saver(save: Callable[[], None]) -> None:
+    try:
+        _savers.remove(save)
+    except ValueError:
+        pass
+
+
+@contextmanager
+def last_resort(save: Callable[[], None]) -> Iterator[None]:
+    """Пока внутри: ``save()`` вызовется перед аварийным ``os._exit``."""
+    add_saver(save)
+    try:
+        yield
+    finally:
+        remove_saver(save)
+
+
+def _arm(seconds: float) -> None:
+    import threading
+
+    _cancel()
+    timer = threading.Timer(seconds, _fallback_exit, kwargs={"seconds": seconds})
+    timer.daemon = True
+    _timer["t"] = timer
+    timer.start()
+
+
+def _cancel() -> None:
+    timer, _timer["t"] = _timer["t"], None
+    if timer is not None:
+        timer.cancel()
+
+
+def _run_savers() -> None:
+    import threading
+
+    for save in list(_savers):
+        worker = threading.Thread(target=_quiet, args=(save,), name="last-resort-save", daemon=True)
+        worker.start()
+        worker.join(LAST_RESORT_SAVE_SECONDS)
+
+
+def _quiet(fn: Callable[[], None]) -> None:
+    try:
+        fn()
+    except Exception:  # noqa: BLE001 — последнее средство: что смогли, то сохранили
+        pass
+
+
+def restore_terminal() -> None:
+    """Вернуть терминалу эхо (режим «два пробела» мог оставить cbreak)."""
+    try:
+        from . import stopkey
+
+        if stopkey._active is not None:
+            stopkey._active._restore()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _fallback_exit(seconds: float = STOP_FALLBACK_SECONDS) -> None:
     import os
 
     try:
+        _run_savers()
+        restore_terminal()
         from .watchdog import kill_browser_processes, kill_own_driver
 
         kill_browser_processes()
         kill_own_driver()
-        from .analysis_background import stop_background_analysis
-
-        stop_background_analysis(reason="сбор не остановился вовремя")
+    except Exception:  # noqa: BLE001
+        pass
     finally:
-        print(f"[!] Не остановился за {STOP_FALLBACK_SECONDS:.0f} с после сигнала — браузер закрыт, выход",
-              flush=True)
+        try:
+            print(f"[!] Не остановился за {seconds:.0f} с — прогон сохранён, браузер закрыт, выход",
+                  flush=True)
+        except Exception:  # noqa: BLE001
+            pass
         os._exit(STOP_EXIT_CODE)
 
 
+def _signals_from_parent() -> bool:
+    import os
+
+    return os.environ.get(SIGNALS_FROM_PARENT_ENV) == "1"
+
+
 @contextmanager
-def graceful_signals() -> Iterator[None]:
-    """SIGTERM/SIGHUP: первый — отметка (остановка между страницами), второй — ``StopRequested`` сразу."""
+def graceful_signals(*, safety_seconds: Optional[float] = None) -> Iterator[None]:
+    """SIGTERM/SIGHUP/SIGINT: первый — отметка и ``stopflag`` (остановка без долгой прокрутки, между
+    страницами), второй (не раньше чем через ``SECOND_SIGNAL_GAP_SECONDS``; Ctrl+C — сразу) —
+    ``StopRequested``. Вложенный вызов (автосбор → прогон) делит состояние с внешним; сбрасывает его
+    только внешний при выходе."""
     import threading
     import time
 
+    from . import stopflag
+
     previous: dict[int, object] = {}
+    _depth[0] += 1
+    outer = _depth[0] == 1
+    if outer:
+        STOP["since"] = None
+        STOP["crawl_done"] = False
+        stopflag.reset()
+    safety = float(safety_seconds or STOP_SAFETY_SECONDS)
+    sigint = getattr(signal, "SIGINT", None)
 
     def handler(signum, frame):  # noqa: ARG001
-        if STOP["since"] is not None:
+        now = time.time()
+        since = STOP["since"]
+        if since is not None:
+            if signum != sigint and now - float(since) < SECOND_SIGNAL_GAP_SECONDS:
+                return  # тот же «стоп» второй раз (systemd всем процессам + пересылка координатора)
             raise StopRequested(f"signal {signum}")
-        STOP["since"] = time.time()
-        print(f"\n[*] Сигнал {signum}: остановка после текущей страницы", flush=True)
-        timer = threading.Timer(STOP_FALLBACK_SECONDS, _fallback_exit)
-        timer.daemon = True
-        timer.start()
+        STOP["since"] = now
+        stopflag.request()
+        again = "Ctrl+C ещё раз" if signum == sigint else "второй сигнал"
+        print(f"\n[*] Сигнал {signum}: останавливаюсь — страница дособирается без долгой прокрутки, "
+              f"собранное сохраняется ({again} — сразу)", flush=True)
+        _arm(STOP_FALLBACK_SECONDS if STOP["crawl_done"] else safety)
 
-    for name in ("SIGTERM", "SIGHUP"):
+    from_parent = _signals_from_parent()
+    in_main = threading.current_thread() is threading.main_thread()
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
         sig = getattr(signal, name, None)
-        if sig is None:
+        if sig is None or not in_main:
             continue
+        action: Any = handler
+        if from_parent and name in ("SIGHUP", "SIGINT"):
+            action = signal.SIG_IGN  # терминал шлёт их всей группе; родитель перешлёт SIGTERM сам
         try:
-            previous[sig] = signal.signal(sig, handler)
+            previous[sig] = signal.signal(sig, action)
         except (ValueError, OSError):  # не главный поток — оставляем как есть
             continue
     try:
@@ -200,3 +329,10 @@ def graceful_signals() -> Iterator[None]:
                 signal.signal(sig, old)  # type: ignore[arg-type]
             except (ValueError, OSError):
                 pass
+        _depth[0] -= 1
+        if _depth[0] == 0:
+            # сессия закончилась штатно: страховочный таймер не должен убить меню / следующий прогон
+            _cancel()
+            STOP["since"] = None
+            STOP["crawl_done"] = False
+            stopflag.reset()

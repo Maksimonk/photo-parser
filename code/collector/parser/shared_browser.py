@@ -107,6 +107,86 @@ def read_devtools_port(user_data_dir: str, *, timeout: float = 15.0) -> int:
 # --- координатор: один браузер на всех -------------------------------------------------
 
 
+# одноразовые профили общего браузера (--no-profile) в $TMPDIR: ``photo-parser-tabs-<pid>-<случайное>``
+TEMP_PROFILE_PREFIX = "photo-parser-tabs-"
+# профиль старого вида (без pid в имени) и без замка Chromium — чей-то остаток, если старше суток
+STALE_PROFILE_SECONDS = 24 * 3600
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # PermissionError: процесс есть, но чужой
+        return True
+    return True
+
+
+def _profile_owner(path: str, name: str) -> Optional[int]:
+    """Pid владельца профиля: из имени (новый вид) или из замка Chromium ``SingletonLock`` → «host-PID»."""
+    rest = name[len(TEMP_PROFILE_PREFIX):]
+    head = rest.split("-", 1)[0]
+    if "-" in rest and head.isdigit():
+        return int(head)
+    try:
+        target = os.readlink(os.path.join(path, "SingletonLock"))
+    except OSError:
+        return None
+    tail = target.rsplit("-", 1)[-1]
+    return int(tail) if tail.isdigit() else None
+
+
+def profile_in_use(path: str) -> bool:
+    """Профиль Chromium открыт живым процессом: ``SingletonLock`` → «хост-PID» (чужой хост — занят)."""
+    import socket
+
+    try:
+        target = os.readlink(os.path.join(path, "SingletonLock"))
+    except OSError:
+        return False
+    host, _, pid = target.rpartition("-")
+    if not pid.isdigit():
+        return False
+    if host and host != socket.gethostname():
+        return True
+    return int(pid) != os.getpid() and _pid_alive(int(pid))
+
+
+def cleanup_stale_profiles(directory: Optional[str] = None, *, now: Optional[float] = None) -> int:
+    """Убрать свои одноразовые профили, чей процесс умер (SIGKILL не даёт их удалить на выходе).
+
+    Только каталоги с нашим префиксом; живой владелец (или не понять чей и моложе суток) — не трогаем.
+    Вернуть, сколько удалено."""
+    directory = directory or tempfile.gettempdir()
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        names = [n for n in os.listdir(directory) if n.startswith(TEMP_PROFILE_PREFIX)]
+    except OSError:
+        return 0
+    for name in names:
+        path = os.path.join(directory, name)
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        owner = _profile_owner(path, name)
+        if owner is not None:
+            if owner == os.getpid() or _pid_alive(owner):
+                continue
+        else:
+            try:
+                if now - os.stat(path).st_mtime < STALE_PROFILE_SECONDS:
+                    continue
+            except OSError:
+                continue
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            removed += 1
+    if removed:
+        print(f"[*] Удалено старых временных профилей браузера: {removed}")
+    return removed
+
+
 class SharedBrowserHost:
     """Браузер режима «вкладки». ``open`` → адрес в файле; ``pump`` — пока жив; ``restart`` после падения."""
 
@@ -140,9 +220,16 @@ class SharedBrowserHost:
         from .browser import browser_session
 
         user_data_dir = self.profile_dir
+        if user_data_dir and profile_in_use(user_data_dir):
+            # профиль держит другой Chromium (второй сбор --browsers, ручной запуск): не падаем —
+            # одноразовый профиль, а cookies — из базы (parser.cookie_jar)
+            print(f"[!] Профиль браузера {user_data_dir} занят другим Chromium — этот сбор идёт с одноразовым "
+                  "профилем; cookies сайтов берутся из базы")
+            user_data_dir = ""
         if not user_data_dir:
             # одноразовый профиль (--no-profile): свой каталог — из него читается порт
-            self.temp_dir = tempfile.mkdtemp(prefix="photo-parser-tabs-")
+            cleanup_stale_profiles()  # остатки сборов, убитых SIGKILL (сотни МБ каждый)
+            self.temp_dir = tempfile.mkdtemp(prefix=f"{TEMP_PROFILE_PREFIX}{os.getpid()}-")
             user_data_dir = self.temp_dir
         stack = ExitStack()
         try:
@@ -163,6 +250,7 @@ class SharedBrowserHost:
         except Exception:  # noqa: BLE001
             pass
         self._show_home()
+        self._load_cookies()
         self.generation += 1
         endpoint = f"http://127.0.0.1:{port}"
         write_endpoint(self.path, {"endpoint": endpoint, "generation": self.generation, "pid": os.getpid(),
@@ -187,12 +275,19 @@ class SharedBrowserHost:
         if self.page is None or self._closed:
             return
         now = time.monotonic()
-        if not force and now - self._board_at < BOARD_REFRESH_SECONDS:
+        headless = not self.headed
+        if headless and force:
+            return  # табличку без окна никто не видит — и сразу после старта печатать нечего
+        if not force and now - self._board_at < (HEADLESS_PROGRESS_SECONDS if headless else BOARD_REFRESH_SECONDS):
             return
         self._board_at = now
         stats = board_stats(config.db_path(), self.first_run, self.started)
         stats["tabs_open"] = self.worker_tabs()
         stats.update(pace or {})  # подбор числа вкладок и подъём упавших (D-101)
+        if headless:
+            # без окна табличка невидима: вместо запросов к базе раз в 3 с — строка прогресса раз в 5 мин
+            print(progress_line(stats), flush=True)
+            return
         try:
             self.page.evaluate("s => window.render && window.render(s)", stats)
         except Exception:  # noqa: BLE001
@@ -244,7 +339,35 @@ class SharedBrowserHost:
             return False
         return True
 
+    def _cookie_jar(self):
+        jar = getattr(self, "cookie_jar", None)
+        if jar is None:
+            from .cookie_jar import open_jar
+
+            jar = self.cookie_jar = open_jar()
+        return jar
+
+    def _load_cookies(self) -> None:
+        """Cookies из базы — в контекст общего браузера (как у настоящего Chrome: помнит сайты месяцами)."""
+        try:
+            self._cookie_jar().load(self.page.context)
+        except Exception as exc:  # noqa: BLE001 — без cookies сбор идёт, как раньше
+            print(f"[!] Cookies из базы не загружены: {type(exc).__name__}")
+
+    def save_cookies(self, *, force: bool = False) -> int:
+        """Cookies контекста — в базу: раз в минуту (``force`` — сразу, при чистом выходе)."""
+        if self.page is None or getattr(self, "_closed", False):
+            return 0
+        try:
+            jar = self._cookie_jar()
+            context = self.page.context
+            return jar.save(context) if force else jar.maybe_save(context)
+        except Exception:  # noqa: BLE001 — запись cookies не мешает сбору
+            return 0
+
     def _close_session(self) -> None:
+        if self.page is not None and not getattr(self, "_closed", False):
+            self.save_cookies(force=True)  # чистый выход/перезапуск: дописать cookies
         stack, self._stack = self._stack, None
         self.page = None
         if stack is not None:
@@ -274,6 +397,8 @@ class SharedBrowserHost:
 # --- сводка на первой вкладке ---------------------------------------------------------------
 
 BOARD_REFRESH_SECONDS = 3.0
+# без окна (headless) — строка прогресса в вывод, а не табличка
+HEADLESS_PROGRESS_SECONDS = 300.0
 # перезапусков общего браузера — не больше max_restarts за столько секунд
 RESTART_WINDOW_SECONDS = 30 * 60
 BOARD_ACTIVE_LIMIT = 12
@@ -299,6 +424,15 @@ def last_run_id(db_path: str) -> int:
         return 0
     finally:
         conn.close()
+
+
+def progress_line(stats: dict[str, Any]) -> str:
+    """Строка прогресса сбора вкладками (headless): страницы, фото, очередь, вкладки, время."""
+    if not stats.get("ok"):
+        return f"[*] Сбор идёт {int(stats.get('elapsed') or 0) // 60} мин; вкладок открыто {stats.get('tabs_open', 0)}"
+    return (f"[*] Прогресс: страниц {stats.get('parsed', 0)} (без контента {stats.get('failed', 0)}), "
+            f"фото {stats.get('saved', 0)}, в очереди {stats.get('queue', 0)}, "
+            f"вкладок {stats.get('tabs_open', 0)}, {int(stats.get('elapsed') or 0) // 60} мин")
 
 
 def board_stats(db_path: str, first_run: int, started: float) -> dict[str, Any]:

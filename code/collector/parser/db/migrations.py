@@ -786,6 +786,32 @@ def _010_queue_order(db: Database) -> None:
     LinkRepository(db).apply_queue_rules(None)
 
 
+# --- cookies браузера сбора (parser.cookie_jar): помнить сайты месяцами, как настоящий Chrome -----------
+# Только новая таблица (IF NOT EXISTS — повтор безвреден); существующие данные не трогаются. Откат —
+# DROP TABLE cookies (собранных данных в ней нет). expires — epoch-секунды, -1 — сессионная;
+# site — регистрируемый домен (предел 180 на сайт); last_access — для вытеснения давно не нужных.
+_COOKIES = (
+    """
+    CREATE TABLE IF NOT EXISTS cookies (
+        name        TEXT    NOT NULL,
+        domain      TEXT    NOT NULL,
+        path        TEXT    NOT NULL DEFAULT '/',
+        value       TEXT    NOT NULL DEFAULT '',
+        expires     REAL    NOT NULL DEFAULT -1,
+        http_only   INTEGER NOT NULL DEFAULT 0,
+        secure      INTEGER NOT NULL DEFAULT 0,
+        same_site   TEXT,
+        site        TEXT,
+        created_at  REAL,
+        last_access REAL,
+        updated_at  REAL,
+        PRIMARY KEY (name, domain, path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_cookies_site ON cookies(site)",
+    "CREATE INDEX IF NOT EXISTS idx_cookies_domain ON cookies(domain)",
+)
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
@@ -798,6 +824,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(8, "008_site_categories", _008_SITE_CATEGORIES),
     Migration(9, "009_punycode_keys", run=_009_punycode_keys, atomic=True),
     Migration(10, "010_queue_order_patterns", run=_010_queue_order, atomic=True),
+    Migration(11, "011_cookies", _COOKIES),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

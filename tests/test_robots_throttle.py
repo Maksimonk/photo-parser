@@ -136,7 +136,8 @@ def test_address_without_host_is_throttled_but_not_written_to_sites(db):
 
 
 def test_human_gap_makes_page_starts_irregular_and_slower():
-    """Человеческий темп (D-083): между страницами сайта — пауза домена плюс случайные 2…6 с."""
+    """Человеческий темп (D-083): один сайт подряд — после его страницы случайная пауза (не меньше паузы
+    домена; добавка считается от конца прошлой страницы, а не прибавляется к паузе)."""
     import random
 
     from parser import config
@@ -150,7 +151,7 @@ def test_human_gap_makes_page_starts_irregular_and_slower():
         starts.append(clock.now)
         t.release(d, ok=True)
     gaps = [b - a for a, b in zip(starts, starts[1:], strict=False)]
-    assert all(2.9 <= g <= 7.01 for g in gaps), gaps
+    assert all(1.99 <= g <= 6.01 for g in gaps), gaps
     assert len({round(g, 2) for g in gaps}) > 3  # не ровный шаг
-    assert config.human_page_gap(1.0) == (2.0, 6.0)
+    assert config.human_page_gap(1.0) == (config.HUMAN_GAP_MIN_SECONDS, config.HUMAN_GAP_MAX_SECONDS) == (6.0, 15.0)
     assert config.human_page_gap(0.0) is None and config.human_page_gap(1.0, fast=True) is None

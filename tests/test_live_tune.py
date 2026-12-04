@@ -23,7 +23,7 @@ def test_parse_values_and_errors():
     assert req.values == {"tabs": 4, "paused": True, "fast": False, "time_limit": 5400, "video": "frames",
                           "min_domain_delay": 1.5, "depth": None}
     assert req.pause_domains == ["a.ru", "b.ru"]
-    for bad, text in (("nope=1", "неизвестный параметр"), ("tabs=0", "не меньше 1"), ("tabs=65", "не больше 64"),
+    for bad, text in (("nope=1", "неизвестный параметр"), ("tabs=0", "не меньше 1"), ("tabs=101", "не больше 100"),
                       ("tabs=2.5", "целое"), ("paused=maybe", "on или off"), ("video=all", "ignore"),
                       ("tabs", "ключ=значение"), ("time_limit=soon", "30m"), ("pause_domains=", "домен")):
         with pytest.raises(ValueError, match=text):
@@ -115,7 +115,7 @@ def test_run_tuner_applies_page_settings_and_limits(tmp_path):
     live_tune.write_values(path, {}, reset=True)
     assert tuner.refresh()["max_pages"] == 200
     assert kwargs["humanize"] is True and kwargs["timeout_ms"] == 45000 and throttle.min_delay == 1.0
-    assert throttle.human_gap == (2.0, 6.0)
+    assert throttle.human_gap == (6.0, 15.0)  # config.HUMAN_GAP_MIN/MAX_SECONDS
 
 
 def test_throttle_min_delay_changes_on_the_fly():

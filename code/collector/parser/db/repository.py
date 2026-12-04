@@ -705,19 +705,26 @@ class RunRepository:
             (_now(), stats_json, run_id),
         )
 
-    def reconcile_stale(self, *, current_run: Optional[int] = None) -> list[int]:
+    def reconcile_stale(self, *, current_run: Optional[int] = None,
+                        reused_pids: Optional[set[int]] = None) -> list[int]:
         """``running`` без живого владельца → ``interrupted``, счётчики — по images.
 
         Вызывается под блокировкой сборщика: живой владелец может быть только сам
         текущий процесс. Строки с другого хоста трогаем, только если heartbeat
-        старше часа (общий диск между машинами).
+        старше часа (общий диск между машинами). ``reused_pids`` — pid этого компьютера, которые
+        живы, но прогоном не заняты (номер достался другому процессу): их строки — тоже без владельца.
         """
+        import socket
+
         stale: list[int] = []
+        host = socket.gethostname()
         for row in self.db.query_all("SELECT * FROM runs WHERE status = 'running'"):
             run_id = int(row["run_id"])
             if current_run is not None and run_id == current_run:
                 continue
-            if run_orphaned(row):
+            reused = bool(reused_pids) and row["pid"] is not None and int(row["pid"]) in reused_pids \
+                and (not row["host"] or row["host"] == host)
+            if reused or run_orphaned(row):
                 stale.append(run_id)
         for run_id in stale:
             counts = self.db.query_one(

@@ -2589,7 +2589,7 @@ def fetch_hires_candidates(page, urls: list[str], store: ImageStore, page_url: s
 
 
 # ожидание networkidle (реклама и счётчики часто не дают ему наступить)
-NETWORKIDLE_MS = 15000
+NETWORKIDLE_MS = 5000  # дольше не ждём: реклама и счётчики сеть не отпускают
 NETWORKIDLE_MAX_MS = 30000
 # множитель тайм-аутов при перегрузке сети (tabs_pace.congestion) — не больше
 TIMEOUT_FACTOR_MAX = 3.0
@@ -2958,6 +2958,7 @@ def _capture_page(
         level="ok",
     )
 
+    tabs_pace.mark("scrolled")  # итог страницы (F16): прокрутка и подписи кончились
     # вкладка не на своей странице (остановка застала её на чужой) — чужой DOM не читаем
     home = on_start_page(page, stay)
     dom_meta = collect_dom_image_meta(page) if home else None
@@ -2983,6 +2984,7 @@ def _capture_page(
         kinds.setdefault(found_url, kind)
     candidates = order_candidates(kinds, capture.seen_urls)
     phase("candidates")
+    tabs_pace.mark("candidates")
     if downloader is not None:
         _queue_page_candidates(page, capture, downloader, store, url, candidates, kinds,
                                budget_s=in_page_budget_s, skip_browser=stopped)
@@ -2997,6 +2999,7 @@ def _capture_page(
         print(f"[*] Догружено крупных версий: {extra}")
         if extra:
             activity_log("hires", url, f"extra={extra} candidates={len(candidates)}")
+    tabs_pace.mark("drained")  # итог страницы (F16): догрузка кандидатов кончилась
     _safe_emit_hrefs(page, on_hrefs)
     _drain_capture(capture)
     phase("inpage")

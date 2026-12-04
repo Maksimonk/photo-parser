@@ -567,7 +567,8 @@ def crawl_site(
             depth=depth,
             allow_reparse=bool(existing_row and existing_row["status"] == "parsed"),
             owner=owner,
-            lease_seconds=lease_seconds,
+            # число или функция: аренда по нынешним лимитам прокрутки (меняют на ходу, D-103)
+            lease_seconds=lease_seconds() if callable(lease_seconds) else lease_seconds,
             run_id=run_id,
             exclusive=worker_mode,
             per_site=per_site if worker_mode else None,
