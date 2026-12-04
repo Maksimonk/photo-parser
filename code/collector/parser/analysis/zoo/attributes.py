@@ -484,7 +484,8 @@ class FaceParsing:
         self.name = name
         # v2: + перекрытие лица (тип и доля) и тон кожи — старые ответы досчитываются по версии
         # teeth1: + видны ли зубы (класс «рот» разбора, D-083)
-        self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1/v2-occl-skin-teeth1"
+        # pad1: у края кадра кроп дополняется до квадрата, а не растягивается (ревью 4.12 п. 8)
+        self.version = f"{os.path.basename(model_path)}/yakhyo-v0.0.1/v2-occl-skin-teeth1/pad1"
         # тон кожи — способом, выбранным замером (demographics select, D-058); нет правила — как было
         from .. import demographics
 
@@ -505,7 +506,7 @@ class FaceParsing:
         return ctx._cache[key]
 
     def _segment(self, ctx: FaceContext) -> tuple[np.ndarray, tuple[int, int], float]:
-        crop, offset = ctx.crop(margin=0.4, square=True)
+        crop, offset = ctx.square_crop(margin=0.4)  # квадрат: один масштаб на обе оси
         size = 512
         rgb = cv2.cvtColor(cv2.resize(crop, (size, size)), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         rgb = (rgb - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
@@ -552,7 +553,7 @@ class FaceParsing:
         earring = float((seg == _C["ear_r"]).mean())
         out.append(Prediction.binary("piercing_visible", sigmoid((earring - 0.0008) / 0.0003)))
         out += occlusion_predictions(seg, inside, center[1], visible)
-        crop, _ = ctx.crop(margin=0.4, square=True)
+        crop, _ = ctx.square_crop(margin=0.4)  # тот же квадрат, что у маски разбора
         from .teeth import from_parsing
 
         out.append(from_parsing(crop, seg, _C["mouth"], (_C["u_lip"], _C["l_lip"])))
@@ -721,7 +722,7 @@ class CvHeuristics:
     """Свет, фон, тип изображения, цвет, несколько лиц — классика OpenCV, без обучения."""
 
     name = "cv"
-    version = "cv-heuristics-v2-color"
+    version = "cv-heuristics-v3-realfaces"  # v3: «несколько лиц» — только настоящие (ревью 4.12 п. 8)
     attributes = ("lighting", "background", "image_type", "color_mode", "multiple_faces")
 
     def predict(self, ctx: FaceContext) -> list[Prediction]:

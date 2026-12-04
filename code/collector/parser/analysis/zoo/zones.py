@@ -44,7 +44,7 @@ class FaceZones:
 
             self._occlusion = OfiqOcclusion(occlusion_path)
             self.version += f"+{os.path.basename(occlusion_path)}"
-        self.version += f"/{vis.VERSION}"
+        self.version += f"/{vis.VERSION}/pad1"  # квадратный кроп разбора у края кадра (ревью 4.12 п. 8)
         from ...quiet import quiet_native_stderr
         with quiet_native_stderr():  # служебные W0000-строки MediaPipe
             self._mesh = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
@@ -83,9 +83,10 @@ class FaceZones:
         if crop.size == 0 or min(crop.shape[:2]) < 32:
             return None
         seg, offset, _ = self._parsing.segment(ctx)
-        grid = vis.Grid.from_segmentation(seg, offset, (crop.shape[1], crop.shape[0]))
+        square, _ = ctx.square_crop(margin=0.4)  # тот же квадрат, что у разбора лица
+        grid = vis.Grid.from_segmentation(seg, offset, (square.shape[1], square.shape[0]))
         gh, gw = grid.labels.shape
-        grid.gray = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (gw, gh), interpolation=cv2.INTER_AREA)
+        grid.gray = cv2.resize(cv2.cvtColor(square, cv2.COLOR_BGR2GRAY), (gw, gh), interpolation=cv2.INTER_AREA)
         grid.occ = self.occlusion(ctx, grid)
         return grid
 

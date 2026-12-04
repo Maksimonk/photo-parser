@@ -1207,7 +1207,10 @@ class Pipeline:
             now = self.now()
             rules = self.rules or multimodel.load_rules(self.db)
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            contexts = [(int(f["face_id"]), FaceContext(bgr, _detection_from_row(f), face_count=len(faces)))
+            # «несколько лиц» — только настоящие лица (ревью 4.12 п. 8): ложные срабатывания детектора
+            # (узор, экран, «не лицо») и убранные вручную не считаются
+            real_count = sum(1 for f in faces if (f["reject_reason"] or "") not in NOT_REAL_FACES)
+            contexts = [(int(f["face_id"]), FaceContext(bgr, _detection_from_row(f), face_count=max(1, real_count)))
                         for f in faces]
             # модели «ворот» (разбор лица, окклюзия) — первыми: по видимой доле лица ложное
             # лицо отсеивается до остальных моделей

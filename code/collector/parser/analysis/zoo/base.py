@@ -87,6 +87,28 @@ class FaceContext:
         self._cache[key] = (crop, (x0, y0))
         return self._cache[key]
 
+    def square_crop(self, margin: float = 0.0) -> tuple[np.ndarray, tuple[int, int]]:
+        """Квадратный кроп лица с полем ``margin``; у края кадра недостающее дополняется чёрным, а не
+        обрезается (ревью 4.12 п. 8: обрезанный кроп модель растягивала по одной оси). Смещение (x, y)
+        левого верхнего угла — в координатах снимка, у края может быть отрицательным."""
+        key = f"square:{margin}"
+        if key in self._cache:
+            return self._cache[key]
+        d = self.detection
+        h, w = self.bgr.shape[:2]
+        side = max(1, int(round(max(d.w, d.h) * (1 + 2 * margin))))
+        x0 = int(round(d.x + d.w / 2.0 - side / 2.0))
+        y0 = int(round(d.y + d.h / 2.0 - side / 2.0))
+        x1, y1 = x0 + side, y0 + side
+        sx0, sy0, sx1, sy1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if sx1 <= sx0 or sy1 <= sy0:
+            crop = np.zeros((side, side) + self.bgr.shape[2:], dtype=self.bgr.dtype)
+        else:
+            crop = cv2.copyMakeBorder(self.bgr[sy0:sy1, sx0:sx1], sy0 - y0, y1 - sy1, sx0 - x0, x1 - sx1,
+                                      cv2.BORDER_CONSTANT, value=0)
+        self._cache[key] = (crop, (x0, y0))
+        return self._cache[key]
+
     def rgb(self) -> np.ndarray:
         if "rgb" not in self._cache:
             self._cache["rgb"] = cv2.cvtColor(self.bgr, cv2.COLOR_BGR2RGB)

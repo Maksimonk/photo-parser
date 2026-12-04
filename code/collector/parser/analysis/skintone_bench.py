@@ -114,6 +114,7 @@ class Measurer:
         if crop.size == 0 or min(crop.shape[:2]) < 32:
             return {m.tag: None for m in self.methods}
         seg, _, _ = self.parsing.segment(ctx)
+        crop, _ = ctx.square_crop(margin=0.4)  # маска разбора — по квадратному кропу (у края — дополнен)
         regions = skin_regions(crop, seg, self.classes)
         out: dict[str, Optional[list[float]]] = {}
         for wb in WB_MODES:
