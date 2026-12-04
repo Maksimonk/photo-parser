@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -238,7 +239,8 @@ def list_backups() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     if not os.path.isdir(folder):
         return out
-    for root, _dirs, files in os.walk(folder):
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.endswith(".partial")]  # недописанная копия обновления
         for name in files:
             path = os.path.join(root, name)
             if name.endswith((".tmp", "-wal", "-shm", ".json")):
@@ -279,11 +281,222 @@ def _busy_locks(kind: str) -> list[str]:
     return (["сбор"] if any_collecting() else []) + [label for label, path in checks if is_locked(path)]
 
 
-def restore_plan(source: str) -> dict[str, Any]:
-    """Проверить копию и сказать, что будет сделано. ``RestoreRefused`` — нельзя.
+# --- номера фото не выдаются повторно (решение владельца 04.12.2026) ------------------------------
+# images.image_id — «максимальный + 1» (без AUTOINCREMENT). После восстановления старой копии базы сбора
+# новые фото получили бы номера, на которые уже ссылаются analysis.sqlite и файлы raw_all/<номер>.*.
+# Поэтому: «потолок выданных» = максимум из прежней базы, базы анализа, имён файлов и записи вне баз
+# (data/database/image_id_high_water.json), и в восстановленную базу ставится строка-заглушка с этим
+# номером (download_status='deleted', адрес restore-placeholder:N) — следующий номер будет больше.
+# Заглушка убирается сама, как только появится настоящая строка с большим номером.
 
-    Проверки: файл есть и это база сбора или анализа; ``PRAGMA integrity_check`` = ok;
-    цепочка миграций копии — этого кода и не новее его (иначе код её не откроет)."""
+HIGH_WATER_FILENAME = "image_id_high_water.json"
+PLACEHOLDER_PREFIX = "restore-placeholder:"
+_NUMBERED_FILE = re.compile(r"^(\d+)(?:_\d+)?\.[A-Za-z0-9]+$")
+
+
+def high_water_path() -> str:
+    from . import config
+
+    return os.path.join(config.database_dir(), HIGH_WATER_FILENAME)
+
+
+def read_high_water() -> int:
+    try:
+        with open(high_water_path(), encoding="utf-8") as fh:
+            return int((json.load(fh) or {}).get("image_id") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def record_high_water(value: int) -> int:
+    """Запомнить «наибольший выданный номер фото» вне баз (только растёт). Возвращает записанное."""
+    value = max(int(value or 0), read_high_water())
+    path = high_water_path()
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"image_id": value, "at": datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return value
+
+
+def _max_of(path: Optional[str], queries: tuple[str, ...]) -> int:
+    if not path or not os.path.isfile(path):
+        return 0
+    best = 0
+    try:
+        conn = sqlite3.connect(_ro_uri(path), uri=True, timeout=30)
+    except sqlite3.Error:
+        return 0
+    try:
+        for sql in queries:
+            try:
+                row = conn.execute(sql).fetchone()
+            except sqlite3.Error:
+                continue
+            best = max(best, int(row[0] or 0) if row else 0)
+    finally:
+        conn.close()
+    return best
+
+
+def _max_numbered_file(folder: str) -> int:
+    best = 0
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                m = _NUMBERED_FILE.match(entry.name)
+                if m:
+                    best = max(best, int(m.group(1)))
+    except OSError:
+        pass
+    return best
+
+
+def issued_image_id_ceiling(*, collector_paths: tuple[Optional[str], ...] = (),
+                            analysis_paths: tuple[Optional[str], ...] = ()) -> int:
+    """Наибольший номер фото, который уже где-то выдан: базы сбора и анализа, файлы, запись вне баз."""
+    from . import config
+
+    best = read_high_water()
+    for path in collector_paths:
+        best = max(best, _max_of(path, ("SELECT MAX(image_id) FROM images",)))
+    for path in analysis_paths:
+        best = max(best, _max_of(path, ("SELECT MAX(image_id) FROM analysis_images",
+                                        "SELECT MAX(image_id) FROM faces")))
+    return max(best, _max_numbered_file(config.raw_all_dir()))
+
+
+def protect_image_ids(collector_path: str, ceiling: int) -> Optional[int]:
+    """Строка-заглушка с номером ``ceiling``, если в базе сбора номера ниже. Возвращает её номер или None."""
+    from .clock import stamp
+
+    conn = sqlite3.connect(collector_path, timeout=30)
+    try:
+        current = int(conn.execute("SELECT COALESCE(MAX(image_id), 0) FROM images").fetchone()[0])
+        if ceiling <= current:
+            return None
+        now = stamp()
+        url = f"{PLACEHOLDER_PREFIX}{ceiling}"
+        row: dict[str, Any] = {"image_id": ceiling, "source_url": url, "source_url_key": url,
+                               "download_status": "deleted", "source_type": "restore",
+                               "error": f"заглушка: номера до {ceiling} уже выданы до восстановления копии — не фото"}
+        # схема копии может быть старой (миграции — при следующем открытии): обязательные столбцы — по факту
+        info = conn.execute("PRAGMA table_info(images)").fetchall()
+        names = {r[1] for r in info}
+        row = {k: v for k, v in row.items() if k in names}
+        for _cid, name, col_type, notnull, default, _pk in info:
+            if name in row or not notnull or default is not None:
+                continue
+            kind = (col_type or "").upper()
+            row[name] = now if name.endswith("_at") and "TEXT" in kind else (0 if kind in ("INTEGER", "REAL") else "")
+        with conn:
+            conn.execute(f"INSERT OR IGNORE INTO images ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                         list(row.values()))
+        return ceiling
+    finally:
+        conn.close()
+
+
+def drop_passed_placeholders(collector_path: str) -> int:
+    """Убрать заглушки, выше которых уже есть настоящие строки (номер больше уже не нужен)."""
+    if not os.path.isfile(collector_path):
+        return 0
+    conn = sqlite3.connect(collector_path, timeout=30)
+    try:
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM images WHERE source_url_key LIKE ? AND image_id < (SELECT MAX(image_id) FROM images "
+                "WHERE source_url_key NOT LIKE ?)", (PLACEHOLDER_PREFIX + "%", PLACEHOLDER_PREFIX + "%"))
+        return int(cur.rowcount or 0)
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
+# --- связь баз сбора и анализа ---------------------------------------------------------------------
+
+
+def pair_link(collector_path: str, analysis_path: str) -> dict[str, int]:
+    """Связь пары баз (только чтение): ``orphans`` — строки анализа с номером, которого нет в базе сбора;
+    ``sha_mismatch`` — номер есть, но sha256 другой (лицо привязано к чужому снимку), без отбракованных;
+    ``rows`` — строк анализа с номером."""
+    out = {"orphans": 0, "sha_mismatch": 0, "rows": 0}
+    if not (os.path.isfile(collector_path) and os.path.isfile(analysis_path)):
+        return out
+    conn = sqlite3.connect(_ro_uri(collector_path), uri=True, timeout=30)
+    try:
+        conn.execute("ATTACH DATABASE ? AS a", (_ro_uri(analysis_path),))
+        out["rows"] = int(conn.execute(
+            "SELECT COUNT(*) FROM a.analysis_images WHERE image_id IS NOT NULL").fetchone()[0])
+        out["orphans"] = int(conn.execute(
+            "SELECT COUNT(*) FROM a.analysis_images x LEFT JOIN images i ON i.image_id = x.image_id "
+            "WHERE x.image_id IS NOT NULL AND i.image_id IS NULL").fetchone()[0])
+        out["sha_mismatch"] = int(conn.execute(
+            "SELECT COUNT(*) FROM a.analysis_images x JOIN images i ON i.image_id = x.image_id "
+            "WHERE COALESCE(x.source_kind, 'image') = 'image' AND x.status != 'rejected' "
+            "AND i.sha256 IS NOT NULL AND x.sha256 != i.sha256").fetchone()[0])
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return out
+
+
+def _has_rows(path: str, table: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    try:
+        conn = sqlite3.connect(_ro_uri(path), uri=True, timeout=30)
+    except sqlite3.Error:
+        return False
+    try:
+        return conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+_COPY_NAME = re.compile(r"^(?P<base>.+?\.sqlite)\.(?P<label>[A-Za-z][\w-]*)\.(?P<stamp>\d{8}T\d{6}Z)\.bak$")
+
+
+def find_partner(source: str, kind: str) -> Optional[str]:
+    """Копия другой базы «из того же момента»: соседний файл папки обновления или копия с той же меткой
+    (daily, pre-restore…) не дальше 6 часов. None — не нашлась."""
+    from . import config
+
+    other = os.path.basename(config.analysis_db_path() if kind == COLLECTOR_DB else config.db_path())
+    folder = os.path.dirname(os.path.abspath(source))
+    sibling = os.path.join(folder, other)
+    if os.path.basename(source) == os.path.basename(
+            config.db_path() if kind == COLLECTOR_DB else config.analysis_db_path()) and os.path.isfile(sibling):
+        return sibling
+    m = _COPY_NAME.match(os.path.basename(source))
+    if not m:
+        return None
+    moment = datetime.strptime(m.group("stamp"), "%Y%m%dT%H%M%SZ")
+    best: Optional[tuple[float, str]] = None
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    for name in names:
+        c = _COPY_NAME.match(name)
+        if not c or c.group("base") != other or c.group("label") != m.group("label"):
+            continue
+        gap = abs((datetime.strptime(c.group("stamp"), "%Y%m%dT%H%M%SZ") - moment).total_seconds())
+        if gap <= 6 * 3600 and (best is None or gap < best[0]):
+            best = (gap, os.path.join(folder, name))
+    return best[1] if best else None
+
+
+def _check_copy(source: str) -> dict[str, Any]:
+    """Проверки одной копии; ``RestoreRefused`` — нельзя."""
     from . import config
     from .analysis_db import ANALYSIS_MIGRATIONS
     from .db.migrations import MIGRATIONS
@@ -311,57 +524,133 @@ def restore_plan(source: str) -> dict[str, Any]:
             "check": check, "bytes": os.path.getsize(source)}
 
 
-def restore_backup(source: str, *, now: Optional[datetime] = None) -> dict[str, Any]:
-    """Вернуть базу из копии. Текущая база перед заменой сама копируется в
+def restore_plan(source: str, partner: Optional[str] = None) -> dict[str, Any]:
+    """Проверить копию (и копию второй базы — ``partner``) и сказать, что будет сделано.
+
+    Проверки: файл есть и это база сбора или анализа; ``PRAGMA integrity_check`` = ok; цепочка миграций
+    копии — этого кода и не новее его. Связь баз — по номеру и sha256 снимка: ``link`` — для пары копий
+    или для копии с текущей второй базой. ``needs_pair`` — вторая база есть и в ней данные, а пары нет:
+    восстановление одной базы без второй — только с ``force`` (решение владельца 04.12.2026)."""
+    from . import config
+
+    plan = _check_copy(source)
+    other_target = os.path.abspath(config.analysis_db_path() if plan["kind"] == COLLECTOR_DB else config.db_path())
+    plan["other_target"] = other_target
+    plan["partner"] = None
+    if partner:
+        second = _check_copy(partner)
+        if second["kind"] == plan["kind"]:
+            raise RestoreRefused(f"{partner}: это тоже копия {plan['kind']} — нужна копия второй базы")
+        plan["partner"] = second
+    collector = plan["source"] if plan["kind"] == COLLECTOR_DB else (
+        plan["partner"]["source"] if plan["partner"] else other_target)
+    analysis = plan["source"] if plan["kind"] == ANALYSIS_DB else (
+        plan["partner"]["source"] if plan["partner"] else other_target)
+    plan["link"] = pair_link(collector, analysis)
+    if plan["kind"] == COLLECTOR_DB and not plan["partner"]:
+        # номера, на которые анализ уже ссылается, а в копии их ещё нет: без защиты выдались бы снова
+        copy_max = _max_of(plan["source"], ("SELECT MAX(image_id) FROM images",))
+        plan["beyond_copy"] = _count_above(other_target, copy_max)
+    other_has_data = _has_rows(other_target, "analysis_images" if plan["kind"] == COLLECTOR_DB else "images")
+    plan["needs_pair"] = bool(other_has_data and not plan["partner"])
+    plan["suggested_partner"] = None if plan["partner"] else find_partner(plan["source"], plan["kind"])
+    return plan
+
+
+def _count_above(analysis_path: str, image_id: int) -> int:
+    if not os.path.isfile(analysis_path):
+        return 0
+    conn = sqlite3.connect(_ro_uri(analysis_path), uri=True, timeout=30)
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM analysis_images WHERE image_id > ?", (image_id,)).fetchone()[0])
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
+def _replace_from_copy(source: str, target: str, moment: datetime) -> Optional[str]:
+    """Заменить ``target`` копией ``source``: сначала страховочная копия текущей (откат отката)."""
+    safety = None
+    if os.path.isfile(target):
+        folder = _backups_dir(target)
+        os.makedirs(folder, exist_ok=True)
+        safety = os.path.join(folder, f"{os.path.basename(target)}.{RESTORE_SAFETY_LABEL}."
+                                      f"{moment.strftime('%Y%m%dT%H%M%SZ')}.bak")
+        vacuum_into(target, safety)  # с содержимым WAL: ничего из текущей базы не теряется
+    tmp = f"{target}.restore.tmp"
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    conn = sqlite3.connect(_ro_uri(source), uri=True)
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        conn.execute("VACUUM INTO ?", (tmp,))  # согласованная копия, без -wal копии
+    finally:
+        conn.close()
+    with open(tmp, "rb") as fh:
+        os.fsync(fh.fileno())
+    for suffix in ("-wal", "-shm"):
+        if os.path.exists(target + suffix):
+            os.remove(target + suffix)  # журнал старой базы к новому файлу не относится
+    os.replace(tmp, target)
+    return safety
+
+
+def restore_backup(source: str, *, partner: Optional[str] = None, force: bool = False,
+                   now: Optional[datetime] = None) -> dict[str, Any]:
+    """Вернуть базу (или пару баз) из копии. Текущая база перед заменой сама копируется в
     ``backups/<имя>.pre-restore.<UTC>.bak`` (откат отката), замена — атомарный rename.
 
-    Пока идёт сбор или анализ — отказ (``RestoreRefused``); на время замены замки сбора и
-    анализа берутся этим процессом, чтобы никто не начал писать посередине. После замены
-    база догоняет схему при первом открытии (обычные миграции, со своей копией)."""
+    Одна база без второй, когда во второй есть данные, — отказ без ``force``. После восстановления базы
+    сбора номера фото не выдаются повторно (заглушка с «потолком выданных», см. выше).
+    Пока идёт сбор или анализ — отказ (``RestoreRefused``); на время замены замки сбора и анализа
+    берутся этим процессом. После замены база догоняет схему при первом открытии (обычные миграции)."""
     from . import config
     from .analysis.config import lock_path as analysis_lock_path
     from .analysis.lock import AnalysisLockedError, analysis_lock
     from .analysis_background import follow_lock_path
     from .locks import LockBusy, ProcessLock
 
-    plan = restore_plan(source)
+    plan = restore_plan(source, partner)
+    if plan["needs_pair"] and not force:
+        hint = (f"восстановите пару: python -m scraper db restore {plan['source']} {plan['suggested_partner']} --yes"
+                if plan["suggested_partner"] else "укажите копию второй базы вторым файлом")
+        raise RestoreRefused(
+            f"восстановление только {'базы сбора' if plan['kind'] == COLLECTOR_DB else 'базы анализа'} без второй "
+            f"базы рассинхронизирует их (связь по номеру и sha256 фото): {hint}; или добавьте --force")
     busy = _busy_locks(plan["kind"])
     if busy:
         raise RestoreRefused(f"сейчас идёт: {', '.join(busy)} — остановите (python -m scraper stop) и повторите")
     moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    target = plan["target"]
+    jobs = [(plan["source"], plan["target"], plan["kind"])]
+    if plan["partner"]:
+        jobs.append((plan["partner"]["source"], plan["partner"]["target"], plan["partner"]["kind"]))
+    collector_target = os.path.abspath(config.db_path())
+    analysis_target = os.path.abspath(config.analysis_db_path())
+    safeties: dict[str, Optional[str]] = {}
+    placeholder = None
     try:
         with ProcessLock(config.collector_lock_path(), purpose="db restore"), \
                 ProcessLock(follow_lock_path(), purpose="db restore"), \
                 analysis_lock(analysis_lock_path(config.analysis_db_path())):
-            safety = None
-            if os.path.isfile(target):
-                folder = _backups_dir(target)
-                os.makedirs(folder, exist_ok=True)
-                safety = os.path.join(folder, f"{os.path.basename(target)}.{RESTORE_SAFETY_LABEL}."
-                                              f"{moment.strftime('%Y%m%dT%H%M%SZ')}.bak")
-                vacuum_into(target, safety)  # с содержимым WAL: ничего из текущей базы не теряется
-            tmp = f"{target}.restore.tmp"
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            conn = sqlite3.connect(_ro_uri(plan["source"]), uri=True)
-            try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-                conn.execute("VACUUM INTO ?", (tmp,))  # согласованная копия, без -wal копии
-            finally:
-                conn.close()
-            with open(tmp, "rb") as fh:
-                os.fsync(fh.fileno())
-            for suffix in ("-wal", "-shm"):
-                if os.path.exists(target + suffix):
-                    os.remove(target + suffix)  # журнал старой базы к новому файлу не относится
-            os.replace(tmp, target)
-            check = quick_check(target)
+            # потолок — до замены: прежние базы ещё на месте
+            ceiling = issued_image_id_ceiling(collector_paths=(collector_target,),
+                                              analysis_paths=(analysis_target,))
+            for src, target, kind in jobs:
+                safeties[kind] = _replace_from_copy(src, target, moment)
+            checks = {kind: quick_check(target) for _src, target, kind in jobs}
+            if any(kind == COLLECTOR_DB for _s, _t, kind in jobs) and checks.get(COLLECTOR_DB) == "ok":
+                restored_analysis = (analysis_target,) if os.path.isfile(analysis_target) else ()
+                ceiling = max(ceiling, issued_image_id_ceiling(analysis_paths=restored_analysis))
+                record_high_water(ceiling)
+                placeholder = protect_image_ids(collector_target, ceiling)
     except (LockBusy, AnalysisLockedError) as exc:
         raise RestoreRefused(f"база занята: {exc}") from exc
-    if check != "ok":
-        raise RuntimeError(f"{target}: после восстановления quick_check: {check} (прежняя база — {safety})")
-    return {**plan, "safety_copy": safety, "restored_check": check}
+    bad = {k: v for k, v in checks.items() if v != "ok"}
+    if bad:
+        raise RuntimeError(f"после восстановления quick_check: {bad} (прежние базы — {safeties})")
+    return {**plan, "safety_copy": safeties.get(plan["kind"]), "safety_copies": safeties,
+            "restored_check": checks[plan["kind"]], "id_placeholder": placeholder}
 
 
 def backup_daily(db_path: str, *, now: Optional[datetime] = None, keep_daily: int = 7,

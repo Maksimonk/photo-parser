@@ -135,7 +135,27 @@ def initialize_database(
     try:
         ensure_analysis_database()
         check_aligned_with_collector(db.path)
+        _check_sha_link(db.path)
     except BaseException:
         db.close()  # соединение со сбором не остаётся открытым, если база анализа не открылась
         raise
     return db
+
+
+def _check_sha_link(collector_path: str) -> None:
+    """Связь баз и по sha256 (п. 5 разбора 04.12.2026): номер фото есть в обеих, а снимок другой —
+    значит, номер выдан повторно (база восстановлена из копии) и лица привязаны к чужому фото."""
+    from ..db_maintenance import pair_link
+    from ..errors import report
+
+    analysis_path = config.analysis_db_path()
+    try:
+        link = pair_link(collector_path, analysis_path)
+    except Exception:  # noqa: BLE001 — проверка не мешает открыть базу
+        return
+    if link["sha_mismatch"]:
+        report("analysis_sha_mismatch", analysis_path,
+               f"{link['sha_mismatch']} строк анализа: номер фото есть в базе сбора, а sha256 другой "
+               "(номер выдан повторно?) — python -m scraper verify; восстановление — парой копий", quiet=True)
+        print(f"[!] базы не совпадают по sha256: {link['sha_mismatch']} лиц/снимков анализа привязаны к другим фото "
+              f"с тем же номером (подробно — {config.errors_log_path()})")
