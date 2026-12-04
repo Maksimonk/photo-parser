@@ -131,18 +131,23 @@
     $("#balCsv").href = "/api/balance.csv?" + query();
   }
 
+  // изменение во время загрузки не теряется: после ответа — ещё одна загрузка с последним состоянием
   async function load() {
-    if (S.loading) return;
-    S.loading = true;
+    if (S.loading) { S.again = true; return; }
+    S.loading = true; S.again = false;
     try {
-      const r = await fetch("/api/balance?" + query());
-      const doc = await r.json();
+      const r = await fetch("/api/balance?" + query(), {cache: "no-store"});
+      const doc = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
       if (!r.ok) throw new Error(doc.error || r.status);
+      if (S.again) return;  // ответ на прежние галки — сразу перезапрос (finally)
       if (doc.empty) { $("#balDims").innerHTML = `<div class="empty">${esc(doc.message)}</div>`; return; }
       S.doc = doc; render();
     } catch (e) {
       $("#balDims").innerHTML = `<div class="empty">Ошибка загрузки баланса: ${esc(e.message)}</div>`;
-    } finally { S.loading = false; }
+    } finally {
+      S.loading = false;
+      if (S.again) load();
+    }
   }
 
   function saveState() {

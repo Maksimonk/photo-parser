@@ -407,17 +407,20 @@ function toast(msg, bad) {
   const t = $("#toast"); t.textContent = msg; t.style.background = bad ? "var(--bad)" : "var(--ink)";
   t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), bad ? 4000 : 2400);
 }
-async function getJSON(url) {
-  const r = await fetch(url); const data = await r.json();
-  if (!r.ok) throw new Error(data.error || r.status); return data;
-}
+async function getJSON(url) { return PP.fetchJSON(url); }
 async function post(path, body) {
   if (!(await ensureReviewer())) throw new Error("не указано, кто проверяет");
   const r = await fetch("/api/review/" + path, {method: "POST",
     headers: {"Content-Type": "application/json", "X-Photo-Parser": "1"},
     body: JSON.stringify({...body, reviewer: reviewer()})});
-  const data = await r.json(); if (!r.ok) throw new Error(data.error || r.status); return data;
+  const data = await PP.readJSON(r); if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`); return data;
 }
+
+window.addEventListener("unhandledrejection", (e) => {
+  const r = e.reason;
+  if (r && r.name === "AbortError") return;
+  toast("Ошибка: " + ((r && r.message) || String(r)), true);
+});
 
 // --- диалог (подтверждение, ввод) --------------------------------------------------------------------
 let DLG = null;
@@ -617,7 +620,10 @@ function saveFoundState() {
               fSort: $("#fSort").value === "date" ? "" : $("#fSort").value, fDomain: p.domain || "", 
               fQ: p.min_quality || "", fAge: p.age_min || p.age_max ? `${p.age_min || ""}-${p.age_max || ""}` : "",
               fIta: p.ita_min || p.ita_max ? `${p.ita_min || ""}/${p.ita_max || ""}` : "",
-              fBlur: p.blur_min || p.blur_max ? `${p.blur_min || ""}/${p.blur_max || ""}` : "", fAttrs: F_ATTRS.filter((a) => p["a_" + a]).map((a) => a + ":" + p["a_" + a]).join(",")});
+              fBlur: p.blur_min || p.blur_max ? `${p.blur_min || ""}/${p.blur_max || ""}` : "", fAttrs: F_ATTRS.filter((a) => p["a_" + a]).map((a) => a + ":" + p["a_" + a]).join(","),
+              // строгий отбор и видимость (strict.js, visibility.js) — тоже в адресе: ссылка открывает то же самое
+              fFrame: p.min_frame || "", fSize: p.min_size || "", fSharp: p.min_sharp || "", fReview: p.review || "",
+              fVis: p.vis_min ? `${p.vis_min}:${p.vis_zone || "total"}` : ""});
 }
 function fillFoundControls(data) {
   const st = data.settings;
@@ -716,6 +722,7 @@ function foundTile(it) {
     <div class="fbtns">${pose}${drop}${manual}${window.strictButtons ? strictButtons(it) : ""}</div></div>`;
 }
 async function loadFound(reset) {
+  if (!SUMMARY) return;  // сводка (признаки, подписи) ещё не пришла — старт сам загрузит «Лица» после неё
   if (reset) { F.items = []; F.next = null; saveFoundState(); }
   const q = new URLSearchParams({...foundParams(), sort: $("#fSort").value, limit: 60});
   if (!reset && F.next) q.set("after", JSON.stringify(F.next));
@@ -800,6 +807,9 @@ $("#fExport").addEventListener("click", async () => {
   } catch (err) { toast("Выгрузка: " + err.message, true); }
   finally { $("#fExport").disabled = false; $("#fExport").textContent = "Выгрузить найденное (zip)"; }
 });
+// в адресе есть фильтры «Лиц» (fDomain, fSort, fFrame…): ссылка задаёт отбор целиком — запомненные в
+// браузере фильтры строгого отбора и видимости тогда не подмешиваются
+function foundLinkHasFilters() { return Object.keys(readState()).some((k) => /^f[A-Z]/.test(k) && k !== "fView"); }
 function restoreFoundState(st) {
   if (st.fStatus && F_STATUS[st.fStatus]) F.status = st.fStatus;
   if (st.fView === "table") { F.view = "table"; $("#fView").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.v === "table")); }
@@ -1161,19 +1171,32 @@ function facesQuery(after) {
   if (after) q.set("after", JSON.stringify(after));
   return "/api/review/faces?" + q.toString();
 }
+// номер запроса: ответ на прежние фильтры не ляжет поверх новых (иначе «Подтвердить всё на странице»
+// сработало бы на чужом наборе лиц)
+const V_SEQ = PP.latest();
 async function loadFaces(reset) {
   V.loaded = true;
   writeState({attr: $("#vAttr").value, vValue: $("#vValue").value, vSource: $("#vSource").value,
               vVerified: $("#vVerified").value, vSort: $("#vSort").value});
+  const seq = V_SEQ.next();
+  const url = facesQuery(reset ? null : V.next);
+  V.loading = true;
   let data;
-  if (!reset && V.prefetched && V.prefetched.key === JSON.stringify(V.next)) data = V.prefetched.data;
-  else data = await getJSON(facesQuery(reset ? null : V.next));
+  try {
+    // заранее загруженная страница — только если её запрос в точности этот (те же фильтры и место)
+    if (V.prefetched && V.prefetched.url === url) data = V.prefetched.data;
+    else data = await getJSON(url);
+  } finally { if (V_SEQ.current(seq)) V.loading = false; }
+  if (!V_SEQ.current(seq)) return;
   V.items = data.items; V.next = data.next; V.focus = 0; V.marked.clear(); V.attr = data.attribute;
   $("#vProgress").textContent = `проверено ${data.progress.verified} из ${data.progress.total}`;
   $("#vFacets").textContent = Object.entries(data.facets).map(([k, n]) => `${vru(data.attribute, k)}: ${n}`).join(" · ");
   renderGrid(); V.prefetched = null;
   // следующая страница — заранее, чтобы переход был мгновенным
-  if (V.next) getJSON(facesQuery(V.next)).then((d) => V.prefetched = {key: JSON.stringify(V.next), data: d}).catch(() => {});
+  if (V.next) {
+    const nextUrl = facesQuery(V.next);
+    getJSON(nextUrl).then((d) => { if (V_SEQ.current(seq)) V.prefetched = {url: nextUrl, data: d}; }).catch(() => {});
+  }
 }
 function tileHTML(it, i) {
   const verified = it.manual_value !== null && it.manual_value !== undefined;
@@ -1227,6 +1250,9 @@ async function undoLast() {
   } catch (e) { undoStack.push(last); toast(e.message, true); }
 }
 $("#vConfirmPage").addEventListener("click", async () => {
+  if (V.loading) { toast("Страница ещё загружается — подождите", true); return; }
+  const shown = V_SEQ.value;  // набор, который сейчас на экране
+  const attr = V.attr;
   const items = V.items.filter((it) => !V.marked.has(it.face_id) && it.value !== null && it.value !== undefined);
   if (!items.length) { toast("Подтверждать нечего"); return; }
   const by = {};
@@ -1237,8 +1263,11 @@ $("#vConfirmPage").addEventListener("click", async () => {
       Отмечено и не войдёт: ${V.marked.size}. Уже проверено вами: ${already}.<br><span class="hint">Отменить всю пачку — клавиша <kbd>Z</kbd>.</span>`,
     ok: `Подтвердить ${items.length}`});
   if (!ok) return;
+  // пока смотрели на окно, страница сменилась (фильтр, «дальше») — не подтверждать вслепую
+  if (!V_SEQ.current(shown) || V.loading || V.attr !== attr) { toast("Набор лиц на странице сменился — проверьте ещё раз", true); return; }
   try {
-    const r = await post("confirm", {face_ids: items.map((it) => it.face_id), attribute: V.attr});
+    // ровно показанные лица: номера — с экрана, признак — тот, по которому они показаны
+    const r = await post("confirm", {face_ids: items.map((it) => it.face_id), attribute: attr});
     undoStack.push({batch: r.undo});
     toast(`Подтверждено: ${r.confirmed}. Z — отменить всю пачку`); await loadSummary(); fillAttrSelect();
     V.prefetched = null; await loadFaces(false);  // заранее загруженная страница устарела (прогресс)
@@ -1539,12 +1568,16 @@ function cardZoom(img, wrap, view, face) {
   POSE.zoom = s;
 }
 let CARD_ALL_FACES = (() => { try { return localStorage.getItem("cardAllFaces") !== "0"; } catch (e) { return true; } })();
+// номер открытия окна: медленный ответ на прежнее лицо не перерисует окно следующего (и закрытое)
+const MODAL_SEQ = PP.latest();
 async function openFace(faceId, ids) {
   if (ids) FACE_NAV = {ids, i: ids.indexOf(faceId)};
   else if (!FACE_NAV || FACE_NAV.ids.indexOf(faceId) < 0) FACE_NAV = null;
   else FACE_NAV.i = FACE_NAV.ids.indexOf(faceId);
   const keepScroll = $("#modal").classList.contains("open") && $("#modalBox").dataset.face === String(faceId) ? $("#modal").scrollTop : 0;
+  const seq = MODAL_SEQ.next();
   const d = await getJSON("/api/review/face/" + faceId);
+  if (!MODAL_SEQ.current(seq)) return;
   const colors = ["#e11d48", "#2563eb", "#16a34a", "#d97706"];
   const sensitive = (n) => !!(attrSpec(n) || {}).sensitive;
   const rowOf = ([name, a]) => {
@@ -1713,7 +1746,9 @@ function faceStep(delta) {
   openFace(FACE_NAV.ids[i]);
 }
 async function openPerson(personId) {
+  const seq = MODAL_SEQ.next();
   const d = await getJSON("/api/review/person/" + personId);
+  if (!MODAL_SEQ.current(seq)) return;
   const chosen = new Set();
   const render = () => {
     $("#modalBox").dataset.face = "";
@@ -1751,6 +1786,7 @@ async function openPerson(personId) {
   render(); $("#modal").classList.add("open");
 }
 function closeModal() {
+  MODAL_SEQ.next();  // ответ, который ещё идёт, закрытое окно не откроет
   const wasFace = $("#modalBox").dataset.face;
   FACE_POSE = false; POSE.card = false;
   if (readState().photo) writeState({photo: ""});  // открыто по ссылке с главной — при обновлении страницы не открывать снова
@@ -1909,10 +1945,13 @@ async function openImageById(id) {
     toast(`Фото №${id} в базе нет`, true);
   } catch (e) { toast("Фото не открыть: " + e.message, true); }
 }
+const P_SEQ = PP.latest();
 async function loadPhotos(reset) {
   const q = new URLSearchParams({kind: P.kind, limit: 60});
   if (!reset && P.next) q.set("after", P.next);
+  const seq = P_SEQ.next();
   const data = await getJSON("/api/review/images?" + q);
+  if (!P_SEQ.current(seq)) return;
   P.items = reset ? data.items : P.items.concat(data.items); P.next = data.next;
   $("#pKinds").innerHTML = Object.entries(P_KINDS).map(([k, t]) =>
     `<button class="btn ${P.kind === k ? "active" : ""}" data-k="${k}">${esc(t)} (${data.counts[k] ?? 0})</button>`).join("");
@@ -2215,7 +2254,9 @@ function markPoseFace(wrap) {  // выбранное лицо — толстой
 }
 
 async function openPhoto(sha, opts = {}) {
+  const seq = MODAL_SEQ.next();
   const d = await getJSON("/api/review/image/" + sha);
+  if (!MODAL_SEQ.current(seq)) return;
   if (opts.pose) { POSE.on = true; lsSet("poseView", "1"); }
   POSE.off = {}; POSE.extra = false; POSE.card = false; POSE.zoom = 1;
   POSE.face = opts.face != null && d.faces.some((f) => f.face_id === opts.face) ? opts.face : null;
@@ -2397,7 +2438,7 @@ document.addEventListener("keydown", (e) => {
     : st.tab === "dups" ? "facedups" : "found";  // старый ручной разбор дублей убран (D-083)
     showTab(tab);
     if (/^\d+$/.test(st.photo || "")) openImageById(+st.photo);
-    setInterval(() => loadSummary().catch(() => {}), 30000);
+    setInterval(() => { if (document.visibilityState !== "hidden") loadSummary().catch(() => {}); }, 30000);
   } catch (e) { toast("Ошибка загрузки: " + e.message, true); }
 })();
 </script>

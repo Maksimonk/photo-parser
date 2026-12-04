@@ -169,3 +169,33 @@ def test_latest_counter_rejects_stale_answers(tmp_path):
     got = _js_json("""(() => { const s = PP.latest(); const a = s.next(); const b = s.next();
       return [s.current(a), s.current(b)]; })()""", tmp_path)
     assert got == [False, True]
+
+
+# --- «Разметка» ---------------------------------------------------------------------------------------
+
+def test_found_first_load_waits_for_summary_and_link_filters_win():
+    """Запомненный фильтр не запускает «Лица» раньше сводки и не стирает фильтры из ссылки (из «Баланса»)."""
+    for name in ("strict.js", "visibility.js"):
+        js = _read(name)
+        assert "setTimeout(() => loadFound" not in js, name  # раньше: запуск до сводки → ошибка, пустая сетка
+        assert "foundLinkHasFilters" in js, name
+    html = _read("review.html")
+    body = html[html.index("async function loadFound(reset) {"):]
+    assert body.splitlines()[1].strip().startswith("if (!SUMMARY) return;")
+    assert "fFrame: p.min_frame" in html and "fVis: p.vis_min" in html  # фильтры строгого отбора — в адресе
+
+
+def test_quick_check_confirms_only_the_shown_set():
+    """«Подтвердить всё на странице» — только показанные лица; устаревший ответ не подменяет страницу."""
+    html = _read("review.html")
+    load = html[html.index("async function loadFaces(reset) {"):html.index("function tileHTML(")]
+    assert "V_SEQ.next()" in load and "if (!V_SEQ.current(seq)) return;" in load
+    assert "V.prefetched.url === url" in load  # заранее загруженная страница — по адресу запроса
+    confirm = html[html.index('$("#vConfirmPage")'):html.index('$("#vNext")')]
+    assert "V_SEQ.current(shown)" in confirm and "if (V.loading)" in confirm
+    assert 'addEventListener("unhandledrejection"' in html
+
+
+def test_balance_keeps_changes_made_during_loading():
+    js = _read("balance.js")
+    assert "S.again = true" in js and "if (S.again) load();" in js
