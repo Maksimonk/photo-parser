@@ -281,3 +281,22 @@ def test_settings_change_triggers_full_recluster(adb, lfw_thresholds):
     # база, где персоны строились до D-NEW (отпечатка нет), — один полный проход
     adb.execute("DELETE FROM analysis_state WHERE key = ?", (C.SETTINGS_KEY,))
     assert C.recluster_reason(adb, cfg, now=5.0)
+
+
+def test_new_manual_decision_is_applied_by_next_pass(adb):
+    """Ответ «не тот же человек» на флаг пишет только ограничение — следующий проход пересоберёт персоны."""
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(6)
+    f1, f2 = add_face(adb, "n1", near(axis(1), rng)), add_face(adb, "n2", near(axis(1), rng))
+    cfg = SimpleNamespace(cluster_embedder="sface", threshold_for=lambda _m: 0.4)
+    C.recluster_all(adb, 0.4, max_faces=100, now=1.0)
+    assert C.recluster_reason(adb, cfg, now=2.0) is None
+    with adb.transaction():
+        constraint(adb, f1, f2, "different_person")
+    assert C.manual_violations(adb)["manual_apart_together"] == 1
+    assert "ручные решения" in C.recluster_reason(adb, cfg, now=3.0)
+    C.recluster_all(adb, 0.4, max_faces=100, now=4.0)
+    m = members(adb)
+    assert m[f1] != m[f2]
+    assert C.recluster_reason(adb, cfg, now=5.0) is None  # выполнено — больше не пересобирает

@@ -1067,6 +1067,12 @@ def recluster_reason(db: Database, cfg: Any, *, now: float) -> Optional[str]:
     want = settings_fingerprint(model, threshold)
     have = _load_settings(db)
     if have == want:
+        broken = {k: v for k, v in manual_violations(db).items() if v}
+        if broken:
+            names = {"manual_moved_elsewhere": "перенесённых лиц не на месте",
+                     "manual_apart_together": "пар «разные люди» в одной персоне",
+                     "manual_same_split": "групп «один человек» в разных персонах"}
+            return "ручные решения ещё не применены: " + ", ".join(f"{names[k]} {v}" for k, v in broken.items())
         return None
     if db.query_one("SELECT 1 AS x FROM face_person LIMIT 1") is None:
         # персон нет — пересобирать нечего; отпечаток запишет этап cluster (plan_image) той моделью,
@@ -1250,8 +1256,16 @@ def membership_problems(db: Database, model: Optional[str] = None) -> dict[str, 
         f"AND f.face_id NOT IN (SELECT face_id FROM face_person) "
         f"AND EXISTS (SELECT 1 FROM face_embeddings e WHERE e.face_id = f.face_id AND e.model_name = ?)", (model,))
     orphans = int(row["n"]) if row else 0
-    cons = load_identity_constraints(db)
-    moved = apart = 0
+    return {"ineligible_in_persons": ineligible, "eligible_outside": orphans, **manual_violations(db)}
+
+
+def manual_violations(db: Database, constraints: Optional[IdentityConstraints] = None) -> dict[str, int]:
+    """Где персоны расходятся с ручными решениями: перенесённое лицо не в своей персоне, лица
+    «разные люди» в одной персоне, группа «один человек» в разных персонах. Ручное решение,
+    записанное после последней кластеризации (флаг «тот же человек?», пара «не один человек»),
+    так и выглядит — его применит полная перекластеризация (``recluster_reason``)."""
+    cons = constraints if constraints is not None else load_identity_constraints(db)
+    moved = apart = split = 0
     if cons:
         where = _persons_of(db, cons._parent)
         moved = sum(1 for f, p in cons.pins.items() if f in where and where[f] != p)
@@ -1260,8 +1274,8 @@ def membership_problems(db: Database, model: Optional[str] = None) -> dict[str, 
             by_person[p].append(f)
         for faces in by_person.values():
             apart += sum(1 for i, a in enumerate(faces) for b in faces[i + 1:] if cons.cannot(a, b))
-    return {"ineligible_in_persons": ineligible, "eligible_outside": orphans, "manual_moved_elsewhere": moved,
-            "manual_apart_together": apart}
+        split = sum(1 for group in cons.groups() if len({where[f] for f in group if f in where}) > 1)
+    return {"manual_moved_elsewhere": moved, "manual_apart_together": apart, "manual_same_split": split}
 
 
 def prune_empty_persons(db: Database, person_ids: Iterable[int]) -> list[int]:
