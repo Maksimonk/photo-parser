@@ -249,6 +249,8 @@ def crawl_site(
     solo_since: Optional[float] = None,
     batch_id: Optional[int] = None,
     yield_turn: Optional[Callable[[], bool]] = None,
+    tune: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None,
+    pause_step_seconds: float = 2.0,
 ) -> CrawlStats:
     """Сначала стартовая страница (фото + сбор ссылок), потом unparsed.
 
@@ -298,6 +300,10 @@ def crawl_site(
     ``CrawlInterrupted`` (диск, лимит времени) возвращает ссылку в очередь и
     останавливает обход. ``BrowserCrashed`` передаётся в ``on_browser_crash``:
     True — браузер перезапущен, продолжаем; иначе обход останавливается.
+    ``tune()`` — параметры на ходу (D-103), перед каждой ссылкой: ``per_site``, ``max_pages``,
+    ``crawl_depth``, ``time_left`` (секунд до лимита, None — без лимита), ``paused`` — пока True,
+    новые ссылки не берутся (шаг ``pause_step_seconds``; ``stop``, лимит времени и уступка вкладки
+    по-прежнему действуют).
     """
     show_known = resolve_log_known_links(log_known_links)
     start_url = urls.stored_http_url(start_url)
@@ -632,7 +638,51 @@ def crawl_site(
             batch_id=batch_id,
         )
 
-    while stats.pages < max_pages and (crawl_depth >= 1 or queue_only or resume):
+    paused_said = False
+
+    def apply_tune() -> bool:
+        """Параметры на ходу; пауза — ждать здесь. True — обход заканчивается (стоп, уступка вкладки)."""
+        nonlocal per_site, max_pages, crawl_depth, deadline, paused_said
+        while True:
+            try:
+                values = tune() or {}
+            except Exception as exc:  # noqa: BLE001 — файл на ходу не роняет обход
+                report("live_tune", current_domain, f"{type(exc).__name__}: {exc}")
+                return False
+            if values.get("per_site") is not None:
+                per_site = max(1, int(values["per_site"]))
+            if values.get("max_pages") is not None:
+                max_pages = max(1, int(values["max_pages"]))
+            if values.get("crawl_depth") is not None:
+                crawl_depth = max(0, int(values["crawl_depth"]))
+            if "time_left" in values:
+                left = values["time_left"]
+                deadline = None if left is None else time.monotonic() + float(left)
+            if not values.get("paused"):
+                if paused_said:
+                    print("[*] Пауза снята — продолжаю сбор")
+                    activity_log("crawl_resume", current_domain, "пауза снята")
+                    paused_said = False
+                return False
+            if not paused_said:
+                print("[*] Сбор на паузе (параметры на ходу): новые ссылки не беру, вкладка ждёт; "
+                      "продолжить — python -m scraper tune paused=off")
+                activity_log("crawl_pause", current_domain, "пауза на ходу", level="warn")
+                paused_said = True
+            if timed_out():
+                return False  # лимит времени идёт и в паузе: обход закончится ниже
+            if stop and stop():
+                return False
+            if yield_turn is not None and yield_turn():
+                stats.yielded = True
+                return True
+            time.sleep(pause_step_seconds)
+
+    while True:
+        if tune is not None and apply_tune():
+            break
+        if not (stats.pages < max_pages and (crawl_depth >= 1 or queue_only or resume)):
+            break
         if timed_out():
             print("[*] Лимит времени прогона исчерпан")
             activity_log(

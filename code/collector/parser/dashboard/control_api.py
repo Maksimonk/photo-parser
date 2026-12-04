@@ -204,6 +204,75 @@ def _category_choices() -> tuple[tuple[str, str], ...]:
 
 _CATEGORY_CHOICES = _category_choices()
 _DOMAIN_RE = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+"
+# список доменов через запятую / пробел / с новой строки (пауза сайтов на ходу, D-103)
+_DOMAINS_RE = rf"{_DOMAIN_RE}([\s,;]+{_DOMAIN_RE})*"
+
+# --- параметры идущего сбора на ходу (D-103) ---
+_ONOFF = (("", "не менять"), ("on", "вкл"), ("off", "выкл"))
+_TUNE_COLLECTS = (("", "все идущие сборы"), ("1", "сбор 1 — основной"),
+                  *((str(n), f"сбор {n}") for n in range(2, 17)))
+
+
+def _tune_params() -> tuple[Param, ...]:
+    keep = "не менять"
+    return (
+        Param("collect", "choice", "Какой сбор", "номера — как в python -m scraper tune --show; обычно идёт один",
+              choices=_TUNE_COLLECTS),
+        Param("tabs", "int", "Вкладок (максимум)", "сколько вкладок может работать сразу; уменьшили — лишние "
+              "доделают страницу и закроются", minimum=1, maximum=64, placeholder=keep),
+        Param("auto_tabs", "choice", "Подбор вкладок по скорости", "выкл — сразу все вкладки", choices=_ONOFF),
+        Param("per_site", "int", "Страниц одного сайта одновременно", minimum=1, maximum=64, placeholder=keep),
+        Param("time_limit", "int", "Лимит времени от начала сбора, с", "0 — без лимита", minimum=0,
+              maximum=30 * 24 * 3600, placeholder=keep),
+        Param("max_pages", "int", "Страниц за прогон (на вкладку)", minimum=1, maximum=1_000_000, placeholder=keep),
+        Param("max_images", "int", "Фото за прогон", "0 — без предела", minimum=0, maximum=100_000_000,
+              placeholder=keep),
+        Param("depth", "int", "Глубина обхода", minimum=0, maximum=1000, placeholder=keep),
+        Param("paused", "choice", "Пауза всего сбора", "пауза — вкладки доделывают страницу и ждут, не закрываясь; "
+              "лимит времени идёт; «Остановить сбор» работает", choices=(("", "не менять"), ("on", "поставить на паузу"),
+                                                                        ("off", "продолжить"))),
+        Param("fast", "choice", "Быстро (без человеческих пауз)", choices=_ONOFF),
+        Param("scroll", "choice", "Скроллить страницу", choices=_ONOFF),
+        Param("scroll_passes", "int", "Проходов скролла", minimum=1, maximum=20, placeholder=keep),
+        Param("max_scroll_seconds", "int", "Секунд скролла на страницу", minimum=0, maximum=4 * 3600,
+              placeholder=keep),
+        Param("captcha_timeout", "int", "Ждать капчу, с", "0 — без предела", minimum=0, maximum=24 * 3600,
+              placeholder=keep),
+        Param("video", "choice", "Видео", choices=(("", "не менять"), ("ignore", "пропускать"),
+                                                   ("frames", "кадры с лицами"))),
+        Param("page_timeout", "int", "Тайм-аут открытия страницы, с", "по умолчанию 45", minimum=5, maximum=600,
+              placeholder=keep),
+        Param("min_domain_delay", "float", "Пауза между страницами сайта, с", minimum=0, maximum=600,
+              placeholder=keep),
+        Param("pause_domains", "text", "Поставить сайты на паузу",
+              "домены через запятую; сразу для всех сборов, до снятия", pattern=_DOMAINS_RE,
+              placeholder="site.ru, other.ru"),
+        Param("resume_domains", "text", "Снять паузу с сайтов", "домены через запятую", pattern=_DOMAINS_RE,
+              placeholder="site.ru"),
+        Param("reset", "flag", "Вернуть всё как при запуске", "забыть изменения на ходу (паузу сайтов не снимает)"),
+    )
+
+
+def _tune_steps(values: dict[str, Any]) -> list[list[str]]:
+    """«Параметры идущего сбора»: ``tune ключ=значение … [--collect N] [--reset]``; ничего не выбрано — ``--show``."""
+    import re as _re
+
+    pairs = []
+    for p in _tune_params():
+        if p.name in ("collect", "reset"):
+            continue
+        value = values.get(p.name)
+        if value in (None, "", False):
+            continue
+        if p.name in ("pause_domains", "resume_domains"):
+            value = ",".join(x for x in _re.split(r"[\s,;]+", str(value)) if x)
+        elif isinstance(value, float):
+            value = f"{value:g}"
+        pairs.append(f"{p.name}={value}")
+    tail = (["--collect", values["collect"]] if values.get("collect") else []) + (["--reset"] if values.get("reset") else [])
+    if not pairs and not values.get("reset"):
+        return [["tune", "--show"]]
+    return [["tune", *pairs, *tail, "--show"]]
 
 KIND_LIST: tuple[Kind, ...] = (
     # --- сбор ---
@@ -261,6 +330,11 @@ KIND_LIST: tuple[Kind, ...] = (
                    "по одной на строку: адрес [минут] [старые_минут]; пусто — список очистится",
                    default_from="monitor_sites"),),
          build=lambda v: [["monitor", "set", "--lines", v.get("sites") or ""]]),
+    Kind("tune", "collect", "Параметры идущего сбора",
+         "Изменить на ходу, без перезапуска — со следующей страницы (python -m scraper tune): вкладки и подбор, "
+         "лимиты прогона, пауза всего сбора или отдельных сайтов, поведение страниц. Пустое поле — не менять. "
+         "Лимит времени считается от начала сбора.",
+         ("tune",), params=_tune_params(), build=_tune_steps),
     Kind("stop_collector", "collect", "Остановить сбор",
          "Мягко — после текущей страницы (как python -m scraper stop), кто бы его ни запустил: эта страница, "
          "меню или терминал. «Сразу» — текущая страница вернётся в очередь.",
@@ -597,8 +671,9 @@ def validate(kind: Kind, raw: Any) -> dict[str, Any]:
             value = "" if value is None else value
             if not isinstance(value, str):
                 raise ValueError(f"{p.label}: текст")
-            value = value.strip().lower() if p.pattern == _DOMAIN_RE else value.strip()
-            if value and (len(value) > 200 or not re.fullmatch(p.pattern, value)):
+            value = value.strip().lower() if p.pattern in (_DOMAIN_RE, _DOMAINS_RE) else value.strip()
+            limit = 5000 if p.pattern == _DOMAINS_RE else 200
+            if value and (len(value) > limit or not re.fullmatch(p.pattern, value)):
                 raise ValueError(f"{p.label}: не подходит ({p.placeholder or 'формат'})")
             values[p.name] = value or None
         elif p.kind == "urls":
@@ -844,6 +919,8 @@ def conflict_reason(kind: Kind, running: list[dict[str, Any]]) -> Optional[str]:
         return f"сначала дождитесь «{same[0]['title']}» — вместе нельзя"
     if kind.id == "stop_collector" and not collector:
         return "сбор сейчас не идёт — останавливать нечего"
+    if kind.id == "tune" and not collector:
+        return "сбор сейчас не идёт — менять нечего (для следующих сборов — «Настройки сбора»)"
     if kind.id in ("analyze", "follow"):
         if follow:
             return (f"фоновый анализ уже идёт (pid {follow.get('pid', '?')}) и сам досчитает новые фото; "

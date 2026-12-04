@@ -11,6 +11,7 @@
     add URL [URL …]   поставить ссылки в очередь, ничего не открывая
     watch             автосбор: следить за queue.txt и очередью, разбирать новое, спать без дела
     stop [--now]      мягко остановить идущий сбор / автосбор (после текущей страницы)
+    tune k=v …        параметры идущего сбора на ходу (вкладки, лимиты, пауза, сайты); --show — что сейчас
     import [FILE]     добавить ссылки из txt (по умолчанию queue.txt) в очередь
     retry-failed      вернуть failed/dead (и по флагам captcha/gone) в очередь
 
@@ -442,19 +443,22 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     previous = {}
     lock_path = config_lock_path()
     auto = workers > 1 and not getattr(ns, "fixed_tabs", False) and getattr(args, "auto_tabs", True) is not False
-    controller = None
-    reader = None
-    from . import tabs_pace
+    from . import live_tune, tabs_pace
     from .worker_pool import WorkerPool
 
     tabs_pace.remove_files(lock_path)  # журнал прошлого сбора с этим замком
-    if auto:
-        controller = tabs_pace.TabController(workers)
-        tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
-        reader = tabs_pace.PaceReader(tabs_pace.pace_path(lock_path))
+    # подбор выключен — разрешено сразу все; файл разрешения пишется всегда: число вкладок можно
+    # поменять на ходу (D-103), лишние вкладки уступают место по нему (over_limit)
+    controller = tabs_pace.TabController(workers, start=None if auto else workers)
+    if not auto:
+        controller.note = "подбор выключен: работают все вкладки"
+    tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
+    reader = tabs_pace.PaceReader(tabs_pace.pace_path(lock_path))
+    started_mono = time.monotonic()
     deadline = None
     if getattr(args, "time_limit_seconds", None):
-        deadline = time.monotonic() + float(args.time_limit_seconds)
+        deadline = started_mono + float(args.time_limit_seconds)
+    live = live_tune.LiveReader(live_tune.live_path(lock_path))
 
     def spawn(slot: int):
         db_flag = ["--db", ns.db] if ns.db else []
@@ -463,11 +467,14 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
 
     pool = WorkerPool(
         workers, spawn,
-        allowed=(lambda: controller.allowed) if controller is not None else None,
-        has_work=_work_probe(ns, args, since),
+        allowed=lambda: controller.allowed,
+        has_work=_work_probe(ns, args, since, live=live.values),
         deadline=deadline,
         exit_interrupted=collector_main.EXIT_INTERRUPTED,
     )
+    tuner = live_tune.CoordinatorTuner(live, pool=pool, controller=controller, workers=workers, auto=auto,
+                                       deadline=deadline, started=started_mono,
+                                       log=lambda line: print(line, flush=True))
 
     def forward(signum, frame):  # noqa: ARG001
         stopping["flag"] = True
@@ -479,15 +486,18 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
                 pass
 
     def step() -> None:
-        """Раз в полсекунды: скорость загрузки → разрешённые вкладки; упавшие — поднять."""
-        if controller is not None and reader is not None:
-            for record in reader.read():
+        """Раз в полсекунды: параметры на ходу; скорость загрузки → разрешённые вкладки; упавшие — поднять."""
+        if tuner.step():
+            tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
+        records = reader.read()
+        if tuner.auto:
+            for record in records:
                 controller.feed(record)
             before = controller.allowed
             if controller.decide() is not None:
                 tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
                 if controller.allowed != before:
-                    print(f"[*] Вкладок в работе: {controller.allowed} из {workers} — {controller.note}",
+                    print(f"[*] Вкладок в работе: {controller.allowed} из {controller.maximum} — {controller.note}",
                           flush=True)
                     activity_log("tabs_pace", f"{before}->{controller.allowed}", controller.note[:200])
         pool.poll()
@@ -499,7 +509,7 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     per_site = clamp_per_site(getattr(args, "per_site", None))
     what = "вкладок в одном браузере" if host is not None else "браузеров (окон)"
     pace_note = (f"; начинаю с {controller.allowed} и добавляю, пока страницы грузятся быстро и полностью "
-                 "(--fixed-tabs — сразу все)") if controller is not None else ""
+                 "(--fixed-tabs — сразу все)") if auto else ""
     print(f"[*] Запускаю {what}: до {workers} (страниц одного сайта сразу — не больше {per_site}; "
           f"одну ссылку двое не откроют; сайты — по очереди){pace_note}")
     activity_log("scraper_workers", "run", f"workers={workers} mode={mode} per_site={per_site} auto={auto}",
@@ -524,6 +534,7 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         if host is not None:
             host.close()
         tabs_pace.remove_files(lock_path)
+        live_tune.clear(lock_path)
         lock.release()
     if pool.respawned:
         print(f"[*] Упавших вкладок поднято заново: {pool.respawned}")
@@ -538,8 +549,9 @@ def config_lock_path() -> str:
     return config.collector_lock_path()
 
 
-def _work_probe(ns: argparse.Namespace, args: argparse.Namespace, since: float):
-    """«Новая вкладка найдёт ссылку прямо сейчас?» — те же условия, что у воркера (без захвата)."""
+def _work_probe(ns: argparse.Namespace, args: argparse.Namespace, since: float, *, live=None):
+    """«Новая вкладка найдёт ссылку прямо сейчас?» — те же условия, что у воркера (без захвата).
+    ``live()`` — параметры на ходу (D-103): глубина и «страниц одного сайта», пауза сбора."""
     from .settings import UNLIMITED_DEPTH
 
     whole = bool(getattr(args, "crawl_whole_site", False) or getattr(args, "same_domain_only", False))
@@ -552,13 +564,20 @@ def _work_probe(ns: argparse.Namespace, args: argparse.Namespace, since: float):
     def probe() -> bool:
         from .db import LinkRepository
 
+        values = live() if live is not None else {}
+        if values.get("paused"):
+            return False  # пауза: вкладки не поднимаются, пока её не снимут
+        want_depth = depth
+        if values.get("depth") is not None:
+            want_depth = UNLIMITED_DEPTH if whole and int(values["depth"]) == 0 else int(values["depth"])
+        want_site = int(values.get("per_site") or per_site)
         db = _open_db_read_only(ns.db)
         try:
             links = LinkRepository(db)
             allowed = links.seed_domains(batch_id) if whole else None
             # владелец «никто»: все живые аренды считаются чужими
-            return links.next_unparsed("", depth, min_depth=0, allowed_domains=allowed,
-                                       busy_owner="coordinator:probe", per_site=per_site,
+            return links.next_unparsed("", want_depth, min_depth=0, allowed_domains=allowed,
+                                       busy_owner="coordinator:probe", per_site=want_site,
                                        solo_since=since, batch_id=batch_id) is not None
         finally:
             db.close()
@@ -939,6 +958,103 @@ def cmd_stop(ns: argparse.Namespace) -> int:
         print(f"[*] За {int(ns.wait)} с ещё не остановился: дособирает страницу (или ждёт капчу). "
               "Сразу: python -m scraper stop --now")
     return EXIT_PROBLEMS if ns.wait else EXIT_OK
+
+
+def cmd_tune(ns: argparse.Namespace) -> int:
+    """Параметры идущего сбора на ходу (D-103): ``tune ключ=значение … [--collect N|all] [--show]``.
+
+    Значения — в ``<замок>.live.json`` каждого выбранного сбора; применяются со следующей страницы.
+    ``pause_domains`` / ``resume_domains`` — сразу в базе, для всех сборов.
+    """
+    from . import live_tune
+
+    _bootstrap()
+    try:
+        req = live_tune.parse_pairs(list(ns.pairs or []))
+    except ValueError as exc:
+        print(f"[!] {exc}")
+        return 2
+    collects = live_tune.running_collects()
+    code = EXIT_OK
+    changing = bool(req.values) or bool(ns.reset)
+    if changing:
+        if not collects:
+            print("[!] Сбор сейчас не идёт — менять нечего (параметры действуют только на идущий сбор; "
+                  "для следующих — настройки сбора)")
+            code = EXIT_PROBLEMS
+        else:
+            try:
+                chosen = live_tune.select(collects, ns.collect)
+            except ValueError as exc:
+                print(f"[!] {exc}")
+                return 2
+            for item in chosen:
+                before = dict(item["values"])
+                try:
+                    item["values"] = live_tune.write_values(live_tune.live_path(item["path"]), req.values,
+                                                            since=item.get("started_at"), reset=bool(ns.reset))
+                except OSError as exc:
+                    print(f"[!] Сбор {item['number']}: не записать {live_tune.live_path(item['path'])}: {exc}")
+                    code = EXIT_PROBLEMS
+                    continue
+                changes = live_tune.describe_changes(before, item["values"]) or ["без изменений"]
+                print(f"[+] Сбор {item['number']} (pid {item.get('pid') or '?'}, {item['purpose']}): "
+                      f"{'; '.join(changes)} — со следующей страницы")
+                activity_log("live_tune", item["path"], "; ".join(changes)[:300], level="ok")
+    if req.pause_domains or req.resume_domains:
+        db = _open_db(ns.db, verbose=False)
+        try:
+            if req.pause_domains:
+                live_tune.pause_domains(db, req.pause_domains)
+                print(f"[+] Сайты на паузе (для всех сборов, до снятия): {', '.join(req.pause_domains)}; "
+                      "открытая сейчас страница доделывается")
+            if req.resume_domains:
+                resumed = live_tune.resume_domains(db, req.resume_domains)
+                rest = [d for d in req.resume_domains if d not in resumed]
+                if resumed:
+                    print(f"[+] Пауза снята: {', '.join(resumed)}")
+                if rest:
+                    print(f"[*] Не были на паузе: {', '.join(rest)}")
+        finally:
+            db.close()
+    if ns.show or not (changing or req.pause_domains or req.resume_domains):
+        _show_tune(collects, ns.db)
+    return code
+
+
+def _show_tune(collects: list[dict[str, Any]], db_path: Optional[str] = None) -> None:
+    from . import live_tune, tabs_pace
+
+    if not collects:
+        print("[*] Сбор сейчас не идёт")
+    for item in collects:
+        since = item.get("started_at")
+        when = time.strftime("%d.%m %H:%M", time.localtime(float(since))) if since else "?"
+        print(f"[*] Сбор {item['number']}: pid {item.get('pid') or '?'}, {item['purpose']}, с {when}")
+        print(f"    на ходу: {live_tune.describe(item['values'])}")
+        if tabs_pace.read_allowed(tabs_pace.tabs_path(item["path"])) is not None:
+            try:
+                with open(tabs_pace.tabs_path(item["path"]), encoding="utf-8") as fh:
+                    state = json.load(fh)
+                print(f"    вкладок работает: {state.get('allowed', '?')} из {state.get('max', '?')} — "
+                      f"{state.get('note', '')}")
+            except (OSError, ValueError):
+                pass
+    try:
+        db = _open_db_read_only(db_path)
+    except Exception:  # noqa: BLE001 — базы нет / старая схема: паузы сайтов не покажем
+        db = None
+    if db is not None:
+        try:
+            paused = live_tune.paused_domains(db)
+        except Exception:  # noqa: BLE001
+            paused = []
+        finally:
+            db.close()
+        if paused:
+            print(f"[*] Сайты на паузе вручную: {', '.join(paused)} (снять: tune resume_domains=…)")
+    print("[*] Ключи: " + ", ".join(live_tune.known_keys())
+          + "; пустое значение (ключ=) — как при запуске; --reset — всё как при запуске")
 
 
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
@@ -1530,6 +1646,21 @@ def build_parser() -> argparse.ArgumentParser:
     stop.add_argument("--wait", type=float, default=60.0, metavar="SEC",
                       help="сколько ждать остановки (60; 0 — только попросить)")
     stop.set_defaults(func=cmd_stop)
+
+    tune = sub.add_parser(
+        "tune", help="параметры идущего сбора на ходу: tune tabs=4 paused=on … (--show — что сейчас)",
+        description="Изменить параметры идущего сбора без перезапуска — со следующей страницы. Ключи: "
+                    "tabs, auto_tabs, per_site, time_limit (от начала сбора; 0 — без лимита; 30m, 2h), "
+                    "max_pages, max_images, depth, paused, fast, scroll, scroll_passes, max_scroll_seconds, "
+                    "captcha_timeout, video (ignore|frames), page_timeout, min_domain_delay; "
+                    "pause_domains=a.ru,b.ru / resume_domains=… — пауза сайтов для всех сборов. "
+                    "Да/нет — on/off; пустое значение (ключ=) — как при запуске.")
+    tune.add_argument("pairs", nargs="*", metavar="ключ=значение")
+    tune.add_argument("--collect", default=None, metavar="N|all",
+                      help="какой сбор: номер (1 — основной, см. --show) или all (по умолчанию все идущие)")
+    tune.add_argument("--show", action="store_true", help="показать идущие сборы и их значения на ходу")
+    tune.add_argument("--reset", action="store_true", help="вернуть все значения к тем, с которыми сбор начинался")
+    tune.set_defaults(func=cmd_tune)
 
     serve = sub.add_parser("serve", help="дашборд и раздел «Разметка» в браузере (до Ctrl+C)")
     serve.add_argument("--port", type=int, default=None, help="порт (по умолчанию первый свободный)")

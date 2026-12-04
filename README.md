@@ -415,6 +415,30 @@ URL), разбираются **всегда**; ссылки, найденные 
 После любой остановки (кнопкой, «Прервать», Ctrl+C, остановкой службы, падением процесса) браузеры
 закрываются: сначала штатно между страницами, через 60 с — принудительно.
 
+## Параметры идущего сбора на ходу (D-103)
+
+Менять, не останавливая сбор, — со следующей страницы: `python -m scraper tune ключ=значение …` или в
+дашборде кнопка «Параметры на ходу» рядом с идущим сбором (задача «Параметры идущего сбора»; пустое поле —
+не менять).
+
+```bash
+python -m scraper tune --show                       # идущие сборы, значения на ходу, сайты на паузе
+python -m scraper tune tabs=4 auto_tabs=off         # максимум вкладок 4, сразу все (лишние доделают страницу)
+python -m scraper tune paused=on                    # пауза всего сбора; paused=off — продолжить
+python -m scraper tune time_limit=2h max_pages=500  # лимит времени — от начала сбора (0 — без лимита)
+python -m scraper tune fast=on page_timeout=90 min_domain_delay=3
+python -m scraper tune pause_domains=a.ru,b.ru      # сайты на паузу для всех сборов; resume_domains=… — снять
+python -m scraper tune depth= --collect 2           # пусто — как при запуске; --collect N — только сбор N
+python -m scraper tune --reset                      # всё как при запуске
+```
+
+Ключи: вкладки и подбор — `tabs`, `auto_tabs`, `per_site`; лимиты прогона — `time_limit`, `max_pages`,
+`max_images`, `depth`; пауза — `paused`; поведение страниц — `fast`, `scroll`, `scroll_passes`,
+`max_scroll_seconds`, `captcha_timeout`, `video` (`ignore` | `frames`), `page_timeout`, `min_domain_delay`.
+Да/нет — `on` / `off`. На паузе вкладки не закрываются и новых ссылок не берут; лимит времени идёт,
+«Остановить» работает. Значения живут до конца сбора (`<замок>.live.json`), новый сбор начинает с настроек.
+Сбор, запущенный до обновления программы, их не читает — перезапустите его.
+
 ## Критерии годных и удаления из базы (D-088)
 
 «Управление → **Критерии годных и удаления**» — таблица параметров, которые анализ уже посчитал:
@@ -724,6 +748,7 @@ python -m scraper add https://example.com/a example.com/b
 python -m scraper watch                       # --interval 60 --until 07:00 --recrawl-days 7
 python -m scraper stop                        # из другого окна: после текущей страницы
 python -m scraper stop --now                  # сразу (SIGTERM; страница вернётся в очередь)
+python -m scraper tune tabs=4 paused=on       # параметры идущего сбора на ходу (D-103; --show — что сейчас)
 
 # несколько браузеров параллельно (на одном домене по умолчанию одна страница за раз)
 python -m scraper run --workers 4

@@ -513,13 +513,15 @@
     for (const t of ours) {
       rows.push(`<div class="proc"><span class="st ${t.status}">${esc(STATUS[t.status] || t.status)}</span><span class="what"><b>${esc(t.title)}</b>`
         + ` <span class="muted small">с ${when(t.started_at)}, ${dur(taskSeconds(t))}</span></span>`
-        + `<button class="btn" data-view="${t.id}">Журнал</button></div>`);
+        + `<button class="btn" data-view="${t.id}">Журнал</button>`
+        + (t.conflict === "collector" && t.status === "running" ? ` <button class="btn" data-open="tune" title="Вкладки, лимиты, пауза, сайты — без перезапуска">Параметры на ходу</button>` : "")
+        + `</div>`);
     }
     const oursCollector = ours.some((t) => t.conflict === "collector");
     if (c.running && !oursCollector) {
       rows.push(`<div class="proc"><span class="st running">идёт</span><span class="what"><b>${c.purpose === "watch" ? "Автосбор" : "Сбор"}</b>`
         + ` <span class="muted small">запущен не отсюда (меню / терминал), pid ${esc(c.pid || "?")}${c.since ? ", с " + esc(c.since) : ""}</span></span>`
-        + `<button class="btn" data-ext="console">Терминал</button> <button class="btn danger" data-open="stop_collector">Остановить</button></div>`);
+        + `<button class="btn" data-ext="console">Терминал</button> <button class="btn" data-open="tune" title="Вкладки, лимиты, пауза, сайты — без перезапуска">Параметры на ходу</button> <button class="btn danger" data-open="stop_collector">Остановить</button></div>`);
     }
     const bg = a.background || {}, fg = a.foreground || {};
     if (bg.running) {
