@@ -239,36 +239,42 @@ def check_disk(ctx: dict[str, Any]) -> tuple[str, str, str]:
     return "ok", text, ""
 
 
-def _db_state(path: str) -> tuple[str, int]:
+def _db_state(path: str) -> tuple[str, set[int]]:
+    """(quick_check, набор применённых версий миграций) — только чтение."""
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
     try:
         verdict = conn.execute("PRAGMA quick_check").fetchone()[0]
         try:
-            version = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
+            versions = {int(r[0]) for r in conn.execute("SELECT version FROM schema_migrations")}
         except sqlite3.Error:
-            version = 0
-        return str(verdict), int(version or 0)
+            versions = set()
+        return str(verdict), versions
     finally:
         conn.close()
 
 
-def latest_versions() -> dict[str, int]:
+def known_versions() -> dict[str, set[int]]:
+    """Версии миграций, которые знает код: {база: набор}."""
     from .analysis_db import ANALYSIS_MIGRATIONS
-    from .db.migrations import LATEST_VERSION
+    from .db.migrations import MIGRATIONS
 
-    return {"сбор": LATEST_VERSION, "анализ": ANALYSIS_MIGRATIONS[-1].version}
+    return {"сбор": {m.version for m in MIGRATIONS}, "анализ": {m.version for m in ANALYSIS_MIGRATIONS}}
+
+
+def latest_versions() -> dict[str, int]:
+    return {label: max(versions) for label, versions in known_versions().items()}
 
 
 def check_databases(ctx: dict[str, Any]) -> tuple[str, str, str]:
     cfg = _config()
-    latest = latest_versions()
+    known_all = known_versions()
     parts, status, hints = [], "ok", []
     for label, path in (("сбор", cfg.db_path()), ("анализ", cfg.analysis_db_path())):
         if not os.path.isfile(path):
             parts.append(f"{label}: ещё нет (создастся при первом запуске)")
             continue
         try:
-            verdict, version = _db_state(path)
+            verdict, done = _db_state(path)
         except sqlite3.Error as exc:
             parts.append(f"{label}: не открывается ({exc})")
             status = "fail"
@@ -279,13 +285,17 @@ def check_databases(ctx: dict[str, Any]) -> tuple[str, str, str]:
             status = "fail"
             hints.append("восстановите базу из data/database/backups/")
             continue
-        known = latest[label]
-        if version > known:
-            parts.append(f"{label}: схема v{version}, код знает v{known} — код старее базы")
+        known = known_all[label]
+        version = max(done, default=0)
+        unknown = sorted(done - known)
+        missing = sorted(known - done) if done else []
+        if unknown:
+            parts.append(f"{label}: схема v{version}, в базе миграции {', '.join(f'v{v}' for v in unknown)}, "
+                         f"которых нет в коде (код знает до v{max(known)}) — код старее базы")
             status = "fail"
             hints.append("обновите код: python main.py --upgrade")
-        elif version < known:
-            parts.append(f"{label}: схема v{version} < v{known}")
+        elif missing:
+            parts.append(f"{label}: схема v{version}, не применены {', '.join(f'v{v}' for v in missing)}")
             status = "warn" if status == "ok" else status
             hints.append("миграции: python main.py --upgrade (или python -m scraper migrate)")
         else:
