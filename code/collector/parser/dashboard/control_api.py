@@ -139,7 +139,7 @@ def _crawl_params(*, workers: bool, force: bool, old_queue: bool = False) -> tup
               "откладывается, домен ставится на паузу", default=True, env="PHOTO_PARSER_ATTENDED"),
         Param("captcha_timeout", "int", "Ждать капчу, с", "пусто — 300; 0 — без предела",
               flag="--captcha-timeout", minimum=0, maximum=24 * 3600),
-        Param("fast", "flag", "Быстро", "без человеческих пауз (чтение страницы, 2…6 с между страницами сайта) — ждать только по факту сети", flag="--fast"),
+        Param("fast", "flag", "Быстро", "без человеческих пауз (чтение страницы, 6…15 с между страницами одного сайта) — ждать только по факту сети", flag="--fast"),
         Param("analysis", "choice", "Анализ лиц", "background — сам, параллельно со сбором; idle — анализ и поиск "
               "дублей ждут, пока идёт любой сбор, и досчитывают после (сбор быстрее)",
               flag="--analysis", choices=(("", "как в настройках"), ("background", "в фоне, параллельно"),

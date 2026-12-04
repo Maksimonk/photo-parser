@@ -24,8 +24,10 @@ RestartSec=10
 # не ошибка, перезапуск обязателен
 SuccessExitStatus=75
 RestartForceExitStatus=75
-# сбор, запущенный из дашборда, по SIGTERM дособирает страницу и выходит
-TimeoutStopSec=90
+# сборы из дашборда идут отдельными юнитами photo-parser-collect-* (systemd-run) и остановку службы
+# не ждут. Запасной путь без них (дочерние процессы службы): по SIGTERM сбор дособирает страницу и
+# выходит, страховочный срок — 45 мин (outcomes.STOP_SAFETY_SECONDS); обычно — секунды
+TimeoutStopSec=45min
 
 [Install]
 WantedBy=default.target
