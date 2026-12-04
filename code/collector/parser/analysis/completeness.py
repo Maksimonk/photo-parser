@@ -481,6 +481,10 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
         return [Item("persons", f"Персоны собраны не моделью личности ({cfg.cluster_embedder})",
                      cluster.persons_on_other_model(db, cfg.cluster_embedder), "cluster", unit="персон"),
                 Item("unclustered", "Годные лица без персоны", images, "cluster", detail=detail),
+                # контракт F1 (cluster.membership_problems): негодное лицо осталось в персоне — проход убирает
+                Item("ineligible_in_person", "Негодные лица в персонах",
+                     cluster.membership_problems(db, cfg.cluster_embedder)["ineligible_in_persons"], "cluster",
+                     unit="лиц"),
                 Item("best", "Лучший кадр персоны не пересчитан", cluster.best_shots_stale(db), "best",
                      unit="персон")]
 

@@ -183,3 +183,29 @@ def test_identity_model_missing_faces_wait_then_cluster_when_it_loads(env, monke
         assert completeness.audit(adb).get("identity_wait") is None
     finally:
         adb.close()
+
+
+def test_ineligible_face_left_in_a_person_is_counted_and_removed_by_a_pass(env):
+    from parser.analysis import completeness
+    from parser.analysis.config import AnalysisConfig
+
+    a = add_photo(env, "member", (320, 240), 37, [FakeFace(GOOD_BOX, 0)])
+    run(env)
+    [face] = faces_of(a.sha256)
+    assert face["person_id"] is not None
+    adb = _adb()
+    try:
+        model = adb.query_one("SELECT model_name FROM face_embeddings LIMIT 1")["model_name"]
+        # причина сменилась мимо этапа качества (старая версия, ручная правка базы) — лицо осталось в персоне
+        adb.execute("UPDATE faces SET reject_reason = 'too_small' WHERE face_id = ?", (face["face_id"],))
+        cfg = AnalysisConfig(cluster_embedder=model)
+        assert completeness.audit(adb, cfg).get("ineligible_in_person").count == 1
+    finally:
+        adb.close()
+    run(env, cfg=cfg, stages=("cluster", "best"))
+    assert faces_of(a.sha256)[0]["person_id"] is None
+    adb = _adb()
+    try:
+        assert completeness.audit(adb, cfg).get("ineligible_in_person").count == 0
+    finally:
+        adb.close()
