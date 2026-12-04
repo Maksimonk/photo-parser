@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from typing import Any, Callable, Optional
 
@@ -110,6 +111,22 @@ class MenuSession:
         self.images = None
         self.runs = None
         self.links = None
+
+
+def seed_url(raw: str) -> Optional[str]:
+    """Адрес, введённый руками: «iphones.ru» → ``https://iphones.ru``; без меток; не страница — ``None``."""
+    from .crawl import is_followable
+    from .urls import stored_http_url
+
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if "://" not in text:
+        if re.match(r"^[a-z][a-z0-9+.-]*:(?!\d)", text, re.IGNORECASE):
+            return None  # mailto:, javascript:, tel: … («host:8080» — порт, не схема)
+        text = "https://" + text.lstrip("/")
+    url = stored_http_url(text)
+    return url if is_followable(url) else None
 
 
 def _ask(prompt: str, default: str = "") -> str:
@@ -465,9 +482,12 @@ def run_menu(
                     run_settings_menu()
                 elif action == "capture":
                     settings = load_settings()
-                    url = _ask("URL")
-                    if not url:
+                    raw = _ask("URL")
+                    url = seed_url(raw)
+                    if not raw:
                         print("[!] URL пустой")
+                    elif not url:
+                        print(f"[!] Не адрес страницы: {raw} (пример: https://example.com/page)")
                     else:
                         args = make_capture_args(url=url)
                         settings.apply_to_args(args)

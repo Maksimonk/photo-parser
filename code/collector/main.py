@@ -477,6 +477,24 @@ def main() -> int:
         return 1
 
 
+def explicit_dests(ap: argparse.ArgumentParser, argv: list[str]) -> set[str]:
+    """Какие флаги заданы в командной строке явно (а не взяты по умолчанию): им settings.json не указ."""
+    saved = {id(action): action.default for action in ap._actions}
+    saved_defaults = dict(ap._defaults)
+    try:
+        for action in ap._actions:
+            action.default = argparse.SUPPRESS
+        ap._defaults.clear()
+        given, _extra = ap.parse_known_args(argv)
+    except SystemExit:
+        return set()
+    finally:
+        for action in ap._actions:
+            action.default = saved[id(action)]
+        ap._defaults.update(saved_defaults)
+    return set(vars(given))
+
+
 def _stdin_is_terminal() -> bool:
     try:
         return bool(sys.stdin) and sys.stdin.isatty()
@@ -487,6 +505,8 @@ def _stdin_is_terminal() -> bool:
 def _main() -> int:
     ap = build_parser()
     args = ap.parse_args()
+    if args.url and "://" not in args.url:
+        args.url = "https://" + args.url.strip().lstrip("/")  # «iphones.ru» → https://iphones.ru
     load_dotenv()
     install_console()
     config.ensure_data_layout()
@@ -632,7 +652,12 @@ def _main() -> int:
             explicit = {"depth": args.crawl_depth, "time": args.time_limit_seconds,
                         "whole": args.crawl_whole_site}
             settings = load_settings()
+            # явные флаги (--max-pages, --max-images, --headless, …) важнее settings.json
+            given = explicit_dests(ap, sys.argv[1:]) - {"crawl_depth", "crawl_whole_site", "url"}
+            kept = {dest: getattr(args, dest) for dest in given if hasattr(args, dest)}
             settings.apply_to_args(args)
+            for dest, value in kept.items():
+                setattr(args, dest, value)
             if explicit["time"] is not None:
                 args.time_limit_seconds = explicit["time"]
             if explicit["whole"]:
