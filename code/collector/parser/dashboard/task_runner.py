@@ -10,9 +10,14 @@
 * запускает шаги по очереди (``subprocess`` без shell, вывод — в ``<id>.log``), ненулевой код —
   остановка;
 * SIGTERM / SIGINT / SIGHUP пересылает текущему шагу (мягкая остановка: сбор дособирает
-  страницу, анализ продолжится следующим запуском);
+  страницу, анализ продолжится следующим запуском); «Остановить сразу» (``<id>.stop`` с
+  ``mode=now``) у задачи сбора — второй SIGTERM через 0,3 с, как ``scraper stop --now``;
+* журнал длинной задачи обрезает сам (хвост остаётся, все пишут в него с O_APPEND);
 * в конце пишет в ``<id>.json`` код выхода, время и итог (``done`` / ``failed`` / ``stopped`` /
-  ``warn``).
+  ``warn`` / ``interrupted`` — шаг убит сигналом не кнопкой).
+
+На Linux со службой systemd сервер запускает посредника сборов отдельным юнитом
+(``systemd-run --user``): окружение тогда приходит файлом ``<id>.env.json`` (0600, удаляется сразу).
 
 Сервер не ждёт задачу: закрыли дашборд — задача доработает, итог останется в файлах.
 """
@@ -33,6 +38,10 @@ except ImportError:  # pragma: no cover — Windows: замок только и�
     fcntl = None  # type: ignore[assignment]
 
 TASK_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+LOG_LIMIT = 32 * 1024 * 1024  # журнал задачи больше — обрезать до хвоста
+LOG_KEEP = 8 * 1024 * 1024
+LOG_CHECK_SECONDS = 30.0
+NOW_GAP = 0.3  # «сразу»: пауза между первым и вторым SIGTERM (как scraper stop --now)
 
 
 def _write_json(path: str, data: dict) -> None:
@@ -56,6 +65,50 @@ def _read_json(path: str) -> dict:
 def _say(log, text: str) -> None:
     log.write((text + "\n").encode("utf-8", "replace"))
     log.flush()
+
+
+def trim_log(path: str, *, limit: int = LOG_LIMIT, keep: int = LOG_KEEP) -> bool:
+    """Журнал больше ``limit`` — оставить последние ``keep`` байт (copytruncate на месте).
+
+    Шаг пишет в файл с O_APPEND: после ``truncate`` его следующая строка ляжет в новый конец.
+    Строки, дописанные между чтением хвоста и обрезкой, теряются — это доли секунды раз в десятки МБ.
+    """
+    try:
+        size = os.path.getsize(path)
+        if size <= limit:
+            return False
+        with open(path, "r+b") as fh:
+            fh.seek(size - keep)
+            tail = fh.read(keep)
+            cut = tail.find(b"\n")
+            if 0 <= cut < 4096:
+                tail = tail[cut + 1:]
+            head = (f"── [журнал обрезан {time.strftime('%d.%m %H:%M')}: убрано {size - len(tail)} байт начала, "
+                    f"дальше — последние {max(1, len(tail) // (1024 * 1024))} МБ]\n").encode("utf-8")
+            fh.seek(0)
+            fh.write(head + tail)
+            fh.truncate(len(head) + len(tail))
+        return True
+    except OSError:
+        return False
+
+
+def _load_env_file(path: str) -> None:
+    """Окружение задачи, запущенной через ``systemd-run`` (он не передаёт окружение дашборда)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            env = json.load(fh)
+    except (OSError, ValueError):
+        return
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    if isinstance(env, dict):
+        for key, value in env.items():
+            if isinstance(key, str) and isinstance(value, str) and key and "=" not in key:
+                os.environ[key] = value
 
 
 def _feed_input(proc: subprocess.Popen, path: str) -> None:
@@ -92,6 +145,13 @@ def main(argv: list[str]) -> int:
     folder, task_id = os.path.abspath(argv[1]), argv[2]
     base = os.path.join(folder, task_id)
     state_path = f"{base}.json"
+    _load_env_file(f"{base}.env.json")
+    if hasattr(os, "setsid"):
+        try:  # своя группа процессов: «Прервать» (killpg) достаёт шаг и воркеров
+            if os.getpgrp() != os.getpid():
+                os.setsid()
+        except OSError:
+            pass
     lock_fh = open(f"{base}.lock", "a+", encoding="utf-8")
     if fcntl is not None:
         try:
@@ -116,12 +176,21 @@ def main(argv: list[str]) -> int:
     child: list[subprocess.Popen] = []
     stopping = {"flag": False}
 
+    collector = state.get("soft_stop") == "collector"
+
     def forward(signum, _frame) -> None:  # noqa: ANN001
         stopping["flag"] = True
+        now = collector and _read_json(f"{base}.stop").get("mode") == "now"
         for proc in child:
             if proc.poll() is None:
                 try:
                     proc.send_signal(signal.SIGTERM)
+                    if now:
+                        # сбор по первому сигналу только ставит отметку и дособирает страницу (D-079);
+                        # второй — выйти сразу, страница вернётся в очередь (как scraper stop --now)
+                        time.sleep(NOW_GAP)
+                        if proc.poll() is None:
+                            proc.send_signal(signal.SIGTERM)
                 except (ProcessLookupError, OSError):
                     pass
 
@@ -151,7 +220,12 @@ def main(argv: list[str]) -> int:
         child[:] = [proc]
         state["child_pid"] = proc.pid
         _write_json(state_path, state)
-        code = proc.wait()
+        while True:
+            try:
+                code = proc.wait(timeout=LOG_CHECK_SECONDS)
+                break
+            except subprocess.TimeoutExpired:
+                trim_log(f"{base}.log")
         child.clear()
         if code not in ok_codes and code not in warn_codes:
             break
@@ -160,6 +234,14 @@ def main(argv: list[str]) -> int:
     stopped = os.path.isfile(stop_file) or stopping["flag"]
     if stopped:
         status = "stopped"
+    elif code < 0:
+        # шаг убит сигналом не кнопкой (OOM, kill из терминала, рестарт службы) — не «ошибка» без пояснения
+        status = "interrupted"
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = f"сигнал {-code}"
+        _say(log, f"── шаг завершён сигналом {name} извне (не кнопкой «Остановить»)")
     elif code in ok_codes:
         status = "done"
     elif code in warn_codes:
@@ -167,7 +249,7 @@ def main(argv: list[str]) -> int:
     else:
         status = "failed"
     words = {"done": "готово", "warn": "готово с предупреждениями", "stopped": "остановлено",
-             "failed": "ошибка"}
+             "failed": "ошибка", "interrupted": "прервано извне"}
     _say(log, f"── {words[status]}: код выхода {code}, {seconds:.0f} с")
     state = _read_json(state_path) or state
     state.update(status=status, exit_code=code, finished_at=time.time(), seconds=round(seconds, 1))
