@@ -235,6 +235,11 @@ def _read_urls_file(path: str) -> list[str]:
     return out
 
 
+# вставленная снова головная с таким статусом — сразу в очередь (robots/gone/blocked — нет: это ответ сайта
+# или ваш запрет, а не временная неудача)
+REOPEN_ON_PASTE = ("parsed", "failed", "dead", "captcha")
+
+
 def cmd_run(ns: argparse.Namespace) -> int:
     _bootstrap()
     db = _open_db(ns.db)
@@ -281,9 +286,10 @@ def cmd_run(ns: argparse.Namespace) -> int:
                 if ns.force:
                     links.reset_links(url=url)
                     again = state is not None
-                elif top_level and state == "parsed":
+                elif top_level and state in REOPEN_ON_PASTE:
                     # досбор (D-102): головную открыть заново — на ней могли появиться новые ссылки;
-                    # уже разобранные внутренние страницы сайта второй раз не открываются
+                    # уже разобранные внутренние страницы сайта второй раз не открываются. Не удалась
+                    # раньше (failed/dead/captcha) — вставили снова: сразу в очередь, попытки с нуля
                     links.reset_links(url=url)
                     again = True
                 reopened += again
