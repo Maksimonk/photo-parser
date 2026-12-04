@@ -1128,6 +1128,7 @@ class LinkRepository:
         self._pattern_refreshed: dict[str, tuple[float, int]] = {}
         # сколько ссылок последний add_discovered сразу положил в blocked (не страница / запрет)
         self.last_blocked = 0
+        self.last_blocked_urls: list[tuple[str, str]] = []
 
     # --- правила «не страница» (D-NEW) ------------------------------------------------------------
 
@@ -1222,12 +1223,14 @@ class LinkRepository:
         self._lang_cache.clear()
         to_block: list[tuple[str, int]] = []
         to_open: list[int] = []
+        # правила «не страница» — только к найденным обходом (depth > 0); снятый запрет владельца
+        # открывает ссылку любой глубины (как прежний reopen_unblocked)
         rows = self.db.query_all(
-            "SELECT link_id, url, domain, status, last_error FROM links WHERE depth > 0 AND "
-            f"(status IS NULL OR status IN ('failed', 'captcha', '{LINK_BLOCKED}'))")
+            "SELECT link_id, url, domain, depth, status, last_error FROM links WHERE "
+            f"(depth > 0 AND (status IS NULL OR status IN ('failed', 'captcha'))) OR status = '{LINK_BLOCKED}'")
         for row in rows:
             url = row["url"]
-            reason = self.not_page_reason(url, domain=row["domain"])
+            reason = self.not_page_reason(url, domain=row["domain"]) if int(row["depth"] or 0) > 0 else None
             note = link_rules.note(reason) if reason else None
             if row["status"] == LINK_BLOCKED:
                 err = str(row["last_error"] or "")
@@ -1414,6 +1417,7 @@ class LinkRepository:
 
         now = utcnow()
         self.last_blocked = 0
+        self.last_blocked_urls = []
         # что пришло: (адрес, ключ, источник, домен); повтор ключа в одном вызове — один раз
         items: list[tuple[str, str, str, str]] = []
         keys_seen: set[str] = set()
@@ -1503,6 +1507,7 @@ class LinkRepository:
                             "UPDATE links SET status = ?, last_error = ?, next_retry_at = NULL WHERE url_key = ?",
                             (LINK_BLOCKED, verdict[key], key))
                         self.last_blocked += 1
+                        self.last_blocked_urls.append((stored, verdict[key]))
                     elif unblocks(found):
                         self.db.execute(
                             "UPDATE links SET status = NULL, last_error = NULL WHERE url_key = ?", (key,))
@@ -1533,6 +1538,7 @@ class LinkRepository:
                 next_id += 1
                 if reason:
                     self.last_blocked += 1
+                    self.last_blocked_urls.append((stored, reason))
                 else:
                     inserted += 1
         return inserted
