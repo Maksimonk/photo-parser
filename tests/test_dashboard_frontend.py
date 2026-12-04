@@ -265,3 +265,16 @@ def test_nav_health_indicator_connection_and_hidden_tab():
     assert "fails !== 2" in js and "нет связи с дашбордом" in js
     assert "document.hidden ? 30000" not in js and "if (!document.hidden) timer = setTimeout(poll" in js
     assert "waitRestart()" in js and "location.reload()" in js and "обновление прервано" in js
+
+
+def test_found_mass_actions_and_go_to_number():
+    """«Лица»: отметить несколько плиток (Shift — подряд) → одно действие только к подходящим; Z отменяет всю
+    пачку; лицо или фото — по номеру (и #face=N в адресе)."""
+    html = _read("review.html")
+    assert 'id="fMass"' in html and "data-pick" in html and "function pickFace(id, on, range)" in html
+    assert "undoStack.push({multi: undo})" in html and "if (last.multi)" in html
+    for sel in ("button[data-drop]", 'button[data-pose="slight_turn"]', 'button[data-pose="frontal"]',
+                'button[data-sel="accept"]', 'button[data-sel="reject"]'):
+        assert sel in html, sel
+    assert 'id="goNum"' in html and "goFace(+st.face)" in html
+    assert 'querySelectorAll("nav button[data-tab]")' in html  # кнопка «Открыть» в строке разделов — не вкладка

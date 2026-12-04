@@ -167,6 +167,12 @@
     .ftile .fbtns { display: flex; gap: 4px; padding: 3px 5px 5px; flex-wrap: wrap; }
     .ftile .fbtns button { font-size: 11px; padding: 1px 6px; }
     .ftile .val { position: static; background: #333; }
+    .ftile .fpick { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; margin: 0; cursor: pointer; z-index: 1; }
+    .ftile.picked { border-color: #0969da; box-shadow: 0 0 0 2px #0969da; }
+    #fMass { position: sticky; bottom: 0; z-index: 5; background: var(--paper); border-top: 1px solid var(--line); padding: 6px 0; }
+    #fMass[hidden] { display: none; }
+    .gonum { margin-left: auto; display: flex; gap: 4px; align-items: center; padding: 4px 0; }
+    .gonum input { width: 86px; }
     .fattrs { display: contents; }
     table.ftable { width: 100%; background: var(--paper); font-family: inherit; }
     table.ftable td, table.ftable th { padding: 3px 6px; white-space: nowrap; }
@@ -216,6 +222,11 @@
   <button data-tab="photos">Фото</button>
   <button data-tab="base" title="Каждая собранная картинка: сайт и страница, размер, что показал анализ">База фото</button>
   <button data-tab="balance" title="Распределение лиц по полу, возрасту, этнической группе и тону кожи (оценки моделей), по сайтам">Баланс датасета</button>
+  <form class="gonum" id="goNum" title="Открыть карточку по номеру (номер лица — в подсказке плитки и в карточке, номер фото — в «Базе фото»)">
+    <select id="goKind" aria-label="Что открыть"><option value="face">лицо №</option><option value="photo">фото №</option></select>
+    <input id="goId" inputmode="numeric" pattern="[0-9]*" placeholder="номер" aria-label="Номер" autocomplete="off">
+    <button class="btn" type="submit">Открыть</button>
+  </form>
 </nav>
 <main>
   <section class="panel active" id="found">
@@ -242,6 +253,13 @@
       <button class="btn primary" id="fExport" title="Ровно найденные лица этого раздела со всеми фильтрами: кропы, таблицы, по желанию — исходные фото целиком">Выгрузить найденное (zip)</button>
     </div>
     <div class="grid" id="fGrid"></div>
+    <div class="bar" id="fMass" hidden>
+      <span id="fMassCount"></span>
+      <span class="groups" id="fMassBtns" style="margin:0"></span>
+      <button class="btn" id="fMassAll" title="Отметить все лица на экране">отметить все на экране</button>
+      <button class="btn" id="fMassNone">снять отметки</button>
+      <span class="hint">галочка в углу плитки; <kbd>Shift</kbd>+клик — отметить подряд</span>
+    </div>
     <div class="actions"><button class="btn" id="fNext">Ещё →</button></div>
   </section>
 
@@ -473,7 +491,7 @@ function writeState(patch) {
 let activeTab = "found";
 function showTab(name) {
   activeTab = name; writeState({tab: name});
-  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll("nav button[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === name));
   if (name === "found" && !F.loaded) loadFound(true);
   if (name === "label" && !Q.loaded) startQueue();
@@ -484,7 +502,7 @@ function showTab(name) {
   if (name === "base") loadBase(true);
   if (name === "verify" && !V.loaded) loadFaces(true);
 }
-document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+document.querySelectorAll("nav button[data-tab]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 $("#devLink").addEventListener("click", () => showTab("dev"));
 $("#devBack").addEventListener("click", () => showTab("found"));
 
@@ -584,7 +602,7 @@ function drawBox(wrap, img, b, color, label, extra = "") {
 }
 
 // ============================ «Лица»: годные лица, поиск и выгрузка ===========================================
-const F = {status: "good", items: [], next: null, loaded: false, data: null, seq: 0, view: "grid"};
+const F = {status: "good", items: [], next: null, loaded: false, data: null, seq: 0, view: "grid", picked: new Set(), lastPick: null};
 const F_STATUS = {good: "Годные", rejected: "Отклонённые", all: "Все"};
 // тон кожи, цвет глаз, этническая группа — оценка моделей по внешности (D-071: отбор и по ним)
 const F_ATTRS = ["gender", "age_group", "glasses", "face_mask", "headwear", "facial_hair", "expression", "teeth", "eyes",
@@ -711,8 +729,10 @@ function foundTile(it) {
     : (it.status === "near" || it.reject_reason === "pose_not_frontal") && !it.dup_hidden ? `<button class="btn" data-pose="frontal" title="Фильтр ошибся: это анфас — вернуть в годные">это анфас</button>` : "";
   const manual = it.manual_pose ? `<span class="hint">вы: ${esc(vru("head_pose", it.manual_pose))}</span>` : "";
   const drop = it.status !== "rejected" ? `<button class="btn" data-drop="1" title="Не выгружать это лицо (файл остаётся): не лицо, рисунок, статуя, экран…">не выгружать</button>` : "";
-  return `<div class="tile ftile" data-id="${it.face_id}">
-    <img loading="lazy" src="/face/${it.face_id}.jpg" alt="" title="Карточка лица №${it.face_id}">
+  const picked = F.picked.has(it.face_id);
+  return `<div class="tile ftile${picked ? " picked" : ""}" data-id="${it.face_id}">
+    <input type="checkbox" class="fpick" data-pick${picked ? " checked" : ""} title="Отметить для действия сразу с несколькими лицами" aria-label="Отметить лицо №${it.face_id}">
+    <img loading="lazy" src="/face/${it.face_id}.jpg" alt="Лицо №${it.face_id}" title="Карточка лица №${it.face_id}">
     ${angle ? `<span class="angle ${it.status === "near" ? "near" : ""}" title="поворот головы (угол от камеры)">${angle}</span>` : ""}
     ${it.is_best ? '<span class="tag" style="left:auto;right:3px" title="лучший кадр человека">лучший</span>' : ""}
     <div class="val"><span>${esc(who || "—")}</span><span>${esc(size)}</span></div>
@@ -723,7 +743,7 @@ function foundTile(it) {
 }
 async function loadFound(reset) {
   if (!SUMMARY) return;  // сводка (признаки, подписи) ещё не пришла — старт сам загрузит «Лица» после неё
-  if (reset) { F.items = []; F.next = null; saveFoundState(); }
+  if (reset) { F.items = []; F.next = null; F.picked.clear(); F.lastPick = null; saveFoundState(); }
   const q = new URLSearchParams({...foundParams(), sort: $("#fSort").value, limit: 60});
   if (!reset && F.next) q.set("after", JSON.stringify(F.next));
   const seq = ++F.seq;  // фильтры меняют быстро: ответ на прежний запрос не должен затереть новый
@@ -742,6 +762,7 @@ async function loadFound(reset) {
       : `<div class="empty">${F.status === "good" ? "Годных лиц с такими условиями нет. Ослабьте фильтры: поворот головы, признаки, сайт." : "Здесь пусто."}</div>`;
     $("#fNext").hidden = !F.next;
     $("#fExport").disabled = !data.total;
+    renderMass();
   } catch (e) { toast("Поиск: " + e.message, true); }
 }
 $("#fView").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
@@ -749,6 +770,8 @@ $("#fView").querySelectorAll("button").forEach((b) => b.addEventListener("click"
   writeState({fView: F.view === "grid" ? "" : F.view}); loadFound(true);
 }));
 $("#fGrid").addEventListener("click", async (e) => {
+  const pick = e.target.closest("input[data-pick]");
+  if (pick) { pickFace(+pick.closest(".ftile").dataset.id, pick.checked, e.shiftKey); return; }
   const row = e.target.closest("tr[data-id]");
   if (row) { openFace(+row.dataset.id, F.items.map((x) => x.face_id)); return; }
   const tile = e.target.closest(".ftile"); if (!tile) return;
@@ -773,6 +796,71 @@ $("#fGrid").addEventListener("click", async (e) => {
     return;
   }
   if (e.target.tagName === "IMG") openFace(id, F.items.map((x) => x.face_id));
+});
+// --- несколько лиц сразу (F14): отметить галочками → одно действие; применяется только к лицам,
+// у которых на плитке есть такая кнопка; Z — отменить всю пачку
+const MASS = [
+  {key: "drop", label: "не выгружать", sel: "button[data-drop]", done: "не будут выгружаться (файлы остаются)",
+    run: async (id) => { const r = await post("answer", {face_id: id, answers: [{check: "face_detection", action: "no"}]}); return {batch: r.undo}; }},
+  {key: "turn", label: "не анфас", sel: 'button[data-pose="slight_turn"]', done: "убраны из годных: не анфас",
+    run: async (id) => { await post("label", {face_id: id, attribute: "head_pose", value: "slight_turn"}); return {face_id: id, attribute: "head_pose"}; }},
+  {key: "frontal", label: "это анфас", sel: 'button[data-pose="frontal"]', done: "возвращены в годные: анфас",
+    run: async (id) => { await post("label", {face_id: id, attribute: "head_pose", value: "frontal"}); return {face_id: id, attribute: "head_pose"}; }},
+  {key: "accept", label: "всё же годное", sel: 'button[data-sel="accept"]', done: "возвращены в годные (ваше решение)",
+    run: async (id) => { await post("selection", {face_id: id, value: "accept"}); return {selection: id}; }},
+  {key: "reject", label: "не годно / подтвердить отказ", sel: 'button[data-sel="reject"]', done: "отказ подтверждён",
+    run: async (id) => { await post("selection", {face_id: id, value: "reject"}); return {selection: id}; }},
+];
+function pickFace(id, on, range) {
+  const ids = F.items.map((x) => x.face_id);
+  const targets = range && F.lastPick != null && ids.includes(F.lastPick)
+    ? ids.slice(Math.min(ids.indexOf(F.lastPick), ids.indexOf(id)), Math.max(ids.indexOf(F.lastPick), ids.indexOf(id)) + 1) : [id];
+  for (const x of targets) on ? F.picked.add(x) : F.picked.delete(x);
+  F.lastPick = id;
+  for (const tile of $("#fGrid").querySelectorAll(".ftile")) {
+    const p = F.picked.has(+tile.dataset.id);
+    tile.classList.toggle("picked", p);
+    const box = tile.querySelector("input[data-pick]"); if (box) box.checked = p;
+  }
+  renderMass();
+}
+function massTargets(act) {
+  return [...$("#fGrid").querySelectorAll(".ftile")].filter((t) => F.picked.has(+t.dataset.id) && t.querySelector(act.sel))
+    .map((t) => +t.dataset.id);
+}
+function renderMass() {
+  const n = [...F.picked].filter((id) => F.items.some((x) => x.face_id === id)).length;
+  $("#fMass").hidden = F.view !== "grid" || !F.items.length;
+  $("#fMassCount").innerHTML = n ? `Отмечено: <b>${n}</b>` : '<span class="muted">Отметьте лица галочкой в углу плитки</span>';
+  $("#fMassBtns").innerHTML = n ? MASS.map((a) => {
+    const k = massTargets(a).length;
+    return `<button class="btn" data-mass="${a.key}"${k ? "" : " disabled"} title="${k ? `Применится к ${k} из ${n}` : "Ни к одному из отмеченных не подходит"}">${esc(a.label)} (${k})</button>`;
+  }).join("") : "";
+  $("#fMassNone").hidden = !n;
+}
+$("#fMassAll").addEventListener("click", () => { F.items.forEach((x) => F.picked.add(x.face_id)); pickFace(F.items[0] ? F.items[0].face_id : 0, true, false); });
+$("#fMassNone").addEventListener("click", () => { F.picked.clear(); F.lastPick = null; pickFace(0, false, false); });
+$("#fMassBtns").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-mass]"); if (!btn) return;
+  const act = MASS.find((a) => a.key === btn.dataset.mass);
+  const ids = massTargets(act);
+  if (!ids.length) return;
+  if (!(await ensureReviewer())) return;
+  const ok = await dialog({title: `«${act.label}» — ${ids.length} лиц?`,
+    html: `Отмечено ${F.picked.size}, подходит к действию: <b>${ids.length}</b>.<br><span class="hint">Отменить всю пачку — клавиша <kbd>Z</kbd>.</span>`,
+    ok: `Применить к ${ids.length}`});
+  if (!ok) return;
+  const undo = [];
+  let failed = 0, lastErr = "";
+  $("#fMassBtns").querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  for (const [i, id] of ids.entries()) {
+    $("#fMassCount").textContent = `Сохраняю ${i + 1} из ${ids.length}…`;
+    try { undo.push(await act.run(id)); } catch (err) { failed += 1; lastErr = err.message; }
+  }
+  if (undo.length) undoStack.push({multi: undo});
+  toast(`${undo.length} лиц ${act.done}` + (failed ? `; не сохранилось: ${failed} (${lastErr})` : "") + ". Z — отменить пачку", Boolean(failed));
+  F.picked.clear(); F.lastPick = null;
+  summarySoon(); loadFound(true);
 });
 ["#fAngle", "#fReason", "#fDomain", "#fSort", "#fQuality", "#fAgeMin", "#fAgeMax", "#fItaMin", "#fItaMax", "#fBlurMin", "#fBlurMax"].forEach((sel) => $(sel).addEventListener("change", () => loadFound(true)));
 $("#fNext").addEventListener("click", () => loadFound(false));
@@ -1241,10 +1329,23 @@ async function confirmFocused() {
   // число подтверждается округлённым: возраст — до года
   await labelFocused(isNumeric(V.attr) && it.manual_value == null ? String(Math.round(+it.value)) : it.value);
 }
+async function undoOne(one) {
+  if (one.batch) return post("answer/undo", {undo: one.batch});
+  if (one.selection != null) return post("selection", {face_id: one.selection, value: null});
+  return post("undo", one);
+}
 async function undoLast() {
   const last = undoStack.pop(); if (!last) { toast("Отменять нечего"); return; }
   try {
-    if (last.batch) { const r = await post("answer/undo", {undo: last.batch}); toast(`Отменена пачка: ${r.labels} меток`); }
+    if (last.multi) {
+      const rest = [...last.multi];
+      while (rest.length) {
+        const one = rest[rest.length - 1];
+        try { await undoOne(one); rest.pop(); }
+        catch (err) { last.multi = rest; throw err; }  // что не отменилось — остаётся для следующего Z
+      }
+      toast(`Отменено: ${last.multi.length} лиц`);
+    } else if (last.batch) { const r = await post("answer/undo", {undo: last.batch}); toast(`Отменена пачка: ${r.labels} меток`); }
     else { await post("undo", last); toast("Отменено"); }
     summarySoon(); if (activeTab === "verify") loadFaces(true); if (activeTab === "found") loadFound(true);
   } catch (e) { undoStack.push(last); toast(e.message, true); }
@@ -1789,7 +1890,7 @@ function closeModal() {
   MODAL_SEQ.next();  // ответ, который ещё идёт, закрытое окно не откроет
   const wasFace = $("#modalBox").dataset.face;
   FACE_POSE = false; POSE.card = false;
-  if (readState().photo) writeState({photo: ""});  // открыто по ссылке с главной — при обновлении страницы не открывать снова
+  if (readState().photo || readState().face) writeState({photo: "", face: ""});  // открыто по ссылке с главной — при обновлении страницы не открывать снова
   if (PHOTO_DRAWER) { PHOTO_DRAWER.cancel(); PHOTO_DRAWER = null; }
   $("#modal").classList.remove("open"); $("#modalBox").dataset.face = "";
   // в карточке могли поставить метку — вопросы текущего лица очереди обновить
@@ -2422,6 +2523,19 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+// --- открыть лицо или фото по номеру -------------------------------------------------------------
+async function goFace(id) {
+  try { await openFace(id); }
+  catch (e) { toast(e.status === 404 ? `Лица №${id} нет` : "Лицо не открыть: " + e.message, true); }
+}
+$("#goNum").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const n = $("#goId").value.replace(/[^0-9]/g, "");
+  if (!n) { $("#goId").focus(); return; }
+  $("#goId").blur();
+  if ($("#goKind").value === "photo") openImageById(+n); else goFace(+n);
+});
+
 // ============================ старт =============================================================
 (async () => {
   try {
@@ -2438,6 +2552,7 @@ document.addEventListener("keydown", (e) => {
     : st.tab === "dups" ? "facedups" : "found";  // старый ручной разбор дублей убран (D-083)
     showTab(tab);
     if (/^\d+$/.test(st.photo || "")) openImageById(+st.photo);
+    if (/^\d+$/.test(st.face || "")) goFace(+st.face);
     setInterval(() => { if (document.visibilityState !== "hidden") loadSummary().catch(() => {}); }, 30000);
   } catch (e) { toast("Ошибка загрузки: " + e.message, true); }
 })();
