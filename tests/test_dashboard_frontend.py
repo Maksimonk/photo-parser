@@ -287,3 +287,10 @@ def test_review_drawing_works_with_touch_and_dialogs_are_marked():
     assert 'addEventListener("mousedown"' not in html
     assert "touch-action: none" in html
     assert 'id="modalBox" role="dialog" aria-modal="true"' in html and 'id="toast" role="status" aria-live="polite"' in html
+
+
+def test_agegender_panel_ignores_answer_for_previous_face():
+    js = _read("agegender.js")
+    body = js[js.index("function cardAgeGender("):js.index('panel.addEventListener("change"')]
+    first = body.index("await getJSON(`/api/agegender/face/${d.face_id}`)")
+    assert body.index("if (AG.token !== token) return;", first) < body.index("AG.data = first;")

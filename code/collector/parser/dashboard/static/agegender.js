@@ -42,13 +42,18 @@ function cardAgeGender(d, img, wrap, draw) {
   const paint = () => { if (AG.token !== token) return; panel.innerHTML = agPanel(); draw(); };
   panel.innerHTML = `<div class="hint">Разбор возраста и пола лица №${d.face_id}: загружаю…</div>`;
   (async () => {
-    try { AG.data = await getJSON(`/api/agegender/face/${d.face_id}`); } catch (e) { panel.innerHTML = `<div class="bad">${esc(e.message)}</div>`; return; }
+    // карточку могли сменить (←/→), пока шёл ответ: данные прежнего лица не должны лечь в новую
+    let first;
+    try { first = await getJSON(`/api/agegender/face/${d.face_id}`); }
+    catch (e) { if (AG.token === token) panel.innerHTML = `<div class="bad">${esc(e.message)}</div>`; return; }
+    if (AG.token !== token) return;
+    AG.data = first;
     paint();
     try {
       const full = await getJSON(`/api/agegender/face/${d.face_id}?live=1`);
       if (AG.token !== token) return;
       AG.data = full;
-    } catch (e) { if (AG.data) AG.data.live_error = e.message; }
+    } catch (e) { if (AG.token !== token) return; if (AG.data) AG.data.live_error = e.message; }
     paint();
   })();
   panel.addEventListener("change", async (e) => {
