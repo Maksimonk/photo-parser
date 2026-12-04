@@ -240,7 +240,8 @@ def list_backups() -> list[dict[str, Any]]:
     if not os.path.isdir(folder):
         return out
     for root, dirs, files in os.walk(folder):
-        dirs[:] = [d for d in dirs if not d.endswith(".partial")]  # недописанная копия обновления
+        # недописанная копия обновления; экспорт ручной разметки — не копия базы (восстанавливать из него нельзя)
+        dirs[:] = [d for d in dirs if not d.endswith(".partial") and d != LABELS_DIRNAME]
         for name in files:
             path = os.path.join(root, name)
             if name.endswith((".tmp", "-wal", "-shm", ".json")):
@@ -680,3 +681,190 @@ def backup_daily(db_path: str, *, now: Optional[datetime] = None, keep_daily: in
         raise RuntimeError(f"копия {dest} не прошла quick_check: {check}")
     removed = prune_daily_backups(db_path, keep_daily=keep_daily, keep_weekly=keep_weekly)
     return {"path": dest, "created": True, "check": check, "removed": removed}
+
+
+# --- экспорт ручной разметки (F10) ---------------------------------------------------------------
+
+LABELS_DIRNAME = "labels"
+LABELS_PREFIX = "analysis.labels."
+_LABELS_RE = re.compile(r"^analysis\.labels\.(\d{8}T\d{6}Z)\.sqlite$")
+# что разметил человек: таблица → условие отбора (None — все строки)
+LABEL_TABLES: tuple[tuple[str, Optional[str]], ...] = (
+    ("manual_labels", None),
+    ("manual_faces", None),
+    ("manual_best_face", None),
+    ("manual_face_constraints", None),
+    ("manual_person_assignments", None),
+    ("face_dup_decisions", "source = 'manual'"),
+    ("face_dup_face_decisions", "source = 'manual'"),
+    ("review_flags", "resolved_by LIKE 'manual:%'"),
+)
+_FACE_COLUMNS = ("face_id", "face_a", "face_b", "best_face_id")
+
+
+def labels_dir(database_dir: str) -> str:
+    return os.path.join(database_dir, "backups", LABELS_DIRNAME)
+
+
+def latest_labels_export(database_dir: str) -> Optional[str]:
+    folder = labels_dir(database_dir)
+    try:
+        names = sorted(n for n in os.listdir(folder) if _LABELS_RE.match(n))
+    except OSError:
+        return None
+    return os.path.join(folder, names[-1]) if names else None
+
+
+def _labels_digest(conn: sqlite3.Connection, tables: list[str]) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    for table in sorted(tables):
+        h.update(table.encode())
+        for row in conn.execute(f'SELECT * FROM "{table}" ORDER BY 1'):
+            h.update(repr(row).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _export_digest(path: str) -> Optional[str]:
+    try:
+        conn = sqlite3.connect(_ro_uri(path), uri=True)
+        try:
+            row = conn.execute("SELECT value FROM export_meta WHERE key = 'digest'").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return row[0] if row else None
+
+
+def export_labels(analysis_path: str, *, now: Optional[datetime] = None) -> dict[str, Any]:
+    """Небольшая отдельная база с ручной разметкой: ``backups/labels/analysis.labels.<UTC>.sqlite``.
+
+    Таблицы ``LABEL_TABLES`` (только строки, поставленные человеком) и ``faces_ref`` — sha256 снимка и
+    рамка каждого упомянутого лица, чтобы разметку можно было привязать заново и без базы анализа.
+    Разметка не менялась с прошлого экспорта — новый файл не пишется. Экспорты не удаляются никогда.
+    Возвращает ``{"path", "created": bool, "rows": {таблица: строк}}``.
+    """
+    if not os.path.isfile(analysis_path):
+        raise FileNotFoundError(analysis_path)
+    database_dir = os.path.dirname(os.path.abspath(analysis_path))
+    folder = labels_dir(database_dir)
+    os.makedirs(folder, exist_ok=True)
+    moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    dest = os.path.join(folder, f"{LABELS_PREFIX}{moment.strftime('%Y%m%dT%H%M%SZ')}.sqlite")
+    tmp = f"{dest}.tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    out = sqlite3.connect(tmp)
+    rows: dict[str, int] = {}
+    try:
+        out.execute("ATTACH DATABASE ? AS src", (_ro_uri(analysis_path),))
+        present = {r[0] for r in out.execute("SELECT name FROM src.sqlite_master WHERE type = 'table'")}
+        face_refs: list[str] = []
+        for table, where in LABEL_TABLES:
+            if table not in present:
+                continue
+            columns = {r[1] for r in out.execute(f"PRAGMA src.table_info('{table}')")}
+            if where and where.split()[0] not in columns:
+                continue
+            out.execute(f'CREATE TABLE "{table}" AS SELECT * FROM src."{table}"'
+                        + (f" WHERE {where}" if where else ""))
+            rows[table] = int(out.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+            face_refs += [f'SELECT "{c}" FROM "{table}"' for c in _FACE_COLUMNS if c in columns]
+        if "faces" in present and face_refs:
+            out.execute("CREATE TABLE faces_ref AS SELECT face_id, sha256, image_id, x, y, w, h FROM src.faces "
+                        f"WHERE face_id IN ({' UNION '.join(face_refs)})")
+            rows["faces_ref"] = int(out.execute("SELECT COUNT(*) FROM faces_ref").fetchone()[0])
+        digest = _labels_digest(out, list(rows))
+        out.execute("CREATE TABLE export_meta (key TEXT PRIMARY KEY, value TEXT)")
+        out.executemany("INSERT INTO export_meta VALUES (?, ?)", [
+            ("digest", digest), ("source", os.path.abspath(analysis_path)),
+            ("created_at", moment.strftime("%d.%m.%Y %H:%M:%S UTC")), ("rows", json.dumps(rows))])
+        out.commit()
+        out.execute("DETACH DATABASE src")
+    except BaseException:
+        out.close()
+        os.remove(tmp)
+        raise
+    out.close()
+    previous = latest_labels_export(database_dir)
+    if previous and _export_digest(previous) == digest:
+        os.remove(tmp)  # своя временная копия: разметка не менялась
+        return {"path": previous, "created": False, "rows": rows}
+    os.replace(tmp, dest)
+    return {"path": dest, "created": True, "rows": rows}
+
+
+# --- ежедневное обслуживание из фонового потока (F10) -------------------------------------------
+
+DAILY_CARE_LOCK = "daily_care.lock"
+# идёт сбор/анализ — копию откладываем, но не дольше: копия чтением (VACUUM INTO в WAL) писателей не держит
+DAILY_FORCE_AFTER_HOURS = 24.0
+
+
+def daily_due(paths: tuple[str, ...], *, now: Optional[datetime] = None) -> Optional[float]:
+    """Нужна ли сегодня копия: None — за сегодня (UTC) у всех баз есть; иначе возраст самой старой из
+    последних копий в часах (``inf`` — копий нет)."""
+    moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    today = moment.strftime("%Y%m%d")
+    worst: Optional[float] = None
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        files = _daily_files(path)
+        if files and files[0][0].strftime("%Y%m%d") == today:
+            continue
+        age = (moment - files[0][0]).total_seconds() / 3600 if files else float("inf")
+        worst = age if worst is None else max(worst, age)
+    return worst
+
+
+def daily_care(collector_path: str, analysis_path: str, *, busy: Optional[str] = None,
+               now: Optional[datetime] = None, log: Any = print) -> dict[str, Any]:
+    """Раз в сутки: копии обеих баз (7 дневных + 4 недельных), экспорт ручной разметки, «наибольший
+    выданный номер фото». ``busy`` — что сейчас пишет в базы: тогда копия ждёт, но не дольше
+    ``DAILY_FORCE_AFTER_HOURS`` от прошлой. Несколько процессов сразу — делает один (замок в ``run/``).
+    Возвращает ``{"done": bool, "why": str, "copies": [...], "labels": ...}``; ошибки — в журнал ошибок."""
+    from . import config
+    from .errors import report
+    from .locks import LockBusy, ProcessLock
+
+    skipped: dict[str, Any] = {"done": False, "why": "", "copies": [], "labels": None}
+    age = daily_due((collector_path, analysis_path), now=now)
+    if age is None:
+        return {**skipped, "why": "за сегодня копии есть"}
+    if busy and age < DAILY_FORCE_AFTER_HOURS:
+        return {**skipped, "why": f"ждёт: {busy}"}
+    lock = ProcessLock(os.path.join(config.run_dir_beside(collector_path), DAILY_CARE_LOCK), purpose="daily_care")
+    try:
+        lock.acquire()
+    except LockBusy:
+        return {**skipped, "why": "делает другой процесс"}
+    result: dict[str, Any] = {"done": True, "why": "", "copies": [], "labels": None}
+    try:
+        for path in (collector_path, analysis_path):
+            if not os.path.isfile(path):
+                continue
+            try:
+                res = backup_daily(path, now=now)
+            except Exception as exc:  # noqa: BLE001 — одна база не мешает другой
+                report("daily_backup", path, f"{type(exc).__name__}: {exc}", quiet=True)
+                log(f"[!] ежедневная копия {os.path.basename(path)} не удалась: {exc}")
+                continue
+            if res["created"]:
+                result["copies"].append(res["path"])
+                log(f"[*] Ежедневная копия базы: {res['path']}")
+        if os.path.isfile(collector_path):
+            record_high_water(_max_of(collector_path, ("SELECT MAX(image_id) FROM images",)))
+            if not busy:
+                drop_passed_placeholders(collector_path)
+        if os.path.isfile(analysis_path):
+            try:
+                result["labels"] = export_labels(analysis_path, now=now)
+            except Exception as exc:  # noqa: BLE001
+                report("labels_export", analysis_path, f"{type(exc).__name__}: {exc}", quiet=True)
+                log(f"[!] экспорт ручной разметки не удался: {exc}")
+    finally:
+        lock.release()
+    return result
