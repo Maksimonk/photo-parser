@@ -252,6 +252,24 @@ def _scalar(db: Database, sql: str, params: tuple = ()) -> int:
     return int(row[0] or 0) if row else 0
 
 
+def eligible_without_person(db: Database, model: str) -> list[tuple[int, str]]:
+    """Годные для персон лица с вектором модели личности, но без персоны: (face_id, sha256).
+
+    Так оставалось лицо, ставшее годным после кластеризации снимка (снижен порог, «всё же годное»):
+    этап персон по снимку уже выполнен. Проход анализа ставит такие снимки на этап персон заново."""
+    from .quality import CLUSTER_EXCLUDED
+
+    excluded = sorted(CLUSTER_EXCLUDED)
+    rows = db.query_all(
+        f"SELECT f.face_id, f.sha256 FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 "
+        f"WHERE a.status != 'rejected' AND a.near_dup_of IS NULL "
+        f"AND (f.reject_reason IS NULL OR f.reject_reason NOT IN ({','.join('?' * len(excluded))})) "
+        f"AND NOT EXISTS (SELECT 1 FROM face_person fp WHERE fp.face_id = f.face_id) "
+        f"AND EXISTS (SELECT 1 FROM face_embeddings e WHERE e.face_id = f.face_id AND e.model_name = ?)",
+        (*excluded, model))
+    return [(int(r["face_id"]), str(r["sha256"])) for r in rows]
+
+
 def _plural_faces(faces: list[tuple[int, str]]) -> tuple[int, str]:
     images = len({sha for _, sha in faces})
     return images, f"лиц {len(faces)}" if faces else ""
@@ -426,8 +444,11 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
     def person_items() -> list[Item]:
         from . import cluster
 
+        loose = eligible_without_person(db, cfg.cluster_embedder)
+        images, detail = _plural_faces(loose)
         return [Item("persons", f"Персоны собраны не моделью личности ({cfg.cluster_embedder})",
                      cluster.persons_on_other_model(db, cfg.cluster_embedder), "cluster", unit="персон"),
+                Item("unclustered", "Годные лица без персоны", images, "cluster", detail=detail),
                 Item("best", "Лучший кадр персоны не пересчитан", cluster.best_shots_stale(db), "best",
                      unit="персон")]
 

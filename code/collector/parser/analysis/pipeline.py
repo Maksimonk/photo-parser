@@ -59,6 +59,7 @@ from .jobs import (
 )
 from .lock import analysis_lock
 from .quality import (
+    CLUSTER_EXCLUDED,
     REASON_BLURRY,
     REASON_SOURCE_DELETED,
     REASON_DUPLICATE,
@@ -1254,6 +1255,19 @@ class Pipeline:
             "SELECT * FROM faces WHERE sha256 = ? ORDER BY face_id", (sha256,)
         )
 
+    def _eligible_unclustered(self, sha256: str, vector_of: Optional[str] = None) -> bool:
+        """На снимке есть годное для персон лицо без персоны (``vector_of`` — и с вектором этой модели)."""
+        excluded = sorted(CLUSTER_EXCLUDED)
+        sql = (f"SELECT 1 AS x FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 "
+               f"WHERE f.sha256 = ? AND a.status != 'rejected' AND a.near_dup_of IS NULL "
+               f"AND (f.reject_reason IS NULL OR f.reject_reason NOT IN ({','.join('?' * len(excluded))})) "
+               f"AND NOT EXISTS (SELECT 1 FROM face_person fp WHERE fp.face_id = f.face_id)")
+        params: list[Any] = [sha256, *excluded]
+        if vector_of:
+            sql += " AND EXISTS (SELECT 1 FROM face_embeddings e WHERE e.face_id = f.face_id AND e.model_name = ?)"
+            params.append(vector_of)
+        return self.db.query_one(sql + " LIMIT 1", params) is not None
+
     def _model_quality(self, face_ids: list[int]) -> dict[int, float]:
         """Ансамбль обученных оценок качества (face_quality 0–100) → 0..1 по лицам."""
         if not face_ids:
@@ -1372,9 +1386,22 @@ class Pipeline:
                 flags = [FlagSpec("pose_uncertain", 0.7, pose_store.flag_text(uncertain))] if uncertain else []
                 multimodel.sync_flags(self.db, face_id=face_id, check=pose_store.POSE_CHECK, flags=flags,
                                       details=uncertain or {}, now=now, reasons=("pose_uncertain",))
+            # лицо стало не годным для персон (не живое, мелкое…) — из персоны выходит (лучший кадр
+            # пересчитает этап best); как strict.refilter и refilter_false_faces
+            leaving = [int(face["face_id"]) for face, _, reason in results
+                       if not clustering.is_cluster_eligible(reason)]
+            if leaving and self.db.query_one(
+                    f"SELECT 1 AS x FROM face_person WHERE face_id IN ({','.join('?' * len(leaving))}) LIMIT 1",
+                    leaving):
+                clustering.detach_faces(self.db, leaving, now, model=self.primary)
             # сводка по картинке (люди, качество) — представление v_image_summary, не таблица (D-067)
             if eligible:
-                self.queue.enqueue(job.sha256, STAGE_EMBED)
+                # лицо стало годным уже после векторов/персон (снижен порог, «всё же годное»): этап векторов —
+                # заново, иначе enqueue по выполненному заданию ничего не делает и лицо не попадёт в персону
+                if self._eligible_unclustered(job.sha256):
+                    self.queue.requeue_one(job.sha256, STAGE_EMBED)
+                else:
+                    self.queue.enqueue(job.sha256, STAGE_EMBED)
             self.queue.complete(job)
         stats.done += 1
         for _, _, reason in results:
@@ -1435,7 +1462,11 @@ class Pipeline:
                 (job.sha256, self.embedder.name),
             )
             if ready and int(ready["n"]):
-                self.queue.enqueue(job.sha256, STAGE_CLUSTER)
+                if self._eligible_unclustered(job.sha256, vector_of=self.embedder.name):
+                    # годное лицо с вектором, но без персоны (стало годным после кластеризации) — заново
+                    self.queue.requeue_one(job.sha256, STAGE_CLUSTER)
+                else:
+                    self.queue.enqueue(job.sha256, STAGE_CLUSTER)
             self.queue.complete(job)
         stats.done += 1
         stats.faces["embedded"] += len(vectors)
@@ -1847,6 +1878,14 @@ def run_analysis(
                 shas = sorted({sha for faces in missing.values() for _, sha in faces})
                 if shas:
                     note(f"векторы лиц новых моделей: досчитать на {queue.requeue(shas, STAGE_EMBED)} картинках")
+            if STAGE_CLUSTER in stage_list and not reanalyze:
+                # годные лица с вектором, но без персоны (стали годными после кластеризации снимка, ревью 4.12
+                # п. 10) — этап персон по их снимкам заново; проверка полноты показывает их же
+                from .completeness import eligible_without_person
+
+                loose = sorted({sha for _, sha in eligible_without_person(db, cfg.cluster_embedder)})
+                if loose:
+                    note(f"годные лица без персоны: в персоны снова {queue.requeue(loose, STAGE_CLUSTER)} картинок")
             if reanalyze:
                 # пересчитать этап заново; ответы моделей — новой строкой (версия модели),
                 # ручные метки и решения не трогаются никогда

@@ -57,3 +57,66 @@ def test_close_stuck_pending_repairs_old_rows_once(env):
         adb.close()
     assert image_state(a.sha256)["status"] == "done"
     assert image_state(b.sha256)["status"] == "pending"
+
+
+# --- п. 10: лицо стало годным после кластеризации — попадает в персону; стало негодным — выходит -----------
+
+
+def _two_faces(env):
+    # второе лицо 48×48 px: при пороге 60 px — too_small, при 30 px — годное
+    return add_photo(env, "pair", (640, 480), 34,
+                     [FakeFace((0.35, 0.25, 0.30, 0.40), 0), FakeFace((0.05, 0.1, 0.075, 0.1), 5)])
+
+
+def test_face_that_became_eligible_after_clustering_joins_a_person(env):
+    import dataclasses
+
+    from parser.analysis.config import AnalysisConfig
+
+    a = _two_faces(env)
+    strict_cfg = dataclasses.replace(AnalysisConfig(), min_face_px=60)
+    run(env, cfg=strict_cfg)
+    small = [f for f in faces_of(a.sha256) if f["w"] < 100]
+    assert small and small[0]["reject_reason"] == "too_small" and small[0]["person_id"] is None
+    loose = dataclasses.replace(AnalysisConfig(), min_face_px=30)
+    run(env, cfg=loose)
+    run(env, cfg=loose)
+    small = [f for f in faces_of(a.sha256) if f["w"] < 100]
+    assert small[0]["reject_reason"] is None
+    assert small[0]["person_id"] is not None  # раньше: вектор есть, персоны нет никогда
+
+
+def test_face_that_became_ineligible_leaves_its_person(env):
+    import dataclasses
+
+    from parser.analysis.config import AnalysisConfig
+
+    a = _two_faces(env)
+    run(env, cfg=dataclasses.replace(AnalysisConfig(), min_face_px=30))
+    small = [f for f in faces_of(a.sha256) if f["w"] < 100]
+    assert small[0]["person_id"] is not None
+    # причина, исключающая из персон, — уже на этапе качества (межглазье)
+    run(env, cfg=dataclasses.replace(AnalysisConfig(), min_face_px=30, min_inter_eye_px=30.0),
+        stages=("quality", "best"), reanalyze=True)
+    small = [f for f in faces_of(a.sha256) if f["w"] < 100]
+    assert small[0]["reject_reason"] == "too_small" and small[0]["person_id"] is None
+
+
+def test_completeness_counts_eligible_faces_without_person_and_pass_fixes_them(env):
+    from parser.analysis import completeness
+    from parser.analysis.config import AnalysisConfig
+
+    a = add_photo(env, "loose", (320, 240), 35, [FakeFace(GOOD_BOX, 0)])
+    run(env)
+    [face] = faces_of(a.sha256)
+    adb = _adb()
+    try:
+        model = adb.query_one("SELECT model_name FROM face_embeddings LIMIT 1")["model_name"]
+        adb.execute("DELETE FROM face_person WHERE face_id = ?", (face["face_id"],))
+        cfg = AnalysisConfig(cluster_embedder=model)
+        report = completeness.audit(adb, cfg)
+        assert report.get("unclustered").count == 1
+    finally:
+        adb.close()
+    run(env, cfg=cfg, stages=("cluster", "best"))
+    assert faces_of(a.sha256)[0]["person_id"] is not None
