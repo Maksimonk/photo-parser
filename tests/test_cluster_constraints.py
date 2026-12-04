@@ -207,3 +207,77 @@ def test_gender_split_skips_same_person_group(adb):
     with adb.transaction():
         constraint(adb, f1, f2, "same_person")
     assert identity_guard.plan_split(adb) == []
+
+
+# --- согласие моделей ниже основного порога (ArcFace 0.2444–0.30) -----------------------------------
+
+
+def pair_vectors(cos: float) -> tuple[np.ndarray, np.ndarray]:
+    a = axis(0)
+    b = (cos * axis(0) + float(np.sqrt(1 - cos * cos)) * axis(1)).astype(np.float32)
+    return a, b
+
+
+@pytest.fixture
+def lfw_thresholds(tmp_path, monkeypatch):
+    path = tmp_path / "identity_thresholds.yaml"
+    path.write_text("version: 1\nmodels:\n  arcface: {threshold: 0.2444}\n  sface: {threshold: 0.3425}\n"
+                    "  facenet: {threshold: 0.4144}\n", encoding="utf-8")
+    monkeypatch.setenv("PHOTO_PARSER_IDENTITY_THRESHOLDS", str(path))
+    return path
+
+
+def two_faces(db, arc: float, others: dict[str, float]) -> tuple[int, int]:
+    a, b = pair_vectors(arc)
+    fa, fb = add_face(db, "c1", a, model="arcface"), add_face(db, "c2", b, model="arcface")
+    for model, cos in others.items():
+        va, vb = pair_vectors(cos)
+        for face, vec in ((fa, va), (fb, vb)):
+            db.execute("INSERT INTO face_embeddings (face_id, model_name, model_version, dim, vector, computed_at) "
+                       "VALUES (?, ?, 'v1', ?, ?, 0)", (face, model, DIM, to_blob(vec)))
+    return fa, fb
+
+
+@pytest.mark.parametrize("arc, others, merged", [
+    (0.35, {}, True),  # выше основного порога — как раньше, вторые модели не нужны
+    (0.27, {"sface": 0.5, "facenet": 0.5}, True),  # серая зона, обе согласны
+    (0.27, {"sface": 0.5, "facenet": 0.3}, False),  # FaceNet против
+    (0.27, {"sface": 0.5}, False),  # нет второй модели — по нижнему порогу не сливать
+    (0.20, {"sface": 0.9, "facenet": 0.9}, False),  # ниже LFW-порога ArcFace — никогда
+])
+def test_gray_zone_merges_only_with_consensus(adb, lfw_thresholds, arc, others, merged):
+    fa, fb = two_faces(adb, arc, others)
+    for max_faces in (100, 1):
+        C.recluster_all(adb, 0.30, max_faces=max_faces, now=1.0, model="arcface")
+        m = members(adb)
+        assert (m[fa] == m[fb]) is merged
+    # инкрементально — то же правило
+    with adb.transaction():
+        adb.execute("DELETE FROM face_person WHERE face_id = ?", (fb,))
+        C.refresh_persons(adb, [m[fa]], 2.0, model="arcface")
+    index = C.PersonIndex.load(adb, model="arcface")
+    _, vb = pair_vectors(arc)
+    plan = C.plan_image(adb, [fb], vb.reshape(1, -1), index, 0.30, model="arcface")
+    assert (plan[0].person_id == m[fa]) is merged
+
+
+def test_settings_change_triggers_full_recluster(adb, lfw_thresholds):
+    import os
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(cluster_embedder="arcface", threshold_for=lambda _m: 0.30)
+    assert C.recluster_reason(adb, cfg, now=0.0) is None  # пустая база — пересобирать нечего
+    two_faces(adb, 0.27, {"sface": 0.5, "facenet": 0.5})
+    C.recluster_all(adb, 0.30, max_faces=100, now=1.0, model="arcface")
+    assert C.recluster_reason(adb, cfg, now=2.0) is None  # отпечаток записан
+    cfg.threshold_for = lambda _m: 0.32
+    assert "порог" in C.recluster_reason(adb, cfg, now=3.0)
+    cfg.threshold_for = lambda _m: 0.30
+    assert C.recluster_reason(adb, cfg, now=3.0) is None
+    lfw_thresholds.write_text("models:\n  arcface: {threshold: 0.25}\n  sface: {threshold: 0.3425}\n"
+                              "  facenet: {threshold: 0.4144}\n", encoding="utf-8")
+    os.utime(lfw_thresholds, (5, 5))  # другое время изменения — файл перечитается
+    assert "нижний порог" in C.recluster_reason(adb, cfg, now=4.0)
+    # база, где персоны строились до D-NEW (отпечатка нет), — один полный проход
+    adb.execute("DELETE FROM analysis_state WHERE key = ?", (C.SETTINGS_KEY,))
+    assert C.recluster_reason(adb, cfg, now=5.0)
