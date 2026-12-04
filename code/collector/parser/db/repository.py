@@ -1064,16 +1064,46 @@ class LinkRepository:
         from .. import urls as urlmod
 
         now = utcnow()
-        before = self.count()
+        # что пришло: (адрес, ключ, источник, домен); повтор ключа в одном вызове — один раз
+        items: list[tuple[str, str, str, str]] = []
+        keys_seen: set[str] = set()
+        for url in urls:
+            stored, key, source = self._stored_page(url, source_url)
+            if not key or key in keys_seen:
+                continue
+            host = urlmod.normalize_domain(stored) or domain or ""
+            if not host:
+                continue
+            keys_seen.add(key)
+            items.append((stored, key, source, host))
+        if not items:
+            return 0
+        # Сначала — чтение без записи: на странице вызов идёт 5–10 раз (по ходу прокрутки), и почти все
+        # ссылки уже известны и не меняются. Раньше каждая перезаписывалась под замком записи (1.8 МБ
+        # в WAL на 300 ссылок), а два COUNT(*) по всей таблице считали добавленные.
+        known: dict[str, sqlite3.Row] = {}
+        for i in range(0, len(items), 500):
+            chunk = [key for _s, key, _src, _h in items[i:i + 500]]
+            for row in self.db.query_all(
+                    "SELECT url_key, depth, url, status, batch_id FROM links WHERE url_key IN "
+                    f"({','.join('?' * len(chunk))})", chunk):
+                known[row["url_key"]] = row
+
+        def changes(row: sqlite3.Row, stored: str) -> bool:
+            return bool(
+                (row["depth"] is not None and row["depth"] > depth)
+                or row["url"] != stored
+                or row["status"] == LINK_POPUP_CLOSED
+                or (batch_id is not None and row["status"] != "parsed" and row["batch_id"] != batch_id)
+            )
+
+        todo = [it for it in items if it[1] not in known or changes(known[it[1]], it[0])]
+        if not todo:
+            return 0
+        inserted = 0
         with self.db.transaction():
             next_id = self.next_link_id()
-            for url in urls:
-                stored, key, source = self._stored_page(url, source_url)
-                if not key:
-                    continue
-                host = urlmod.normalize_domain(stored) or domain or ""
-                if not host:
-                    continue
+            for stored, key, source, host in todo:
                 found = self.db.query_one(
                     "SELECT link_id FROM links WHERE url_key = ?", (key,)
                 )
@@ -1100,7 +1130,8 @@ class LinkRepository:
                     (next_id, stored, source, key, host, depth, now, batch_id),
                 )
                 next_id += 1
-        return self.count() - before
+                inserted += 1
+        return inserted
 
     def mark_parsing(self, url: str, *, source_url: Optional[str] = None,
                      depth: int = 0, domain: Optional[str] = None,
@@ -2179,21 +2210,26 @@ class DownloadRepository:
         if excluded:
             skip = f" AND (domain IS NULL OR domain NOT IN ({','.join('?' * len(excluded))}))"
             params.extend(excluded)
+        # сначала — чтение без записи: пустая очередь (частый случай: 8 потоков на вкладку опрашивают
+        # её 4 раза в секунду) больше не берёт замок записи у всей базы
+        candidate = self.db.query_one(
+            f"SELECT download_id FROM downloads WHERE {self._CLAIMABLE_SQL}{skip} "
+            "ORDER BY (status = 'pending') DESC, download_id LIMIT 1",
+            params[3:],
+        )
+        if candidate is None:
+            return None
         rows = self.db.execute_returning(
             f"""
             UPDATE downloads
                SET status = 'in_progress', lease_owner = ?, lease_expires_at = ?,
                    attempts = attempts + 1, updated_at = ?
-             WHERE download_id = (
-                   SELECT download_id FROM downloads
-                    WHERE {self._CLAIMABLE_SQL}{skip}
-                    ORDER BY (status = 'pending') DESC, download_id
-                    LIMIT 1)
+             WHERE download_id = ? AND {self._CLAIMABLE_SQL}
             RETURNING *
             """,
-            params,
+            [*params[:3], candidate["download_id"], now, now],
         )
-        return rows[0] if rows else None
+        return rows[0] if rows else None  # успел взять сосед — поток спросит снова
 
     def remaining(self, *, retry_within: float = 0.0, exclude_domains: Sequence[str] = ()) -> int:
         """Сколько ещё есть работы: в очереди, в работе и повторы в ближайшие ``retry_within`` с."""

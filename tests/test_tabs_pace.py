@@ -480,3 +480,27 @@ def test_url_cleanup_checks_only_new_links(db):
     links.add_discovered(["https://a.ru/2"], source_url="https://a.ru/", depth=1)
     db.execute("UPDATE links SET url = 'https://a.ru/2?utm_source=y' WHERE url = 'https://a.ru/2'")
     assert links.sanitize_stored_urls() == 1 and calls["n"] == 1
+
+
+def test_known_links_and_empty_download_queue_take_no_write_lock(db):
+    from parser.db import DownloadRepository, LinkRepository
+
+    links = LinkRepository(db)
+    assert links.add_discovered(["https://a.ru/1", "https://a.ru/2", "https://a.ru/1"],
+                                source_url="https://a.ru/", depth=2) == 2
+    writes = {"n": 0}
+    real = db.transaction
+
+    def counting():
+        writes["n"] += 1
+        return real()
+
+    db.transaction = counting
+    assert links.add_discovered(["https://a.ru/1", "https://a.ru/2"], source_url="https://a.ru/", depth=3) == 0
+    assert writes["n"] == 0  # уже известны, менять нечего — без записи
+    assert links.add_discovered(["https://a.ru/1"], source_url="https://a.ru/", depth=1) == 0
+    assert writes["n"] == 1 and links.get("https://a.ru/1")["depth"] == 1  # мельче глубина — запись
+    db.transaction = real
+    before = db.conn.total_changes
+    assert DownloadRepository(db).claim("me") is None
+    assert db.conn.total_changes == before
