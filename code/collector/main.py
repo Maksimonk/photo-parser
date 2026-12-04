@@ -660,6 +660,8 @@ def _main() -> int:
             settings.apply_to_args(args)
             for dest, value in kept.items():
                 setattr(args, dest, value)
+            if "crawl_depth" in explicit_dests(ap, sys.argv[1:]) and not explicit["whole"]:
+                args.crawl_whole_site = False  # явная глубина важнее «весь сайт» из настроек
             if explicit["time"] is not None:
                 args.time_limit_seconds = explicit["time"]
             if explicit["whole"]:
@@ -681,6 +683,8 @@ def _main() -> int:
         load_settings().apply_to_args(args)
         for dest, value in kept.items():
             setattr(args, dest, value)
+        if "crawl_depth" in given and "crawl_whole_site" not in given:
+            args.crawl_whole_site = False  # явная глубина важнее «весь сайт» из настроек
         if getattr(args, "crawl_whole_site", False):
             args.same_domain_only = True
         if args.crawl_depth is None:

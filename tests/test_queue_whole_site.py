@@ -69,3 +69,34 @@ def test_queue_counter_splits_own_and_other_sites(db):
     q = _queue(db)
     # «весь сайт»: свои сайты на любой глубине, чужой домен не в счёт
     assert (q["whole_site"], q["due_now"], q["depth"]) == (True, 3, "без предела")
+
+
+def _owner_settings() -> None:
+    """Как у владельца: галка «весь сайт» и рядом crawl_depth=0, max_pages=1."""
+    from parser.settings import settings_path
+
+    with open(settings_path(), "w", encoding="utf-8") as f:
+        json.dump({"crawl_whole_site": True, "crawl_depth": 0, "max_pages": 1}, f)
+
+
+def test_settings_whole_site_beats_depth_zero_and_page_cap(db):
+    from parser.settings import UNLIMITED_PAGES
+
+    _owner_settings()
+    args = build_run_args(_ns(), db)  # «Разобрать очередь»
+    assert args.crawl_whole_site and args.same_domain_only
+    assert effective_depth(args) == UNLIMITED_DEPTH and args.max_pages == UNLIMITED_PAGES
+    args = build_run_args(_ns(urls=["https://own.test/"]), db)  # «Собрать по ссылкам»
+    assert args.crawl_whole_site and effective_depth(args) == UNLIMITED_DEPTH
+    links = LinkRepository(db)
+    _site(links)
+    q = _queue(db)
+    assert (q["whole_site"], q["due_now"]) == (True, 3)
+
+
+def test_explicit_depth_still_beats_settings_whole_site(db):
+    _owner_settings()
+    args = build_run_args(_ns(urls=["https://own.test/"], depth=0), db)  # «только эта страница»
+    assert not args.crawl_whole_site and effective_depth(args) == 0
+    args = build_run_args(_ns(depth=2), db)
+    assert effective_depth(args) == 2

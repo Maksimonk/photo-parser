@@ -163,6 +163,9 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
             args.same_domain_only = True
     if ns.depth is not None:
         args.crawl_depth = ns.depth
+        if not ns.whole_site:
+            # явная глубина важнее «весь сайт» из настроек: 0 — только ваши страницы
+            args.crawl_whole_site = False
     if ns.max_pages is not None:
         args.max_pages = ns.max_pages
     if ns.whole_site:

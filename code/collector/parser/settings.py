@@ -519,7 +519,13 @@ class RunSettings:
             depth = UNLIMITED_DEPTH
         else:
             depth = 0
+        if whole and depth == 0:
+            # «весь сайт» с глубиной 0 — как флаг --whole-site: без предела глубины (решение владельца
+            # 05.12; у владельца crawl_depth=0 рядом с галкой сводил обход сайта к стартовой странице)
+            depth = UNLIMITED_DEPTH
         pages = self.max_pages if self.max_pages is not None else UNLIMITED_PAGES
+        if whole:
+            pages = UNLIMITED_PAGES  # «весь сайт» — все страницы: max_pages его не обрезает (D-081)
         images = self.max_images if self.max_images is not None else 0
         return {
             "crawl_depth": depth,
@@ -536,6 +542,8 @@ class RunSettings:
         args.max_pages = crawl["max_pages"]
         args.max_images = crawl["max_images"]
         args.same_domain_only = crawl["same_domain_only"]
+        if crawl["same_domain_only"]:
+            args.crawl_whole_site = True  # «весь сайт» из настроек — как галка в форме
         args.time_limit_seconds = crawl["time_limit_seconds"]
 
         if self.headed is not None:
