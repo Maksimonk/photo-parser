@@ -14,7 +14,11 @@ ArcFace с порогом 0.30 (D-064) на веб-снимках (мелкие,
 
 Проверялось и другое правило — для пограничного сходства (0.30–0.40) требовать согласия второй
 модели (SFace/FaceNet): на копии оно отделяло и явно одних и тех же людей (у слабых моделей на плохих
-лицах сходство тоже низкое), поэтому не взято.
+лицах сходство тоже низкое), поэтому не взято. Согласие вторых моделей теперь нужно в другую сторону
+(D-NEW, ``cluster``): чтобы слить ниже основного порога (ArcFace 0.2444–0.30), а не чтобы разделить.
+
+Ручные решения сильнее правила: персону с лицом, закреплённым человеком, или с лицами, о которых
+сказано «один человек», правило не трогает.
 """
 
 from __future__ import annotations
@@ -46,11 +50,10 @@ def plan_split(db: Database) -> list[tuple[int, list[int]]]:
     members: dict[int, list[int]] = defaultdict(list)
     for r in db.query_all("SELECT person_id, face_id FROM face_person"):
         members[int(r["person_id"])].append(int(r["face_id"]))
-    try:
-        manual = {int(r["face_id"]) for r in db.query_all(
-            "SELECT face_id FROM manual_person_assignments WHERE superseded_by IS NULL")}
-    except Exception:  # noqa: BLE001 — база до миграции 003
-        manual = set()
+    from .cluster import load_identity_constraints
+
+    cons = load_identity_constraints(db)
+    manual = set(cons.pins) | {f for group in cons.groups() for f in group}
     best = {int(r["person_id"]): r["best_face_id"] for r in db.query_all("SELECT person_id, best_face_id FROM persons")}
     out = []
     for person, faces in sorted(members.items()):

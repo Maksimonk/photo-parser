@@ -95,7 +95,10 @@ def update_pairs(db: Database, settings: Optional[PairSettings] = None, *, now: 
     if len(dims) > 1:  # смена основной модели посреди датасета — сравниваем только своё
         common = max(dims, key=lambda d: sum(1 for r in faces if int(r["embedding_dim"]) == d))
         faces = [r for r in faces if int(r["embedding_dim"]) == common]
-    done = {int(r["face_id"]) for r in db.query_all("SELECT face_id FROM face_pair_progress")}
+    # сравнённым лицо считается только векторами нынешней модели личности: после смены модели
+    # (SFace → ArcFace, D-064) лица, искавшиеся прежней, ищутся заново (ревью 2026-12-04: 251 лицо)
+    done = {int(r["face_id"]) for r in db.query_all(
+        "SELECT face_id FROM face_pair_progress WHERE model_name = ?", (primary,))}
     new_pos = [i for i, r in enumerate(faces) if int(r["face_id"]) not in done]
     if not new_pos:
         return {"faces": len(faces), "new_faces": 0, "pairs": 0, "auto_removed": 0}
@@ -151,7 +154,8 @@ def update_pairs(db: Database, settings: Optional[PairSettings] = None, *, now: 
         for pos in new_pos:
             db.execute(
                 "INSERT INTO face_pair_progress (face_id, model_name, computed_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(face_id) DO UPDATE SET computed_at = excluded.computed_at",
+                "ON CONFLICT(face_id) DO UPDATE SET model_name = excluded.model_name, "
+                "computed_at = excluded.computed_at",
                 (int(faces[pos]["face_id"]), primary, now),
             )
     log(f"[*] дубли лиц: новых лиц {len(new_pos)}, пар {created}, скрыто автоматически {auto}")
@@ -169,7 +173,8 @@ def pair_search_backlog(db: Database, primary: str = "sface") -> int:
     primary = primary_model(db, primary)
     rows = db.query_all(
         f"""
-        SELECT pe.dim AS dim, (f.face_id IN (SELECT face_id FROM face_pair_progress)) AS done, COUNT(*) AS n
+        SELECT pe.dim AS dim, (f.face_id IN (SELECT face_id FROM face_pair_progress WHERE model_name = pe.model_name))
+               AS done, COUNT(*) AS n
           FROM faces f
           {PRIMARY_VECTOR_JOIN}
           JOIN face_person fp ON fp.face_id = f.face_id
@@ -272,8 +277,14 @@ def decide(db: Database, pair_id: int, decision: str, *, reviewer: str, now: flo
     if pair is None:
         raise KeyError(f"нет пары {pair_id}")
     with db.transaction():
+        previous = current_decision(db, pair_id)
         decision_id = _insert_decision(db, pair_id, int(pair["face_a"]), int(pair["face_b"]),
                                        decision, "manual", reviewer, now)
+        if previous is not None and previous["decision"] == "not_same_person" and decision != "not_same_person":
+            # решение «разные люди» отменено / заменено — снять и ограничение для кластеризации
+            db.execute("UPDATE manual_face_constraints SET superseded_by = id WHERE superseded_by IS NULL "
+                       "AND kind = 'different_person' AND ((face_a = ? AND face_b = ?) OR (face_a = ? AND face_b = ?))",
+                       (int(pair["face_a"]), int(pair["face_b"]), int(pair["face_b"]), int(pair["face_a"])))
         if decision == "not_same_person":
             db.execute(
                 "INSERT INTO manual_face_constraints (face_a, face_b, kind, reviewer, created_at) "

@@ -138,14 +138,48 @@ def _review(value: Any) -> Optional[str]:
     return str(value)
 
 
-def _attach(db: Database, collector_path: Optional[str]) -> bool:
+_URI_ATTACH: Optional[bool] = None
+
+
+def _uri_attach_supported() -> bool:
+    """SQLite собран с USE_URI: ``ATTACH 'file:…?mode=ro'`` понимается как URI и на соединении без uri=True.
+    Иначе такая строка стала бы именем нового файла — тогда подключаем по пути, как раньше."""
+    global _URI_ATTACH
+    if _URI_ATTACH is None:
+        import sqlite3
+
+        try:
+            conn = sqlite3.connect(":memory:")
+            try:
+                _URI_ATTACH = any(str(r[0]).upper() == "USE_URI"
+                                  for r in conn.execute("PRAGMA compile_options").fetchall())
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            _URI_ATTACH = False
+    return bool(_URI_ATTACH)
+
+
+def attach_collector(db: Database, collector_path: Optional[str]) -> bool:
+    """Подключить базу сбора как ``col`` — только на чтение (``mode=ro``), если SQLite это умеет.
+
+    Подключённая на запись база сбора связывала замки: любой ``BEGIN IMMEDIATE`` анализа брал замок
+    записи и в database.sqlite (ревью 2026-12-04, perf SQLite п. 6)."""
     if not collector_path or not os.path.isfile(collector_path):
         return False
+    target = collector_path
+    if _uri_attach_supported():
+        from .source import readonly_uri
+
+        target = readonly_uri(collector_path)
     try:
-        db.execute("ATTACH DATABASE ? AS col", (collector_path,))
+        db.execute("ATTACH DATABASE ? AS col", (target,))
     except Exception:  # noqa: BLE001 — уже подключена
         pass
     return True
+
+
+_attach = attach_collector  # прежнее имя (criteria, balance, review)
 
 
 def _inner_sql(cfg: AnalysisConfig, joined: bool, *, base: bool = False) -> tuple[str, list[Any]]:

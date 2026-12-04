@@ -1455,11 +1455,14 @@ class Pipeline:
                 continue
             face_ids.append(int(face["face_id"]))
             vectors.append(vector)
-        plan = clustering.assign_image_faces(
+        # ручные решения о личности и согласие вторых моделей ниже основного порога (D-NEW)
+        plan = clustering.plan_image(
+            self.db,
             face_ids,
             np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32),
             index,
             self.cfg.threshold_for(self.primary),
+            model=self.primary,
         )
         now = self.now()
         applied: list[tuple[Optional[int], int, np.ndarray]] = []
@@ -1846,12 +1849,11 @@ def run_analysis(
                     summary["photo_dups_revived"] = _photo_dups_recheck(db, queue, dataset_root, now, log)
             do_recluster = recluster
             if STAGE_CLUSTER in stage_list and not do_recluster:
-                # сменился эмбеддер личности (D-064: SFace → ArcFace): основной вектор — из уже
-                # посчитанных, персоны — пересобрать в новой шкале (сети заново не гоняются)
-                switched = clustering.persons_on_other_model(db, cfg.cluster_embedder)
-                if switched:
-                    note(f"личность: эмбеддер {cfg.cluster_embedder}, а {switched} персон построены другим — "
-                         "персоны пересобираются")
+                # сменился эмбеддер личности (D-064: SFace → ArcFace), порог или пороги вторых моделей
+                # (D-NEW): основной вектор — из уже посчитанных, персоны — пересобрать (сети не гоняются)
+                reason = clustering.recluster_reason(db, cfg, now=now())
+                if reason:
+                    note(f"личность: {reason} — персоны пересобираются")
                     do_recluster = True
             for stage in stage_list:
                 if stage == STAGE_BEST:
