@@ -27,6 +27,7 @@
     migrate           перевести старую БД на новую схему (--dry-run — на копии)
     db backup|backups|restore FILE --yes   копии баз: сделать, список, вернуть из копии
     doctor            самопроверка установки (то же — последний шаг --upgrade)
+    health [--deep] [--json]   всё ли живо (для cron: код 0 — в порядке, 1 — предупреждения, 2 — сбой)
     upgrade           обновить всё (= python main.py --upgrade)
 
 Анализ лиц (если установлены зависимости анализа): analyze, reanalyze, export, photos,
@@ -1432,6 +1433,12 @@ def cmd_import(ns: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_health(ns: argparse.Namespace) -> int:
+    from .health import main as health_main
+
+    return health_main((["--json"] if ns.json else []) + (["--deep"] if ns.deep else []))
+
+
 def cmd_doctor(ns: argparse.Namespace) -> int:
     from .doctor import main as doctor_main
 
@@ -1833,6 +1840,12 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--deep", action="store_true", help="пересчитать sha256 всех весов (без кэша)")
     dr.add_argument("--quick", action="store_true", help="без запуска Chromium и моделей")
     dr.set_defaults(func=cmd_doctor)
+
+    hl = sub.add_parser("health", help="всё ли живо: служба, сбор, монитор, анализ, место, ошибки, копии, обновление",
+                        description="Код выхода для cron: 0 — в порядке, 1 — предупреждения, 2 — сбой.")
+    hl.add_argument("--deep", action="store_true", help="ещё quick_check баз и связь баз по sha256")
+    hl.add_argument("--json", action="store_true", help="результат в JSON")
+    hl.set_defaults(func=cmd_health)
 
     dom = sub.add_parser("domains", help="Excel/domains.xlsx — спарсенные домены для учёта: сверить с базой",
                          description="Один столбец без заголовка: домены, которые спарсены или парсятся сейчас. "
