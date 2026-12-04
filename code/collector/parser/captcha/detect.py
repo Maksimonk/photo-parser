@@ -132,20 +132,50 @@ def captcha_reason(
     return None
 
 
+_CAPTCHA_IFRAME_MARKERS = ("recaptcha", "hcaptcha", "turnstile", "challenges.cloudflare", "smartcaptcha",
+                           "captcha-delivery", "arkoselabs", "funcaptcha", "captcha")
+
+
+def is_thin_page(visible_text_len: Optional[int], large_images: Optional[int]) -> bool:
+    """На странице почти ничего нет, кроме капчи: мало текста и не больше одной крупной картинки."""
+    return (visible_text_len is not None and visible_text_len < THIN_TEXT_CHARS
+            and (large_images or 0) <= THIN_MAX_LARGE_IMAGES)
+
+
+def has_captcha_element(iframe_srcs: Sequence[str] = (), selector_hits: Sequence[str] = ()) -> bool:
+    """Элемент капчи на странице: селектор виджета или iframe капчи."""
+    if selector_hits:
+        return True
+    blob = " ".join(iframe_srcs).lower()
+    return any(marker in blob for marker in _CAPTCHA_IFRAME_MARKERS)
+
+
 def is_strong_signal(*, url: str = "", title: str = "", text: str = "",
-                     iframe_srcs: Sequence[str] = (), selector_hits: Sequence[str] = ()) -> bool:
-    """Признак страницы-заглушки антибота, а не виджета внутри обычной страницы."""
+                     iframe_srcs: Sequence[str] = (), selector_hits: Sequence[str] = (),
+                     visible_text_len: Optional[int] = None,
+                     large_images: Optional[int] = None) -> bool:
+    """Признак страницы-заглушки антибота, а не виджета внутри обычной страницы.
+
+    Фразы в заголовке и тексте («подозрительная активность», «access denied», «please verify»)
+    бывают и в обычной статье: они считаются, только если страница «тонкая» или на ней есть
+    элемент капчи (селектор / iframe). Объём страницы неизвестен (``visible_text_len=None``) —
+    как раньше, фраза считается.
+    """
     if any(hit in STRONG_SELECTORS for hit in selector_hits):
         return True
     if any("challenges.cloudflare" in (src or "").lower() for src in iframe_srcs):
-        return True
-    low_title = (title or "").lower()
-    if any(marker in low_title for marker in TITLE_MARKERS):
         return True
     low_url = (url or "").lower()
     path = low_url.split("?", 1)[0]
     if "/cdn-cgi/challenge" in low_url or path.rstrip("/").endswith("/captcha") \
             or "/captcha/" in path or path.endswith("captcha.php"):
+        return True
+    words_count = (visible_text_len is None or is_thin_page(visible_text_len, large_images)
+                   or has_captcha_element(iframe_srcs, selector_hits))
+    if not words_count:
+        return False
+    low_title = (title or "").lower()
+    if any(marker in low_title for marker in TITLE_MARKERS):
         return True
     low_text = (text or "").lower()
     return any(marker in low_text for marker in BODY_MARKERS)
@@ -177,17 +207,14 @@ def captcha_verdict(
     if reason is None:
         return None, False
     if is_strong_signal(url=url, title=title, text=text,
-                        iframe_srcs=iframe_srcs, selector_hits=selector_hits):
+                        iframe_srcs=iframe_srcs, selector_hits=selector_hits,
+                        visible_text_len=visible_text_len, large_images=large_images):
         return reason, True
     if auth_form:
         # капча в форме входа / регистрации (declarator.org/accounts/login): страница сама по себе
         # «тонкая», но это не заглушка — ждать человека не нужно
         return reason, False
-    thin = (
-        visible_text_len is not None
-        and visible_text_len < THIN_TEXT_CHARS
-        and (large_images or 0) <= THIN_MAX_LARGE_IMAGES
-    )
+    thin = is_thin_page(visible_text_len, large_images)
     big = any(len(box) >= 2 and box[0] >= BIG_WIDGET_PX and box[1] >= BIG_WIDGET_PX
               for box in widget_boxes)
     return reason, bool(thin or big)
@@ -286,6 +313,8 @@ def is_strong_signal_on_page(page) -> bool:
         text=snapshot.get("text") or "",
         iframe_srcs=snapshot.get("iframe_srcs") or (),
         selector_hits=snapshot.get("selector_hits") or (),
+        visible_text_len=snapshot.get("visible_text_len"),
+        large_images=snapshot.get("large_images"),
     )
 
 

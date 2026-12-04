@@ -36,7 +36,9 @@ def test_successful_image_response_is_saved(dataset, images):
     assert capture.errors == 0
 
 
-def test_body_failure_is_recorded_not_lost(dataset, images):
+def test_body_failure_goes_to_background_not_failed(dataset, images):
+    """Тело не прочиталось (вкладка закрылась) — фото не помечается failed навсегда,
+    а ждёт фонового загрузчика (``take_body_lost``)."""
     capture, store = capture_for(images)
     capture._on_response(
         FakeResponse(
@@ -45,15 +47,15 @@ def test_body_failure_is_recorded_not_lost(dataset, images):
         )
     )
     store.flush()
-    row = images.find_by_url("https://cdn.example.com/gone.png")
-    assert row["download_status"] == "failed"
-    assert "RuntimeError" in row["error"]
+    assert images.find_by_url("https://cdn.example.com/gone.png") is None
+    assert capture.body_lost == {"https://cdn.example.com/gone.png": "https://example.com/page"}
     assert capture.errors == 1
     # URL не занесён в seen: следующий успешный ответ того же URL сохранится
     capture._on_response(FakeResponse("https://cdn.example.com/gone.png", body=make_png()))
     store.flush()
     row = images.find_by_url("https://cdn.example.com/gone.png")
     assert row["download_status"] == "downloaded"
+    assert capture.take_body_lost() == {}  # уже сохранено — загрузчику не нужно
 
 
 def test_http_error_for_image_url_is_recorded(dataset, images):
@@ -150,10 +152,13 @@ def test_inflight_counts_only_image_requests_and_expires(dataset, images, monkey
     capture._on_request_done(img)
     assert capture.inflight() == 0
     # запрос, на который не пришло ни finished, ни failed (вкладку закрыли), — забывается
-    capture._on_request(FakeRequest("https://cdn.example.com/b.jpg"))
     clock = [1000.0]
     monkeypatch.setattr(nc.time, "monotonic", lambda: clock[0])
-    capture._on_request(FakeRequest("https://cdn.example.com/c.jpg"))
+    # ссылки держим: иначе id() освобождённой подделки достаётся следующей и тест проверяет не то
+    stuck = [FakeRequest("https://cdn.example.com/b.jpg"), FakeRequest("https://cdn.example.com/c.jpg")]
+    for request in stuck:
+        capture._on_request(request)
+    assert capture.inflight() == 2
     clock[0] += nc.STALE_INFLIGHT_SECONDS + 1
     assert capture.inflight() == 0
 

@@ -286,7 +286,7 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec(
         "settle_ms", "settle_ms", "int",
-        "Пауза после загрузки страницы, мс, пока сайт догрузит ресурсы.",
+        "После загрузки страницы ждать, пока сеть затихнет, но не дольше стольких мс.",
         minimum=0, group="page", default="5000",
     ),
     SettingSpec(
@@ -321,8 +321,15 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec(
         "wait_ms", "wait_ms", "int",
-        "Пауза после каждого шага скролла, мс.",
+        "Пауза после прокрутки страницы, мс (не меньше; дальше — пока сеть не затихнет).",
         minimum=0, group="page", default="3000",
+    ),
+    SettingSpec(
+        "in_page_budget_s", "in_page_budget_s", "int",
+        "Сколько секунд на страницу браузер сам докачивает крупные версии фото из DOM; "
+        "остальное сразу уходит фоновому загрузчику (с адресом страницы и cookies сайта). "
+        "0 = без лимита.",
+        minimum=0, group="page", default="30",
     ),
     SettingSpec(
         "slow_mo", "slow_mo", "int",
@@ -472,6 +479,7 @@ class RunSettings:
     max_scroll_seconds: Optional[int] = None
     quiet_ms: Optional[int] = None
     wait_ms: Optional[int] = None
+    in_page_budget_s: Optional[int] = None
     slow_mo: Optional[int] = None
     device_scale_factor: Optional[float] = None
     db_batch_size: Optional[int] = None
@@ -565,6 +573,8 @@ class RunSettings:
             args.quiet_ms = self.quiet_ms
         if self.wait_ms is not None:
             args.wait_ms = self.wait_ms
+        if self.in_page_budget_s is not None:
+            args.in_page_budget_s = self.in_page_budget_s
         if self.slow_mo is not None:
             args.slow_mo = self.slow_mo
         if self.device_scale_factor is not None:
