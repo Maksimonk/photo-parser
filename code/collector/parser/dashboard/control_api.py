@@ -2663,12 +2663,20 @@ def quarantine_resume_many(domains: list[Any], ctx: Any, *, wait_captcha: bool =
     return {"domains": list(dict.fromkeys(names)), "start_urls": len(start), "task": task}
 
 
+AUTO_RESUME_MAX = 2  # автопродолжений после карантина капчи одновременно (каждое — свой браузер)
+
+
 class QuarantineResumer:
-    """Раз в минуту: у кого карантин истёк — продолжить сбор домена (настройка captcha_auto_resume)."""
+    """Раз в минуту: у кого карантин истёк — продолжить сбор домена (настройка captcha_auto_resume).
+
+    Одновременно — не больше AUTO_RESUME_MAX своих сборов (счётчик живых задач). Свободных мест меньше, чем
+    истёкших доменов, — домены делятся между свободными местами; мест нет — ждут (``waiting``) и уходят, когда
+    место освободится. Домен, чей сбор ещё идёт, второй раз не запускается."""
 
     def __init__(self, ctx: Any, interval: float = 60.0):
         self.ctx, self.interval = ctx, interval
         self.launched: dict[str, str] = {}  # домен → задача, которую запустили сами
+        self.waiting: list[str] = []  # истёкшие домены, которым не хватило места
         self._stop = threading.Event()
 
     def tick(self) -> list[str]:
@@ -2676,22 +2684,32 @@ class QuarantineResumer:
         from ..settings import load_settings
 
         if load_settings().captcha_auto_resume is False:
+            self.waiting = []
             return []
         running = {t.get("id") for t in running_tasks()}
-        if any(task_id in running for task_id in self.launched.values()):
-            return []  # прошлое автопродолжение ещё идёт — новые истёкшие домены возьмёт следующее
-        due = [d["domain"] for d in quarantine.due(self.ctx.db_path)]
-        if not due:
+        self.launched = {d: tid for d, tid in self.launched.items() if tid in running}
+        live = set(self.launched.values())
+        due = [d["domain"] for d in quarantine.due(self.ctx.db_path) if d["domain"] not in self.launched]
+        slots = AUTO_RESUME_MAX - len(live)
+        if not due or slots <= 0:
+            self.waiting = due
             return []
-        try:
-            out = quarantine_resume_many(due, self.ctx, wait_captcha=False, only_given=True)
-        except ApiError as exc:
-            from ..activity import log as activity_log
+        groups = [due[i::min(slots, len(due))] for i in range(min(slots, len(due)))]
+        started: list[str] = []
+        for group in groups:
+            try:
+                out = quarantine_resume_many(group, self.ctx, wait_captcha=False, only_given=True)
+            except ApiError as exc:
+                from ..activity import log as activity_log
 
-            activity_log("captcha_quarantine_auto", ", ".join(due)[:200], exc.message, level="warn")
-            return []
-        self.launched = {d: out["task"].get("id") for d in out["domains"]}
-        return out["domains"]
+                activity_log("captcha_quarantine_auto", ", ".join(group)[:200], exc.message, level="warn")
+                continue
+            task_id = out["task"].get("id")
+            for domain in out["domains"]:
+                self.launched[domain] = task_id
+            started += out["domains"]
+        self.waiting = [d for d in due if d not in started]
+        return started
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval):
