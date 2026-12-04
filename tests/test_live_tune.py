@@ -115,7 +115,7 @@ def test_run_tuner_applies_page_settings_and_limits(tmp_path):
     live_tune.write_values(path, {}, reset=True)
     assert tuner.refresh()["max_pages"] == 200
     assert kwargs["humanize"] is True and kwargs["timeout_ms"] == 45000 and throttle.min_delay == 1.0
-    assert throttle.human_gap == (2.0, 6.0)
+    assert throttle.human_gap == (6.0, 15.0)  # config.HUMAN_GAP_MIN/MAX_SECONDS
 
 
 def test_throttle_min_delay_changes_on_the_fly():
