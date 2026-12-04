@@ -676,6 +676,7 @@ def _empty_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str
         "activity": {"total": 0, "path": config.activity_log_path()},
         "console": {"path": config.console_log_path()},
         "current_run": None,
+        "active_collects": [],  # идущие сборы (D-104): по карточке на замок сбора
         "runs_total": 0,
         "readonly": True,
         "blocklist": {
@@ -755,6 +756,12 @@ def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, 
             if latest
             else None
         )
+        try:
+            from .collects import active_collects
+
+            payload["active_collects"] = active_collects(db, db_path)
+        except Exception:  # noqa: BLE001 — карточки сборов не должны ронять главную
+            payload["active_collects"] = []
         payload["analysis"]["total"] = analysis_db.count_rows(analysis_path)
         payload["errors"]["total"] = count_entries()
         payload["activity"]["total"] = activity_journal.count_entries()
