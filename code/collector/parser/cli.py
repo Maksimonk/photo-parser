@@ -403,6 +403,40 @@ def _warn_many(browsers: int, tabs: int) -> None:
               "скорости сети (--fixed-tabs — сразу все)", flush=True)
 
 
+def child_process_options(label: Optional[str] = None) -> dict[str, Any]:
+    """``Popen``-параметры вкладки (воркера) и дочернего сбора.
+
+    * терминал не наследуют (``stdin=DEVNULL``): «два пробела» и ответы y/n читает только родитель, а
+      соседи не переключают терминал в cbreak и не оставляют его без эха; труба задачи дашборда
+      (Enter при капче, D-083) — наследуется как была;
+    * сигналы — только от родителя: свои SIGINT/SIGHUP от терминала они не замечают
+      (``outcomes.SIGNALS_FROM_PARENT_ENV``), SIGTERM родитель пересылает сам;
+    * каждая строка вывода — с меткой (``[вкл N]``), чтобы в общем выводе было видно, чья она (F16).
+    """
+    from .console import LINE_PREFIX_ENV
+    from .outcomes import SIGNALS_FROM_PARENT_ENV
+
+    env = dict(os.environ)
+    env[SIGNALS_FROM_PARENT_ENV] = "1"
+    if label:
+        outer = (os.environ.get(LINE_PREFIX_ENV) or "").strip().strip("[]")
+        env[LINE_PREFIX_ENV] = f"[{outer} · {label}] " if outer else f"[{label}] "
+    options: dict[str, Any] = {"env": env}
+    if _has_tty():
+        import subprocess
+
+        options["stdin"] = subprocess.DEVNULL
+        env.pop("PHOTO_PARSER_STDIN_PIPE", None)
+    return options
+
+
+def _exit_code(code: Optional[int]) -> int:
+    """Код дочернего процесса для итога: убит сигналом (отрицательный) — «ошибка» (1), а не 247."""
+    if code is None:
+        return 1
+    return 1 if code < 0 else int(code)
+
+
 def _run_browsers(ns: argparse.Namespace, args: argparse.Namespace, browsers: int, tabs: int) -> int:
     """B браузеров × T вкладок (D-082): B параллельных сборов, у каждого свой браузер на T вкладок.
 
@@ -418,8 +452,11 @@ def _run_browsers(ns: argparse.Namespace, args: argparse.Namespace, browsers: in
     try:
         lock = acquire_collector(f"browsers x{browsers}")
     except LockBusy as busy:
+        import main as collector_main
+
         print(f"[!] Не удалось занять замок сбора: pid={busy.holder.get('pid')}")
-        return 75
+        # не 75: этот код юнит systemd понимает как «перезапусти на новый код»
+        return collector_main.EXIT_BUSY
     common = worker_flags(ns, args)
     common = [c for c in common if c != "--no-profile"] + ["--no-profile", "--since", repr(time.time())]
     if getattr(ns, "fixed_tabs", False):
@@ -440,15 +477,15 @@ def _run_browsers(ns: argparse.Namespace, args: argparse.Namespace, browsers: in
           "одну ссылку двое не откроют", flush=True)
     activity_log("scraper_browsers", "run", f"browsers={browsers} tabs={tabs}", level="ok")
     try:
-        for _ in range(browsers):
+        for number in range(browsers):
             cmd = [sys.executable, "-m", "scraper", *db_flag, "run", "--tabs", str(tabs), "--mode", "tabs", *common]
-            procs.append(subprocess.Popen(cmd))
+            procs.append(subprocess.Popen(cmd, **child_process_options(f"бр {number + 1}")))
             time.sleep(0.5)  # замки .runN и браузеры — по очереди
         codes = []
         for proc in procs:
             while True:
                 try:
-                    codes.append(proc.wait())
+                    codes.append(_exit_code(proc.wait()))
                     break
                 except KeyboardInterrupt:
                     forward(signal.SIGTERM, None)
@@ -516,6 +553,9 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
             return collector_main.EXIT_FAILED
     common = worker_flags(ns, args, cdp_file=host.path if host is not None else None)
     since = time.time()
+    from .shared_browser import last_run_id
+
+    first_run = last_run_id(config.db_path())  # прогоны вкладок этого сбора — с номерами больше
     common += ["--since", repr(since)]
     stopping = {"flag": False}
     previous = {}
@@ -543,7 +583,7 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     def spawn(slot: int):
         db_flag = ["--db", ns.db] if ns.db else []
         cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *common]
-        return subprocess.Popen(cmd)
+        return subprocess.Popen(cmd, **child_process_options(f"вкл {slot + 1}"))
 
     def ready() -> bool:
         """Перед запуском вкладки: общий браузер закрыт за ненадобностью — открыть снова."""
@@ -600,10 +640,14 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
                     activity_log("tabs_pace", f"{before}->{controller.allowed}", controller.note[:200])
         pool.poll()
 
-    # вкладки: Ctrl+C тоже пересылается, а не прерывает вызов Playwright у общего браузера
-    handled = [signal.SIGTERM, signal.SIGHUP] + ([signal.SIGINT] if host is not None else [])
-    for sig in handled:
-        previous[sig] = signal.signal(sig, forward)
+    # Ctrl+C тоже пересылается (вкладкам — SIGTERM), а не прерывает вызов Playwright у общего браузера
+    # и ожидание вкладок; координатор дочернего сбора (--browsers) слушает только родителя
+    from .outcomes import SIGNALS_FROM_PARENT_ENV
+
+    from_parent = os.environ.get(SIGNALS_FROM_PARENT_ENV) == "1"
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        terminal = sig in (signal.SIGHUP, signal.SIGINT)
+        previous[sig] = signal.signal(sig, signal.SIG_IGN if from_parent and terminal else forward)
     per_site = clamp_per_site(getattr(args, "per_site", None))
     what = "вкладок в одном браузере" if host is not None else "браузеров (окон)"
     pace_note = (f"; начинаю с {controller.allowed} и добавляю, пока страницы грузятся быстро и полностью "
@@ -634,13 +678,31 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         tabs_pace.remove_files(lock_path)
         live_tune.clear(lock_path)
         lock.release()
-    if pool.respawned:
-        print(f"[*] Упавших вкладок поднято заново: {pool.respawned}")
-    codes = pool.final_codes()
+    _coordinator_summary(pool, first_run, since, host is not None)
+    codes = [_exit_code(code) for code in pool.final_codes()]
     if any(code == collector_main.EXIT_INTERRUPTED for code in codes):
         return collector_main.EXIT_INTERRUPTED
     bad = [code for code in codes if code not in (0, collector_main.EXIT_INTERRUPTED)]
     return max(bad) if bad else 0
+
+
+def _coordinator_summary(pool, first_run: int, since: float, tabs: bool) -> None:
+    """Итог параллельного сбора одной строкой в конце (F16): страницы, фото, очередь, вкладки."""
+    from .shared_browser import board_stats
+
+    stats = board_stats(config.db_path(), first_run, since)
+    what = "вкладок" if tabs else "окон"
+    minutes = max(1, int(stats.get("elapsed") or 0) // 60)
+    if stats.get("ok"):
+        print(f"[+] Итог сбора: страниц разобрано {stats.get('parsed', 0)}, без контента {stats.get('failed', 0)}; "
+              f"фото сохранено {stats.get('saved', 0)} (дубликатов {stats.get('dups', 0)}); "
+              f"в очереди осталось {stats.get('queue', 0)}; {what} до {pool.maximum}, "
+              f"поднято заново {pool.respawned}; {minutes} мин", flush=True)
+    elif pool.respawned:
+        print(f"[*] Упавших вкладок поднято заново: {pool.respawned}")
+    activity_log("collect_summary", "workers",
+                 " ".join(f"{k}={stats.get(k)}" for k in ("parsed", "failed", "saved", "dups", "queue", "elapsed"))
+                 + f" respawned={pool.respawned}", level="ok")
 
 
 def config_lock_path() -> str:
@@ -1034,7 +1096,10 @@ def cmd_stop(ns: argparse.Namespace) -> int:
         print("[*] Сбор не идёт — останавливать нечего")
         clear_stop()
         return EXIT_OK
+    from .outcomes import SECOND_SIGNAL_GAP_SECONDS
+
     request_stop(now=ns.now)
+    signalled: list[int] = []
     for holder in holders:
         pid = holder.get("pid")
         what = f"pid {pid or '?'} ({holder.get('purpose', 'сбор')})"
@@ -1043,13 +1108,20 @@ def cmd_stop(ns: argparse.Namespace) -> int:
             # встроенный вызов): ему хватит файла-просьбы, сигнал убил бы его самого
             if pid and int(pid) != os.getpid():
                 os.kill(int(pid), signal.SIGTERM)
-                if ns.now:
-                    time.sleep(0.3)
-                    os.kill(int(pid), signal.SIGTERM)  # второй сигнал — без ожидания конца страницы
+                signalled.append(int(pid))
             print(f"[*] {what}: " + ("остановить сразу" if ns.now else "остановиться после текущей страницы"))
         except OSError as exc:
             print(f"[!] {what}: не удалось послать сигнал: {exc}")
         activity_log("stop_request", holder.get("path", ""), what, level="warn")
+    if ns.now and signalled:
+        # второй сигнал — без ожидания конца страницы; раньше «окна повтора» он считался бы тем же
+        # стопом (systemd шлёт SIGTERM всем процессам службы, координатор пересылает ещё раз)
+        time.sleep(SECOND_SIGNAL_GAP_SECONDS + 0.5)
+        for pid in signalled:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
     paths = [h["path"] for h in holders]
     deadline = time.monotonic() + max(0.0, float(ns.wait))
     while time.monotonic() < deadline and any(is_locked(p) for p in paths):
@@ -1898,6 +1970,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         awake = keep_awake()
     try:
         return int(ns.func(ns) or 0)
+    except KeyboardInterrupt:
+        # Ctrl+C (или второй сигнал): сделанное сохранено, остальное ждёт в очереди — «остановлено» (4)
+        print("\n[*] Остановлено (Ctrl+C). Продолжить: python -m scraper run", flush=True)
+        return 4
     except SchemaTooNew as exc:
         print(f"[!] {exc}\n    Код старее базы — обновите программу: python main.py --upgrade")
         return EXIT_PROBLEMS
