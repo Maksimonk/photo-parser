@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -499,6 +500,43 @@ def refresh_if_stale(db: Any, cfg: Any = None, *, collector_path: Optional[str] 
     return recompute(db, cfg, collector_path=collector_path, file=file)
 
 
+_refresh_lock = threading.Lock()
+_refresh_state = {"running": False, "again": False}
+
+
+def refresh_soon(analysis_path: str, collector_path: Optional[str] = None) -> Optional[threading.Thread]:
+    """Пересчитать устаревшие вердикты в фоне (после ручного решения в дашборде: ответ — сразу, вердикты —
+    через секунду-две). Несколько решений подряд сливаются в один-два пересчёта. Вернуть поток (или None,
+    если пересчёт уже идёт — он повторится по его окончании)."""
+    with _refresh_lock:
+        if _refresh_state["running"]:
+            _refresh_state["again"] = True
+            return None
+        _refresh_state["running"] = True
+
+    def run() -> None:
+        from ..db.connection import Database
+
+        while True:
+            try:
+                db = Database(analysis_path)
+                try:
+                    refresh_if_stale(db, collector_path=collector_path)
+                finally:
+                    db.close()
+            except Exception:  # noqa: BLE001 — не вышло сейчас: пересчитает проход анализа или выгрузка
+                pass
+            with _refresh_lock:
+                if not _refresh_state["again"]:
+                    _refresh_state["running"] = False
+                    return
+                _refresh_state["again"] = False
+
+    thread = threading.Thread(target=run, name="criteria-refresh", daemon=True)
+    thread.start()
+    return thread
+
+
 def accepted_definition(file: Optional[str] = None) -> dict[str, Any]:
     """Что значит «годно» (столбец ``accepted`` выгрузки): критерии владельца, если включены, иначе правила анализа."""
     data = load(file)
@@ -602,4 +640,4 @@ def view(db: Optional[Any], collector_path: Optional[str] = None) -> dict[str, A
 
 __all__ = ["FIELDS", "load", "save", "defaults", "custom_good", "recompute", "drop_candidates", "drop_now", "view",
            "good_verdict", "drop_match", "check", "CRITERIA_REASON", "RELAXED", "HARD", "stale", "refresh_if_stale",
-           "fingerprint", "decisions_fingerprint", "accepted_definition"]
+           "fingerprint", "decisions_fingerprint", "accepted_definition", "refresh_soon"]

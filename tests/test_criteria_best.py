@@ -95,3 +95,15 @@ def test_accepted_definition_follows_owner_criteria(adb):
     criteria.save({"good": {"enabled": True, "values": {"cone_max": 20}}})
     d = criteria.accepted_definition()
     assert d["source"] == "criteria" and d["values"] == {"cone_max": 20.0} and d["criteria_key"]
+
+
+def test_refresh_soon_recomputes_in_background(adb, tmp_path):
+    """Дашборд после ручного решения: ответ сразу, вердикты пересчитываются в фоне."""
+    criteria.save({"good": {"enabled": True, "values": {"dup_hidden": "no"}}})
+    criteria.recompute(adb, CFG)
+    adb.execute("UPDATE face_dup_face_decisions SET superseded_by = 9 WHERE id = 1")  # лицо 2 снова видно
+    assert criteria.stale(adb)
+    thread = criteria.refresh_soon(str(tmp_path / "analysis.sqlite"))
+    assert thread is not None
+    thread.join(30)
+    assert not criteria.stale(adb) and _verdicts(adb)[2] == (1, None)

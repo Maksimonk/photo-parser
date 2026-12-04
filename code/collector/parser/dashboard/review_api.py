@@ -504,6 +504,11 @@ def handle_post(path: str, body: dict, headers: Any, ctx: Any) -> Optional[tuple
         return 400, {"error": str(exc)}
     finally:
         db.close()
+        # решения о дублях, лучшем кадре и личности меняют вердикты «Критериев годных» — пересчёт в фоне
+        if route.startswith(("face-dups/", "group", "person/", "pair", "selection")):
+            from ..analysis.criteria import refresh_soon
+
+            refresh_soon(ctx.analysis_path, ctx.db_path)
 
 
 # версия миниатюр в пути кэша: v5 — кадр как в папке лиц (общая рамка детекторов с пределом запаса,
