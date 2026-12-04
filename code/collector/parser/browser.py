@@ -2702,6 +2702,14 @@ def _capture_page(
     from . import tabs_pace
 
     timing = tabs_pace.begin_page()  # скорость загрузки — для подбора числа вкладок (D-101)
+    # длительность этапов страницы — одной строкой page_phases в activity.log (где застряла страница)
+    phases: dict[str, int] = {}
+    phase_at = [time.monotonic()]
+
+    def phase(name: str) -> None:
+        now = time.monotonic()
+        phases[name] = phases.get(name, 0) + int((now - phase_at[0]) * 1000)
+        phase_at[0] = now
     # сеть не успевает (до 100 вкладок): страницу не сбрасываем по тайм-ауту, а дожидаемся загрузки
     factor = congestion_timeout_factor()
     nav_timeout_ms = scaled_timeout_ms(timeout_ms, factor)
@@ -2739,13 +2747,16 @@ def _capture_page(
     if headed:
         _show_parser_cursor(page)
 
+    last_title: list[Optional[str]] = [None]
+
     def grab_title() -> None:
         try:
             title = (page.title() or "").strip() or None
         except Exception:  # noqa: BLE001
             return
-        if not title:
-            return
+        if not title or title == last_title[0]:
+            return  # тот же заголовок — без повторных записей в общую базу
+        last_title[0] = title
         store.set_page_title(title, page_url=url)
         try:
             current = page.url
@@ -2768,6 +2779,7 @@ def _capture_page(
     except Exception:  # noqa: BLE001
         pass
     tabs_pace.read_nav_timing(page)
+    phase("load")
     grab_title()
     # баннер согласия: ждём его появления (до 4 с, если на странице есть CMP)
     try_accept_cookies(page)
@@ -2836,6 +2848,7 @@ def _capture_page(
             stay.check()
         _safe_emit_hrefs(page, on_hrefs)
 
+    phase("settle")
     # кандидаты из DOM по ходу прокрутки: ленты выгружают старые карточки (url → вид)
     dom_pool: dict[str, str] = {}
     stopped = False
@@ -2905,6 +2918,7 @@ def _capture_page(
         stay.check()
         _safe_emit_hrefs(page, on_hrefs)
     stopped = stopped or stopflag.requested()
+    phase("scroll")
 
     if stopped:
         # остановка: не ждём «тишины» целиком — только то, что уже в полёте (до 3 с)
@@ -2917,6 +2931,7 @@ def _capture_page(
         stay.check()
     _safe_emit_hrefs(page, on_hrefs)
     _drain_capture(capture)
+    phase("tail")
     print(f"[*] После загрузки страницы собрано: {len(store.saved)}")
     activity_log(
         "page_done",
@@ -2944,6 +2959,7 @@ def _capture_page(
     for found_url, kind in dom_pool.items():
         kinds.setdefault(found_url, kind)
     candidates = order_candidates(kinds, capture.seen_urls)
+    phase("candidates")
     if downloader is not None:
         _queue_page_candidates(page, capture, downloader, store, url, candidates, kinds,
                                budget_s=in_page_budget_s, skip_browser=stopped)
@@ -2960,6 +2976,9 @@ def _capture_page(
             activity_log("hires", url, f"extra={extra} candidates={len(candidates)}")
     _safe_emit_hrefs(page, on_hrefs)
     _drain_capture(capture)
+    phase("inpage")
+    activity_log("page_phases", url, " ".join(f"{k}={v}" for k, v in phases.items())
+                 + f" candidates={len(candidates)} stopped={int(stopped)}")
     if stopped:
         from .outcomes import StopRequested
 
