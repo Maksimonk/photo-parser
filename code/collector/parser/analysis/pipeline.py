@@ -226,6 +226,7 @@ class Pipeline:
         height_meter: Optional[Any] = None,
         redetect: bool = False,
         identity_wait: str = "",
+        gate: Optional[Callable[[], None]] = None,
     ):
         self.db = db
         self.cfg = cfg
@@ -254,6 +255,8 @@ class Pipeline:
         self.redetect = redetect
         # модель личности профиля (ArcFace) не загрузилась: векторы и персоны ждут её (не подменяем SFace)
         self.identity_wait = identity_wait
+        # режим idle (задача владельца 4.12): перед каждым снимком — подождать, пока идёт сбор (вне транзакции)
+        self.gate = gate
 
     @property
     def primary(self) -> str:
@@ -486,6 +489,8 @@ class Pipeline:
                 break
             for job in jobs:
                 stats.claimed += 1
+                if self.gate is not None:
+                    self.gate()  # начался сбор — пауза после текущего снимка, база не занята
                 try:
                     # попытка засчитывается только начатому заданию, не всей пачке
                     job = self.queue.start(job)
@@ -1664,6 +1669,7 @@ def run_analysis(
     pose_filter: Optional[Any] = None,
     retry_failed_hours: Optional[float] = None,
     height_meter: Optional[Any] = None,
+    gate: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
     """Прогнать этапы анализа и вернуть сводку (словарь, пригодный для JSON).
 
@@ -1675,6 +1681,8 @@ def run_analysis(
     готовый фильтр (тесты). ``retry_failed_hours`` — задания с кончившимися попытками, последняя
     раньше стольких часов назад, — ещё одна попытка (проверка полноты, D-069). ``height_meter`` —
     измеритель высоты лица (D-078, тесты); не передан — MediaPipe, если модели не подставлены.
+    ``gate`` — режим idle: вызывается перед каждым снимком и перед поиском дублей фото и папками; ждёт,
+    пока идёт сбор (вне транзакций — замок записи базы не держится).
 
     В конце проход записывает в ``analysis_state``, какими моделями он шёл, а полный — ещё и
     отпечаток кода, весов и настроек (``completeness``): по нему проверка полноты видит правки.
@@ -1933,6 +1941,7 @@ def run_analysis(
                 pose_filter=flt,
                 height_meter=meter,
                 identity_wait=identity_wait,
+                gate=gate,
             )
             if any(st in stage_list for st in (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
                                                  STAGE_EMBED)) and not os.path.isdir(dataset_root):
@@ -1972,6 +1981,8 @@ def run_analysis(
             if do_recluster and STAGE_CLUSTER not in stage_list:
                 summary["recluster"] = pipeline.recluster()
                 log(f"[+] recluster: {summary['recluster']}")
+            if gate is not None:
+                gate()  # поиск дублей фото и папки — тоже только когда сбор не идёт
             if STAGE_PREFILTER in stage_list and cfg.photo_dups_auto and cfg.phash_threshold >= 0 and limit is None:
                 # полные дубли фото (D-076): после этапов — у лучшей копии уже найдены лица, ручное
                 # с худшей переносится на них; идёт сбор — в следующий проход

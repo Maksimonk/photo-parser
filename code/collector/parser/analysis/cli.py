@@ -85,6 +85,10 @@ def register(subparsers: Any) -> None:
                          help="следить за сбором: проходить по новым фото, пока он идёт, затем "
                               "последний проход и выход (так сбор запускает фоновый анализ); "
                               "--only/--skip — только для первого прохода")
+    analyze.add_argument("--idle", action="store_true",
+                         help="с --follow: режим idle — проходы только пока сбор не идёт; начался сбор — пауза "
+                              "после текущего снимка, кончился — продолжить (так запускает настройка "
+                              "analysis_mode = idle)")
     analyze.add_argument("--retry-failed-hours", type=float, default=None, metavar="Ч",
                          help="задания, у которых кончились попытки, — ещё одна попытка, если последняя "
                               "была раньше стольких часов назад (так запускает проверка полноты)")
@@ -494,10 +498,15 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
 
     ``first`` — этапы и настройки первого прохода (``--only``/``--skip``: проверка полноты
     досчитывает только недосчитанное); следующие проходы (сбор начался) — всегда все этапы.
+
+    Режим idle (``--idle`` или настройка ``analysis_mode = idle``): наоборот — проходы, только пока сбор
+    НЕ идёт. Идёт сбор — ждать его конца; начался посреди прохода — пауза после текущего снимка
+    (``gate``: ожидание вне транзакций, замок записи базы не держится). Проход прошёл без сбора — выход.
     """
     import time
 
-    from ..analysis_background import FOLLOW_INTERVAL, follow_lock_path
+    from ..analysis_background import (FOLLOW_INTERVAL, IDLE_POLL_SECONDS, collection_running, configured_mode,
+                                       follow_lock_path)
     from ..locks import LockBusy, ProcessLock
 
     try:
@@ -507,32 +516,60 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
         return 0
     _background_priority()
     stamp = lambda: time.strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+    idle = bool(getattr(args, "idle", False)) or configured_mode() == "idle"
+    pauses = [0]
+
+    def gate() -> None:
+        why = collection_running()
+        if not why:
+            return
+        pauses[0] += 1
+        out(f"[*] {stamp()} режим idle: {why} — анализ на паузе до его конца")
+        while collection_running():
+            time.sleep(IDLE_POLL_SECONDS)
+        out(f"[*] {stamp()} режим idle: сбор закончился — продолжаю")
+
     try:
-        out(f"[*] {stamp()} фоновый анализ: старт (pid {os.getpid()})")
+        out(f"[*] {stamp()} фоновый анализ: старт (pid {os.getpid()})" + (" — режим idle" if idle else ""))
         stages, cfg_override = first or (("all",), None)
         retry_hours = getattr(args, "retry_failed_hours", None)
         if stages != ("all",):
             out(f"[*] {stamp()} первый проход — этапы {', '.join(stages)}")
+        waiting = False  # «идёт ручной analyze» — в журнал один раз, а не каждые 20 с
         while True:
-            collector_running = _collecting_any()
+            if idle:
+                gate()
+            collector_running = False if idle else _collecting_any()
+            paused_before = pauses[0]
             try:
                 summary = run_analysis(cfg=cfg_override, stages=stages, profile=getattr(args, "profile", None),
                                        collector_db=collector_db, analysis_db=analysis_db,
-                                       reuse_models=True, log=out, retry_failed_hours=retry_hours)
+                                       reuse_models=True, log=out, retry_failed_hours=retry_hours,
+                                       **({"gate": gate} if idle else {}))
                 stages, cfg_override, retry_hours = ("all",), None, None
+                waiting = False
                 out(f"[+] {stamp()} проход: персон {summary.get('persons', 0)}, задания {summary.get('jobs', {})}")
+                if idle:
+                    gate()
                 _probes_when_idle(summary, analysis_db, out)
             except locked_error:
-                out(f"[*] {stamp()} идёт ручной analyze — подожду")
+                if not waiting:
+                    out(f"[*] {stamp()} идёт ручной analyze — подожду")
+                    waiting = True
                 # без паузы цикл ниже сразу выходит (сбора нет) и журнал растёт тысячами строк в секунду
                 time.sleep(FOLLOW_INTERVAL)
                 continue
+            if idle:
+                if pauses[0] != paused_before or collection_running():
+                    continue  # во время прохода шёл сбор — его новые фото: ещё проход
+                break
             if not collector_running:
                 break
             deadline = time.monotonic() + FOLLOW_INTERVAL
             while time.monotonic() < deadline and _collecting_any():
                 time.sleep(1.0)
-        out(f"[+] {stamp()} фоновый анализ: сбор закончен, новые фото разобраны — выход")
+        out(f"[+] {stamp()} фоновый анализ: " + ("новые фото разобраны, сбор не идёт — выход" if idle
+                                                   else "сбор закончен, новые фото разобраны — выход"))
         return 0
     finally:
         lock.release()
