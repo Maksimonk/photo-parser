@@ -219,6 +219,8 @@ class Pipeline:
         force_models: Optional[Iterable[str]] = None,
         pose_filter: Optional[Any] = None,
         height_meter: Optional[Any] = None,
+        redetect: bool = False,
+        identity_wait: str = "",
     ):
         self.db = db
         self.cfg = cfg
@@ -243,6 +245,10 @@ class Pipeline:
         self.pose_filter = pose_filter  # analysis/pose: None — создаётся по настройкам при первом лице
         # высота лица (D-078, face_height.Meter): None — высота по рамке, измерит следующий проход с весами
         self.height_meter = height_meter
+        # analyze --redetect: этап поиска лиц ищет заново и там, где лица уже есть (F12, ``redetect.py``)
+        self.redetect = redetect
+        # модель личности профиля (ArcFace) не загрузилась: векторы и персоны ждут её (не подменяем SFace)
+        self.identity_wait = identity_wait
 
     @property
     def primary(self) -> str:
@@ -692,9 +698,19 @@ class Pipeline:
         existing = self.db.query_one(
             "SELECT COUNT(*) AS n FROM faces WHERE sha256 = ?", (job.sha256,)
         )
-        if existing and int(existing["n"]):
-            # лица уже записаны (сюда не попасть без ручной правки) — не дублируем
-            self._complete(job)
+        if existing and int(existing["n"]) and not self.redetect:
+            # лица уже записаны — не дублируем (повторный поиск — только командой ``analyze --redetect``).
+            # Сюда приходит повторный prefilter (файл вернулся, копия стала каноном, перепроверка дублей):
+            # он поставил снимку pending — снимок закрыть, иначе он навсегда «ждёт анализа»
+            now = self.now()
+            with self.db.transaction():
+                self.db.execute(
+                    "UPDATE analysis_images SET status = ?, reject_reason = NULL, face_count = ?, "
+                    "analyzed_at = COALESCE(analyzed_at, ?) WHERE sha256 = ? AND status = ?",
+                    (IMAGE_DONE, int(existing["n"]), now, job.sha256, IMAGE_PENDING))
+                self.queue.enqueue(job.sha256, STAGE_POSE)
+                self.queue.enqueue(job.sha256, STAGE_ATTRIBUTES)
+                self.queue.complete(job)
             stats.done += 1
             return
         image = self._load_image(job, row, stats)
@@ -1560,6 +1576,25 @@ class Pipeline:
         return clustering.update_best_shots(self.db, self.now())
 
 
+def close_stuck_pending(db: Database, now: float) -> int:
+    """Разовая правка (ревью 4.12, п. 9): снимки «ждут анализа», хотя лица найдены и поиск лиц выполнен.
+
+    Так оставлял их повторный prefilter до исправления ``Pipeline._detect`` (ветка «лица уже есть»).
+    Без своей транзакции не вызывать посреди чужой; повтор ничего не меняет. Вернуть, сколько закрыто."""
+    cursor = db.execute(
+        """
+        UPDATE analysis_images
+           SET status = 'done', reject_reason = NULL, analyzed_at = COALESCE(analyzed_at, ?),
+               face_count = (SELECT COUNT(*) FROM faces f WHERE f.sha256 = analysis_images.sha256)
+         WHERE status = 'pending'
+           AND EXISTS (SELECT 1 FROM faces f WHERE f.sha256 = analysis_images.sha256)
+           AND EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.sha256 = analysis_images.sha256
+                       AND j.stage = 'detect' AND j.status = 'done')
+        """,
+        (now,))
+    return cursor.rowcount or 0
+
+
 def _hamming(a: str, b: str) -> int:
     try:
         return bin(int(a, 16) ^ int(b, 16)).count("1")
@@ -1718,6 +1753,10 @@ def run_analysis(
                 released = queue.release_orphaned_leases()
                 if released:
                     note(f"осиротевших заданий после прошлого запуска: {released}")
+            with db.transaction():
+                closed = close_stuck_pending(db, now())
+            if closed:
+                note(f"снимки с найденными лицами, навсегда «ждавшие анализа», закрыты: {closed}")
             if retry_failed_hours:
                 retried = queue.retry_exhausted(now() - float(retry_failed_hours) * 3600.0)
                 if retried:
