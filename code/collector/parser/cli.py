@@ -24,6 +24,7 @@
     env status|check|sync [--force]                  окружение под код (обычно само при запуске, D-077)
     verify [--hash]   согласованность БД и файлов (только чтение)
     sweep [--apply]   сироты: *.tmp, файлы без строк (в карантин), строки без файлов
+    quarantine list|purge --older-than 30d [--yes]   карантин удалённых фото: объём; очистка вручную
     migrate           перевести старую БД на новую схему (--dry-run — на копии)
     db backup|backups|restore FILE --yes   копии баз: сделать, список, вернуть из копии
     doctor            самопроверка установки (то же — последний шаг --upgrade)
@@ -1001,7 +1002,7 @@ def cmd_watch(ns: argparse.Namespace) -> int:
         with graceful_signals():
             code = watch_loop(due=due, run_once=run_once, import_queue=import_file, started=started,
                               interval=max(1.0, float(ns.interval)), until=until, recrawl=recrawl,
-                              housekeeping=_daily_backups,
+                              housekeeping=lambda: (_daily_backups(), _drain_due_downloads(db, started)),
                               time_limit=lambda: live.values().get("time_limit"))
     except KeyboardInterrupt:
         print("\n[*] Автосбор остановлен (Ctrl+C / сигнал); недоразобранное — в очереди")
@@ -1011,6 +1012,14 @@ def cmd_watch(ns: argparse.Namespace) -> int:
         lock.release()
         activity_log("watch_stop", config.queue_file_path(), "", level="ok")
     return code
+
+
+def _drain_due_downloads(db: Any, started: float) -> None:
+    """Между прогонами автосбора: повторы загрузок, срок которых настал (до 10 за ~сутки)."""
+    from .downloader import drain_due
+    from .watch import stop_requested
+
+    drain_due(db, seconds=120.0, should_stop=lambda: stop_requested(started))
 
 
 def _daily_backups() -> None:
@@ -1409,10 +1418,9 @@ def cmd_retry_failed(ns: argparse.Namespace) -> int:
     db = _open_db(ns.db)
     try:
         n = LinkRepository(db).retry_failed(statuses=statuses, domain=ns.domain)
-        downloads = db.execute(
-            "UPDATE downloads SET status = 'pending', attempts = 0, next_retry_at = NULL "
-            "WHERE status IN ('failed', 'dead')"
-        ).rowcount or 0
+        from .db import DownloadRepository
+
+        downloads = DownloadRepository(db).retry_failed(domain=ns.domain)  # --domain — и для загрузок
     finally:
         db.close()
     print(f"[+] Вернул в очередь страниц: {n} ({', '.join(statuses)}), загрузок: {downloads}")
@@ -1948,6 +1956,10 @@ def build_parser() -> argparse.ArgumentParser:
     sw = sub.add_parser("sweep", help="сироты: отчёт; --apply — убрать (файлы в карантин)")
     sw.add_argument("--apply", action="store_true")
     sw.set_defaults(func=cmd_sweep)
+
+    from .quarantine_files import add_cli as _add_quarantine_cli
+
+    _add_quarantine_cli(sub)  # quarantine list | purge --older-than 30d [--yes] (F8)
 
     rn = sub.add_parser("renumber-files",
                         help="сырые фото и видео — плоско, по номеру: raw_all/<номер>.<ext>; --apply — перенести")

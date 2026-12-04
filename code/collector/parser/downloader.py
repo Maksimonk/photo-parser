@@ -22,16 +22,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from typing import Any, Callable, Optional, Sequence
+from urllib.parse import parse_qsl, urlparse
 
 from . import netguard
 from . import urls
 from .activity import log as activity_log
-from .db import DEFAULT_MAX_ATTEMPTS, DownloadRepository, ImageRepository
-from .db.repository import backoff_delay
-from .filters import is_image, is_video
+from .db import DownloadRepository, ImageRepository
+from .db.connection import is_transient_db_error
+from .filters import is_image, is_svg, is_tracker, is_video
 from .outcomes import parse_retry_after
 from .throttle import DomainThrottle
 
@@ -50,7 +52,125 @@ VIDEO_SECONDS = 300.0
 # не-браузерные клиенты: в этом прогоне его больше не трогаем, потоки — другим
 DEAD_DOMAIN_FAILURES = 3
 DEFAULT_WORKERS = 4
-RETRY_BASE_SECONDS = 30.0
+# фото не забываем (владелец, 4.12.2026): до 10 попыток за ~сутки, только после 10-й — dead.
+# Пауза перед повтором после k-й неудачи — RETRY_SCHEDULE_SECONDS[k-1] (±10 %); Retry-After сервера
+# (429/503) важнее расписания. Страницы считают попытки по-своему (DEFAULT_MAX_ATTEMPTS).
+DOWNLOAD_MAX_ATTEMPTS = 10
+RETRY_SCHEDULE_SECONDS = (60, 300, 900, 1800, 3600, 7200, 10800, 14400, 21600, 25200)
+
+
+def retry_delay(attempts: int, *, rng: Any = None) -> float:
+    """Пауза после ``attempts``-й неудачи: 1, 5, 15, 30 мин, 1, 2, 3, 4, 6, 7 ч (≈ 24 ч на 10 попыток)."""
+    import random
+
+    idx = min(max(int(attempts or 1), 1), len(RETRY_SCHEDULE_SECONDS)) - 1
+    return RETRY_SCHEDULE_SECONDS[idx] * (rng or random).uniform(0.9, 1.1)
+
+# картинка, которую браузер получил (ответ 200), но тело не прочиталось (вкладка закрылась, буфер
+# Chrome очищен): докачиваем здесь с адресом страницы как Referer и куками домена. Тип ответа не
+# решает (браузер уже видел картинку) — решают байты; ошибки — повтор с паузой, а не «failed» сразу
+CAPTURE_RETRY_KIND = "capture-retry"
+# аренда задания; поток продлевает её, пока качает (видео до VIDEO_SECONDS + ожидание темпа домена)
+# сколько держать в памяти сохранённые куки хоста (cookie_jar), чтобы не читать базу на каждую картинку
+JAR_CACHE_SECONDS = 60.0
+LEASE_SECONDS = 300.0
+LEASE_RENEW_SECONDS = 60.0
+# «в этом прогоне не трогаем» (догадки на хосте без попаданий, папка без картинок) — не навсегда:
+# задание откладывается на сутки без расхода попытки, следующий прогон попробует снова
+RUN_SKIP_RETRY_SECONDS = 24 * 3600.0
+# общий на все процессы предел загрузок с хоста (download_hosts, AIMD): после HOST_GROW_EVERY успехов
+# подряд — +1, до HOST_CAP (у общего CDN — картинки ≥ SHARED_CDN_SITES сайтов — до HOST_CAP_SHARED_CDN);
+# 429/503/таймаут — вдвое и пауза хоста (Retry-After или HOST_PAUSE_SECONDS). Страница его не ждёт:
+# кандидаты сразу в очереди, предел проверяет только захват задания
+HOST_GROW_EVERY = 10
+HOST_CAP = 8
+HOST_CAP_SHARED_CDN = 16
+SHARED_CDN_SITES = 3
+HOST_PAUSE_SECONDS = 30.0
+HOST_TIMEOUT_PAUSE_SECONDS = 5.0
+# столько ответов «не картинка» подряд из одной папки сайта (хост + 2 первых сегмента пути) без
+# единой картинки — остальное из этой папки в этом прогоне не запрашиваем
+NONIMAGE_PREFIX_LIMIT = 5
+# счётчики, рекламные пиксели и синхронизация кук: не фото, а запрос к ним — ещё и «визит» с куками
+# сайта. Дополняет filters.TRACKER_HOST_SUFFIXES (по данным failed/skipped на 4.12.2026)
+AD_TRACKER_HOST_SUFFIXES = (
+    "googlesyndication.com", "doubleclick.net", "adlooxtracking.ru", "adloox.com", "viadata.store",
+    "tns-counter.ru", "acint.net", "top-fwz1.mail.ru", "top.mail.ru", "traffaret.com",
+    "betweendigital.com", "an.yandex.ru", "bs.yandex.ru", "aidata.io", "weborama-tech.ru",
+    "csi.gstatic.com", "videonow.ru", "bumlam.com", "adriver.ru", "programmatica.com", "pxltag.com",
+    "dvgroup.com", "buzzoola.com", "counter.yadro.ru", "adfox.ru", "smi2.ru", "smi2.net",
+    "telecid.ru", "digitaltarget.ru", "bidderstack.com", "ohmy.bid", "bidvol.com", "mediapunch.ru",
+    "serving-sys.ru", "smartcallback.ru", "sbermarketing.ru", "event-tracking.samsung.com", "targetads.io",
+    "kimberlite.io", "kraken.rambler.ru", "rmp.rakuten.com", "upravel.com", "rtbwave.com", "adx.opera.com",
+    "ns1pcdn.net", "compute-pipe.com", "amc.yandex.ru", "ad.mail.ru",
+)
+_SYNC_QUERY_KEYS = frozenset({"sync_url", "redirect_url_sync", "cookiesync"})
+# сегменты пути счётчиков и синхронизации кук: «сильные» — всегда, «слабые» — только у адреса без
+# расширения картинки (/match/123/photo.jpg на спортивном сайте — фото, /match?uid= — синхронизация)
+_TRACKER_SEGMENTS = frozenset({"sync", "rsync", "cm", "cm.gif", "s.gif", "set_cookie", "pagead",
+                               "1p-user-list", "adserver.bs", "cookiesync"})
+_WEAK_TRACKER_SEGMENTS = frozenset({"match", "pixel", "an", "count", "cnt", "event", "show"})
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".bmp", ".tif", ".tiff")
+_SVG_QUERY_KEYS = frozenset({"format", "fm", "output", "ext", "type"})
+
+
+def looks_like_tracker(url: str) -> bool:
+    """Трекер/счётчик/пиксель по адресу — решается до сети (без запроса и без кук сайта)."""
+    if is_tracker(url):
+        return True
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if any(host == s or host.endswith("." + s) for s in AD_TRACKER_HOST_SUFFIXES):
+        return True
+    path = parsed.path.lower()
+    if "cookiesync" in path or path.rstrip("/").endswith("/rsync"):
+        return True
+    segments = [p for p in path.split("/") if p]
+    if any(p in _TRACKER_SEGMENTS for p in segments):
+        return True
+    if not path.endswith(_IMAGE_EXTS) and any(p in _WEAK_TRACKER_SEGMENTS for p in segments):
+        return True
+    return any(k.lower() in _SYNC_QUERY_KEYS for k, _v in parse_qsl(parsed.query, keep_blank_values=True))
+
+
+def looks_like_svg(url: str) -> bool:
+    """Вектор по адресу: ``….svg``, сегмент пути ``/svg`` (аватарки api.dicebear.com/…/svg?seed=),
+    ``?format=svg``. Такие адреса не запрашиваем: SVG всё равно не фото."""
+    if is_svg(url):
+        return True
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if "svg" in parsed.path.lower().split("/"):
+        return True
+    return any(k.lower() in _SVG_QUERY_KEYS and v.lower() == "svg"
+               for k, v in parse_qsl(parsed.query, keep_blank_values=True))
+
+
+def folder_of(url: str) -> Optional[str]:
+    """«Папка» адреса для счётчика «не картинка»: хост + до двух первых сегментов пути (без имени файла)."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    parts = [p for p in parsed.path.split("/") if p][:-1][:2]
+    return "/".join([host, *parts])
+
+
+def _binaryish(content_type: str) -> bool:
+    ct = (content_type or "").lower().split(";")[0].strip()
+    return ct in ("", "application/octet-stream", "binary/octet-stream", "application/binary")
+
+
+class _LeaseLost(Exception):
+    """Аренду задания перехватил другой поток/процесс: результат не записываем."""
 
 
 class HttpDownloader:
@@ -67,7 +187,7 @@ class HttpDownloader:
         connect_timeout: float = 10.0,
         read_timeout: float = 30.0,
         max_redirects: int = 5,
-        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        max_attempts: int = DOWNLOAD_MAX_ATTEMPTS,
         user_agent: Optional[str] = None,
         client_factory: Optional[Callable[[], Any]] = None,
     ):
@@ -85,6 +205,7 @@ class HttpDownloader:
         self._client = None
         self._cookies: dict[str, dict[str, str]] = {}
         self._cookie_lock = threading.Lock()
+        self._jar_cache: dict[tuple, tuple[float, dict[str, str]]] = {}
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._idle = threading.Semaphore(0)
@@ -106,6 +227,13 @@ class HttpDownloader:
         self._guess_misses: dict[str, int] = {}
         self._guess_hits: set[str] = set()
         self._guess_lock = threading.Lock()
+        # «папка» сайта → ответы «не картинка» подряд; папки, отдавшие хоть одну картинку
+        self._folder_misses: dict[str, int] = {}
+        self._folder_hits: set[str] = set()
+        # хост → (успехов подряд в этом процессе, с какого времени серия) — для общего роста предела
+        self._host_streak: dict[str, tuple[int, float]] = {}
+        self.lease_seconds = LEASE_SECONDS
+        self.lease_renew_seconds = LEASE_RENEW_SECONDS
 
     # --- жизненный цикл --------------------------------------------------------
 
@@ -246,12 +374,46 @@ class HttpDownloader:
 
     def _cookies_for(self, url: str) -> dict[str, str]:
         host = urls.host_of(url)
-        out: dict[str, str] = {}
+        out: dict[str, str] = dict(self._jar_cookies(url))
         with self._cookie_lock:
             for domain, jar in self._cookies.items():
                 if host == domain or host.endswith("." + domain):
-                    out.update(jar)
+                    out.update(jar)  # переданные со страницы — свежее сохранённых
         return out
+
+    def _jar_cookies(self, url: str) -> dict[str, str]:
+        """Сохранённые куки общего браузера (``cookie_jar.for_url``) — загрузка выглядит как та же
+        сессия, меньше 403 и капч. Кэш на хост ~60 с, чтобы не ходить в базу за каждой картинкой.
+
+        Берём куки корня сайта (path=/): куки узкого пути не отправляем — лишнего не шлём никогда.
+        Нет модуля или таблицы (старая база, ветка до слияния) — без кук, загрузка не падает.
+        Значения кук не пишем ни в журнал, ни в ошибки.
+        """
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return {}
+        key = (parsed.scheme or "https", host, parsed.port)
+        now = time.monotonic()
+        with self._cookie_lock:
+            hit = self._jar_cache.get(key)
+            if hit is not None and hit[0] > now:
+                return hit[1]
+        jar: dict[str, str] = {}
+        try:
+            from . import cookie_jar  # модуль агента D; до слияния его может не быть
+
+            db = getattr(self.repo, "db", None)
+            if db is not None:
+                root = f"{key[0]}://{parsed.netloc}/"
+                with getattr(db, "_lock", contextlib.nullcontext()):  # соединение общее для потоков
+                    got = cookie_jar.for_url(db, root)
+                jar = {str(k): str(v) for k, v in dict(got or {}).items()}
+        except Exception:  # ImportError, нет таблицы (OperationalError/DatabaseError) — без кук
+            jar = {}
+        with self._cookie_lock:
+            self._jar_cache[key] = (now + JAR_CACHE_SECONDS, jar)
+        return jar
 
     # --- рабочий цикл ---------------------------------------------------------------
 
@@ -270,25 +432,40 @@ class HttpDownloader:
             try:
                 # занятые темпом и «не отвечающие» домены — мимо: поток берёт другую работу
                 skip = set(self.throttle.busy_domains()) | self.dead_domains
-                row = self.repo.claim(self.owner, exclude_domains=sorted(skip))
+                row = self.repo.claim(self.owner, lease_seconds=self.lease_seconds,
+                                      exclude_domains=sorted(skip))
             except Exception:  # noqa: BLE001 — БД занята: подождём
                 row = None
             if row is None:
                 with self._busy_lock:
                     self._busy -= 1
-                self._wake.wait(timeout=0.25)
+                # своё enqueue и drain будят поток сразу (wake); простой — реже опросов базы
+                self._wake.wait(timeout=1.0)
                 self._wake.clear()
                 continue
             try:
                 self._process(row)
+            except _LeaseLost:
+                pass  # задание уже у другого: ни вердикта, ни записи
             except Exception as exc:  # noqa: BLE001 — одна загрузка не роняет пул
                 try:
-                    self._failed(row, None, f"{type(exc).__name__}: {exc}", throttled=False)
+                    if self._not_the_files_fault(exc):
+                        # диск полон / база занята — не вина файла: задание обратно в очередь
+                        # без расхода попытки (раньше после max_attempts такое становилось dead)
+                        self.repo.release_download(row["download_id"])
+                    else:
+                        self._failed(row, None, f"{type(exc).__name__}: {exc}", throttled=False)
                 except Exception:  # noqa: BLE001 — и запись ошибки (база занята) не убивает поток:
                     pass           # аренда строки истечёт, её возьмут снова
             finally:
                 with self._busy_lock:
                     self._busy -= 1
+
+    @staticmethod
+    def _not_the_files_fault(exc: BaseException) -> bool:
+        from .storage import StorageFatal
+
+        return isinstance(exc, StorageFatal) or is_transient_db_error(exc)
 
     def _count(self, key: str, n: int = 1) -> None:
         with self._stats_lock:
@@ -323,21 +500,94 @@ class HttpDownloader:
                          f"{GUESS_MISS_LIMIT} промахов догадок, ни одного попадания — "
                          "дальше в этом прогоне не гадаем", level="info")
 
+    # --- «папки» без картинок ------------------------------------------------
+
+    def _folder_off(self, folder: Optional[str]) -> bool:
+        if not folder:
+            return False
+        with self._guess_lock:
+            return (folder not in self._folder_hits
+                    and self._folder_misses.get(folder, 0) >= NONIMAGE_PREFIX_LIMIT)
+
+    def _note_folder(self, row, *, image: bool) -> None:
+        if row["kind"] in (VIDEO_KIND, CAPTURE_RETRY_KIND):
+            return
+        folder = folder_of(row["source_url"])
+        if not folder:
+            return
+        with self._guess_lock:
+            if image:
+                self._folder_hits.add(folder)
+                self._folder_misses.pop(folder, None)
+                return
+            misses = self._folder_misses.get(folder, 0) + 1
+            self._folder_misses[folder] = misses
+            turned_off = misses == NONIMAGE_PREFIX_LIMIT and folder not in self._folder_hits
+        if turned_off:
+            activity_log("nonimage_folder_off", folder,
+                         f"{NONIMAGE_PREFIX_LIMIT} ответов «не картинка» подряд — дальше в этом прогоне "
+                         "из этой папки не запрашиваем", level="info")
+
+    def _defer(self, row, error: str) -> None:
+        """Не в этом прогоне — но и не навсегда: повтор через сутки, попытка не расходуется."""
+        self.repo.defer(row["download_id"], retry_in=RUN_SKIP_RETRY_SECONDS, error=error)
+        self._count("skipped")
+
+    def _prefilter(self, row) -> bool:
+        """Решение без сети. True — задание закрыто, запрос не нужен."""
+        url = row["source_url"]
+        if looks_like_tracker(url):
+            # счётчик/пиксель: запрос к нему — «визит» с куками сайта, а фото там нет
+            self.repo.mark_skipped(row["download_id"], http_status=None, error="tracker (без запроса)")
+            self._count("skipped")
+            return True
+        if row["kind"] != VIDEO_KIND and looks_like_svg(url):
+            self.repo.mark_skipped(row["download_id"], http_status=None, error="svg (без запроса)")
+            self._count("skipped")
+            return True
+        guess_domain = self._guess_domain(row)
+        if guess_domain is not None and self._guessing_off(guess_domain):
+            # ни запроса, ни паузы домена: догадки на этом хосте в этом прогоне не работают
+            self._defer(row, f"guess_off: {GUESS_MISS_LIMIT} misses on {guess_domain}")
+            return True
+        if row["kind"] not in (VIDEO_KIND, CAPTURE_RETRY_KIND):
+            folder = folder_of(url)
+            if self._folder_off(folder):
+                self._defer(row, f"nonimage_off: {NONIMAGE_PREFIX_LIMIT} non-images in {folder}")
+                return True
+        return False
+
+    def _lease_keeper(self, row) -> Callable[[], None]:
+        """Аренда — на время загрузки: видео (до VIDEO_SECONDS) и ожидание темпа домена бывают
+        дольше LEASE_SECONDS. Продлеваем не чаще раза в ``lease_renew_seconds`` (обычная картинка
+        укладывается без лишней записи в базу). Перехватил другой — дальше не качаем и не пишем."""
+        renewed = [time.time()]
+
+        def keep() -> None:
+            now = time.time()
+            if now - renewed[0] < self.lease_renew_seconds:
+                return
+            if not self.repo.extend_lease(row["download_id"], self.owner, self.lease_seconds):
+                raise _LeaseLost(row["download_id"])
+            renewed[0] = now
+
+        return keep
+
     def _process(self, row) -> None:
         import httpx
 
         url = row["source_url"]
         speculative = row["kind"] == SPECULATIVE
-        guess_domain = self._guess_domain(row)
-        if guess_domain is not None and self._guessing_off(guess_domain):
-            # ни запроса, ни паузы домена: догадки на этом хосте не работают
-            self.repo.mark_skipped(row["download_id"], http_status=None,
-                                   error=f"guess_off: {GUESS_MISS_LIMIT} misses on {guess_domain}")
-            self._count("skipped")
+        capture_retry = row["kind"] == CAPTURE_RETRY_KIND
+        if self._prefilter(row):
             return
+        keep_lease = self._lease_keeper(row)
         domain = self.throttle.acquire(url)
         ok = False
         throttled = False
+        retry = None
+        fetched = False
+        status_throttled = False  # 429/503 (а не таймаут)
         try:
             # пока ждали очередь домена, загрузчик могли остановить (stop закрыл клиент):
             # задание — обратно в очередь, а не «failed: 'NoneType' has no attribute 'stream'»
@@ -345,6 +595,7 @@ class HttpDownloader:
             if client is None or self._stop.is_set():
                 self.repo.release_download(row["download_id"])
                 return
+            keep_lease()  # ожидание темпа домена могло съесть часть аренды
             headers = {}
             if row["page_url"]:
                 headers["Referer"] = row["page_url"]
@@ -359,7 +610,7 @@ class HttpDownloader:
                         ok = True  # сервер ответил штатно — домен не тормозим
                         return
                     if status in (429, 503):
-                        throttled = True
+                        throttled = status_throttled = True
                         retry = parse_retry_after(resp.headers.get("retry-after"))
                         self._failed(row, status, f"HTTP {status}", throttled=True, retry_in=retry)
                         return
@@ -380,6 +631,16 @@ class HttpDownloader:
                         from .videos import looks_like_video
 
                         wrong = not looks_like_video(final_url, content_type)
+                    elif capture_retry:
+                        # браузер уже видел здесь картинку: тип ответа не решает, решают байты
+                        # (S3/CDN отдают application/octet-stream без расширения)
+                        wrong = is_video(final_url, content_type) or looks_like_svg(final_url)
+                        if not wrong and not is_image(final_url, content_type) and not _binaryish(content_type):
+                            # вместо картинки — HTML/JSON (заглушка, защита от ботов): не вердикт
+                            # навсегда, а повтор с паузой; после max_attempts — dead
+                            self._failed(row, status, f"not an image yet: {content_type[:60]}", throttled=False)
+                            ok = True
+                            return
                     else:
                         wrong = is_video(final_url, content_type) or not is_image(final_url, content_type)
                     if wrong:
@@ -387,6 +648,7 @@ class HttpDownloader:
                                                error=f"not an image: {content_type[:60]}")
                         self._count("skipped")
                         self._note_guess(row, hit=False)
+                        self._note_folder(row, image=False)
                         ok = True
                         return
                     declared = int(resp.headers.get("content-length") or 0)
@@ -403,6 +665,7 @@ class HttpDownloader:
                     for chunk in resp.iter_bytes():
                         if time.monotonic() > deadline:
                             raise httpx.ReadTimeout(f"дольше {limit_s:.0f} с на файл")
+                        keep_lease()
                         body.extend(chunk)
                         if cap and len(body) > cap:
                             self.repo.mark_skipped(row["download_id"], http_status=status,
@@ -437,8 +700,11 @@ class HttpDownloader:
             else:
                 self._store(row, bytes(body), content_type, status, etag, last_modified, speculative)
             ok = True
+            fetched = True
         finally:
             self.throttle.release(domain, ok=ok, throttled=throttled)
+            self._host_result(row["domain"], fetched=fetched, throttled=throttled, retry_after=retry,
+                              status_throttle=status_throttled)
 
     def _note_network(self, domain: Optional[str], *, ok: bool) -> None:
         if not domain:
@@ -460,6 +726,36 @@ class HttpDownloader:
                   "его фото остаются в очереди до следующего прогона", flush=True)
             activity_log("download_domain_dead", domain, f"failures={n}", level="warn")
 
+    # --- общий на все процессы темп хоста (download_hosts) -------------------------------------
+
+    def _host_result(self, host: Optional[str], *, fetched: bool, throttled: bool,
+                     retry_after: Optional[float], status_throttle: bool = False) -> None:
+        """Итог загрузки — в общий темп хоста: тормоз сразу, рост — после серии своих успехов."""
+        if not host:
+            return
+        try:
+            if throttled:
+                with self._guess_lock:
+                    self._host_streak[host] = (0, time.time())
+                # Retry-After сервера; без него 429/503 — HOST_PAUSE_SECONDS, таймаут — короче
+                pause = retry_after if retry_after is not None else (
+                    HOST_PAUSE_SECONDS if status_throttle else HOST_TIMEOUT_PAUSE_SECONDS)
+                self.repo.host_throttle(host, pause_seconds=max(1.0, float(pause)))
+                return
+            if not fetched:
+                return
+            with self._guess_lock:
+                count, since = self._host_streak.get(host, (0, time.time()))
+                count += 1
+                grow = count >= HOST_GROW_EVERY
+                self._host_streak[host] = (0, time.time()) if grow else (count, since)
+            if grow:
+                cap = HOST_CAP_SHARED_CDN if self.repo.host_page_domains(host) >= SHARED_CDN_SITES else HOST_CAP
+                self.repo.host_grow(host, successes=count, since=since, cap=cap,
+                                    floor_delay=float(getattr(self.throttle, "min_delay", 0.0) or 0.0))
+        except Exception:  # noqa: BLE001 — темп хоста не повод ронять загрузку (база занята — в другой раз)
+            pass
+
     def _store_video(self, row, body: bytes, content_type: str, status: int) -> None:
         from .videos import store_video
 
@@ -473,13 +769,13 @@ class HttpDownloader:
     def _store(self, row, body: bytes, content_type: str, status: int,
                etag: Optional[str], last_modified: Optional[str], speculative: bool) -> None:
         url = row["source_url"]
-        with self.store._lock:  # noqa: SLF001 — add и причина отказа под одним замком
-            item = self.store.add(
-                body=body, url=url, page_url=row["page_url"] or url, content_type=content_type,
-                status=status, etag=etag, last_modified=last_modified,
-                record_rejects=not speculative,
-            )
-            reason = self.store.last_reject
+        # без общего замка снаружи: проверка байтов идёт параллельно, причина отказа — своя у потока
+        item = self.store.add(
+            body=body, url=url, page_url=row["page_url"] or url, content_type=content_type,
+            status=status, etag=etag, last_modified=last_modified,
+            record_rejects=not speculative,
+        )
+        reason = self.store.last_reject
         if reason is not None:
             self.repo.mark_skipped(row["download_id"], http_status=status, error=reason)
             self._count("skipped")
@@ -494,14 +790,17 @@ class HttpDownloader:
         self.repo.mark_done(row["download_id"], http_status=status, image_id=image_id, sha256=sha)
         self._count("done")
         self._note_network(row["domain"], ok=True)
-        self._note_guess(row, hit=True)
+        # попадание догадки — только новый файл: те же байты, что уже есть (дубль миниатюры
+        # или заглушка CDN), «оригинала» не дали, и угадывание на таком хосте не должно жить вечно
+        self._note_guess(row, hit=item is not None)
+        self._note_folder(row, image=True)
         self._count("bytes", len(body))
         activity_log("download_ok", url, f"kind={row['kind']} bytes={len(body)}", level="ok")
 
     def _failed(self, row, http_status: Optional[int], error: str, *, throttled: bool,
                 retry_in: Optional[float] = None) -> None:
         attempts = int(row["attempts"] or 1)
-        delay = retry_in if retry_in is not None else backoff_delay(attempts, RETRY_BASE_SECONDS)
+        delay = retry_in if retry_in is not None else retry_delay(attempts)
         final = self.repo.mark_failed(
             row["download_id"], attempts=attempts, http_status=http_status, error=error,
             retry_in=delay, max_attempts=self.max_attempts,
@@ -509,3 +808,43 @@ class HttpDownloader:
         self._count("dead" if final == "dead" else "failed")
         activity_log("download_fail", row["source_url"], f"{error} → {final}",
                      level="warn" if throttled else "info")
+
+
+def drain_due(db, *, seconds: float = 120.0, workers: int = 4, log: Callable[[str], None] = print,
+              should_stop: Optional[Callable[[], bool]] = None) -> dict[str, int]:
+    """Докачать загрузки, срок повтора которых уже настал, — между проходами автосбора (``watch``) и
+    бесконечного парсинга (``monitor``), когда своего прогона с загрузчиком нет. Повторы по расписанию
+    (1 мин … 7 ч) так действительно происходят, а не ждут следующей открытой страницы.
+
+    Не дольше ``seconds``; пусто — сразу выход без потоков и сети. Те же правила, что у загрузчика
+    прогона: темп хоста общий для всех процессов, байты проверяет ``ImageStore`` (порог размера — из
+    настроек), sha256 и подписи — как всегда."""
+    from .locks import owner_id
+    from .storage import ImageStore
+
+    repo = DownloadRepository(db)
+    try:
+        due = repo.remaining(retry_within=0.0)
+    except Exception as exc:  # noqa: BLE001 — база занята: в следующий раз (вызывающий не падает)
+        log(f"[!] Загрузки: очередь не прочиталась ({type(exc).__name__}) — повторю позже")
+        return {"due": 0, "done": 0, "left": 0}
+    if not due:
+        return {"due": 0, "done": 0, "left": 0}
+    store = ImageStore(run_no=None, images=ImageRepository(db))
+    dl = HttpDownloader(store, repo, DomainThrottle(min_delay=0.1, start_concurrency=2, max_concurrency=8),
+                        owner=owner_id(), workers=workers)
+    log(f"[*] Загрузки: докачиваю {due} с наступившим сроком повтора (до {int(seconds)} с)")
+    dl.start()
+    try:
+        dl.drain(timeout=seconds, retry_within=0.0, stall_seconds=min(60.0, seconds), should_stop=should_stop)
+    finally:
+        dl.stop()
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
+    left = repo.remaining(retry_within=0.0)
+    st = dl.stats
+    if st["done"] or st["dead"]:
+        log(f"[+] Загрузки: докачано {st['done']}, окончательно не удалось {st['dead']}, ждут срока/повтора {left}")
+    return {"due": due, "done": st["done"], "left": left}

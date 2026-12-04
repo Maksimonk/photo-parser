@@ -410,9 +410,9 @@ def test_phash_enrichment_fills_null_fields(dataset, images):
     assert images.count("phash_algo = 'dhash8'") == 2
 
     linked = link_phash_duplicates(images, verbose=False)
-    # одноцветные картинки одного размера дают одинаковый dhash
-    assert linked >= 1
-    assert images.count("duplicate_of IS NOT NULL") == linked
+    # одноцветные картинки дают dhash 0…0 — это не «одна картинка», такие не связываем
+    assert linked == 0
+    assert images.count("duplicate_of IS NOT NULL") == 0
 
 
 def test_late_image_of_previous_page_keeps_its_own_title(dataset, images):

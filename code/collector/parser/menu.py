@@ -18,6 +18,7 @@ from .block import (
 )
 from .clean import (
     clean_all_dataset,
+    clean_all_leftovers,
     prompt_and_check_password,
     prompt_new_password,
     set_clean_password,
@@ -76,6 +77,8 @@ def run_clean_all(*, close_db: Optional[Callable[[], None]] = None) -> bool:
             print(f"[+] удалено: {path}")
     else:
         print("[*] нечего удалять: датасет уже пуст")
+    for path, what, files, size in clean_all_leftovers():
+        print(f"[*] не тронуто: {path} — {what}: {files} файлов, {size / 2**20:.1f} МБ")
     print("[+] clean-all готов; следующий обычный запуск создаст пустую БД")
     activity_log(
         "clean_all",

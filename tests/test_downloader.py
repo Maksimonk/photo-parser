@@ -49,7 +49,8 @@ def test_statuses_and_validation(setup):
         (u("/special/icon.png"), "img"),
     ], page_url=page, run_id=1)
     t0 = time.monotonic()
-    assert dl.drain(timeout=60)
+    # обрыв (truncated) повторяется через минуту по расписанию — его здесь не ждём
+    assert dl.drain(timeout=60, retry_within=30)
     elapsed = time.monotonic() - t0
     assert _status(repo, u("/img/dl-ok.jpg"))["status"] == "done"
     assert images.find_by_url(u("/img/dl-ok.jpg"))["download_status"] == "downloaded"
@@ -105,6 +106,7 @@ def test_abandoned_in_progress_returns_to_queue(db):
     claimed = repo.claim(dead_owner, lease_seconds=3600)
     assert claimed is not None and repo.claim("me:2") is None  # живая аренда
     assert repo.release_stale("me:2") == 1
+    db.execute("UPDATE download_hosts SET next_at = 0")  # общая пауза хоста между запросами — не о том
     again = repo.claim("me:2")
     assert again is not None and again["attempts"] == 2
 
@@ -177,7 +179,11 @@ def test_guessing_stops_on_a_host_where_no_guess_ever_hits(site, db):
         fetched = sum(hits.get(p, 0) for p in ("/status/404", "/special/html-ct.jpg", "/special/html.jpg"))
         assert fetched == GUESS_MISS_LIMIT
         off = [_status(repo, url) for url, _ in guesses[GUESS_MISS_LIMIT:]]
-        assert all(r["status"] == "skipped" and r["last_error"].startswith("guess_off") for r in off)
+        # «не гадаем» — только в этом прогоне: отложено на сутки, попытка не потрачена, и следующая
+        # встреча адреса (known) его не отсеивает
+        assert all(r["status"] == "failed" and r["last_error"].startswith("guess_off") for r in off)
+        assert all(r["attempts"] == 0 and r["next_retry_at"] > time.time() + 23 * 3600 for r in off)
+        assert repo.known([url for url, _ in guesses[GUESS_MISS_LIMIT:]]) == set()
         # обычная картинка того же хоста не страдает
         dl.enqueue([(site.url("/img/after-guess-off.jpg"), "img")], page_url=page, run_id=1)
         assert dl.drain(timeout=30)

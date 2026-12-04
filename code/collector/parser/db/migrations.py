@@ -812,6 +812,69 @@ _COOKIES = (
     "CREATE INDEX IF NOT EXISTS idx_cookies_domain ON cookies(domain)",
 )
 
+# --- загрузки: 10 попыток за сутки и общий на все процессы темп хоста (4.12.2026) --------------
+# download_hosts — выученный темп загрузок с хоста картинок, общий для всех процессов-вкладок:
+# сколько одновременно (AIMD: старт 2, +1 после серии успехов, до 8 / 16 у общих CDN; 429/503/таймаут —
+# вдвое вниз и пауза), пауза между запросами и когда можно следующий. Отдельно от sites: там темп
+# СТРАНИЦ домена, а один и тот же хост бывает и сайтом, и CDN своих картинок.
+_DOWNLOAD_HOSTS = (
+    """
+    CREATE TABLE IF NOT EXISTS download_hosts (
+        host          TEXT    PRIMARY KEY,
+        concurrency   INTEGER NOT NULL DEFAULT 2,
+        delay_s       REAL    NOT NULL DEFAULT 0.1,
+        next_at       REAL    NOT NULL DEFAULT 0,
+        pause_until   REAL,
+        throttled_at  REAL,
+        ok            INTEGER NOT NULL DEFAULT 0,
+        throttled     INTEGER NOT NULL DEFAULT 0,
+        updated_at    REAL
+    )
+    """,
+)
+
+
+def _download_retries(db: Database) -> None:
+    """Повторы загрузок вместо «забыть» (обратимо, только статусы и новые задания очереди):
+
+    * ``downloads`` dead с attempts < 10 (раньше потолок был 3) → failed, повтор через минуту;
+    * строки ``images`` failed (тело не прочиталось в браузере — вкладка закрылась), у которых нет
+      задания в очереди загрузок, → задание ``capture-retry`` (кроме 204/4xx, трекеров и SVG).
+    Повторный запуск ничего не портит: dead с attempts ≥ 10 и уже поставленные адреса не трогаются."""
+    import time as _time
+
+    from .. import urls as _urls
+    from ..downloader import looks_like_svg, looks_like_tracker
+
+    now = _time.time()
+    with db.transaction():
+        for stmt in _DOWNLOAD_HOSTS:
+            db.execute(stmt)
+        db.execute(
+            "UPDATE downloads SET status = 'failed', next_retry_at = ?, lease_owner = NULL, "
+            "lease_expires_at = NULL, updated_at = ? WHERE status = 'dead' AND attempts < 10",
+            (now + 60.0, now),
+        )
+        rows = db.query_all(
+            "SELECT source_url, source_url_key, page_url, run_id FROM images i "
+            "WHERE download_status = 'failed' AND COALESCE(download_attempts, 1) < 10 "
+            "AND COALESCE(http_status, 200) NOT IN (204, 400, 401, 403, 404, 410) "
+            "AND source_url_key IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.source_url_key = i.source_url_key)"
+        )
+        for row in rows:
+            url = row["source_url"] or ""
+            if not url.startswith(("http://", "https://")) or looks_like_tracker(url) or looks_like_svg(url):
+                continue
+            db.execute(
+                "INSERT INTO downloads (source_url, source_url_key, page_url, domain, kind, status, run_id, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, 'capture-retry', 'pending', ?, ?, ?) "
+                "ON CONFLICT(source_url_key) DO NOTHING",
+                (url, row["source_url_key"], row["page_url"], _urls.normalize_domain(url) or None,
+                 row["run_id"], now, now),
+            )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
@@ -825,6 +888,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(9, "009_punycode_keys", run=_009_punycode_keys, atomic=True),
     Migration(10, "010_queue_order_patterns", run=_010_queue_order, atomic=True),
     Migration(11, "011_cookies", _COOKIES),
+    Migration(12, "012_download_retries_hosts", run=_download_retries, atomic=True),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

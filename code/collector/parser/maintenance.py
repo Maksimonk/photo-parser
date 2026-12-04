@@ -70,8 +70,24 @@ def _walk_files(root: str) -> list[str]:
     out = []
     for base, _dirs, names in os.walk(root):
         for name in names:
+            if name.startswith(".") and not name.endswith(TMP_SUFFIX):
+                continue  # .DS_Store и прочие служебные файлы системы — не фото и не сироты
             out.append(os.path.join(base, name))
     return out
+
+
+# запись реестра без файла, если у этого содержимого нет ни одной живой строки, а удалённые есть:
+# файл ушёл в карантин (лиц нет, склейка дублей) — это ожидаемое состояние, а не поломка; restore-deleted
+# вернёт файл на тот же путь, и реестр должен его помнить (иначе следующая встреча — вторая копия)
+_QUARANTINED_SQL = (
+    "NOT EXISTS (SELECT 1 FROM images i WHERE i.sha256 = image_files.sha256 "
+    "AND i.download_status IN ('downloaded', 'duplicate')) "
+    "AND EXISTS (SELECT 1 FROM images i WHERE i.sha256 = image_files.sha256 AND i.download_status = 'deleted')"
+)
+
+
+def _quarantined_shas(db: Database) -> set[str]:
+    return {r["sha256"] for r in db.query_all(f"SELECT sha256 FROM image_files WHERE {_QUARANTINED_SQL}")}
 
 
 def _rel(path: str) -> str:
@@ -113,15 +129,21 @@ def verify(db: Database, *, hash_files: bool = False, lock_held_by_other: bool =
 
     files = db.query_all("SELECT sha256, path FROM image_files")
     report.checks["image_files"] = len(files)
+    quarantined = _quarantined_shas(db)
     bad_hash = []
     missing_files = []
+    in_quarantine = 0
     for row in files:
         absolute = os.path.join(data_dir, row["path"])
         if not os.path.isfile(absolute):
-            missing_files.append(row["sha256"])
+            if row["sha256"] in quarantined:
+                in_quarantine += 1
+            else:
+                missing_files.append(row["sha256"])
             continue
         if hash_files and sha256_file(absolute) != row["sha256"]:
             bad_hash.append(row["path"])
+    report.checks["в карантине (файл убран, строки deleted — это не ошибка)"] = in_quarantine
     if missing_files:
         report.problems.append(f"реестр image_files без файла: {len(missing_files)}")
     if bad_hash:
@@ -237,11 +259,15 @@ def sweep(db: Database, *, apply: bool = False, tmp_min_age: float = TMP_MIN_AGE
     elif lost:
         report.problems.append(f"строки без файла: {len(lost)} (apply → deleted)")
 
-    stale_registry = [
+    quarantined = _quarantined_shas(db)
+    missing_registry = [
         r["sha256"] for r in db.query_all("SELECT sha256, path FROM image_files")
         if not os.path.isfile(os.path.join(data_dir, r["path"]))
     ]
+    # карантин sweep не трогает: после restore-deleted файл вернётся на путь из реестра
+    stale_registry = [sha for sha in missing_registry if sha not in quarantined]
     report.checks["реестр image_files без файла"] = len(stale_registry)
+    report.checks["реестр: файлы в карантине (не трогаю)"] = len(missing_registry) - len(stale_registry)
     if stale_registry and apply:
         with db.transaction():
             for sha in stale_registry:
