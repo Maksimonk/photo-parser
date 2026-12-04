@@ -177,6 +177,33 @@ def test_scroll_limit_changed_on_the_fly_moves_watchdog_and_lease(dataset, monke
     assert leases[0] == before + 300 and leases[-1] == after + 300
 
 
+def test_watchdog_waits_longer_while_network_is_congested(dataset, monkeypatch):
+    """Перегрузка (tabs_pace.congestion, ×3): загрузка до 180 с — сторож не снимает такую страницу."""
+    from parser import tabs_pace
+    from parser.watchdog import PageWatchdog
+
+    armed: list[float] = []
+    real_arm = PageWatchdog.arm
+
+    def arm(self, label, seconds=None):
+        armed.append(seconds or self.deadline_seconds)
+        return real_arm(self, label, seconds)
+
+    monkeypatch.setattr(PageWatchdog, "arm", arm)
+    factor = {"value": 1.0}
+    monkeypatch.setattr(tabs_pace, "congestion", lambda path=None: {
+        "congested": factor["value"] > 1, "timeout_factor": factor["value"], "since": None})
+
+    def on_visit(url):
+        factor["value"] = 3.0  # координатор заметил перегрузку во время первой страницы
+
+    stub_browser(monkeypatch, on_visit)
+    assert scraper_main(["add", "https://example.com/1", "https://example.com/2"]) == 0
+    assert scraper_main(["run", "--no-profile", "--headless"]) == 0
+    base = 600 + 2 * (600 + 120)
+    assert armed[0] == base and armed[-1] == base + 2 * collector_main.CONGESTION_EXTRA_SECONDS_PER_FACTOR
+
+
 def test_page_summary_line_has_stage_times(dataset, monkeypatch, capsys):
     from parser import tabs_pace
 

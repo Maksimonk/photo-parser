@@ -820,6 +820,20 @@ def _page_deadline(args) -> float:
     return float(min(4 * 3600, 600 + passes * (scroll + 120)))
 
 
+# перегрузка сети (tabs_pace.congestion): переход и load до 180 с, networkidle до 30 с — сторож страницы
+# ждёт на столько же дольше (×3 → +300 с), иначе снимет страницу, которую браузер ещё честно грузит
+CONGESTION_EXTRA_SECONDS_PER_FACTOR = 150.0
+
+
+def _congestion_extra_seconds() -> float:
+    try:
+        factor = float(tabs_pace.congestion().get("timeout_factor") or 1.0)
+    except Exception:  # noqa: BLE001 — файл темпа занят/битый: без запаса
+        return 0.0
+    factor = max(1.0, min(tabs_pace.MAX_TIMEOUT_FACTOR, factor))
+    return (factor - 1.0) * CONGESTION_EXTRA_SECONDS_PER_FACTOR
+
+
 def run_capture(args, images, runs, links) -> int:
     """Прогон сбора. Повторный запуск на той же БД продолжает очередь.
 
@@ -849,7 +863,9 @@ def _run_capture_with_lock(args, images, runs, links) -> int:
         f"{config.collector_lock_path()}.w{int(slot)}"
     )
     # страховочный срок после сигнала, если обход так и не вышел, — с запасом над сторожем страницы
-    safety = _page_deadline(args) + STOP_FALLBACK_SECONDS
+    # запас — с учётом перегрузки сети (×3 → +300 с): страница, которую ещё грузят, успеет сохраниться
+    safety = (_page_deadline(args) + STOP_FALLBACK_SECONDS
+              + (tabs_pace.MAX_TIMEOUT_FACTOR - 1.0) * CONGESTION_EXTRA_SECONDS_PER_FACTOR)
     if getattr(args, "lock_held", False):
         # автосбор (scraper watch) держит блокировку всю сессию и сам запустил фоновый анализ
         with graceful_signals(safety_seconds=safety):
@@ -1179,11 +1195,12 @@ def _run_capture_locked(args, images, runs, links) -> int:
     pending_exc: Optional[BaseException] = None
 
     def current_deadline() -> float:
-        """Сторож и аренда — по нынешним лимитам прокрутки (их меняют на ходу, D-103)."""
+        """Сторож и аренда — по нынешним лимитам прокрутки (их меняют на ходу, D-103) и с запасом на
+        перегрузку сети (тайм-ауты загрузки × ``timeout_factor``)."""
         return _page_deadline(SimpleNamespace(
             page_deadline_seconds=getattr(args, "page_deadline_seconds", None),
             max_scroll_seconds=page_kwargs.get("max_seconds"),
-            scroll_passes=page_kwargs.get("scroll_passes")))
+            scroll_passes=page_kwargs.get("scroll_passes"))) + _congestion_extra_seconds()
 
     run_saved = [False]
 
