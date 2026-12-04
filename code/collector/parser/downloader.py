@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from typing import Any, Callable, Optional, Sequence
@@ -70,6 +71,8 @@ def retry_delay(attempts: int, *, rng: Any = None) -> float:
 # решает (браузер уже видел картинку) — решают байты; ошибки — повтор с паузой, а не «failed» сразу
 CAPTURE_RETRY_KIND = "capture-retry"
 # аренда задания; поток продлевает её, пока качает (видео до VIDEO_SECONDS + ожидание темпа домена)
+# сколько держать в памяти сохранённые куки хоста (cookie_jar), чтобы не читать базу на каждую картинку
+JAR_CACHE_SECONDS = 60.0
 LEASE_SECONDS = 300.0
 LEASE_RENEW_SECONDS = 60.0
 # «в этом прогоне не трогаем» (догадки на хосте без попаданий, папка без картинок) — не навсегда:
@@ -202,6 +205,7 @@ class HttpDownloader:
         self._client = None
         self._cookies: dict[str, dict[str, str]] = {}
         self._cookie_lock = threading.Lock()
+        self._jar_cache: dict[tuple, tuple[float, dict[str, str]]] = {}
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._idle = threading.Semaphore(0)
@@ -370,12 +374,46 @@ class HttpDownloader:
 
     def _cookies_for(self, url: str) -> dict[str, str]:
         host = urls.host_of(url)
-        out: dict[str, str] = {}
+        out: dict[str, str] = dict(self._jar_cookies(url))
         with self._cookie_lock:
             for domain, jar in self._cookies.items():
                 if host == domain or host.endswith("." + domain):
-                    out.update(jar)
+                    out.update(jar)  # переданные со страницы — свежее сохранённых
         return out
+
+    def _jar_cookies(self, url: str) -> dict[str, str]:
+        """Сохранённые куки общего браузера (``cookie_jar.for_url``) — загрузка выглядит как та же
+        сессия, меньше 403 и капч. Кэш на хост ~60 с, чтобы не ходить в базу за каждой картинкой.
+
+        Берём куки корня сайта (path=/): куки узкого пути не отправляем — лишнего не шлём никогда.
+        Нет модуля или таблицы (старая база, ветка до слияния) — без кук, загрузка не падает.
+        Значения кук не пишем ни в журнал, ни в ошибки.
+        """
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return {}
+        key = (parsed.scheme or "https", host, parsed.port)
+        now = time.monotonic()
+        with self._cookie_lock:
+            hit = self._jar_cache.get(key)
+            if hit is not None and hit[0] > now:
+                return hit[1]
+        jar: dict[str, str] = {}
+        try:
+            from . import cookie_jar  # модуль агента D; до слияния его может не быть
+
+            db = getattr(self.repo, "db", None)
+            if db is not None:
+                root = f"{key[0]}://{parsed.netloc}/"
+                with getattr(db, "_lock", contextlib.nullcontext()):  # соединение общее для потоков
+                    got = cookie_jar.for_url(db, root)
+                jar = {str(k): str(v) for k, v in dict(got or {}).items()}
+        except Exception:  # ImportError, нет таблицы (OperationalError/DatabaseError) — без кук
+            jar = {}
+        with self._cookie_lock:
+            self._jar_cache[key] = (now + JAR_CACHE_SECONDS, jar)
+        return jar
 
     # --- рабочий цикл ---------------------------------------------------------------
 
