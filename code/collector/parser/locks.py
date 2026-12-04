@@ -221,6 +221,30 @@ def collecting_holders() -> list[dict[str, Any]]:
     return out
 
 
+def live_lock_pids() -> set[int]:
+    """Pid тех, кто сейчас держит замки сбора: основной, ``.runN``, вкладки ``.wN`` (и прежнее место).
+
+    Нужен сверке прогонов: pid строки ``running`` жив, но замка не держит — это чужой процесс с тем же
+    номером (pid переиспользован после SIGKILL/перезагрузки), а прогон оборван."""
+    import glob
+
+    pids: set[int] = set()
+    for base in collector_lock_paths():
+        for root in filter(None, (base, legacy_path(base))):
+            for path in [root, *glob.glob(root + ".w*")]:
+                if path.endswith((".json", ".tmp")) or ".tmp" in os.path.basename(path):
+                    continue
+                if not is_locked(path, legacy=False):
+                    continue
+                pid = (read_holder(path) or {}).get("pid")
+                try:
+                    if pid:
+                        pids.add(int(pid))
+                except (TypeError, ValueError):
+                    pass
+    return pids
+
+
 def any_collecting() -> bool:
     return any(is_locked(p) for p in collector_lock_paths())
 

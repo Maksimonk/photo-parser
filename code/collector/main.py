@@ -834,6 +834,35 @@ def _congestion_extra_seconds() -> float:
     return (factor - 1.0) * CONGESTION_EXTRA_SECONDS_PER_FACTOR
 
 
+# строка running, чей pid жив, но не держит замка сбора и давно не отмечалась, — оборвана (pid занят
+# другим процессом после SIGKILL/перезагрузки); свежие не трогаем: сбор мог только что начаться
+REUSED_PID_QUIET_SECONDS = 30 * 60
+
+
+def _reused_run_pids(runs) -> set[int]:
+    """Pid строк ``running`` этого компьютера: процесс жив, но замков сбора не держит и heartbeat старый."""
+    import socket
+
+    from parser.locks import live_lock_pids
+
+    try:
+        rows = runs.db.query_all("SELECT pid, host, heartbeat_at FROM runs WHERE status = 'running'")
+        holders = live_lock_pids()
+    except Exception:  # noqa: BLE001 — сверка — не повод не начинать сбор
+        return set()
+    host, now = socket.gethostname(), time.time()
+    out: set[int] = set()
+    for row in rows:
+        pid, beat = row["pid"], row["heartbeat_at"]
+        if not pid or int(pid) == os.getpid() or int(pid) in holders or beat is None:
+            continue
+        if row["host"] and row["host"] != host:
+            continue
+        if now - float(beat) >= REUSED_PID_QUIET_SECONDS:
+            out.add(int(pid))
+    return out
+
+
 def run_capture(args, images, runs, links) -> int:
     """Прогон сбора. Повторный запуск на той же БД продолжает очередь.
 
@@ -981,7 +1010,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
     per_site = max(1, min(MAX_PER_SITE, int(getattr(args, "per_site", None) or 1)))
     # --- сверка после прошлого обрыва (kill -9, сбой питания) -----------------
     if runs is not None:
-        stale = runs.reconcile_stale()
+        stale = runs.reconcile_stale(reused_pids=_reused_run_pids(runs))
         if stale:
             print(f"[*] Прогоны без владельца помечены interrupted: {stale}")
     if links is not None:
