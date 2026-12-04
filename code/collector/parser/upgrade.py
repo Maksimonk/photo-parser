@@ -7,7 +7,9 @@
    сейчас не идут (их базы нельзя мигрировать на ходу), хватает места под копию.
 2. **Резервная копия:** ``database/backups/code-<время коммита>_<хэш>__saved-<время копии>Z/`` — обе базы через SQLite
    backup API (согласованный снимок даже с WAL) с проверкой ``quick_check``, настройки,
-   очередь, запреты; ``manifest.json`` с коммитом и sha256 файлов. Хранятся все копии (удаляет только человек).
+   очередь, запреты; ``manifest.json`` с коммитом и sha256 файлов. Пишется в ``….partial`` и переименовывается
+   в конце. Хранятся 3 последние копии обновлений (решение владельца 04.12.2026); миграции новым кодом
+   переиспользуют эту копию (``PHOTO_PARSER_UPGRADE_BACKUP``), а не делают вторую.
 3. **Код:** ``git pull --ff-only`` (история не переписывается; расхождение с сервером —
    остановка с объяснением). Показывается, какие коммиты пришли.
 4. **Библиотеки:** ``pip install -r`` групп профиля анализа (``install.json``:
@@ -34,7 +36,13 @@
 и запускается снова новым кодом; обновление из дашборда самой службы в конце перезапускает её.
 
 Повторный запуск безопасен (каждый шаг идемпотентен). Откат — в конце печатается
-готовая инструкция: ``git checkout <старый коммит>`` и восстановление баз из копии.
+готовая инструкция: ``git checkout <старый коммит>`` и ``db restore`` пары баз из копии.
+
+Устойчивость (п. 8 разбора 04.12.2026): SIGHUP (обрыв SSH) игнорируется, SIGTERM доводит до ``finally`` —
+служба, остановленная на время обновления, запускается снова. Ход записывается в ``run/upgrade.json``
+(шаг, копия, коммиты; ``doctor`` и ``health`` показывают прерванное или упавшее обновление). Второе
+обновление одновременно — отказ (``run/upgrade.lock``). Запуск не из папки проекта — переход в неё
+(путь ``data/`` по умолчанию считается от текущей папки).
 Модуль на верхнем уровне импортирует только стандартную библиотеку: запускается,
 даже если зависимости проекта сломаны или устарели.
 """
@@ -48,15 +56,23 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-KEEP_BACKUPS = 0  # 0 — хранить все копии (решение владельца); >0 — сколько последних оставить
+# копии перед миграциями — 3 последних (решение владельца 04.12.2026); 0 — хранить все
+KEEP_BACKUPS = 3
+STATE_FILENAME = "upgrade.json"
+LOCK_FILENAME = "upgrade.lock"
+UPGRADE_BACKUP_ENV = "PHOTO_PARSER_UPGRADE_BACKUP"  # = db.migrations.UPGRADE_BACKUP_ENV
+PIP_FULL_BYTES = 3 * 1024 ** 3  # torch и компания при первой установке analysis-full
+MARGIN_BYTES = 200 * 1024 * 1024
 CONFIG_FILES = ("settings.json", "analysis_settings.json", "queue.txt")
 CONFIG_DIRS = ("block",)
 
@@ -78,9 +94,13 @@ class Report:
     log_path: Optional[str] = None
     steps: list[Step] = field(default_factory=list)
     out: Callable[[str], None] = print
+    on_step: Optional[Callable[[Step], None]] = None
 
     def line(self, text: str) -> None:
-        self.out(text)
+        try:
+            self.out(text)
+        except (OSError, ValueError):
+            pass  # терминал пропал (обрыв SSH → EIO): обновление продолжается, журнал пишется
         if self.log_path:
             try:
                 os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
@@ -90,9 +110,10 @@ class Report:
                 pass
 
     def run(self, name: str, fn: Callable[[], tuple[str, str]]) -> Step:
-        step = Step(name)
+        step = Step(name, "running")
         self.steps.append(step)
         self.line(f"\n== {name}")
+        self._notify(step)
         started = time.monotonic()
         try:
             step.status, step.detail = fn()
@@ -104,7 +125,15 @@ class Report:
         step.seconds = time.monotonic() - started
         mark = {"ok": "✓", "warn": "!", "fail": "✗", "skip": "–"}.get(step.status, "?")
         self.line(f"   [{mark}] {step.detail}")
+        self._notify(step)
         return step
+
+    def _notify(self, step: Step) -> None:
+        if self.on_step is not None:
+            try:
+                self.on_step(step)
+            except Exception:  # noqa: BLE001 — запись хода не мешает обновлению
+                pass
 
     def summary(self) -> int:
         self.line("\n== Итог")
@@ -126,9 +155,9 @@ class UpgradeRefused(RuntimeError):
 
 
 def _run(cmd: Sequence[str], *, cwd: str, report: Report, check: bool = True,
-         timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+         timeout: Optional[float] = None, env: Optional[dict] = None) -> subprocess.CompletedProcess:
     report.line(f"   $ {' '.join(cmd)}")
-    proc = subprocess.run(list(cmd), cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(list(cmd), cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
     for stream in (proc.stdout, proc.stderr):
         for text in (stream or "").splitlines()[-40:]:
             if text.strip():
@@ -158,6 +187,94 @@ def _file_sha256(path: str) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+# --- ход обновления: run/upgrade.json ----------------------------------------------
+
+
+def state_path() -> str:
+    return os.path.join(_paths().run_dir(), STATE_FILENAME)
+
+
+def _pid_alive(pid: object) -> bool:
+    try:
+        os.kill(int(pid), 0)  # type: ignore[arg-type]
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def read_state() -> Optional[dict]:
+    """Ход последнего обновления или None. ``interrupted`` — процесс умер посреди работы (kill, обрыв
+    питания); ``status`` ``failed`` — завершилось с ошибкой (копия и откат — в ``backup`` / ``log``)."""
+    try:
+        with open(state_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    alive = data.get("status") == "running" and _pid_alive(data.get("pid"))
+    data["alive"] = alive
+    data["interrupted"] = data.get("status") in ("running", "interrupted") and not alive
+    return data
+
+
+def write_state(**changes: object) -> None:
+    path = state_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data.update(changes)
+    data["pid"] = os.getpid()
+    data["updated_at"] = _dt.datetime.now(_dt.timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def clear_state() -> None:
+    try:
+        os.remove(state_path())
+    except OSError:
+        pass
+
+
+def describe_state(data: Optional[dict]) -> Optional[str]:
+    """Строка для doctor/health: что не так с последним обновлением (None — всё в порядке или идёт)."""
+    if not data or data.get("alive"):
+        return None
+    step = data.get("step") or "?"
+    tail = []
+    if data.get("backup"):
+        tail.append(f"копия {data['backup']}")
+    if data.get("from_commit"):
+        tail.append(f"коммит до обновления {str(data['from_commit'])[:12]}")
+    if data.get("log"):
+        tail.append(f"журнал {data['log']}")
+    extra = ("; " + "; ".join(tail)) if tail else ""
+    if data.get("interrupted"):
+        return f"обновление прервано на шаге «{step}» ({data.get('updated_at', '?')}){extra}"
+    if data.get("status") == "failed":
+        return f"обновление закончилось ошибкой на шаге «{step}» ({data.get('updated_at', '?')}){extra}"
+    return None
+
+
+def _step_writer(step: Step) -> None:
+    write_state(step=step.name, step_status=step.status)
 
 
 # --- шаги стадии 1 (старый код: до git pull) -------------------------------------
@@ -224,6 +341,7 @@ def preflight(root: str, *, pull: bool, deps: bool, fresh: bool = False) -> tupl
 
     if any_collecting() and "сбор" not in busy:
         busy.insert(0, "сбор")
+    busy += _other_busy()
     if busy:
         problems.append(f"сейчас идёт: {', '.join(busy)} — дождитесь окончания или остановите (Ctrl+C), "
                         "базы нельзя мигрировать на ходу")
@@ -244,22 +362,115 @@ def preflight(root: str, *, pull: bool, deps: bool, fresh: bool = False) -> tupl
                 branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], root)
                 if branch == "HEAD":
                     problems.append("git не на ветке (detached HEAD): git switch main или --skip-pull")
-    db_bytes = sum(os.path.getsize(p) for p in (cfg.db_path(), cfg.analysis_db_path()) if os.path.isfile(p))
-    free = shutil.disk_usage(cfg.database_dir() if os.path.isdir(cfg.database_dir()) else root).free
-    if free < db_bytes * 1.2 + 200 * 1024 * 1024:
-        problems.append(f"мало места: свободно {free >> 20} МБ, под копию баз нужно ≈ {db_bytes * 1.2 / 2**20:.0f} МБ")
+    space = space_plan(root, fresh=fresh, deps=deps)
+    if space["free"] < space["need"]:
+        problems.append(f"мало места: свободно {space['free'] >> 20} МБ, нужно ≈ {space['need'] >> 20} МБ "
+                        f"({space['why']})")
     if problems:
         raise UpgradeRefused("; ".join(problems))
     return "ok", ("свежая установка: " if fresh else "") + "окружение, git, блокировки, место — в порядке"
+
+
+def _other_busy() -> list[str]:
+    """Бесконечный парсинг и задачи дашборда (кроме задачи, из которой идёт само обновление)."""
+    from .locks import is_locked
+
+    cfg = _paths()
+    out = []
+    try:
+        from .monitor import lock_path as monitor_lock
+
+        if is_locked(monitor_lock()):
+            out.append("бесконечный парсинг")
+    except Exception:  # noqa: BLE001 — модуль не грузится: проверка по замку не важнее обновления
+        pass
+    folder = os.path.join(cfg.database_dir(), "tasks")
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".lock"))
+    except OSError:
+        names = []
+    mine = {os.getppid()}  # task_runner задачи «Обновить» — родитель этого процесса
+    for name in names:
+        path = os.path.join(folder, name)
+        if not is_locked(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                holder = json.loads(fh.read() or "{}")
+        except (OSError, ValueError):
+            holder = {}
+        if isinstance(holder, dict) and holder.get("pid") in mine:
+            continue  # обновление запущено этой задачей («Обновить» в дашборде)
+        title = ""
+        try:
+            with open(os.path.join(folder, name[:-5] + ".json"), encoding="utf-8") as fh:
+                title = str((json.load(fh) or {}).get("title") or "")
+        except (OSError, ValueError, AttributeError):
+            pass
+        out.append(f"задача «{title}»" if title else "задача дашборда")
+    return out
+
+
+def _missing_datasets_bytes() -> int:
+    """Сколько займут недостающие наборы (архив + распаковка); 0 — анализа нет или всё на месте."""
+    try:
+        if importlib.util.find_spec("cv2") is None:
+            return 0
+        from .analysis import datasets
+
+        return sum(spec.size * 2 for name, spec in datasets.REGISTRY.items() if not datasets.is_ready(name))
+    except Exception:  # noqa: BLE001 — оценка, не проверка
+        return 0
+
+
+def space_plan(root: str, *, fresh: bool = False, deps: bool = True, datasets: bool = False) -> dict:
+    """Сколько места нужно обновлению: копия баз один раз (миграции её переиспользуют) с запасом, при
+    первой установке analysis-full — пакеты torch; ``datasets`` — ещё недостающие наборы (≈7,6 ГБ)."""
+    cfg = _paths()
+    db_bytes = 0 if fresh else sum(os.path.getsize(p) for p in (cfg.db_path(), cfg.analysis_db_path())
+                                   if os.path.isfile(p))
+    need = int(db_bytes * 1.15) + MARGIN_BYTES
+    why = [f"копия баз {db_bytes * 1.15 / 2**20:.0f} МБ"]
+    if deps:
+        try:
+            from .install_state import resolve_choice
+
+            if "analysis-full" in resolve_choice()["groups"] and importlib.util.find_spec("torch") is None:
+                need += PIP_FULL_BYTES
+                why.append(f"библиотеки анализа {PIP_FULL_BYTES >> 30} ГБ")
+        except Exception:  # noqa: BLE001
+            pass
+    sets = _missing_datasets_bytes() if datasets else 0
+    folder = cfg.database_dir() if os.path.isdir(cfg.database_dir()) else (
+        cfg.data_root() if os.path.isdir(cfg.data_root()) else root)
+    return {"need": need, "datasets": sets, "free": shutil.disk_usage(folder).free, "why": ", ".join(why)}
 
 
 def backup(root: str, *, stamp: Optional[str] = None, keep: int = KEEP_BACKUPS) -> tuple[str, str, str]:
     """Снимок баз и настроек. Вернуть (статус, текст, каталог копии)."""
     cfg = _paths()
     stamp = stamp or _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    dest = os.path.join(cfg.database_dir(), "backups", backup_name(root, stamp))
-    ensure_not_tracked(os.path.dirname(dest), root)
+    final = os.path.join(cfg.database_dir(), "backups", backup_name(root, stamp))
+    ensure_not_tracked(os.path.dirname(final), root)
+    # недописанная копия (нет места, kill) не выглядит настоящей: пишется в ….partial, переименовывается в конце
+    dest = final + ".partial"
+    shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(dest, exist_ok=True)
+    try:
+        files = _fill_backup(root, dest, stamp)
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    os.replace(dest, final)
+    dest = final
+    pruned = prune_backups(os.path.dirname(dest), keep)
+    size = sum(os.path.getsize(os.path.join(b, n)) for b, _d, ns in os.walk(dest) for n in ns)
+    text = f"{dest} ({size / 2**20:.1f} МБ, файлов {len(files)})" + (f"; старых копий удалено {pruned}" if pruned else "")
+    return "ok", text, dest
+
+
+def _fill_backup(root: str, dest: str, stamp: str) -> dict[str, str]:
+    cfg = _paths()
     files: dict[str, str] = {}
     for path in (cfg.db_path(), cfg.analysis_db_path()):
         if not os.path.isfile(path):
@@ -269,6 +480,7 @@ def backup(root: str, *, stamp: Optional[str] = None, keep: int = KEEP_BACKUPS) 
         dst = sqlite3.connect(target)
         try:
             src.backup(dst)  # согласованный снимок, WAL учитывается
+            dst.execute("PRAGMA journal_mode=DELETE")  # копия — один файл, без -wal/-shm рядом
             verdict = dst.execute("PRAGMA quick_check").fetchone()[0]
         finally:
             dst.close()
@@ -290,10 +502,7 @@ def backup(root: str, *, stamp: Optional[str] = None, keep: int = KEEP_BACKUPS) 
     with open(os.path.join(dest, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump({"created_utc": stamp, "git_commit": commit, "git_commit_time_utc": commit_time, "python": sys.version.split()[0],
                    "files": files}, fh, ensure_ascii=False, indent=2)
-    pruned = prune_backups(os.path.dirname(dest), keep)
-    size = sum(os.path.getsize(os.path.join(b, n)) for b, _d, ns in os.walk(dest) for n in ns)
-    text = f"{dest} ({size / 2**20:.1f} МБ, файлов {len(files)})" + (f"; старых копий удалено {pruned}" if pruned else "")
-    return "ok", text, dest
+    return files
 
 
 def _commit_info(root: str) -> tuple[str, str]:
@@ -340,7 +549,8 @@ def prune_backups(directory: str, keep: int) -> int:
     """Оставить ``keep`` последних копий обновлений (только свои каталоги)."""
     # свои копии: новые code-…__saved-…, старые upgrade-…; порядок — по времени копии
     names = sorted((n for n in os.listdir(directory) if (n.startswith("upgrade-") or "__saved-" in n)
-                    and os.path.isdir(os.path.join(directory, n))), key=_saved_key)
+                    and not n.endswith(".partial") and os.path.isdir(os.path.join(directory, n))),
+                   key=_saved_key)
     removed = 0
     for name in names[:-keep] if keep > 0 else []:
         shutil.rmtree(os.path.join(directory, name), ignore_errors=True)
@@ -352,7 +562,10 @@ def pull(root: str, report: Report) -> tuple[str, str, str, str]:
     """git pull --ff-only. Вернуть (статус, текст, старый коммит, новый коммит)."""
     old = _git(["rev-parse", "HEAD"], root)
     branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], root)
-    proc = _run(["git", "pull", "--ff-only"], cwd=root, report=report, check=False, timeout=300)
+    # служба и SSH без терминала: git не должен ждать пароль или «yes» по ключу хоста (зависание до 300 с)
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0",
+               GIT_SSH_COMMAND=os.environ.get("GIT_SSH_COMMAND") or "ssh -o BatchMode=yes")
+    proc = _run(["git", "pull", "--ff-only"], cwd=root, report=report, check=False, timeout=300, env=env)
     if proc.returncode != 0:
         raise RuntimeError("git pull --ff-only не прошёл: локальная ветка разошлась с сервером или нет сети. "
                            "История не переписывается — разберитесь вручную (git status, git log)")
@@ -654,27 +867,159 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _to_project_root(root: str, log: Callable[[str], None]) -> None:
+    """Путь ``data/`` по умолчанию считается от текущей папки: запуск из другой папки видел бы «свежую
+    установку» (без копии баз) и создавал бы чужой ``data/``. Своя папка данных (переменная) — как есть."""
+    if os.environ.get("PHOTO_PARSER_DATA_DIR"):
+        return
+    try:
+        if os.path.realpath(os.getcwd()) == os.path.realpath(root):
+            return
+    except OSError:
+        pass
+    if os.path.isdir(root):
+        os.chdir(root)
+        log(f"[*] запуск не из папки проекта — перехожу в {root} (данные: {os.path.abspath('data')})")
+
+
+class _Signals:
+    """SIGHUP (обрыв SSH) — игнорировать; SIGTERM — выйти через ``finally`` (служба поднимется снова).
+    Пока работает вторая стадия, SIGTERM только запоминается: она получила свой и остановится сама на
+    безопасном месте, а служба не должна стартовать посреди её миграций."""
+
+    def __init__(self) -> None:
+        self.saved: dict[int, object] = {}
+        self.child = False
+        self.terminated = False
+
+    def __enter__(self) -> "_Signals":
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        for sig, handler in ((getattr(signal, "SIGHUP", None), signal.SIG_IGN), (signal.SIGTERM, self._term)):
+            if sig is None:
+                continue
+            try:
+                self.saved[sig] = signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
+        return self
+
+    def _term(self, signum, _frame) -> None:  # noqa: ANN001
+        self.terminated = True
+        if not self.child:
+            raise SystemExit(128 + signum)
+
+    def __exit__(self, *exc: object) -> None:
+        for sig, handler in self.saved.items():
+            try:
+                signal.signal(sig, handler)  # type: ignore[arg-type]
+            except (OSError, ValueError, TypeError):
+                pass
+
+
+_SIGNALS: Optional[_Signals] = None
+
+
+def _resume_hook(name: str, log: Callable[[str], None]) -> None:
+    """Сборы и бесконечный парсинг, остановленные на время обновления (``parser/collect_resume.py``):
+    записать перед остановкой и поднять после. Модуля нет (старая версия) — пропустить."""
+    try:
+        from . import collect_resume  # type: ignore[attr-defined]
+    except ImportError:
+        return
+    try:
+        result = getattr(collect_resume, name)(os.path.abspath(_paths().data_root()))
+    except Exception as exc:  # noqa: BLE001 — перезапуск сборов не должен ронять обновление
+        log(f"[!] {name}: {type(exc).__name__}: {exc}")
+        return
+    if name == "save_running" and result:
+        log(f"[*] записано, что перезапустить после обновления: {result}")
+    elif name == "resume_saved" and result:
+        log(f"[+] снова запущено после обновления: {', '.join(map(str, result))}")
+
+
 def main(argv: Sequence[str], *, out: Callable[[str], None] = print, root: str = PROJECT_ROOT) -> int:
     args = build_parser().parse_args([a for a in argv if a != "--"])
+    _to_project_root(root, out)
+    try:
+        from .envfile import load_dotenv
+
+        load_dotenv()  # пути из .env (PHOTO_PARSER_DATA_DIR …) — те же, что у службы и сбора
+    except Exception:  # noqa: BLE001
+        pass
     cfg = _paths()
     report = Report(log_path=args.upgrade_log or os.path.join(cfg.database_dir(), "upgrade.log"), out=out)
-    if args.upgrade_finish:
-        return finish(args, report)
-    from . import service
+    global _SIGNALS
+    with _Signals() as signals:
+        _SIGNALS = signals
+        try:
+            if args.upgrade_finish:
+                return _finish_guarded(args, report)
+            return _main_stage_one(args, report, root, signals)
+        finally:
+            _SIGNALS = None
 
-    # служба systemd держит фоновый анализ (его база не мигрирует на ходу) — на время обновления стоп
-    stopped = service.pause_for_upgrade(report.line)
-    from .envsync import hold as hold_env_sync
+
+def _main_stage_one(args: argparse.Namespace, report: Report, root: str, signals: "_Signals") -> int:
+    from .locks import LockBusy, ProcessLock
 
     try:
-        # фоновая синхронизация окружения (D-077) и обновление не ставят библиотеки одновременно
-        with hold_env_sync(log=report.line):
-            code = _stage_one(args, report, root)
+        lock = ProcessLock(os.path.join(_paths().run_dir(), LOCK_FILENAME), purpose="upgrade").acquire()
+    except LockBusy as exc:
+        report.line(f"[!] Обновление уже идёт (pid {exc.holder.get('pid', '?')}) — второе не запускаю. "
+                    "Ничего не изменено.")
+        return EXIT_REFUSED
+    except OSError:
+        lock = None
+    try:
+        return _stage_one_with_service(args, report, root, signals)
     finally:
+        if lock is not None:
+            lock.release()
+
+
+def _stage_one_with_service(args: argparse.Namespace, report: Report, root: str, signals: "_Signals") -> int:
+    from . import service
+
+    previous = read_state()
+    report.on_step = _step_writer
+    _resume_hook("save_running", report.line)
+    # служба systemd держит фоновый анализ (его база не мигрирует на ходу) — на время обновления стоп
+    stopped = service.pause_for_upgrade(report.line)
+    if not stopped and previous and previous.get("interrupted") and previous.get("service_stopped") \
+            and not service.inside_service() and service.installed():
+        # прошлое обновление прервали, пока служба стояла: в конце этого — запустить её
+        report.line("[*] прошлое обновление было прервано при остановленной службе — запущу её в конце")
+        stopped = True
+    write_state(status="running", step="начало", started_at=time.time(), log=report.log_path,
+                service_stopped=stopped, backup=None, from_commit=None, exit_code=None)
+    from .envsync import EnvSyncBusy, hold as hold_env_sync
+
+    code: Optional[int] = None
+    try:
+        try:
+            # фоновая синхронизация окружения (D-077) и обновление не ставят библиотеки одновременно
+            with hold_env_sync(log=report.line):
+                code = _stage_one(args, report, root)
+        except EnvSyncBusy as exc:
+            report.line(f"[!] {exc} — обновление не начато, ничего не изменено. Повторите позже.")
+            code = EXIT_REFUSED
+        if signals.terminated and code in (EXIT_OK, EXIT_DEGRADED):
+            code = EXIT_FAILED  # вторая стадия остановлена по SIGTERM
+    finally:
+        if code is None:
+            write_state(status="interrupted", finished_at=time.time())
+            report.line("[!] обновление прервано (сигнал) — служба запускается снова; повторите: ./setup.sh")
+        elif code in (EXIT_OK, EXIT_DEGRADED, EXIT_REFUSED):
+            clear_state()
+        else:
+            write_state(status="failed", exit_code=code, finished_at=time.time())
         if stopped:
             service.resume_after_upgrade(report.line)
     if not stopped and service.inside_service() and code in (EXIT_OK, EXIT_DEGRADED):
         service.restart_later(report.line)  # обновляли из дашборда службы — она должна взять новый код
+    elif not service.inside_service():
+        _resume_hook("resume_saved", report.line)
     return code
 
 
@@ -699,6 +1044,7 @@ def _stage_one(args: argparse.Namespace, report: Report, root: str) -> int:
     def do_backup() -> tuple[str, str]:
         status, text, dest = backup(root)
         holder["backup"] = dest
+        write_state(backup=dest)
         return status, text
 
     if fresh:
@@ -722,8 +1068,9 @@ def _stage_one(args: argparse.Namespace, report: Report, root: str) -> int:
                                  "в файлах проекта есть правки — код не обновлял (git stash / commit)"))
     else:
         def do_pull() -> tuple[str, str]:
-            status, text, old, _new = pull(root, report)
+            status, text, old, new = pull(root, report)
             holder["old"] = old
+            write_state(from_commit=old, to_commit=new)
             return status, text
 
         if report.run("3. Код (git pull)", do_pull).status == "fail":
@@ -739,7 +1086,9 @@ def _stage_one(args: argparse.Namespace, report: Report, root: str) -> int:
     elif report.run("4. Библиотеки", lambda: install_libraries(
             root, report, latest=args.latest, groups=choice["groups"], choice=choice)).status == "fail":
         report.line("\n[!] Библиотеки не поставились — миграции не запускаю (новый код мог бы не запуститься).")
-        return report.summary()
+        code = report.summary()
+        print_rollback(report, old_commit, holder.get("backup", ""), root)
+        return code
     if args.skip_browser:
         report.steps.append(Step("5. Браузер", "skip", "--skip-browser"))
     else:
@@ -750,16 +1099,35 @@ def _stage_one(args: argparse.Namespace, report: Report, root: str) -> int:
            "--upgrade-backup", holder.get("backup", ""), "--upgrade-from", old_commit]
     if args.skip_models:
         cmd.append("--skip-models")
-    if getattr(args, "skip_datasets", False):
+    skip_datasets = getattr(args, "skip_datasets", False)
+    if not skip_datasets and not args.skip_models and choice.get("analysis"):
+        space = space_plan(root, fresh=True, deps=False, datasets=True)
+        if space["datasets"] and space["free"] - MARGIN_BYTES < space["datasets"]:
+            report.steps.append(Step("7б. Наборы для выбора моделей", "warn",
+                                     f"мало места: наборам нужно ≈ {space['datasets'] >> 20} МБ, свободно "
+                                     f"{space['free'] >> 20} МБ — не качаю (анализ работает и без них)"))
+            skip_datasets = True
+    if skip_datasets:
         cmd.append("--skip-datasets")
     if args.skip_doctor:
         cmd.append("--skip-doctor")
     for step in report.steps:
         cmd += ["--upgrade-step", f"{step.status}|{step.seconds:.1f}|{step.name}|{step.detail}"]
     report.line("\n== Дальше — новым кодом (отдельный процесс)")
-    sys.stdout.flush()  # иначе вывод первой стадии окажется после второй
-    sys.stderr.flush()
-    return subprocess.call(cmd, cwd=root)
+    try:
+        sys.stdout.flush()  # иначе вывод первой стадии окажется после второй
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+    # миграции новым кодом берут эту копию вместо второй полной (место, время)
+    env = dict(os.environ, **{UPGRADE_BACKUP_ENV: holder.get("backup", "")})
+    if _SIGNALS is not None:
+        _SIGNALS.child = True
+    try:
+        return subprocess.call(cmd, cwd=root, env=env)
+    finally:
+        if _SIGNALS is not None:
+            _SIGNALS.child = False
 
 
 _ENV_STEPS = ("4. Библиотеки", "5. Браузер", "7. Модели анализа")
@@ -775,13 +1143,32 @@ def _record_env_sync(report: Report) -> None:
         mark_synced(PROJECT_ROOT)
 
 
+def _finish_guarded(args: argparse.Namespace, report: Report) -> int:
+    """Вторая стадия: ход — в run/upgrade.json; прервали (SIGTERM) — отметка «прервано»."""
+    report.on_step = _step_writer
+    code: Optional[int] = None
+    try:
+        code = finish(args, report)
+        return code
+    finally:
+        if code is None:
+            write_state(status="interrupted", finished_at=time.time())
+        elif code == EXIT_FAILED:
+            write_state(status="failed", exit_code=code, finished_at=time.time())
+
+
 def finish(args: argparse.Namespace, report: Report) -> int:
     for raw in getattr(args, "upgrade_step", None) or []:
         status, seconds, name, detail = raw.split("|", 3)
         report.steps.append(Step(name, status, detail, float(seconds)))
-    report.run("6. Миграции баз", lambda: migrate(report))
-    report.run("6б. Сырые файлы по номерам", lambda: renumber_files(report))
-    report.run("6в. Категории сайтов", lambda: site_categories_step(report))
+    if report.run("6. Миграции баз", lambda: migrate(report)).status == "fail":
+        # базы в непонятном состоянии: файлы по данным базы не двигаем, категории не пишем
+        why = "пропущено после ошибки миграций"
+        report.steps.append(Step("6б. Сырые файлы по номерам", "skip", why))
+        report.steps.append(Step("6в. Категории сайтов", "skip", why))
+    else:
+        report.run("6б. Сырые файлы по номерам", lambda: renumber_files(report))
+        report.run("6в. Категории сайтов", lambda: site_categories_step(report))
     if args.skip_models:
         report.steps.append(Step("7. Модели анализа", "skip", "--skip-models"))
     else:
@@ -796,17 +1183,34 @@ def finish(args: argparse.Namespace, report: Report) -> int:
         report.run("8. Самопроверка", lambda: run_doctor(report))
     code = report.summary()
     _record_env_sync(report)
-    if args.upgrade_backup:
-        report.line(f"\nКопия до обновления: {args.upgrade_backup}")
     if code != EXIT_OK:
-        report.line("Откат, если нужно (сначала остановите сбор и анализ):")
-        if args.upgrade_from:
-            report.line(f"   git checkout {args.upgrade_from[:12]}   # вернуть код")
-        if args.upgrade_backup:
-            cfg = _paths()
-            db_dir = cfg.database_dir()
-            report.line(f"   rm -f '{db_dir}'/*.sqlite-wal '{db_dir}'/*.sqlite-shm   # журналы WAL новой схемы")
-            report.line(f"   cp '{args.upgrade_backup}'/*.sqlite '{db_dir}/'   # вернуть базы")
+        print_rollback(report, args.upgrade_from or "", args.upgrade_backup or "", PROJECT_ROOT)
     else:
+        if args.upgrade_backup:
+            report.line(f"\nКопия до обновления: {args.upgrade_backup}")
         report.line("Готово. Журнал: " + (report.log_path or ""))
     return code
+
+
+def print_rollback(report: Report, old_commit: str, backup_dir: str, root: str) -> None:
+    """Как вернуться к состоянию до обновления (печатается при ошибке на любой стадии)."""
+    if backup_dir:
+        report.line(f"\nКопия до обновления: {backup_dir}")
+    if not (old_commit or backup_dir):
+        return
+    report.line("Откат, если нужно (сначала остановите сбор и анализ: python -m scraper stop):")
+    if backup_dir:
+        cfg = _paths()
+        pair = " ".join(f"'{os.path.join(backup_dir, os.path.basename(p))}'"
+                        for p in (cfg.db_path(), cfg.analysis_db_path())
+                        if os.path.isfile(os.path.join(backup_dir, os.path.basename(p))))
+        if pair:
+            # сначала базы (этим, новым кодом: он знает восстановление пары), потом код
+            report.line(f"   python -m scraper db restore {pair} --yes   # вернуть базы (с проверкой и копией текущих)")
+    if old_commit:
+        try:
+            branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], root)
+        except (subprocess.CalledProcessError, OSError):
+            branch = ""
+        report.line(f"   git checkout {old_commit[:12]}   # вернуть код (потом к обновлениям: "
+                    f"git switch {branch if branch and branch != 'HEAD' else 'main'})")
