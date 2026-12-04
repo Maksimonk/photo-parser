@@ -185,3 +185,31 @@ def test_values_never_logged(db, capsys):
     jar = ContextJar(lambda: _Shared(db), log=logs.append)
     jar.load(FakeContext())
     assert logs and not any("TOPSECRET" in line for line in logs)
+
+
+def test_raw_sqlite_connection_and_database_both_work(db):
+    """Агент C зовёт for_url с сырым sqlite3.Connection, сбор — с Database: обе формы равноправны."""
+    import sqlite3
+
+    raw = sqlite3.connect(db.path, isolation_level=None)
+    raw.row_factory = sqlite3.Row
+    try:
+        assert save(raw, [c("r", domain=".raw.ru")]) == 1
+        assert for_url(raw, "https://img.raw.ru/a.jpg") == {"r": "v"}
+        assert for_url(db, "https://img.raw.ru/a.jpg") == {"r": "v"}
+        assert [x["name"] for x in load_all(raw)] == ["r"]
+        assert purge_expired(raw) == 0
+        raw.execute("BEGIN")  # транзакция вызывающего — не коммитим её за него
+        save(raw, [c("inside", domain=".raw.ru")])
+        assert raw.in_transaction
+        raw.execute("ROLLBACK")
+        assert {x["name"] for x in load_all(db)} == {"r"}
+    finally:
+        raw.close()
+    plain = sqlite3.connect(db.path)  # без row_factory и в режиме по умолчанию
+    try:
+        assert for_url(plain, "https://raw.ru/") == {"r": "v"}
+        assert save(plain, [c("p", domain="raw.ru")]) == 1
+    finally:
+        plain.close()
+    assert {x["name"] for x in load_all(db)} == {"r", "p"}

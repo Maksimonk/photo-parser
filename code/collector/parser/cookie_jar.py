@@ -12,7 +12,8 @@
 
 Значения cookie — сессии и токены: в журнал — только имена и число, никогда значения.
 
-``conn`` — ``parser.db.Database`` или ``sqlite3.Connection`` (запись — короткими транзакциями, WAL).
+``conn`` — ``parser.db.Database`` (``execute``/``query_all``/``transaction``) или ``sqlite3.Connection``:
+запись — короткими транзакциями (WAL); транзакцию, начатую вызывающим, функции не коммитят.
 """
 
 from __future__ import annotations
@@ -44,9 +45,12 @@ _touched_lock = threading.Lock()
 
 
 def _rows(conn: Any, sql: str, params: Iterable[Any] = ()) -> list[Any]:
+    """Строки с доступом по имени столбца — и у ``Database``, и у сырого соединения без ``row_factory``."""
     if hasattr(conn, "query_all"):
         return list(conn.query_all(sql, tuple(params)))
-    return conn.execute(sql, tuple(params)).fetchall()
+    cursor = conn.execute(sql, tuple(params))
+    names = [d[0] for d in cursor.description or ()]
+    return [dict(zip(names, row, strict=False)) for row in cursor.fetchall()]
 
 
 class _Tx:
@@ -55,15 +59,16 @@ class _Tx:
     def __init__(self, conn: Any):
         self.conn = conn
         self._cm = None
+        self._own = False
 
     def __enter__(self):
         if hasattr(self.conn, "transaction"):
-            self._cm = self.conn.transaction()
+            self._cm = self.conn.transaction()  # вложенные — в одну внешнюю (Database сама)
             self._cm.__enter__()
-        else:
-            if self.conn.in_transaction:
-                self.conn.commit()
+        elif not self.conn.in_transaction:
+            # своя транзакция; чужую (вызывающий уже начал) не коммитим — пишем внутри неё
             self.conn.execute("BEGIN IMMEDIATE")
+            self._own = True
         return self
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> Any:
@@ -72,7 +77,8 @@ class _Tx:
     def __exit__(self, exc_type, exc, tb):
         if self._cm is not None:
             return self._cm.__exit__(exc_type, exc, tb)
-        self.conn.execute("ROLLBACK" if exc_type else "COMMIT")
+        if self._own:
+            self.conn.execute("ROLLBACK" if exc_type else "COMMIT")
         return False
 
 
