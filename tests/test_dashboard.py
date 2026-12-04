@@ -551,3 +551,98 @@ def test_overview_counts_last_hour_and_day(db, images):
     server._recent_cache.clear()
     got = server._recent_counts(db, "t")
     assert got == {"images_hour": 1, "images_day": 2, "pages_hour": 1, "pages_day": 2}
+
+
+def _write_json(path: str, data: dict) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+
+
+def test_overview_shows_each_running_collect(db, images):
+    """Главная (D-104): два идущих сбора — по карточке на замок. Воркеры новых строк узнаются по
+    collect_lock, старых (без новых ключей) — по pid из замка воркера; ничьи — «сбор (старый формат)»."""
+    import socket
+
+    from parser import clock
+    from parser.dashboard import collects, server
+    from parser.locks import ProcessLock
+    from parser.queuefile import add_urls
+
+    base = config.collector_lock_path()
+    alive_a, alive_b = os.getppid(), 1  # живые чужие pid (свой pid — строка «без владельца»)
+    host = socket.gethostname()
+    held = [ProcessLock(base, purpose="coordinator x4").acquire(),
+            ProcessLock(base + ".run2", purpose="coordinator x2 (сбор 2)").acquire(),
+            ProcessLock(base + ".run2.w0", purpose="worker 0").acquire()]
+    try:
+        started = time.time() - 60  # оба сбора начались минуту назад
+        _write_json(base, {"pid": os.getpid(), "purpose": "coordinator x4", "started_at": started,
+                           "argv": ["run", "--tabs", "4", "--batch", "7"]})
+        _write_json(base + ".run2", {"pid": os.getpid(), "purpose": "coordinator x2 (сбор 2)",
+                                     "started_at": started, "argv": ["run", "--tabs", "2"]})
+        _write_json(base + ".run2.w0", {"pid": alive_b, "purpose": "worker 0"})
+        _write_json(base + ".tabs.json", {"allowed": 3, "max": 4, "note": "разгон"})
+        _write_json(base + ".live.json", {"paused": True})
+
+        now = clock.stamp()
+        new_cfg = json.dumps({"url": "воркер 0", "collect_lock": "collector.lock", "batch_id": 7})
+        rows = [  # run_id, status, url, pid, config_json, started_at
+            (1, "finished", "https://old.example/", None, None, "01.01.2026 00:00:00 UTC"),
+            (2, "running", "воркер 0", alive_a, new_cfg, now),
+            (3, "running", "воркер 1", alive_a, new_cfg, now),
+            (4, "finished", "воркер 2", alive_a, new_cfg, now),  # воркер этого сбора, перезапускался
+            (5, "running", "воркер 0", alive_b, json.dumps({"url": "воркер 0"}), now),  # старая строка
+            (6, "running", "https://legacy.example/", alive_a, json.dumps({"url": "x"}), now),  # ничья
+            (7, "running", "воркер 9", None, None, now),  # давняя строка без pid — карточки нет
+        ]
+        for run_id, status, url, pid, cfg, at in rows:
+            db.execute("INSERT INTO runs (run_id, status, url, started_at, pid, host, heartbeat_at, config_json) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (run_id, status, url, at, pid, host if pid else None, time.time() if pid else None, cfg))
+        for i, (run_id, status) in enumerate([(2, "downloaded"), (2, "downloaded"), (3, "duplicate"),
+                                              (4, "downloaded"), (5, "downloaded"), (1, "downloaded")]):
+            images.save(ImageRecord(source_url=f"https://cdn.example.com/c{i}.png", page_url="https://e.com/p",
+                                    download_status=status, run_id=run_id))
+        add_urls(LinkRepository(db), [f"https://e.com/p{i}" for i in range(4)])
+        db.execute("UPDATE links SET status = 'parsed', last_run_id = 2 WHERE url LIKE '%/p0'")
+        db.execute("UPDATE links SET status = 'parsed', last_run_id = 5 WHERE url LIKE '%/p1'")
+        db.execute("UPDATE links SET status = 'parsing', last_run_id = 3 WHERE url LIKE '%/p2'")
+
+        collects.clear_cache()
+        payload = server.live_overview(config.db_path(), config.data_root(), config.analysis_db_path())
+        got = payload["active_collects"]
+        assert [c["lock"] for c in got] == ["collector.lock", "collector.lock.run2", None]
+        first, second, old = got
+        assert first["tabs"] == {"running": 2, "allowed": 3, "max": 4, "note": "разгон"}
+        assert first["paused"] is True and first["lock_seen"] is True
+        assert first["photos"] == 3 and first["duplicates"] == 1  # с перезапущенным воркером № 4
+        assert first["pages"] == 1
+        assert first["target"] == {"kind": "batch", "batch_id": 7}
+        assert first["kind"] == "tabs" and first["elapsed_s"] >= 59
+        assert second["tabs"]["running"] == 1 and second["tabs"]["allowed"] is None
+        assert second["paused"] is False
+        assert second["photos"] == 1 and second["pages"] == 1
+        assert second["target"] == {"kind": "queue"}
+        assert old["purpose"] == collects.OLD_FORMAT and old["run_ids"] == [6]
+        assert old["target"] == {"kind": "url", "url": "https://legacy.example/"}
+        assert payload["current_run"]["run_id"] == 7  # «Последний прогон» в ответе остаётся
+        # кэш: повторный опрос не пересчитывает, только время «идёт»
+        assert server.live_overview(config.db_path(), config.data_root(),
+                                    config.analysis_db_path())["active_collects"][0]["photos"] == 3
+    finally:
+        for lock in held:
+            lock.release()
+    collects.clear_cache()
+    left = server.live_overview(config.db_path(), config.data_root(), config.analysis_db_path())["active_collects"]
+    assert left and not any(c["lock_seen"] for c in left)  # замки свободны: строки running — без замка
+
+
+def test_index_has_running_collects_and_no_bottom_panels():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "code", "collector", "parser",
+                        "dashboard", "static", "index.html")
+    with open(path, encoding="utf-8") as fh:
+        page = fh.read()
+    assert "Идущие сборы" in page and 'id="collects"' in page and "active_collects" in page
+    for gone in ("overview-console", "overview-activity", "overview-errors"):
+        assert gone not in page
+    assert 'id="console-log"' in page and 'id="error-table"' in page and 'id="activity-table"' in page

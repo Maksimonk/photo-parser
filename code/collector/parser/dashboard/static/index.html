@@ -130,6 +130,18 @@
     .empty { color: var(--muted); padding: 14px 2px; }
     .runline { color: var(--muted); }
     .runline strong { color: var(--ink); }
+    /* идущие сборы (D-104): по карточке на сбор */
+    .collects { display: grid; gap: 6px; }
+    .collects[hidden] { display: none; }
+    .collect { border: 1px solid var(--line); border-left: 3px solid var(--ok); padding: 6px 8px; font-size: 12px; color: var(--muted); }
+    .collect.paused { border-left-color: var(--warn); }
+    .collect.old { border-left-color: #a3a3a3; }
+    .collect .c-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .collect .c-name { color: var(--ink); font-weight: 600; }
+    .collect .c-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .collect .c-line { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .collect b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .collect .c-pause { color: var(--warn); font-weight: 600; }
     .toolbar {
       display: flex; align-items: baseline; justify-content: space-between;
       gap: 10px; flex-wrap: wrap; margin-bottom: 8px;
@@ -194,7 +206,6 @@
       font-size: 12px; line-height: 1.4;
       white-space: pre-wrap; word-break: break-word;
     }
-    .console.compact { min-height: 120px; max-height: 200px; }
     .console .ln-error { color: var(--bad); }
     .console .ln-ok { color: var(--ok); }
     .console .ln-info { color: var(--ink); }
@@ -206,9 +217,6 @@
     .ansi-magenta { color: #7a2e8a; }
     .ansi-cyan { color: #0b6e75; }
     .ansi-gray, .ansi-black { color: var(--muted); }
-    .err-list { font-size: 12px; }
-    .err-list div { padding: 5px 0; border-bottom: 1px solid #ddd; }
-    .err-list .code { color: var(--bad); }
     .lvl-ok { color: var(--ok); }
     .lvl-warn { color: var(--warn); }
     .lvl-error { color: var(--bad); }
@@ -250,7 +258,8 @@
             <div class="groups" id="link-groups"></div>
           </div>
           <div class="card" style="margin-top:8px">
-            <h2>Последний прогон</h2>
+            <h2 id="run-title">Последний прогон</h2>
+            <div id="collects" class="collects" hidden></div>
             <div id="current-run" class="runline">нет прогонов</div>
             <h2 style="margin-top:14px">Больше всего фото — с сайтов</h2>
             <div id="domains" class="legend"></div>
@@ -273,20 +282,6 @@
       <div class="card" style="margin-top:8px">
         <h2><a class="more-link" href="/review#tab=base" title="Вся база фото: каждая собранная картинка — сайт, страница, размер, что нашёл анализ">Последние фото <span>→ вся база фото</span></a></h2>
         <div class="thumbs" id="overview-thumbs"></div>
-      </div>
-      <div class="grid3">
-        <div class="card">
-          <h2>Просмотр терминала</h2>
-          <pre id="overview-console" class="console compact"></pre>
-        </div>
-        <div class="card">
-          <h2>Журнал</h2>
-          <div id="overview-activity" class="err-list"></div>
-        </div>
-        <div class="card">
-          <h2>Ошибки</h2>
-          <div id="overview-errors" class="err-list"></div>
-        </div>
       </div>
     </section>
     <section id="activity" class="panel">
@@ -539,7 +534,7 @@
         state.tab = btn.dataset.tab;
         document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b === btn));
         document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === state.tab));
-        refresh();
+        refresh({ force: true });  // терминал, журнал и ошибки грузятся только на своей вкладке
       });
     });
     document.querySelectorAll(".pager").forEach((pager) => {
@@ -759,6 +754,55 @@
       }
       return Date.parse(text);
     }
+    function duration(sec) {
+      if (!Number.isFinite(sec)) return "—";
+      sec = Math.max(0, Math.floor(sec));
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      if (d) return `${d}д ${h}ч`;
+      if (h) return `${h}ч ${String(m).padStart(2, "0")}м`;
+      if (m) return `${m}м ${String(sec % 60).padStart(2, "0")}с`;
+      return `${sec % 60}с`;
+    }
+    // карточка идущего сбора на главной (D-104): что разбирает, вкладки, фото и страницы
+    const COLLECT_KIND = {
+      tabs: "воркеры", single: "один браузер", watch: "бесконечный парсинг",
+      browsers: "распорядитель браузеров", old: "старый формат (замок не записан)",
+    };
+    function collectName(c) {
+      if (!c.lock) return "Сбор";
+      if (c.lock === "collector.lock") return "Сбор 1";
+      const m = /\.run(\d+)$/.exec(c.lock);
+      return m ? `Сбор ${m[1]}` : c.lock;
+    }
+    function collectTarget(t) {
+      t = t || {};
+      if (t.kind === "batch") return `ваши ссылки · пачка №${esc(t.batch_id)}`;
+      if (t.kind === "watch") return "список бесконечного парсинга";
+      if (t.kind === "url") return `<span class="mono" title="${esc(t.url)}">${esc(t.url)}</span>`;
+      return "общая очередь ссылок";
+    }
+    function collectCard(c) {
+      const tabs = c.tabs || {};
+      const kind = COLLECT_KIND[c.kind] || c.purpose || "";
+      let tabLine = "";
+      if (c.kind !== "browsers" || tabs.running) {
+        tabLine = `вкладок работает <b>${num(tabs.running)}</b>`;
+        if (tabs.allowed != null) tabLine += ` · разрешено ${num(tabs.allowed)}${tabs.max != null ? " из " + num(tabs.max) : ""}`;
+        if (tabs.note) tabLine += ` <span title="${esc(tabs.note)}">— ${esc(tabs.note)}</span>`;
+      } else {
+        tabLine = "запускает сборы с браузерами — они ниже отдельными карточками";
+      }
+      const who = [c.pid ? `pid ${esc(c.pid)}` : "", c.lock && !c.lock_seen ? "замок не виден" : ""].filter(Boolean).join(" · ");
+      return `<div class="collect${c.paused ? " paused" : ""}${c.kind === "old" ? " old" : ""}" title="${esc(c.purpose || "")}${c.lock ? " · " + esc(c.lock) : ""}">
+        <div class="c-head"><span><span class="c-name">${esc(collectName(c))}</span> · ${esc(kind)}${c.paused ? ' · <span class="c-pause">на паузе</span>' : ""}</span>
+          <span class="c-time" title="${esc(c.since || "")}">идёт ${esc(duration(c.elapsed_s))}</span></div>
+        <div class="c-line">${collectTarget(c.target)}</div>
+        <div class="c-line">${tabLine}</div>
+        <div class="c-line">сохранено фото <b>${num(c.photos)}</b>${c.duplicates ? ` · дублей ${num(c.duplicates)}` : ""} · страниц разобрано <b>${num(c.pages)}</b>${who ? " · " + who : ""}</div>
+      </div>`;
+    }
     function elapsed(iso) {
       const start = parseUtc(iso);
       if (!Number.isFinite(start)) return "—";
@@ -974,23 +1018,25 @@
           getJSON(`/api/links?limit=${apiLimit(linkPage)}&offset=${linkPage.offset}${filtersQuery("links")}`),
           getJSON(`/api/runs?limit=${apiLimit(runPage)}&offset=${runPage.offset}${filtersQuery("runs")}`),
           getJSON(`/api/blocked?limit=${apiLimit(blockPage)}&offset=${blockPage.offset}${filtersQuery("blocked")}`),
-          getJSON("/api/console?limit=400"),
-          getJSON("/api/errors?limit=200"),
-          getJSON(`/api/activity?limit=${apiLimit(actPage)}&offset=${actPage.offset}${filtersQuery("activity")}`),
+          state.tab === "console" ? getJSON("/api/console?limit=400") : null,
+          state.tab === "errors" ? getJSON("/api/errors?limit=200") : null,
+          state.tab === "activity"
+            ? getJSON(`/api/activity?limit=${apiLimit(actPage)}&offset=${actPage.offset}${filtersQuery("activity")}`)
+            : null,
         ]);
         const preview = previewResp.items || [];
         const images = imagesResp.items || [];
         const linkItems = linksResp.items || [];
         const runItems = runsResp.items || [];
         const blockedItems = blockedResp.items || [];
-        const consoleItems = consoleResp.items || [];
-        const errorItems = errorsResp.items || [];
-        const activityItems = activityResp.items || [];
+        const consoleItems = consoleResp ? consoleResp.items || [] : [];
+        const errorItems = errorsResp ? errorsResp.items || [] : [];
+        const activityItems = activityResp ? activityResp.items || [] : [];
         setPager("images", imagesResp.total || 0);
         setPager("links", linksResp.total || 0);
         setPager("runs", runsResp.total || 0);
         setPager("blocked", blockedResp.total || 0);
-        setPager("activity", activityResp.total || 0);
+        if (activityResp) setPager("activity", activityResp.total || 0);
 
         const img = overview.images;
         const links = overview.links;
@@ -1017,9 +1063,18 @@
         renderStatusGroups("link", LINK_GROUPS, (k) => links[k] || 0,
           overview.recent && `за час <b>+${num(overview.recent.pages_hour)}</b> стр. · за сутки <b>+${num(overview.recent.pages_day)}</b>`);
 
+        // идут сборы — карточка на каждый; ничего не идёт — «Последний прогон» как раньше
+        const collects = overview.active_collects || [];
+        const collectsEl = document.getElementById("collects");
+        const currentEl = document.getElementById("current-run");
+        document.getElementById("run-title").textContent = collects.length
+          ? `Идущие сборы · ${collects.length}` : "Последний прогон";
+        collectsEl.hidden = !collects.length;
+        currentEl.hidden = Boolean(collects.length);
+        collectsEl.innerHTML = collects.map(collectCard).join("");
         const run = overview.current_run;
         const runSt = run ? (RUN_RU[run.status] || run.status || "") : "";
-        document.getElementById("current-run").innerHTML = run
+        currentEl.innerHTML = run
           ? `<strong>№ ${esc(run.run_id)}</strong> · ${esc(runSt)}${run.status === "running" ? ", " + esc(elapsed(run.started_at)) : ""}<br>
              ${run.url ? `<span class="muted">${esc(run.url)}</span><br>` : ""}
              сохранено фото <b>${num(run.saved)}</b> · дублей ${num(run.skipped_duplicates)} · ошибок ${num(run.capture_errors)}<br>
@@ -1035,23 +1090,12 @@
         meta.classList.remove("bad");
         meta.textContent = `${overview.db_path} · ${new Date().toLocaleTimeString()}`;
 
-        fillConsole(document.getElementById("overview-console"), consoleItems.slice(-12), true);
-        fillConsole(document.getElementById("console-log"), consoleItems, true);
-        document.getElementById("overview-errors").innerHTML = errorItems.length
-          ? errorItems.slice(0, 6).map((it) =>
-              `<div><span class="code">${esc(it.code)}</span> · ${esc(it.where)}<br>${esc(it.error)}</div>`
-            ).join("")
-            : `<div class="empty">нет записей</div>`;
-        document.getElementById("overview-activity").innerHTML = activityItems.length
-          ? activityItems.slice(0, 8).map((it) =>
-              `<div><span class="lvl-${esc(it.level || "info")}">${esc(it.action)}</span> · ${esc(it.where)}<br>${esc(it.detail)}</div>`
-            ).join("")
-            : `<div class="empty">нет записей</div>`;
-        document.getElementById("errors-path").textContent =
+        if (consoleResp) fillConsole(document.getElementById("console-log"), consoleItems, true);
+        if (errorsResp) document.getElementById("errors-path").textContent =
           `${errorsResp.path || ""} · ${errorsResp.total || 0}`;
-        document.getElementById("activity-path").textContent =
+        if (activityResp) document.getElementById("activity-path").textContent =
           `${activityResp.path || ""} · ${activityResp.total || 0}`;
-        table(document.getElementById("activity-table"), "activity", COLS.activity,
+        if (activityResp) table(document.getElementById("activity-table"), "activity", COLS.activity,
           activityItems.map((it) => `<tr>
             <td class="mono">${esc(it.at)}</td>
             <td class="lvl-${esc(it.level || "info")}">${esc(it.level)}</td>
@@ -1059,7 +1103,7 @@
             <td class="url">${esc(it.where)}</td>
             <td class="url">${esc(it.detail)}</td>
           </tr>`));
-        table(document.getElementById("error-table"), "errors",
+        if (errorsResp) table(document.getElementById("error-table"), "errors",
           [{ title: "время" }, { title: "код" }, { title: "место" }, { title: "ошибка" }],
           errorItems.map((it) => `<tr>
             <td class="mono">${esc(it.at)}</td>
