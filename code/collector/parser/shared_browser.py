@@ -137,6 +137,22 @@ def _profile_owner(path: str, name: str) -> Optional[int]:
     return int(tail) if tail.isdigit() else None
 
 
+def profile_in_use(path: str) -> bool:
+    """Профиль Chromium открыт живым процессом: ``SingletonLock`` → «хост-PID» (чужой хост — занят)."""
+    import socket
+
+    try:
+        target = os.readlink(os.path.join(path, "SingletonLock"))
+    except OSError:
+        return False
+    host, _, pid = target.rpartition("-")
+    if not pid.isdigit():
+        return False
+    if host and host != socket.gethostname():
+        return True
+    return int(pid) != os.getpid() and _pid_alive(int(pid))
+
+
 def cleanup_stale_profiles(directory: Optional[str] = None, *, now: Optional[float] = None) -> int:
     """Убрать свои одноразовые профили, чей процесс умер (SIGKILL не даёт их удалить на выходе).
 
@@ -204,6 +220,12 @@ class SharedBrowserHost:
         from .browser import browser_session
 
         user_data_dir = self.profile_dir
+        if user_data_dir and profile_in_use(user_data_dir):
+            # профиль держит другой Chromium (второй сбор --browsers, ручной запуск): не падаем —
+            # одноразовый профиль, а cookies — из базы (parser.cookie_jar)
+            print(f"[!] Профиль браузера {user_data_dir} занят другим Chromium — этот сбор идёт с одноразовым "
+                  "профилем; cookies сайтов берутся из базы")
+            user_data_dir = ""
         if not user_data_dir:
             # одноразовый профиль (--no-profile): свой каталог — из него читается порт
             cleanup_stale_profiles()  # остатки сборов, убитых SIGKILL (сотни МБ каждый)
@@ -228,6 +250,7 @@ class SharedBrowserHost:
         except Exception:  # noqa: BLE001
             pass
         self._show_home()
+        self._load_cookies()
         self.generation += 1
         endpoint = f"http://127.0.0.1:{port}"
         write_endpoint(self.path, {"endpoint": endpoint, "generation": self.generation, "pid": os.getpid(),
@@ -316,7 +339,35 @@ class SharedBrowserHost:
             return False
         return True
 
+    def _cookie_jar(self):
+        jar = getattr(self, "cookie_jar", None)
+        if jar is None:
+            from .cookie_jar import open_jar
+
+            jar = self.cookie_jar = open_jar()
+        return jar
+
+    def _load_cookies(self) -> None:
+        """Cookies из базы — в контекст общего браузера (как у настоящего Chrome: помнит сайты месяцами)."""
+        try:
+            self._cookie_jar().load(self.page.context)
+        except Exception as exc:  # noqa: BLE001 — без cookies сбор идёт, как раньше
+            print(f"[!] Cookies из базы не загружены: {type(exc).__name__}")
+
+    def save_cookies(self, *, force: bool = False) -> int:
+        """Cookies контекста — в базу: раз в минуту (``force`` — сразу, при чистом выходе)."""
+        if self.page is None or getattr(self, "_closed", False):
+            return 0
+        try:
+            jar = self._cookie_jar()
+            context = self.page.context
+            return jar.save(context) if force else jar.maybe_save(context)
+        except Exception:  # noqa: BLE001 — запись cookies не мешает сбору
+            return 0
+
     def _close_session(self) -> None:
+        if self.page is not None and not getattr(self, "_closed", False):
+            self.save_cookies(force=True)  # чистый выход/перезапуск: дописать cookies
         stack, self._stack = self._stack, None
         self.page = None
         if stack is not None:

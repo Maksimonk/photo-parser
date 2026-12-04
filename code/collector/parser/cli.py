@@ -761,22 +761,18 @@ def _work_probe(ns: argparse.Namespace, args: argparse.Namespace, since: float, 
 def _open_shared_browser(args: argparse.Namespace, workers: int):
     """Режим «вкладки»: один браузер на все вкладки.
 
-    Профиль — одноразовый, как у воркеров режима «окна» (Chromium Playwright): cookies и
-    пройденная капча общие на все вкладки прогона. Свой профиль — только если он явно задан
-    в настройках (``user_data_dir`` = путь или ``system_profile``): общий профиль парсера
-    ``~/.photo-parser/chrome-profile`` сам по себе не берётся — его может держать другой сбор.
+    Профиль — постоянный профиль парсера ``~/.photo-parser/chrome-profile`` (или заданный в настройках):
+    браузер помнит сайты, как настоящий. Одноразовый — только с ``--no-profile``; занят другим Chromium
+    (второй сбор ``--browsers``) — тоже одноразовый, с предупреждением. Cookies в любом случае — из базы
+    (``parser.cookie_jar``): загружаются на старте, сохраняются раз в минуту и при выходе.
     """
     from .browser import resolve_launch_profile
-    from .settings import load_settings
     from .shared_browser import SharedBrowserHost
 
-    settings = load_settings()
-    explicit = bool(settings.system_profile) or str(settings.user_data_dir or "").strip().lower() not in (
-        "", "auto", "off", "ephemeral")
     user_data_dir, channel = resolve_launch_profile(
         user_data_dir=getattr(args, "user_data_dir", ""),
         system_profile=bool(getattr(args, "system_profile", False)),
-        no_user_data_dir=bool(getattr(args, "no_user_data_dir", False)) or not explicit,
+        no_user_data_dir=bool(getattr(args, "no_user_data_dir", False)),
         channel=args.channel,
     )
     host = SharedBrowserHost(
@@ -786,7 +782,18 @@ def _open_shared_browser(args: argparse.Namespace, workers: int):
         device_scale_factor=float(getattr(args, "device_scale_factor", 2.0) or 2.0), tabs=workers,
     )
     try:
-        host.open()
+        try:
+            host.open()
+        except Exception as exc:  # noqa: BLE001
+            if not host.profile_dir:
+                raise
+            # профиль заняли между проверкой и запуском (соседний сбор --browsers) или он испорчен:
+            # одноразовый профиль, cookies — из базы
+            print(f"[!] Профиль {host.profile_dir} не открылся ({type(exc).__name__}) — одноразовый профиль, "
+                  "cookies сайтов — из базы")
+            host.close()
+            host.profile_dir = ""
+            host.open()
     except Exception as exc:  # noqa: BLE001 — понятное сообщение вместо трассы
         print(f"[!] Общий браузер для вкладок не запустился: {type(exc).__name__}: {exc}")
         print("[!] Можно отдельными окнами: --mode windows (или «Окна» в дашборде)")
@@ -826,6 +833,7 @@ def _supervise_tabs(pool, host, stopping: dict, forward, step) -> None:
             continue
         step()
         host.refresh_board(pace=_pace_board(pool))  # сводка на первой вкладке (раз в несколько секунд)
+        host.save_cookies()  # cookies сайтов — в базу раз в минуту (и при выходе)
         if host.worker_tabs() or pool.respawn_at:
             seen_tabs, idle_since = bool(host.worker_tabs()) or seen_tabs, None
         elif seen_tabs:

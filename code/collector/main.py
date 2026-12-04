@@ -721,9 +721,11 @@ class _BrowserHolder:
     # выходила навсегда, и вкладок становилось меньше (D-101)
     RESTART_WINDOW_SECONDS = 15 * 60
 
-    def __init__(self, factory, on_open=None, max_restarts: int = 5):
+    def __init__(self, factory, on_open=None, max_restarts: int = 5, before_close=None):
         self.factory = factory
         self.on_open = on_open
+        # перед закрытием (выход, перезапуск): дописать cookies контекста в базу
+        self.before_close = before_close
         self.max_restarts = max_restarts
         self.restarts = 0
         self._recent: list[float] = []
@@ -743,6 +745,11 @@ class _BrowserHolder:
         return self.page
 
     def close(self) -> None:
+        if self.page is not None and self.before_close is not None:
+            try:
+                self.before_close(self.page)
+            except Exception as exc:  # noqa: BLE001 — упавший браузер: записать нечего
+                report_exc("browser_before_close", "session", exc)
         stack, self._stack = self._stack, None
         self.page = None
         if stack is None:
@@ -1194,6 +1201,26 @@ def _run_capture_locked(args, images, runs, links) -> int:
     if getattr(args, "shared_tab", None) is not None:
         holder.on_open = install_popups
     shared_tabs = bool(getattr(args, "cdp_file", ""))
+    # cookies сайтов — в базе, как у настоящего Chrome (parser.cookie_jar): свой браузер грузит их на
+    # старте и пишет раз в минуту и при выходе; вкладки общего браузера — нет (это делает его хозяин)
+    cookies = None
+    if (images is not None and not shared_tabs and not getattr(args, "cdp", None)
+            and getattr(args, "shared_tab", None) is None):
+        from parser.cookie_jar import open_jar
+
+        cookies = open_jar(images.db.path, log=print)
+
+        def open_with_cookies(page) -> None:
+            install_popups(page)
+            if getattr(page, "context", None) is not None:
+                cookies.load(page.context)
+
+        def save_cookies(page) -> None:
+            if getattr(page, "context", None) is not None:
+                cookies.save(page.context)
+
+        holder.on_open = open_with_cookies
+        holder.before_close = save_cookies
     # вкладка общего браузера (D-079): браузер не наш потомок — сторож закрывает только свою вкладку
     watchdog = PageWatchdog(_page_deadline(args), on_fire=_tab_watchdog_fire if shared_tabs else None)
     # воркер: координатор умер (kill -9) — дособрать страницу и выйти, а не работать без хозяина
@@ -1377,6 +1404,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
             if runs is not None:
                 runs.heartbeat(run_no)
             pages_done[0] += 1  # для статистики прерванного прогона (обход не вернул свою)
+            if cookies is not None and getattr(holder.page, "context", None) is not None:
+                cookies.maybe_save(holder.page.context)  # раз в минуту
             return hrefs
 
         def on_outcome(url: str, outcome) -> None:

@@ -348,10 +348,21 @@ class ContextJar:
 def open_jar(db_path: Optional[str] = None, *, log=print) -> ContextJar:
     """Зеркало для базы сбора (по умолчанию ``config.db_path()``)."""
     from . import config
+    from .db import initialize_database
     from .db.connection import Database
 
     path = db_path or config.db_path()
-    return ContextJar(lambda: Database(path), log=log)
+    ready = [False]
+
+    def connect():
+        if ready[0]:
+            return Database(path)
+        # первое соединение догоняет схему (хозяин общего браузера открывает базу раньше воркеров)
+        db = initialize_database(path)
+        ready[0] = True
+        return db
+
+    return ContextJar(connect, log=log)
 
 
 __all__ = ["save", "load_all", "for_url", "purge_expired", "delete_keys", "ContextJar", "open_jar",
