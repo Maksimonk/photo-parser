@@ -183,6 +183,10 @@ def not_page_reason(url: str, *, main_prefix: Optional[str] = None) -> Optional[
         return "вход или регистрация"
     if any(values.get(k, "").lower() == "yes" for k in _BITRIX_AUTH):
         return "вход или регистрация"
+    from .crawl import is_auth_page  # тот же фильтр, что при находке (/accounts/signup/, /login)
+
+    if is_auth_page(url):
+        return "вход или регистрация"
     # вкладки и служебные действия
     if names & _TAB_PARAMS:
         return "вкладка той же страницы"

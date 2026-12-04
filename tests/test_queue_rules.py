@@ -34,6 +34,7 @@ START = "https://example.com/"
     ("https://example.com/person/1?tab=bio", "вкладка той же страницы"),
     ("https://example.com/forum?action=register", "вход или регистрация"),
     ("https://example.com/personal/?register=yes", "вход или регистрация"),
+    ("https://declarator.org/accounts/signup/", "вход или регистрация"),
 ])
 def test_not_page_rules(url, reason):
     assert link_rules.not_page_reason(url) == reason
