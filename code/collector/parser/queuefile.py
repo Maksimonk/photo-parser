@@ -13,6 +13,8 @@ URL, ``scraper resume`` и ``scraper watch`` — см. ``begin_queue_run``.
 from __future__ import annotations
 
 import os
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -86,11 +88,16 @@ def import_queue(
     links: "LinkRepository",
     *,
     path: Optional[str] = None,
+    sanitize: bool = True,
 ) -> ImportResult:
-    """Прочитать txt и дописать новые URL в ``links``. Уже известные не сбрасывает."""
+    """Прочитать txt и дописать новые URL в ``links``. Уже известные не сбрасывает.
+
+    Повторный вызов (в том числе одновременно из нескольких вкладок) ничего не дублирует: новые
+    строки вставляются в транзакции BEGIN IMMEDIATE с проверкой ``url_key``. ``sanitize=False`` —
+    без прохода по всем ссылкам базы (подхват файла во время сбора: его уже сделал старт прогона)."""
     target = ensure_queue_file(path)
     result = ImportResult(path=target)
-    cleaned = links.sanitize_stored_urls()
+    cleaned = links.sanitize_stored_urls() if sanitize else 0
     if cleaned:
         activity_log("link_strip_tracking", "links", f"count={cleaned}", level="ok")
     from .site_categories import split_lines
@@ -144,6 +151,63 @@ def import_queue(
         level="ok" if result.added else "info",
     )
     return result
+
+
+# разбор очереди подхватывает queue.txt, дописанный во время сбора, — проверка не чаще (с)
+QUEUE_FOLLOW_SECONDS = 30.0
+
+
+class QueueFileFollower:
+    """Подхват ``queue.txt`` во время разбора очереди (D-102): ссылки, дописанные в файл, пока сбор
+    идёт, попадают в очередь этого же сбора, а не ждут следующего запуска.
+
+    Дёшево: не чаще раза в ``interval`` секунд смотрит только размер и время изменения файла;
+    читает и импортирует, лишь когда они поменялись. Ошибки (файл занят, база занята) не роняют
+    сбор — попробуем в следующий раз. Вызов ``follower(force=True)`` — проверить сейчас (очередь
+    кончилась: прежде чем закончить, взглянуть на файл ещё раз).
+    """
+
+    def __init__(self, links: "LinkRepository", *, path: Optional[str] = None,
+                 interval: float = QUEUE_FOLLOW_SECONDS, clock: Callable[[], float] = time.monotonic,
+                 log: Callable[[str], None] = print):
+        self.links = links
+        self.path = path or queue_file_path()
+        self.interval = float(interval)
+        self.clock = clock
+        self.log = log
+        self._seen = self._signature()  # старт прогона файл уже подхватил (begin_queue_run)
+        self._next = clock() + self.interval
+
+    def _signature(self) -> Optional[tuple[int, int]]:
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def __call__(self, force: bool = False) -> int:
+        """Сколько ссылок добавлено (0 — файл не менялся, рано или не вышло)."""
+        now = self.clock()
+        if not force and now < self._next:
+            return 0
+        self._next = now + self.interval
+        current = self._signature()
+        if current is None or current == self._seen:
+            return 0
+        try:
+            result = import_queue(self.links, path=self.path, sanitize=False)
+        except Exception as exc:  # noqa: BLE001 — подхват файла никогда не роняет сбор
+            from .errors import report
+
+            report("queue_follow", self.path, f"{type(exc).__name__}: {exc}")
+            return 0
+        # своё «закомментировано спарсенное» тоже меняет файл — запомнить уже после него
+        self._seen = self._signature()
+        added = result.added + result.repaired
+        if added:
+            self.log(f"[+] queue.txt дописан во время сбора: новых в очереди {result.added}"
+                     + (f", поправлена глубина у {result.repaired}" if result.repaired else ""))
+        return added
 
 
 def print_import_result(result: ImportResult) -> None:
@@ -211,13 +275,17 @@ def _comment_parsed_once(links: "LinkRepository", target: str, today: str) -> Op
         out.append(raw)
     if not changed:
         return 0
-    tmp = f"{target}.tmp"
+    # своё имя у каждого процесса и потока: вкладки сбора подхватывают файл одновременно (D-102)
+    tmp = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.writelines(out)
         fh.flush()
         os.fsync(fh.fileno())
-    now = os.stat(target)
-    if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+    try:
+        now = os.stat(target)
+    except OSError:
+        now = None
+    if now is None or (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
         os.remove(tmp)
         return None
     os.replace(tmp, target)

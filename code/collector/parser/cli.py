@@ -252,6 +252,9 @@ def cmd_run(ns: argparse.Namespace) -> int:
 
             ns.urls = split_lines(ns.urls, db)
         shown = 0
+        reopened = 0
+        given_domains: set[str] = set()
+        top_level = getattr(ns, "slot", None) is None  # воркер ссылки не ставит: их поставил родитель
         # без ссылок (воркер, разбор очереди) — не брать запись в базу зря: она занята другими
         with (links.db.transaction() if ns.urls else contextlib.nullcontext()):
             for raw in ns.urls:
@@ -259,20 +262,39 @@ def cmd_run(ns: argparse.Namespace) -> int:
                 if not is_followable(url):
                     print(f"[!] не страница, пропускаю: {raw}")
                     continue
+                before = links.get(url)
+                state = before["status"] if before is not None else None
+                again = False
                 if ns.force:
                     links.reset_links(url=url)
+                    again = state is not None
+                elif top_level and state == "parsed":
+                    # досбор (D-102): головную открыть заново — на ней могли появиться новые ссылки;
+                    # уже разобранные внутренние страницы сайта второй раз не открываются
+                    links.reset_links(url=url)
+                    again = True
+                reopened += again
                 added = links.add_discovered([url], source_url=url, depth=0,
                                              batch_id=batch_id if only_given else None)
+                row = links.get(url)
+                if row is not None and row["domain"]:
+                    given_domains.add(row["domain"])
                 shown += 1
                 if shown <= 50:
-                    row = links.get(url)
-                    state = row["status"] if row is not None else None
-                    print(f"[*] {url}: {'новая' if added else f'уже в базе ({state or 'в очереди'})'}")
+                    if added:
+                        note = "новая"
+                    elif again:
+                        note = f"уже была ({state}) — открою заново, на ней могли появиться новые ссылки"
+                    else:
+                        note = f"уже в базе ({state or 'в очереди'})"
+                    print(f"[*] {url}: {note}")
         if shown > 50:
             print(f"[*] … и ещё ссылок: {shown - 50}")
-        if only_given:
-            print(f"[*] Только ваши ссылки и найденное от них (пачка {batch_id}); "
-                  "прежняя очередь не трогается и ждёт")
+        if reopened:
+            print(f"[*] Уже разобранных ваших ссылок открою заново: {reopened} (новые ссылки с них — в "
+                  "очередь; уже разобранные внутренние страницы повторно не открываются)")
+        if only_given and top_level and ns.urls:
+            _adopt_unfinished(links, runs, batch_id, sorted(given_domains))
         args = build_run_args(ns, db)
         args.batch_id = batch_id
         slot = getattr(ns, "slot", None)
@@ -320,6 +342,31 @@ def cmd_run(ns: argparse.Namespace) -> int:
     finally:
         if db is not None:
             db.close()
+
+
+def _adopt_unfinished(links, runs, batch_id: int, domains: list[str]) -> None:
+    """``--only-given`` (D-102): в пачку — недоразобранное ваших сайтов и сайты, до которых не дошли.
+
+    Ссылки пачек, которые сейчас разбирает другой идущий сбор, остаются ему.
+    """
+    try:
+        busy = runs.active_batch_ids()
+    except Exception:  # noqa: BLE001 — сбой проверки не мешает сбору: тогда не трогаем ничьи пачки
+        busy = None
+    if busy is None:
+        print("[!] Не проверить идущие сборы — недоразобранное в пачку не добавляю")
+        return
+    got = links.adopt_into_batch(batch_id, domains, keep_batches=busy)
+    print(f"[*] Только ваши ссылки и найденное от них (пачка {batch_id})")
+    if got["domain"]:
+        print(f"[*] Недоразобранных страниц ваших сайтов — в пачку: {got['domain']} "
+              "(обход продолжится с них; разобранные повторно не открываются)")
+    if got["unreached"]:
+        print(f"[*] Сайты, которые вводили раньше, но до них не дошли: {got['unreached_sites']} "
+              f"(стартовых ссылок {got['unreached']}) — тоже в этой пачке, вводить заново не нужно; "
+              "сайты идут по очереди, такие — в первую очередь")
+    print("[*] Остальная прежняя очередь (страницы других, уже начатых сайтов) не трогается и ждёт"
+          + (f"; ссылки идущих сейчас сборов (пачки {', '.join(map(str, sorted(busy)))}) — им" if busy else ""))
 
 
 MANY_PARALLEL = 8  # больше браузеров или вкладок в браузере — предупреждение (может подвисать)

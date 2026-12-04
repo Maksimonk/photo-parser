@@ -335,13 +335,14 @@ def test_cli_run_only_given_single_process(dataset, monkeypatch):
     code = scraper_main(["run", "https://site.test/", "--only-given", "--depth", "2", "--no-profile",
                          "--headless", "--analysis", "manual"])
     assert code == 0
-    # ваша ссылка и найденное от неё; old.example.com/p найдена снова — тоже, остальной хвост ждёт
-    assert sorted(visited) == ["https://old.example.com/p", "https://site.test/", "https://site.test/a",
-                               "https://site.test/b"]
+    # ваша ссылка и найденное от неё; old.example.com — введённый раньше сайт, до которого не дошли
+    # (D-102): его стартовые ссылки тоже в пачке; недоразобранный хвост начатого сайта ждёт
+    assert sorted(visited) == ["https://old.example.com/", "https://old.example.com/p", "https://site.test/",
+                               "https://site.test/a", "https://site.test/b"]
     db = Database(config.db_path())
     try:
         links = LinkRepository(db)
-        assert links.get("https://old.example.com/")["status"] is None
+        assert links.get("https://old.example.com/")["status"] == "parsed"
         assert links.get(f"{SITE}/wiki/old-tail")["status"] is None
         assert links.get(f"{SITE}/wiki/3")["status"] is None
     finally:

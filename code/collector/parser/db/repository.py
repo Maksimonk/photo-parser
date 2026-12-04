@@ -805,6 +805,25 @@ class RunRepository:
             level="ok" if status == "finished" else "warn",
         )
 
+    def active_batch_ids(self) -> set[int]:
+        """Пачки ``--only-given`` сборов, которые идут прямо сейчас (D-102): ``running`` с живым
+        владельцем и ``batch_id`` в ``config_json``. Их ссылки досбор чужой пачки не забирает."""
+        out: set[int] = set()
+        for row in self.db.query_all(
+                "SELECT run_id, status, pid, host, heartbeat_at, config_json FROM runs WHERE status = 'running'"):
+            if run_orphaned(row):
+                continue
+            try:
+                batch = json.loads(row["config_json"] or "{}").get("batch_id")
+            except (ValueError, AttributeError):
+                continue
+            if batch is not None:
+                try:
+                    out.add(int(batch))
+                except (TypeError, ValueError):
+                    pass
+        return out
+
     def max_run_id(self) -> int:
         row = self.db.query_one("SELECT COALESCE(MAX(run_id), 0) AS n FROM runs")
         return int(row["n"]) if row else 0
@@ -839,6 +858,16 @@ _DOMAIN_READY_SQL = (
     "(domain IS NULL OR domain NOT IN "
     "(SELECT domain FROM sites WHERE backoff_until IS NOT NULL AND backoff_until > ?))"
 )
+# Досбор сайтов (D-102): какие ссылки ещё ждут разбора и могут перейти в новую пачку --only-given.
+# Как QUEUE_PREDICATE_SQL, но failed/captcha — и с ещё не наступившим сроком повтора: в пачке они
+# дождутся срока (сам выбор страниц срок по-прежнему соблюдает). Параметр — текущее время (epoch).
+ADOPTABLE_SQL = (
+    "(status IS NULL"
+    " OR (status = 'parsing' AND (lease_expires_at IS NULL OR lease_expires_at < ?))"
+    " OR status IN ('failed', 'captcha'))"
+)
+# столько значений в одном IN (…): предел переменных SQLite старых версий — 999
+SQL_CHUNK = 500
 MAX_BACKOFF_SECONDS = 6 * 3600
 # mark_parsing: на домене уже столько страниц в работе у соседей, сколько разрешено (--per-site)
 DOMAIN_FULL = -1
@@ -1697,6 +1726,69 @@ class LinkRepository:
             sql += " AND batch_id = ?"
             params = (int(batch_id),)
         return [row["domain"] for row in self.db.query_all(sql, params)]
+
+    def adopt_into_batch(
+        self,
+        batch_id: int,
+        domains: Sequence[str],
+        *,
+        keep_batches: Iterable[int] = (),
+    ) -> dict[str, int]:
+        """Досбор сайтов (D-102): недоразобранное — в новую пачку ``--only-given``.
+
+        * ``domains`` — домены ваших ссылок: все их ещё ждущие страницы (очередь, ошибка/капча,
+          брошенная аренда) переходят в пачку — обход продолжится с них, а разобранные внутренние
+          страницы второй раз не открываются;
+        * сайты, введённые раньше, но до которых сбор так и не дошёл (ни одной разобранной страницы),
+          — их ждущие стартовые ссылки (глубина 0) тоже в пачке: вводить их заново не нужно.
+
+        Ссылки пачек сборов, которые идут прямо сейчас (``keep_batches``), не забираются.
+        → {"domain": N, "unreached": M, "unreached_sites": K}.
+        """
+        batch = int(batch_id)
+        keep = {int(b) for b in keep_batches} - {batch}
+        now = _now()
+
+        def free(row: Any) -> bool:
+            owner = row["batch_id"]
+            return owner is None or (int(owner) != batch and int(owner) not in keep)
+
+        own: list[int] = []
+        wanted = sorted({d for d in domains if d})
+        # выбор и перенос — одной транзакцией: сосед не перехватит ссылку между ними
+        with self.db.transaction():
+            for i in range(0, len(wanted), SQL_CHUNK):
+                part = wanted[i:i + SQL_CHUNK]
+                rows = self.db.query_all(
+                    f"SELECT link_id, batch_id FROM links WHERE domain IN ({','.join('?' * len(part))}) "
+                    f"AND {ADOPTABLE_SQL}",
+                    [*part, now],
+                )
+                own += [int(r["link_id"]) for r in rows if free(r)]
+            unreached_rows = self.db.query_all(
+                f"""
+                SELECT l.link_id, l.batch_id, l.domain FROM links l
+                 WHERE l.depth = 0 AND l.domain IS NOT NULL AND {ADOPTABLE_SQL}
+                   AND NOT EXISTS (SELECT 1 FROM links p WHERE p.domain = l.domain AND p.status = 'parsed')
+                """,
+                [now],
+            )
+            taken = set(wanted)
+            unreached = [r for r in unreached_rows if free(r) and r["domain"] not in taken]
+            ids = own + [int(r["link_id"]) for r in unreached]
+            for i in range(0, len(ids), SQL_CHUNK):
+                part = ids[i:i + SQL_CHUNK]
+                self.db.execute(
+                    f"UPDATE links SET batch_id = ? WHERE link_id IN ({','.join('?' * len(part))})",
+                    [batch, *part],
+                )
+        out = {"domain": len(own), "unreached": len(unreached),
+               "unreached_sites": len({r["domain"] for r in unreached})}
+        if ids:
+            activity_log("batch_adopt", f"batch={batch}",
+                         f"domain={out['domain']} unreached={out['unreached']} sites={out['unreached_sites']}",
+                         level="ok")
+        return out
 
     def new_batch_id(self) -> int:
         """Номер новой пачки «только ваши ссылки»: больше всех, что уже были."""
