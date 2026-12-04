@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import queue
+import re
 import threading
 import time
 import weakref
@@ -300,6 +301,8 @@ class NetworkImageCapture:
             declared = 0
         if 0 < declared <= TINY_BODY_BYTES:
             return  # пиксель-счётчик
+        if not looks_like_photo_url(url, headers.get("content-type", "")):
+            return  # рекламный пиксель / замер скорости CDN: в загрузчик не отдаём (визит засчитался бы)
         with self._lock:
             self.body_lost.setdefault(url, page_url)
 
@@ -338,3 +341,84 @@ class NetworkImageCapture:
         finally:
             with self._lock:
                 self._queued.discard(url)
+
+
+# --- разовый пересмотр: тела, которые прежний перехват не прочитал -----------------------------------
+
+BODY_LOST_KIND = "capture-retry"
+_EXC_PREFIX = re.compile(r"^[A-Z][A-Za-z]*(Error|Exception)?:")
+# рекламные пиксели, события и замеры: имя хоста или сегмент пути/параметр
+_BEACON_HOST = re.compile(r"(^|\.)(ad|ads|adserver|pixel|px[0-9a-f]*|counter|metrics|stats?|track(ing|er)?|"
+                          r"bench(marks?)?|beacon|log|collect)[.-]", re.I)
+_BEACON_PATH = re.compile(r"(^|[/_.-])(ads?|adid|ad_id|banner|pixel|px|beacon|counter|track(ing)?|impression|"
+                          r"bench(marks?)?)([/_.-]|$)", re.I)
+_BEACON_QUERY = re.compile(r"(^|&)(ad_id|adid|camp_id|track|impression|event|err|errv|eid|bid|pid|ssq|"
+                           r"ext_uid|mh_user_id)=", re.I)
+# только «сбить кэш»: ?r=12345 / ?rnd=… — замер скорости CDN, а не фото
+_CACHE_BUSTER_ONLY = re.compile(r"^(r|rnd|rand|random|cb|_|t|ts)=\d+$", re.I)
+
+
+def looks_like_photo_url(url: str, content_type: str = "") -> bool:
+    """Адрес похож на настоящее фото, а не на пиксель-счётчик, событие рекламы или замер CDN.
+
+    Для непрочитанных тел: их отдаём фоновому загрузчику, и запрос к счётчику засчитал бы показ.
+    GIF не берём (пиксели — почти всегда GIF), картинка нужна по типу или расширению."""
+    from urllib.parse import urlsplit
+
+    if not is_image(url, content_type):
+        return False
+    ct = (content_type or "").lower()
+    parts = urlsplit(url)
+    path = parts.path.lower()
+    if "gif" in ct or path.endswith((".gif", ".ico", ".cur")):
+        return False
+    if _BEACON_HOST.search(parts.hostname or ""):
+        return False
+    if _BEACON_PATH.search(path.rsplit(".", 1)[0] if "." in path.rsplit("/", 1)[-1] else path):
+        return False
+    if parts.query and (_BEACON_QUERY.search(parts.query) or _CACHE_BUSTER_ONLY.match(parts.query)):
+        return False
+    return True
+
+
+def is_body_lost_row(url: str, http_status: Optional[int], error: Optional[str]) -> bool:
+    """Строка ``failed`` прежнего перехвата: ответ 2xx с телом, которое не прочиталось
+    («No data found…», TargetClosedError…). Не 204, не HTTP-ошибка, не отбраковка байтов
+    (у неё причина вида ``truncated: …``), адрес похож на картинку и не счётчик."""
+    if http_status is None or not 200 <= int(http_status) < 300 or int(http_status) in NO_BODY_STATUSES:
+        return False
+    if not error or not _EXC_PREFIX.match(error):
+        return False
+    return looks_like_photo_url(url, "")
+
+
+def requeue_lost_bodies(repo, *, limit: int = 20000) -> int:
+    """Фото, у которых прежний перехват не прочитал тело и записал ``failed`` навсегда, — в очередь
+    фоновых загрузок (вид ``capture-retry``, referer — их страница). Идемпотентно: уже стоящие
+    в очереди и уже скачанные ``enqueue`` пропускает; строки images не меняются."""
+    db = getattr(repo, "db", None)
+    if db is None:
+        return 0
+    try:
+        rows = db.query_all(
+            "SELECT i.source_url, i.page_url, i.http_status, i.error FROM images i "
+            "WHERE i.download_status = 'failed' AND i.http_status BETWEEN 200 AND 299 "
+            "AND i.error IS NOT NULL AND i.error NOT LIKE 'HTTP %' "
+            "AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.source_url_key = i.source_url_key) "
+            "LIMIT ?",
+            (int(limit),),
+        )
+    except Exception:  # noqa: BLE001 — старая схема / база занята: в другой раз
+        return 0
+    by_page: dict[str, list[tuple[str, str]]] = {}
+    for row in rows:
+        url = row["source_url"] or ""
+        if is_body_lost_row(url, row["http_status"], row["error"]):
+            by_page.setdefault(row["page_url"] or "", []).append((url, BODY_LOST_KIND))
+    added = 0
+    for page_url, pairs in by_page.items():
+        try:
+            added += repo.enqueue(pairs, page_url=page_url or None, run_id=None)
+        except Exception:  # noqa: BLE001
+            continue
+    return added

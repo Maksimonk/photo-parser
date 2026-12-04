@@ -1022,6 +1022,12 @@ def _run_capture_locked(args, images, runs, links) -> int:
         released = download_repo.release_stale(owner)
         if released:
             print(f"[*] Вернул в очередь недокачанные загрузки: {released}")
+        from parser.network_capture import requeue_lost_bodies
+
+        # фото, чьё тело прежний перехват не прочитал (failed навсегда), — фоновому загрузчику (разово)
+        requeued = requeue_lost_bodies(download_repo)
+        if requeued:
+            print(f"[*] Фото с непрочитанным телом из прошлых прогонов — в очередь загрузок: {requeued}")
         downloader = HttpDownloader(
             store,
             download_repo,

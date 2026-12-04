@@ -27,7 +27,8 @@ from .humanize.timing import scale_ms
 from .stay import StayOnPage
 from . import scroller
 from . import stopflag
-from .network_capture import NetworkImageCapture
+# вид в очереди загрузок для фото, чьё тело браузер поймал, но не смог прочитать: BODY_LOST_KIND
+from .network_capture import BODY_LOST_KIND, NetworkImageCapture
 from .storage import ImageStore
 from .stopkey import pause_keys
 from .tabs import BLOCK_WINDOW_OPEN_JS, install_popup_guard, open_url_in_new_tab, owned_new_page
@@ -2968,8 +2969,6 @@ def _capture_page(
     return page
 
 
-# вид в очереди загрузок для фото, чьё тело браузер поймал, но не смог прочитать
-BODY_LOST_KIND = "capture-retry"
 # порядок кандидатов: настоящие адреса (оригиналы, srcset, src) раньше догадок
 _KIND_RANK = {
     BODY_LOST_KIND: 0, "lightbox": 0, "href-original": 1,

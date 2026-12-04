@@ -168,3 +168,53 @@ def test_duplicates_counted_per_capture(dataset, images):
     store.add(body=make_png(21, 21), url="https://cdn.example.com/bg.png", page_url="https://example.com/page",
               content_type="image/png", status=200)
     assert capture.page_saved == 1
+
+
+def test_beacons_are_not_photos():
+    from parser.network_capture import looks_like_photo_url
+
+    assert looks_like_photo_url("https://foto.mos.ru/api/download/storage/ab/12.jpg")
+    assert looks_like_photo_url("https://cdn.example.com/photo/123", "image/jpeg")
+    for url in ("https://ad.mail.ru/cm.gif?p=171&id=2a6b",
+                "https://traffaret.com/c/e.gif?eid=94&bid=40567&pid=1351",
+                "https://px31697473de006c7f9.telecid.ru/s.gif?ad_id=888&track=impression",
+                "https://p.ssp.bidvol.com/event/2e2d98d8.png?event=view",
+                "https://1xtvhvx-m.ns1pcdn.net/a/t128.jpg?r=899969681",
+                "https://benchmarks.cdn-c.compute-pipe.com/r20-100KB.png?r=952162440"):
+        assert not looks_like_photo_url(url), url
+
+
+def test_body_lost_ad_pixel_without_length_is_dropped(dataset, images):
+    capture, _ = _capture(images)
+    capture._on_response(Resp("https://p.ssp.bidvol.com/s.jpg?ad_id=1&impression=1", content_type="image/jpeg",
+                              body=RuntimeError("Target page, context or browser has been closed")))
+    assert capture.take_body_lost() == {}
+
+
+def test_old_body_lost_rows_are_requeued_once(dataset, db, images):
+    """Разовый пересмотр: прежние failed «тело не прочиталось» — в очередь загрузок; пиксели,
+    204, HTTP-ошибки и отбраковка байтов — нет. Повтор ничего не добавляет."""
+    from parser.db import DownloadRepository
+    from parser.network_capture import requeue_lost_bodies
+
+    store = ImageStore(run_no=1, images=images)
+    page = "https://foto.example.ru/album/1"
+    rows = [
+        ("https://foto.example.ru/api/download/storage/1.jpg", 200,
+         "Error: Protocol error (Network.getResponseBody): No data found for resource with given identifier"),
+        ("https://foto.example.ru/2.jpg", 200, "TargetClosedError: Target page, context or browser has been closed"),
+        ("https://ads.example.net/px.gif", 204, "Error: No data found"),
+        ("https://foto.example.ru/3.jpg", 403, "HTTP 403"),
+        ("https://foto.example.ru/4.jpg", 200, "truncated: OSError: image file is truncated"),
+        ("https://mc.yandex.ru/watch/123", 200, "Error: No data found"),
+    ]
+    for url, status, error in rows:
+        store.record_failure(url=url, page_url=page, http_status=status, error=error)
+    store.flush()
+    repo = DownloadRepository(db)
+    assert requeue_lost_bodies(repo) == 2
+    queued = db.query_all("SELECT source_url, page_url, kind FROM downloads ORDER BY source_url")
+    assert [r["source_url"] for r in queued] == ["https://foto.example.ru/2.jpg",
+                                                 "https://foto.example.ru/api/download/storage/1.jpg"]
+    assert {r["page_url"] for r in queued} == {page} and {r["kind"] for r in queued} == {"capture-retry"}
+    assert requeue_lost_bodies(repo) == 0
