@@ -1,7 +1,7 @@
 """Копия stdout/stderr в ``data/database/console.log`` — дашборд читает тот же текст.
 
 Пишут сразу несколько процессов (вкладки сбора, координатор, анализ): дозапись и обрезка файла —
-под межпроцессным замком ``<файл>.lock`` (``flock``), временный файл обрезки — со своим pid. Сбой
+под межпроцессным замком ``run/<файл>.lock`` (``flock``), временный файл обрезки — со своим pid. Сбой
 записи журнала (нет места, гонка) не роняет ``print`` — раньше страница из-за него считалась упавшей.
 У вкладки сбора каждая строка начинается с её метки (``PHOTO_PARSER_LINE_PREFIX``, «[вкл 3] »).
 """
@@ -112,7 +112,7 @@ def append(text: str) -> None:
 
 def shared_append(path: str, data: bytes, *, max_bytes: int, keep_bytes: int, header: bytes = b"") -> None:
     """Дозапись в журнал, который пишут несколько процессов: обрезка до хвоста ``keep_bytes`` при
-    размере больше ``max_bytes`` и сама запись — под ``flock`` файла ``<path>.lock``; ``header`` —
+    размере больше ``max_bytes`` и сама запись — под ``flock`` файла ``run/<имя>.lock`` рядом; ``header`` —
     первой строкой нового или обрезанного файла. Ошибки ввода-вывода — наружу (``OSError``)."""
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
@@ -135,10 +135,15 @@ def shared_append(path: str, data: bytes, *, max_bytes: int, keep_bytes: int, he
 def _lock_fd(path: str) -> int | None:
     if not _HAVE_FCNTL:
         return None
-    lock_path = f"{path}.lock"
+    # замок — в ``run/`` рядом с журналом (там все замки процессов), а не рядом с базой и данными
+    from .config import run_dir_beside
+
+    folder = run_dir_beside(path)
+    lock_path = os.path.join(folder, f"{os.path.basename(path)}.lock")
     fd = _lock_fds.get(lock_path)
     if fd is None:
         try:
+            os.makedirs(folder, exist_ok=True)
             fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
         except OSError:
             return None  # каталог только для чтения — без межпроцессного замка
