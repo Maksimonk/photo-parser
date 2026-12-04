@@ -33,6 +33,10 @@ def parse_filters(raw: Optional[str]) -> dict[str, dict[str, Any]]:
         selected = spec.get("in")
         if isinstance(selected, list):
             item["in"] = ["" if value is None else str(value) for value in selected]
+        # «кроме этих» — когда значений больше, чем помещается в окно фильтра (facets_for cap)
+        excluded = spec.get("out")
+        if isinstance(excluded, list) and excluded:
+            item["out"] = ["" if value is None else str(value) for value in excluded]
         gt = str(spec.get("gt") or "").strip()
         lt = str(spec.get("lt") or "").strip()
         if gt:
@@ -86,6 +90,9 @@ def row_matches(row: dict[str, Any], filters: dict[str, dict[str, Any]]) -> bool
         text = cell_key(raw)
         selected = spec.get("in")
         if selected is not None and not _in_selected(field, text, selected):
+            return False
+        excluded = spec.get("out")
+        if excluded and _in_selected(field, text, excluded):
             return False
         if "gt" in spec or "lt" in spec:
             moment = clock.parse(str(raw)) if raw not in (None, "") else None
