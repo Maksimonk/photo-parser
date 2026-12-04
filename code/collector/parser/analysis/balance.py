@@ -8,6 +8,10 @@
 ``ethnic_group`` (крупные группы из 7 классов FairFace), ``skin_group`` (светлая / средняя / тёмная по
 ITA°). Ручная метка 7 классов (``ethnicity``) или тона по Монку (``skin_tone``) переводится в группу.
 
+Лица без ответов моделей признаков (слишком мелкие или отсеянные до моделей — в «Все» их большинство)
+в распределения не входят: они считаются отдельной строкой «без признаков» (``without_features``), а
+«не определено» — только у лиц, которые модели смотрели, но признак не определили.
+
 Цель — равномерность: «не хватает» = сколько лиц добавить в группу, чтобы она сравнялась с самой
 большой (ничего не удалять). Группы, исключённые владельцем из цели (например, дети), и «не
 определено» в цель не входят. Недопредставлена группа меньше половины средней — красная, меньше
@@ -69,6 +73,7 @@ def face_rows(db: Database, cfg: AnalysisConfig, *, scope: str = "good",
                                  "domain": (r["domain"] or "") if joined else ""}
              for r in db.query_all(f"SELECT face_id, person_id, domain FROM ({base}) s", params)}
     for face in faces.values():
+        face["features"] = False
         for dim in DIMS:
             face[dim] = UNKNOWN
     if not faces:
@@ -81,6 +86,7 @@ def face_rows(db: Database, cfg: AnalysisConfig, *, scope: str = "good",
         fid = int(r["face_id"])
         if fid not in faces:
             continue
+        faces[fid]["features"] = True  # модели (или вы) ответили хоть по одному признаку баланса
         value = r["value"]
         if r["attribute"] in DIMS:
             if value and value != UNABLE:
@@ -185,8 +191,14 @@ def by_site(rows: Sequence[dict[str, Any]], exclude: dict[str, Sequence[str]], l
 def report(db: Database, cfg: AnalysisConfig, *, scope: str = "good", unit: str = "faces",
            exclude: Optional[dict[str, Sequence[str]]] = None, collector_path: Optional[str] = None) -> dict[str, Any]:
     exclude = {k: tuple(v) for k, v in (exclude or {}).items() if k in DIMS}
-    rows = units(face_rows(db, cfg, scope=scope, collector_path=collector_path), unit)
-    return {"scope": scope, "unit": unit, "total": len(rows), "note": NOTE,
+    faces = face_rows(db, cfg, scope=scope, collector_path=collector_path)
+    rows = units([r for r in faces if r.get("features", True)], unit)
+    counted = {r["person_id"] for r in rows if r.get("person_id") is not None}
+    # без признаков: лица (или люди, у которых ни одно лицо не смотрели модели) — отдельной строкой
+    bare = [r for r in units([r for r in faces if not r.get("features", True)], unit)
+            if unit == "faces" or r.get("person_id") is None or r["person_id"] not in counted]
+    return {"scope": scope, "unit": unit, "total": len(rows), "without_features": len(bare),
+            "total_all": len(rows) + len(bare), "note": NOTE,
             "exclude": {k: list(v) for k, v in exclude.items()},
             "dims": [distribution(rows, d, exclude.get(d, ())) for d in DIMS],
             "cross": [cross(rows, a, b, exclude) for a, b in CROSS],
@@ -211,6 +223,9 @@ def table_csv(doc: dict[str, Any]) -> Iterator[bytes]:
     unit = "людей" if doc["unit"] == "persons" else "лиц"
     w.writerow([f"Баланс датасета: {'годные' if doc['scope'] == 'good' else 'все'} лица, единица — {unit}, "
                 f"всего {doc['total']}"])
+    if doc.get("without_features"):
+        w.writerow([f"Ещё {doc['without_features']} {unit} без признаков (модели признаков их не смотрели: "
+                    f"мелкие или отсеяны раньше) — в распределения не входят"])
     w.writerow([doc["note"]])
     w.writerow([])
     w.writerow(["признак", "значение", unit, "доля", "в цели", "не хватает до равномерного"])
