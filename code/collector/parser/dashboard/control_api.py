@@ -1367,10 +1367,17 @@ def _finalize_after_kill(task_id: str, wait: float = 3.0) -> None:
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+# начатая, но не законченная в этом куске ANSI-последовательность («\x1b[1» на границе) — в следующий раз
+_ANSI_TAIL = re.compile(rb"\x1b(\[[0-9;?]*[ -/]*|\][^\x07]{0,256})?$")
 
 
 def _decode_chunk(data: bytes, at_end: bool) -> tuple[str, int]:
-    """Байты журнала → текст; неполный UTF-8 в конце куска отдаётся в следующий раз."""
+    """Байты журнала → текст; неполный UTF-8 и оборванная цветовая последовательность в конце куска
+    отдаются в следующий раз (иначе в журнале оставался мусор вроде «1m»)."""
+    if not at_end:
+        tail = _ANSI_TAIL.search(data[-300:])
+        if tail and tail.start() > 0:
+            data = data[:len(data) - (len(data[-300:]) - tail.start())]
     for cut in range(0, 4):
         part = data[:len(data) - cut] if cut else data
         try:
@@ -2137,9 +2144,13 @@ def save_collector_settings(body: dict[str, Any]) -> dict[str, Any]:
 
             folder = blocklist_path()
             if os.path.isdir(folder):
-                snap = os.path.join(config.database_dir(), "settings_backups",
-                                    f"block-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}")
+                backups = os.path.join(config.database_dir(), "settings_backups")
+                snap = os.path.join(backups, f"block-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}")
                 shutil.copytree(folder, snap)
+                old = sorted(n for n in os.listdir(backups) if n.startswith("block-")
+                             and os.path.isdir(os.path.join(backups, n)))
+                for name in old[:-KEEP_SETTING_BACKUPS]:  # снимки запретов — как копии настроек: 20 последних
+                    shutil.rmtree(os.path.join(backups, name), ignore_errors=True)
             save_blocklist(new_lists)
     from ..activity import log as activity_log
 
@@ -2241,6 +2252,39 @@ def external_upload(body: dict[str, Any]) -> dict[str, Any]:
         fh.write(data)
     os.replace(tmp, target)
     return {"path": target, "bytes": len(data)}
+
+
+def external_upload_stream(raw_name: str, stream: Any, length: int) -> dict[str, Any]:
+    """То же, что ``external_upload``, но тело — сам файл (``application/octet-stream``), пишется кусками.
+
+    Внешняя база до 200 МБ в JSON с base64 занимала в процессе дашборда до ~0,8 ГБ; так — 1 МБ."""
+    name = os.path.basename(unquote(str(raw_name or ""))).strip()
+    if not name or name.startswith(".") or any(ord(ch) < 32 for ch in name):
+        raise ApiError(400, "нужно имя файла")
+    if length > EXTERNAL_UPLOAD_LIMIT:
+        raise ApiError(413, "файл больше 200 МБ — укажите путь к нему на диске")
+    os.makedirs(_external_dir(), exist_ok=True)
+    target = os.path.join(_external_dir(), name)
+    tmp = f"{target}.part"
+    got = 0
+    try:
+        with open(tmp, "wb") as fh:
+            while got < length:
+                chunk = stream.read(min(1 << 20, length - got))
+                if not chunk:
+                    break
+                fh.write(chunk)
+                got += len(chunk)
+        if got < length:
+            raise ApiError(400, f"файл пришёл не целиком ({got} из {length} байт)")
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return {"path": target, "bytes": got}
 
 
 # --- критерии владельца: годные и удаление из базы (D-088) -----------------------------------------

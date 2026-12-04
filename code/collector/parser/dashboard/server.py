@@ -1327,6 +1327,9 @@ def _make_handler(ctx: _DashboardContext):
                 self.close_connection = True
                 self._send_json({"error": "чужой адрес: только http://127.0.0.1"}, status=403)
                 return
+            if path == "/api/control/external/upload-raw":
+                self._upload_raw()
+                return
             if "application/json" not in (self.headers.get("Content-Type") or ""):
                 self.close_connection = True
                 self._send_json({"error": "нужен application/json"}, status=415)
@@ -1368,6 +1371,32 @@ def _make_handler(ctx: _DashboardContext):
                 result = review_api.handle_post(path, body, self.headers, ctx)
             status, payload = result if result else (404, {"error": "not found"})
             self._send_json(payload, status=status)
+
+        def _upload_raw(self) -> None:
+            """Файл внешней базы телом запроса (``?name=…``), кусками на диск — не JSON с base64 в памяти."""
+            from . import control_api
+
+            if self.headers.get(control_api.WRITE_HEADER) != "1":
+                self.close_connection = True
+                self._send_json({"error": f"нужен заголовок {control_api.WRITE_HEADER}: 1"}, status=403)
+                return
+            if "application/octet-stream" not in (self.headers.get("Content-Type") or ""):
+                self.close_connection = True
+                self._send_json({"error": "нужен application/octet-stream"}, status=415)
+                return
+            raw_length = (self.headers.get("Content-Length") or "").strip()
+            if not raw_length.isdigit():
+                self.close_connection = True
+                self._send_json({"error": "плохой Content-Length"}, status=400)
+                return
+            name = (parse_qs(urlparse(self.path).query).get("name") or [""])[0]
+            try:
+                result = control_api.external_upload_stream(name, self.rfile, int(raw_length))
+            except control_api.ApiError as exc:
+                self.close_connection = True
+                self._send_json({"error": exc.message}, status=exc.status)
+                return
+            self._send_json(result)
 
         def do_PUT(self) -> None:
             self._reject_write()

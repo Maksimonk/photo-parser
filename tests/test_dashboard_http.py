@@ -250,3 +250,43 @@ def test_restart_fallback_keeps_host(monkeypatch):
     assert seen["host"] == "0.0.0.0" and seen["allow_hosts"] == ("box.lan",) and seen["analysis_path"] == "/x/a"
     monkeypatch.delenv("PHOTO_PARSER_DASHBOARD_PORT", raising=False)
     os.environ.pop("PHOTO_PARSER_DASHBOARD_PORT", None)
+
+
+def test_external_upload_raw_streams_to_disk(dataset):
+    from parser.dashboard import control_api
+
+    body = b"SQLite format 3\x00" + b"x" * 3_000_000
+    status, _, resp = _post("/api/control/external/upload-raw?name=links%20db.sqlite", body,
+                            {"Content-Type": "application/octet-stream"})
+    data = json.loads(resp)
+    assert status == 200 and data["bytes"] == len(body)
+    with open(data["path"], "rb") as fh:
+        assert fh.read() == body
+    assert data["path"].endswith("links db.sqlite") and not os.path.exists(data["path"] + ".part")
+    # без заголовка записи, не тот тип, большой файл, кривое имя — отказ
+    octet = {"Content-Type": "application/octet-stream"}
+    assert _post("/api/control/external/upload-raw?name=a.db", b"x", {**octet, "X-Photo-Parser": "0"})[0] == 403
+    assert _post("/api/control/external/upload-raw?name=a.db", b"x")[0] == 415
+    big = str(control_api.EXTERNAL_UPLOAD_LIMIT + 1)
+    assert _post("/api/control/external/upload-raw?name=a.db", b"x", {**octet, "Content-Length": big})[0] == 413
+    assert _post("/api/control/external/upload-raw?name=.hidden", b"x", octet)[0] == 400
+
+
+def test_log_chunk_does_not_split_ansi_sequence():
+    from parser.dashboard import control_api
+
+    data = "строка один\n".encode() + b"\x1b[1"
+    text, used = control_api._decode_chunk(data, at_end=False)
+    assert text == "строка один\n" and used == len("строка один\n".encode())
+    text, _ = control_api._decode_chunk(b"\x1b[1mok\x1b[0m\n", at_end=False)
+    assert text == "ok\n"
+
+
+def test_block_snapshots_pruned(dataset, monkeypatch):
+    from parser.dashboard import control_api
+
+    monkeypatch.setattr(control_api, "KEEP_SETTING_BACKUPS", 3)
+    for i in range(6):
+        control_api.save_collector_settings({"blocklist": {"domains": f"bad{i}.example"}})
+    folder = os.path.join(config.database_dir(), "settings_backups")
+    assert len([n for n in os.listdir(folder) if n.startswith("block-")]) == 3
