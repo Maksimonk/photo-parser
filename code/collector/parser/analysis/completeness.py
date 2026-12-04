@@ -439,6 +439,14 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
         for model, reason in sorted((manifest.get("embedders_skipped") or {}).items()):
             out.append(Item(f"model:{model}", f"Не удаётся: модель {model} не загружается", 1, "embed",
                             unit="модель", detail=str(reason), kind="unable"))
+        wait = manifest.get("identity_wait") or {}
+        if wait:
+            # модель личности не загрузилась: лица ждут её (проход повторяет загрузку каждый раз)
+            waiting = _scalar(db, "SELECT COUNT(DISTINCT sha256) FROM analysis_jobs WHERE stage IN ('embed', 'cluster') "
+                                  "AND status IN ('pending', 'in_progress', 'failed')")
+            since = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(wait.get("since") or now)))
+            out.append(Item("identity_wait", f"Модель личности {wait.get('model')} не загрузилась — лица ждут её",
+                            waiting, "embed", detail=f"с {since}: {wait.get('error') or ''}", kind="unable"))
         return out
 
     def person_items() -> list[Item]:

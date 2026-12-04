@@ -116,6 +116,9 @@ PREFILTER_REJECTS = (REASON_MISSING_FILE, REASON_DECODE_ERROR, REASON_IMAGE_TOO_
                      REASON_DUPLICATE, REASON_SOURCE_DELETED)
 
 _SYNC_CHUNK = 1000
+# модель личности (ArcFace) не загрузилась: столько повторов с такой паузой, потом — ждать следующего прохода
+IDENTITY_LOAD_RETRIES = 2
+IDENTITY_RETRY_PAUSE = 5.0
 
 
 @dataclass
@@ -459,6 +462,10 @@ class Pipeline:
         if stage in (STAGE_DETECT, STAGE_VIDEO) and self.detector is None:
             # задания остаются pending: появится модель — продолжим с того же места
             stats.note = self.detector_message or "детектор недоступен"
+            return stats
+        if stage in (STAGE_EMBED, STAGE_CLUSTER) and self.identity_wait:
+            # задания остаются pending: модель личности загрузится — продолжим с того же места
+            stats.note = self.identity_wait
             return stats
         if stage == STAGE_EMBED and self.embedder is not None:
             requeued = self.queue.requeue_skipped(STAGE_EMBED)
@@ -1716,6 +1723,7 @@ def run_analysis(
         # отпечаток — до работы: правка во время прохода должна дать новую сверку
         print_now = completeness.fingerprint(cfg) if full_pass else None
         skipped_models: dict[str, dict[str, str]] = {"attributes": {}, "embed": {}}
+        identity_wait = ""  # модель личности профиля не загрузилась — векторы и персоны ждут
         # модели — уже под замком: второй экземпляр не должен качать веса зря
         active_detector, active_embedder = detector, embedder
         detector_message = embedder_message = ""
@@ -1739,10 +1747,30 @@ def run_analysis(
                 loaded = zoo.load(wanted("detect"), log=log, reuse=reuse_models)
                 extra_detectors = list(loaded.instances.values())
             if STAGE_EMBED in stage_list or STAGE_CLUSTER in stage_list:
-                loaded = zoo.load(wanted("embed"), log=log, reuse=reuse_models)
-                extra_embedders = sorted(loaded.instances.values(),
-                                         key=lambda e: e.name != cfg.cluster_embedder)
+                want_embed = wanted("embed")
+                loaded = zoo.load(want_embed, log=log, reuse=reuse_models)
+                instances = dict(loaded.instances)
                 skipped_models["embed"] = dict(loaded.skipped)
+                identity = cfg.cluster_embedder
+                if identity in want_embed and identity not in instances:
+                    # модель личности профиля не загрузилась: ещё попытки с паузой; нет — лица ждут её,
+                    # а не уходят молча в шкалу SFace (персоны иначе пересобирались бы при каждой смене)
+                    for _attempt in range(IDENTITY_LOAD_RETRIES):
+                        time.sleep(IDENTITY_RETRY_PAUSE)
+                        again = zoo.load([identity], log=log, reuse=reuse_models)
+                        if identity in again.instances:
+                            instances[identity] = again.instances[identity]
+                            skipped_models["embed"].pop(identity, None)
+                            break
+                        skipped_models["embed"][identity] = again.skipped.get(identity, "не загрузилась")
+                    if identity not in instances:
+                        identity_wait = (f"модель личности {identity} не загрузилась "
+                                         f"({skipped_models['embed'].get(identity, '?')}): векторы лиц и персоны "
+                                         "ждут её; повтор — следующим проходом")
+                        log(f"[!] {identity_wait}")
+                        summary["messages"].append(identity_wait)
+                        report("analysis_identity_model", identity, identity_wait, quiet=True)
+                extra_embedders = sorted(instances.values(), key=lambda e: e.name != cfg.cluster_embedder)
             if STAGE_ATTRIBUTES in stage_list:
                 loaded = zoo.load(wanted("attributes"), log=log, reuse=reuse_models)
                 attr_models = loaded.instances
@@ -1758,7 +1786,7 @@ def run_analysis(
             choice = create_detector(detector_choice, cfg, download=download_models, log=log)
             active_detector, detector_message = choice.detector, choice.message
             note(detector_message)
-        if active_embedder is None and STAGE_EMBED in stage_list:
+        if active_embedder is None and STAGE_EMBED in stage_list and not identity_wait:
             made = create_embedder(cfg, download=download_models, log=log)
             active_embedder, embedder_message = made.embedder, made.message
             note(embedder_message)
@@ -1871,14 +1899,14 @@ def run_analysis(
                     note(f"поза головы: решение по сохранённым ответам сменилось на {len(redecided)} картинках "
                          f"(единогласие оценщиков: {'да' if cfg.pose_unanimous else 'нет'})")
             stage_embedders = list(extra_embedders) or ([active_embedder] if active_embedder is not None else [])
-            if STAGE_EMBED in stage_list and stage_embedders and not reanalyze:
+            if STAGE_EMBED in stage_list and stage_embedders and not reanalyze and not identity_wait:
                 # в профиль добавили эмбеддер — досчитать его векторы на старых лицах (D-069);
                 # основной вектор и векторы, что уже есть, не пересчитываются
                 missing = multimodel.missing_embeddings(db, [e.name for e in stage_embedders])
                 shas = sorted({sha for faces in missing.values() for _, sha in faces})
                 if shas:
                     note(f"векторы лиц новых моделей: досчитать на {queue.requeue(shas, STAGE_EMBED)} картинках")
-            if STAGE_CLUSTER in stage_list and not reanalyze:
+            if STAGE_CLUSTER in stage_list and not reanalyze and not identity_wait:
                 # годные лица с вектором, но без персоны (стали годными после кластеризации снимка, ревью 4.12
                 # п. 10) — этап персон по их снимкам заново; проверка полноты показывает их же
                 from .completeness import eligible_without_person
@@ -1909,6 +1937,7 @@ def run_analysis(
                 force_models=force_models,
                 pose_filter=flt,
                 height_meter=meter,
+                identity_wait=identity_wait,
             )
             if any(st in stage_list for st in (STAGE_VIDEO, STAGE_PREFILTER, STAGE_DETECT, STAGE_QUALITY,
                                                  STAGE_EMBED)) and not os.path.isdir(dataset_root):
@@ -1923,7 +1952,9 @@ def run_analysis(
                 if cfg.phash_threshold >= 0:  # --skip dedup / порог < 0 — поиск дублей выключен
                     summary["photo_dups_revived"] = _photo_dups_recheck(db, queue, dataset_root, now, log)
             do_recluster = recluster
-            if STAGE_CLUSTER in stage_list and not do_recluster:
+            if identity_wait:
+                do_recluster = False  # перекластеризация — только моделью личности
+            if STAGE_CLUSTER in stage_list and not do_recluster and not identity_wait:
                 # сменился эмбеддер личности (D-064: SFace → ArcFace): основной вектор — из уже
                 # посчитанных, персоны — пересобрать в новой шкале (сети заново не гоняются)
                 switched = clustering.persons_on_other_model(db, cfg.cluster_embedder)
@@ -2028,6 +2059,13 @@ def run_analysis(
             if STAGE_EMBED in stage_list:
                 record["embedders"] = [e.name for e in pipeline.embedders]
                 record["embedders_skipped"] = skipped_models["embed"]
+            if STAGE_EMBED in stage_list or STAGE_CLUSTER in stage_list:
+                # дашборд и проверка полноты: модель личности не загрузилась (с какого времени и почему)
+                before = (completeness.read_manifest(db).get("identity_wait") or {})
+                record["identity_wait"] = ({"model": cfg.cluster_embedder, "error": identity_wait,
+                                            "since": before.get("since") or now(), "at": now()}
+                                           if identity_wait else None)
+            summary["identity_wait"] = identity_wait or None
             if print_now is not None:
                 record["fingerprint"] = print_now
                 record["verified_at"] = now()

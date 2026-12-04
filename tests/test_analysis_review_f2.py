@@ -120,3 +120,65 @@ def test_completeness_counts_eligible_faces_without_person_and_pass_fixes_them(e
         adb.close()
     run(env, cfg=cfg, stages=("cluster", "best"))
     assert faces_of(a.sha256)[0]["person_id"] is not None
+
+
+# --- ArcFace не загрузился: не подменять SFace, лица ждут -------------------------------------------------
+
+
+def test_identity_model_missing_faces_wait_then_cluster_when_it_loads(env, monkeypatch):
+    from analysis_fakes import FakeEmbedder
+
+    from parser.analysis import completeness, pipeline
+    from parser.analysis.zoo import registry as zoo
+
+    a = add_photo(env, "who", (320, 240), 36, [FakeFace(GOOD_BOX, 0)])
+    run(env, stages=("prefilter", "detect", "pose", "attributes", "quality"))
+
+    class Named(FakeEmbedder):
+        def __init__(self, world, name):
+            super().__init__(world)
+            self.name = name
+
+    state = {"arcface": False, "calls": 0}
+
+    def fake_load(names, **_kw):
+        state["calls"] += 1
+        inst, skipped = {}, {}
+        for n in names:
+            if n == "arcface" and not state["arcface"]:
+                skipped[n] = "RuntimeError: CoreML temp dir"
+            else:
+                inst[n] = Named(env.world, n)
+        return zoo.Loaded(inst, skipped)
+
+    monkeypatch.setattr(zoo, "load", fake_load)
+    monkeypatch.setattr(zoo, "select", lambda *a, task=None, **k: ["arcface", "sface"] if task == "embed" else [])
+    monkeypatch.setattr(pipeline, "IDENTITY_RETRY_PAUSE", 0.0)
+
+    def zoo_run():
+        return pipeline.run_analysis(stages=("embed", "cluster", "best"), now=env.clock, log=lambda _m: None)
+
+    summary = zoo_run()
+    assert state["calls"] == 1 + pipeline.IDENTITY_LOAD_RETRIES  # повторы с паузой
+    assert summary["identity_wait"] and "arcface" in summary["identity_wait"]
+    assert faces_of(a.sha256)[0]["person_id"] is None
+    assert not query("SELECT * FROM face_embeddings WHERE model_name = 'sface'")  # SFace не подменил
+    assert query("SELECT status FROM analysis_jobs WHERE sha256 = ? AND stage = 'embed'", (a.sha256,)) == [
+        {"status": "pending"}]
+    adb = _adb()
+    try:
+        item = completeness.audit(adb).get("identity_wait")
+        assert item is not None and item.count == 1 and item.kind == "unable"
+    finally:
+        adb.close()
+    state["arcface"] = True
+    summary = zoo_run()
+    assert not summary["identity_wait"]
+    [face] = faces_of(a.sha256)
+    assert face["person_id"] is not None
+    assert query("SELECT embedder FROM persons") == [{"embedder": "arcface"}]
+    adb = _adb()
+    try:
+        assert completeness.audit(adb).get("identity_wait") is None
+    finally:
+        adb.close()
