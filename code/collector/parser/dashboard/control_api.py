@@ -1555,7 +1555,7 @@ def _status_uncached(ctx: Any) -> dict[str, Any]:
             from ..db import ImageRepository, LinkRepository
 
             data["links"] = LinkRepository(db).stats()
-            data["images"] = {"total": ImageRepository(db).stats().get("total", 0)}
+            data["images"] = {"total": ImageRepository(db).count()}  # раньше — вся статистика ради числа
         except Exception as exc:  # noqa: BLE001 — база занята / старой схемы
             data["queue"] = {"error": f"{type(exc).__name__}: {exc}"}
         finally:

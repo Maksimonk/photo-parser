@@ -778,6 +778,63 @@ def _quarantine_volume(data_dir: str) -> Optional[dict[str, Any]]:
     return hit[1] if hit else None
 
 
+def _run_counts(db: Any, run_ids: list[int]) -> dict[int, dict[str, int]]:
+    """Живые счётчики фото только этих прогонов (раньше — GROUP BY по всем фото при каждом опросе)."""
+    ids = sorted({int(i) for i in run_ids if i})
+    if not ids:
+        return {}
+    rows = db.query_all(
+        "SELECT run_id, SUM(download_status = 'downloaded') AS saved, SUM(download_status = 'duplicate') AS duplicates, "
+        f"SUM(download_status = 'failed') AS failed FROM images WHERE run_id IN ({', '.join('?' * len(ids))}) "
+        "GROUP BY run_id", ids)
+    return {int(r["run_id"]): {"saved": int(r["saved"] or 0), "duplicates": int(r["duplicates"] or 0),
+                               "failed": int(r["failed"] or 0)} for r in rows}
+
+
+# --- кэш строк таблиц для фильтров и фасетов (perf, п. 2 отчёта о скорости дашборда) ---------------
+ROWS_SLOW = 0.25  # с: сборка строк дольше — при идущей записи повторять не чаще, чем раз в 10× её время
+ROWS_STALE_MAX = 10.0
+_rows_cache: dict[Any, tuple[Any, float, float, list[dict[str, Any]]]] = {}
+_rows_lock = threading.Lock()
+
+
+def _file_stamp(*paths: str) -> tuple[Any, ...]:
+    out: list[Any] = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            out += [st.st_ino, st.st_mtime_ns, st.st_size]
+        except OSError:
+            out += [None, None, None]
+    return tuple(out)
+
+
+def _cached_rows(key: Any, stamp: Any, build: Any) -> list[dict[str, Any]]:
+    """Строки таблицы для фильтра / фасетов / Excel: база не менялась — те же строки (обход всех фото с
+    проверкой файла — секунды на большой базе). Идёт запись и сборка медленная — не чаще раза в 10× её время
+    (до 10 с). Строки общие: вызывающие их не меняют."""
+    now = time.monotonic()
+    with _rows_lock:
+        hit = _rows_cache.get(key)
+    if hit and (hit[0] == stamp or (hit[2] > ROWS_SLOW and now - hit[1] < min(ROWS_STALE_MAX, hit[2] * 10))):
+        return hit[3]
+    started = time.monotonic()
+    rows = build()
+    with _rows_lock:
+        _rows_cache[key] = (stamp, now, time.monotonic() - started, rows)
+    return rows
+
+
+def _db_stamp(db_path: str) -> tuple[Any, ...]:
+    """Метка базы: сам файл и журнал WAL (пустой WAL = нет WAL: его создаёт первое чтение)."""
+    try:
+        wal = os.stat(db_path + "-wal")
+        wal_part: tuple[Any, ...] = (wal.st_size, wal.st_mtime_ns) if wal.st_size else (0, None)
+    except OSError:
+        wal_part = (0, None)
+    return _file_stamp(db_path) + wal_part
+
+
 def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, Any]:
     payload = _empty_overview(db_path, data_dir, analysis_path)
     payload["quarantine_files"] = _quarantine_volume(data_dir)
@@ -800,7 +857,7 @@ def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, 
         payload["runs_total"] = runs.max_run_id()
         latest = runs.recent(1)
         payload["current_run"] = (
-            _with_live_run_counts(_row_dict(latest[0]), images.counts_by_run())
+            _with_live_run_counts(_row_dict(latest[0]), _run_counts(db, [latest[0]["run_id"]]))
             if latest
             else None
         )
@@ -820,6 +877,11 @@ def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, 
 
 
 def _collect_images(db_path: str, data_dir: str) -> list[dict[str, Any]]:
+    return _cached_rows(("images", db_path, data_dir), _db_stamp(db_path),
+                        lambda: _build_images(db_path, data_dir))
+
+
+def _build_images(db_path: str, data_dir: str) -> list[dict[str, Any]]:
     db = _open_collector(db_path)
     if db is None:
         return []
@@ -886,6 +948,10 @@ def live_images(
 
 
 def _collect_links(db_path: str) -> list[dict[str, Any]]:
+    return _cached_rows(("links", db_path), _db_stamp(db_path), lambda: _build_links(db_path))
+
+
+def _build_links(db_path: str) -> list[dict[str, Any]]:
     db = _open_collector(db_path)
     if db is None:
         return []
@@ -960,6 +1026,19 @@ def live_runs(
     filters: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     filters = filters or {}
+    if not filters and limit is not None:
+        # без фильтра — страница из базы; живые счётчики — только у идущих прогонов этой страницы
+        db = _open_collector(db_path)
+        if db is None:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset}
+        try:
+            page = db.query_all("SELECT * FROM runs ORDER BY run_id DESC LIMIT ? OFFSET ?", (max(1, limit), offset))
+            total = int(db.query_one("SELECT COUNT(*) AS n FROM runs")["n"])
+            live = _run_counts(db, [r["run_id"] for r in page if r["status"] == "running"])
+            items = [_with_live_run_counts(_row_dict(row), live) for row in page]
+        finally:
+            db.close()
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
     rows = _collect_runs(db_path)
     page, total = _page_of(rows, filters, limit=limit, offset=offset)
     return {"items": page, "total": total, "limit": limit, "offset": offset}
@@ -997,6 +1076,11 @@ def live_errors(limit: int = 200) -> dict[str, Any]:
 
 
 def _collect_activity() -> list[dict[str, Any]]:
+    path = config.activity_log_path()
+    return _cached_rows(("activity", path), _file_stamp(path), _build_activity)
+
+
+def _build_activity() -> list[dict[str, Any]]:
     items = activity_journal.read_entries(limit=None)
     items.reverse()
     for item in items:

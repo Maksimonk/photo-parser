@@ -282,6 +282,50 @@ def test_log_chunk_does_not_split_ansi_sequence():
     assert text == "ok\n"
 
 
+def test_filtered_rows_cached_until_database_changes(dataset, monkeypatch):
+    from parser.db import ImageRecord, ImageRepository
+
+    db = initialize_database()
+    ImageRepository(db).save(ImageRecord(source_url="https://cdn.example.com/a.png", download_status="failed"))
+    db.close()
+    builds = []
+    real = server._build_images
+    monkeypatch.setattr(server, "_build_images", lambda *a: builds.append(1) or real(*a))
+    server._rows_cache.clear()
+    filters = {"download_status": {"in": ["failed"]}}
+    first = server.live_images(config.db_path(), config.data_dir(), 50, 0, filters)
+    again = server.live_images(config.db_path(), config.data_dir(), 50, 0, filters)
+    assert first["total"] == again["total"] == 1 and len(builds) == 1  # база не менялась — без перебора
+    db = initialize_database()
+    ImageRepository(db).save(ImageRecord(source_url="https://cdn.example.com/b.png", download_status="failed"))
+    db.close()
+    assert server.live_images(config.db_path(), config.data_dir(), 50, 0, filters)["total"] == 2
+    assert len(builds) == 2
+    # медленная сборка при идущей записи — не чаще раза в 10× её время
+    key = ("images", config.db_path(), config.data_dir())
+    stamp, at, _cost, rows = server._rows_cache[key]
+    server._rows_cache[key] = ("old-stamp", time.monotonic(), 0.5, rows)
+    assert server.live_images(config.db_path(), config.data_dir(), 50, 0, filters)["total"] == 2
+    assert len(builds) == 2
+    server._rows_cache.clear()
+
+
+def test_runs_page_without_filter_from_sql(dataset):
+    from parser.db import ImageRecord, ImageRepository, RunRepository
+
+    db = initialize_database()
+    runs = RunRepository(db)
+    for n in (1, 2, 3):
+        runs.ensure(n, all_dir=config.raw_all_dir())
+    ImageRepository(db).save(ImageRecord(source_url="https://cdn.example.com/a.png", download_status="downloaded",
+                                         run_id=3))
+    db.close()
+    page = server.live_runs(config.db_path(), 2, 0)
+    assert page["total"] == 3 and [r["run_id"] for r in page["items"]] == [3, 2]
+    assert page["items"][0]["saved"] == 1
+    assert server.live_runs(config.db_path(), 2, 2)["items"][0]["run_id"] == 1
+
+
 def test_block_snapshots_pruned(dataset, monkeypatch):
     from parser.dashboard import control_api
 
