@@ -278,3 +278,12 @@ def test_found_mass_actions_and_go_to_number():
         assert sel in html, sel
     assert 'id="goNum"' in html and "goFace(+st.face)" in html
     assert 'querySelectorAll("nav button[data-tab]")' in html  # кнопка «Открыть» в строке разделов — не вкладка
+
+
+def test_review_drawing_works_with_touch_and_dialogs_are_marked():
+    """Рамку лица рисуют и пальцем (pointer-события); окна — role=dialog, сообщения слышны экранному диктору."""
+    html = _read("review.html")
+    assert 'addEventListener("pointerdown"' in html and 'addEventListener("pointerup"' in html
+    assert 'addEventListener("mousedown"' not in html
+    assert "touch-action: none" in html
+    assert 'id="modalBox" role="dialog" aria-modal="true"' in html and 'id="toast" role="status" aria-live="polite"' in html

@@ -107,7 +107,7 @@
     .toast.show { display: block; }
     .grid.photos { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
     .grid.photos .tile img { height: 150px; object-fit: cover; }
-    .imgwrap.drawing, .qimg.drawing { cursor: crosshair; } .imgwrap.drawing img, .qimg.drawing img { user-select: none; -webkit-user-drag: none; }
+    .imgwrap.drawing, .qimg.drawing { cursor: crosshair; touch-action: none; } .imgwrap.drawing img, .qimg.drawing img { user-select: none; -webkit-user-drag: none; }
     .box-overlay.clickable { pointer-events: auto; cursor: pointer; }
     .box-overlay .leader { position: absolute; width: 0; border-left: 1px solid; pointer-events: none; }
     .box-overlay.draft { border-style: dashed; }
@@ -362,10 +362,10 @@
   </section>
 </main>
 
-<div class="modal" id="modal"><div class="box" id="modalBox"></div></div>
-<div class="dlg" id="dlg"><div class="box" id="dlgBox"></div></div>
-<div class="dlg help" id="help"><div class="box" id="helpBox"></div></div>
-<div class="toast" id="toast"></div>
+<div class="modal" id="modal"><div class="box" id="modalBox" role="dialog" aria-modal="true" aria-label="Карточка"></div></div>
+<div class="dlg" id="dlg"><div class="box" id="dlgBox" role="alertdialog" aria-modal="true"></div></div>
+<div class="dlg help" id="help"><div class="box" id="helpBox" role="dialog" aria-modal="true" aria-label="Справка"></div></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="/static/common.js"></script>
 <script>
@@ -448,7 +448,8 @@ function dialog({title, html = "", input = null, ok = "OK", cancel = "Отмен
       ${input !== null ? `<input id="dlgInput" value="${esc(input)}" maxlength="60">` : ""}
       <div class="actions"><button class="btn primary" id="dlgOk">${esc(ok)}</button>${cancel ? `<button class="btn" id="dlgCancel">${esc(cancel)}</button>` : ""}</div>`;
     $("#dlg").classList.add("open");
-    const done = (value) => { $("#dlg").classList.remove("open"); DLG = null; resolve(value); };
+    const back = document.activeElement;
+    const done = (value) => { $("#dlg").classList.remove("open"); DLG = null; if (back && back.focus) back.focus(); resolve(value); };
     const okFn = () => { if (input !== null) { const v = $("#dlgInput").value.trim(); if (!v) { $("#dlgInput").focus(); return; } done(v); } else done(true); };
     DLG = {ok: okFn, cancel: () => done(null)};
     $("#dlgOk").addEventListener("click", okFn);
@@ -2079,9 +2080,11 @@ const TAG_ATTRS = ["gender", "glasses", "headwear", "face_mask", "facial_hair", 
 let PHOTO_DRAWER = null, Q_DRAWER = null;  // рисование в окне «Фото» и в карточке «Разметить»
 // ---- новое лицо вручную: рамка мышью + теги (общая часть «Фото» и «Разметить») ----
 let DRAWER = null;  // идёт протяжка рамки: окно слушает один обработчик на всю страницу
-window.addEventListener("mousemove", (e) => { if (DRAWER) DRAWER.move(e); });
-window.addEventListener("mouseup", () => { if (DRAWER) DRAWER.up(); });
-const DRAW_HINT = "Обведите лицо мышью: зажмите и тяните от угла до угла. Лучше с запасом: лоб, подбородок, уши. Esc — отмена.";
+// pointer-события: мышь, палец и перо одинаково (планшет, телефон через туннель)
+window.addEventListener("pointermove", (e) => { if (DRAWER) DRAWER.move(e); });
+window.addEventListener("pointerup", () => { if (DRAWER) DRAWER.up(); });
+window.addEventListener("pointercancel", () => { if (DRAWER) DRAWER.up(); });
+const DRAW_HINT = "Обведите лицо мышью или пальцем: зажмите и тяните от угла до угла. Лучше с запасом: лоб, подбородок, уши. Esc — отмена.";
 function faceDrawer({wrap, img, sha, hint, tagBox, onSaved, onCancel}) {
   const st = {on: false, start: null, draft: null};
   const scale = () => img.clientWidth / (img.naturalWidth || 1);
@@ -2102,7 +2105,7 @@ function faceDrawer({wrap, img, sha, hint, tagBox, onSaved, onCancel}) {
       if (!st.draft || st.draft.w < 8 || st.draft.h < 8) { st.draft = null; api.paint(); return; }
       st.on = false; wrap.classList.remove("drawing"); showTagForm(); },
   };
-  wrap.addEventListener("mousedown", (e) => { if (!st.on) return; e.preventDefault(); st.start = point(e); st.draft = {x: st.start.x, y: st.start.y, w: 0, h: 0}; DRAWER = api; });
+  wrap.addEventListener("pointerdown", (e) => { if (!st.on) return; e.preventDefault(); st.start = point(e); st.draft = {x: st.start.x, y: st.start.y, w: 0, h: 0}; DRAWER = api; });
   function showTagForm() {
     const fields = TAG_ATTRS.map((name) => { const a = attrSpec(name); if (!a) return "";
       return `<label>${esc(aru(name))}<select data-attr="${name}"><option value="">— не знаю</option>${a.values.filter((v) => v !== "unable_to_identify").map((v) => `<option value="${esc(v)}">${esc(vru(name, v))}</option>`).join("")}</select></label>`; }).join("");
