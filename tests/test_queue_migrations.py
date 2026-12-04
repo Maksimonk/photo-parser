@@ -57,3 +57,33 @@ def test_punycode_migration_rekeys_cyrillic_domains_and_is_idempotent(tmp_path):
         assert [tuple(r) for r in db.query_all("SELECT * FROM links ORDER BY link_id")] == before
     finally:
         db.close()
+
+
+def test_queue_order_migration_adds_penalty_index_and_revives_transient_dead(tmp_path):
+    db = _db_before(tmp_path, "010_queue_order_patterns")
+    try:
+        _link(db, 1, "https://a.ru/t", "a.ru/t", "a.ru", status="dead")
+        _link(db, 2, "https://a.ru/i", "a.ru/i", "a.ru", status="dead")
+        _link(db, 3, "https://a.ru/r", "a.ru/r", "a.ru", status="dead")
+        db.execute("UPDATE links SET last_error = 'TimeoutError: Page.goto: Timeout 45000ms exceeded.', attempts = 3 "
+                   "WHERE link_id = 1")
+        db.execute("UPDATE links SET last_error = 'Error: Protocol error: Cannot navigate to invalid URL' "
+                   "WHERE link_id = 2")
+        db.execute("UPDATE links SET last_error = 'renderer exploded' WHERE link_id = 3")
+        apply_migrations(db)
+        cols = {r["name"] for r in db.query_all("PRAGMA table_info(links)")}
+        assert "penalty" in cols
+        assert db.query_one("SELECT 1 AS x FROM sqlite_master WHERE name = 'idx_links_todo'") is not None
+        assert db.query_one("SELECT 1 AS x FROM sqlite_master WHERE name = 'url_patterns'") is not None
+        revived = db.query_one("SELECT * FROM links WHERE link_id = 1")
+        assert revived["status"] == "failed" and revived["attempts"] == 1
+        assert revived["next_retry_at"] is not None and "Timeout" in revived["last_error"]
+        # постоянная ошибка и непонятная (исключение в нашем коде) — остаются dead
+        assert db.query_one("SELECT status FROM links WHERE link_id = 2")["status"] == "dead"
+        assert db.query_one("SELECT status FROM links WHERE link_id = 3")["status"] == "dead"
+        plan = " ".join(str(dict(r)) for r in db.query_all(
+            "EXPLAIN QUERY PLAN SELECT * FROM links WHERE domain = 'a.ru' AND "
+            "(status IS NULL OR status IN ('parsing', 'failed', 'captcha')) ORDER BY penalty, depth, link_id"))
+        assert "idx_links_todo" in plan
+    finally:
+        db.close()

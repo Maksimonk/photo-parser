@@ -592,6 +592,72 @@ def _009_punycode_keys(db: Database) -> None:
                 db.execute(f"UPDATE OR IGNORE {table} SET {column} = ? WHERE {column} = ?", (new, old))
 
 
+# --- 010: порядок очереди, шаблоны адресов без фото, временные ошибки не «мертвы» ------------------
+
+# Частичный индекс очереди: только ждущие строки (не разобранные/мёртвые/отсечённые) — выбор
+# следующей ссылки не перебирает сотни тысяч разобранных. Тот же предикат стоит в начале
+# repository.QUEUE_PREDICATE_SQL (иначе SQLite не возьмёт частичный индекс).
+_LINKS_TODO_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_links_todo ON links"
+    "(domain, penalty, depth, status, lease_expires_at, next_retry_at, last_run_id, batch_id) "
+    "WHERE status IS NULL OR status IN ('parsing', 'failed', 'captcha')"
+)
+
+# «Выход» фото по шаблону адреса домена (F2): числа → N, имена параметров.
+_URL_PATTERNS = """
+CREATE TABLE IF NOT EXISTS url_patterns (
+    domain     TEXT    NOT NULL,
+    pattern    TEXT    NOT NULL,
+    pages      INTEGER NOT NULL DEFAULT 0,
+    photos     INTEGER NOT NULL DEFAULT 0,
+    deferred   INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL,
+    PRIMARY KEY (domain, pattern)
+)
+"""
+
+# dead из-за временной ошибки → failed: повтор разнесён по времени (шаг минута, окно 6 часов),
+# чтобы все бывшие «мёртвые» не пришли разом
+TRANSIENT_DEAD_SPREAD_SECONDS = 6 * 3600
+TRANSIENT_DEAD_NOTE = "повтор: временная ошибка (была dead)"
+
+
+def _revive_transient_dead(db: Database) -> int:
+    import time
+
+    from .. import link_rules
+
+    rows = db.query_all("SELECT link_id, last_error, http_status FROM links WHERE status = 'dead'")
+    now = time.time()
+    revived = 0
+    for row in rows:
+        if link_rules.error_kind(row["last_error"], row["http_status"]) != link_rules.TRANSIENT:
+            continue
+        link_id = int(row["link_id"])
+        due = now + (link_id * 60) % TRANSIENT_DEAD_SPREAD_SECONDS
+        # attempts = 1: следующая неудача — пауза от 10 минут, а не сразу сутки
+        db.execute(
+            "UPDATE links SET status = 'failed', attempts = 1, next_retry_at = ?, lease_owner = NULL, "
+            "lease_expires_at = NULL, last_error = ? || COALESCE(' — ' || last_error, '') "
+            "WHERE link_id = ? AND status = 'dead'",
+            (due, TRANSIENT_DEAD_NOTE, link_id),
+        )
+        revived += 1
+    return revived
+
+
+def _010_queue_order(db: Database) -> None:
+    tables = {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    db.execute(_URL_PATTERNS)
+    if "links" not in tables:
+        return
+    if "penalty" not in _table_columns(db, "links"):
+        # ADD COLUMN с постоянным DEFAULT не переписывает таблицу — мгновенно и на большой базе
+        db.execute("ALTER TABLE links ADD COLUMN penalty INTEGER NOT NULL DEFAULT 0")
+    db.execute(_LINKS_TODO_INDEX)
+    _revive_transient_dead(db)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
@@ -603,6 +669,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(7, "007_feed_pages", _007_FEED_PAGES),
     Migration(8, "008_site_categories", _008_SITE_CATEGORIES),
     Migration(9, "009_punycode_keys", run=_009_punycode_keys, atomic=True),
+    Migration(10, "010_queue_order_patterns", run=_010_queue_order, atomic=True),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
