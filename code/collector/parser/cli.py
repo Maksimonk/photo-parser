@@ -153,6 +153,14 @@ def build_run_args(ns: argparse.Namespace, db) -> argparse.Namespace:
         last = _last_run_config(db)
         if settings.max_pages is None and last.get("max_pages"):
             args.max_pages = int(last["max_pages"])
+        # «весь сайт» прерванного прогона продолжается, если глубину не задали ни флагом, ни в настройках:
+        # иначе «Разобрать очередь» без галки шла на глубину 0 и брала только ваши ссылки
+        whole_setting = getattr(settings, "crawl_whole_site", None)
+        if (ns.depth is None and getattr(settings, "crawl_depth", None) is None
+                and (whole_setting is True or (whole_setting is None and (
+                    last.get("crawl_whole_site") or last.get("same_domain_only"))))):
+            args.crawl_whole_site = True
+            args.same_domain_only = True
     if ns.depth is not None:
         args.crawl_depth = ns.depth
     if ns.max_pages is not None:

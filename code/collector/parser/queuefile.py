@@ -315,6 +315,13 @@ def last_run_config(db: Any) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def last_run_whole_site(db: Any) -> bool:
+    """Прошлый прогон шёл с «весь сайт». Записи прогонов до этой правки флага не несут — для них False
+    (как и было: очередь продолжала на записанной глубине)."""
+    cfg = last_run_config(db)
+    return bool(cfg.get("crawl_whole_site") or cfg.get("same_domain_only"))
+
+
 def effective_depth(args: Any) -> int:
     """Глубина, с которой пойдёт сбор: «весь сайт» без явной глубины — без предела."""
     from .settings import UNLIMITED_DEPTH
@@ -349,13 +356,21 @@ def due_count(links: "LinkRepository", max_depth: int, *,
     return int(row["n"]) if row else 0
 
 
-def waiting_count(links: "LinkRepository", *, min_depth: int = 0) -> int:
-    """Ждут разбора (в том числе с отложенным повтором) с глубиной ≥ ``min_depth``."""
-    row = links.db.query_one(
-        "SELECT COUNT(*) AS n FROM links WHERE (status IS NULL OR status IN "
-        "('parsing', 'failed', 'captcha')) AND depth >= ?",
-        (min_depth,),
-    )
+def waiting_count(links: "LinkRepository", *, min_depth: int = 0,
+                  domains: Optional[list[str]] = None) -> int:
+    """Ждут разбора (в том числе с отложенным повтором) с глубиной ≥ ``min_depth``;
+    ``domains`` — только эти сайты."""
+    import json
+
+    from .db.repository import DOMAIN_IN_JSON_SQL
+
+    sql = ("SELECT COUNT(*) AS n FROM links WHERE (status IS NULL OR status IN "
+           "('parsing', 'failed', 'captcha')) AND depth >= ?")
+    params: list[Any] = [min_depth]
+    if domains is not None:
+        sql += " AND " + DOMAIN_IN_JSON_SQL
+        params.append(json.dumps(list(domains)))
+    row = links.db.query_one(sql, params)
     return int(row["n"]) if row else 0
 
 

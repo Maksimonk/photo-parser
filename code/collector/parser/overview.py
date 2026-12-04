@@ -33,26 +33,41 @@ def _lock_info(path: str) -> dict[str, Any]:
 
 def _queue(db: Any) -> dict[str, Any]:
     from .db import LinkRepository
-    from .queuefile import due_count, last_run_config, pending_file_lines, waiting_count
+    from .queuefile import due_count, last_run_config, last_run_whole_site, pending_file_lines, waiting_count
     from .settings import UNLIMITED_DEPTH, load_settings
 
     links = LinkRepository(db)
     settings = load_settings()
+    # как пойдёт «Разобрать очередь» без флагов (cli.build_run_args + resolve_queue_depth):
+    # глубина — настройки → прерванный прогон; «весь сайт» — настройки → прерванный прогон
     if settings.crawl_depth is not None:
         depth = max(0, settings.crawl_depth)
-    elif settings.crawl_whole_site or settings.max_pages is not None:
-        depth = UNLIMITED_DEPTH
+        whole = settings.crawl_whole_site is True
     else:
         try:
             depth = max(0, int(last_run_config(db).get("crawl_depth") or 0))
         except (TypeError, ValueError):
             depth = 0
+        whole = (settings.crawl_whole_site is True
+                 or (settings.crawl_whole_site is None and last_run_whole_site(db)))
+    if whole and depth == 0:
+        depth = UNLIMITED_DEPTH
+    own = links.seed_domains()  # «свои» сайты: домены ваших ссылок (глубина 0)
     lines, not_imported = pending_file_lines(links)
+    waiting = waiting_count(links)
+    own_waiting = waiting_count(links, domains=own)
     return {
         "depth": depth if depth < UNLIMITED_DEPTH else "без предела",
-        "due_now": due_count(links, depth),
-        "waiting": waiting_count(links),
+        "whole_site": whole,
+        # «весь сайт» не уходит на чужие домены — и счётчик их не считает
+        "due_now": due_count(links, depth, allowed_domains=own if whole else None),
+        "waiting": waiting,
         "beyond_depth": waiting_count(links, min_depth=depth + 1) if depth < UNLIMITED_DEPTH else 0,
+        # страницы ваших сайтов, которые можно взять сейчас при «весь сайт» (любая глубина)
+        "own_sites_due": due_count(links, UNLIMITED_DEPTH, allowed_domains=own),
+        "own_sites_waiting": own_waiting,
+        # ссылки на другие сайты: собираются, только если сайт добавить (или обход без «весь сайт»)
+        "other_sites_waiting": waiting - own_waiting,
         "queue_file": config.queue_file_path(),
         "queue_file_lines": lines,
         "queue_file_not_imported": not_imported,
@@ -206,8 +221,11 @@ def render(data: dict[str, Any]) -> str:
         lines.append(f"Очередь: не прочитать ({q['error']})")
     else:
         lines.append(f"Очередь: можно разобрать сейчас {q['due_now']}, всего ждут {q['waiting']} "
-                     f"(глубина {q['depth']}"
+                     f"(глубина {q['depth']}" + ("; весь сайт" if q.get("whole_site") else "")
                      + (f"; за её пределом {q['beyond_depth']}" if q.get("beyond_depth") else "") + ")")
+        if "own_sites_waiting" in q:
+            lines.append(f"  ваших сайтов: ждут {q['own_sites_waiting']}, можно сейчас «весь сайт» "
+                         f"{q['own_sites_due']}; ссылки на другие сайты: {q['other_sites_waiting']}")
         lines.append(f"queue.txt: активных строк {q['queue_file_lines']}, ещё не в очереди "
                      f"{q['queue_file_not_imported']} ({q['queue_file']})")
     dfile = data.get("domains_file", {})

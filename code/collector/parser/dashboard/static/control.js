@@ -575,7 +575,9 @@
     stats.push({ l: "Сбор", n: c.running ? (c.purpose === "watch" ? "автосбор" : "идёт") : "не идёт",
       s: c.running ? `pid ${c.pid || "?"}${c.since ? ", с " + c.since : ""}${c.stop_requested ? " · останавливается" : ""}`
         : `страниц разобрано ${fmt(links.parsed)}`, cls: c.running ? "live" : "" });
-    stats.push({ l: "Очередь", n: fmt(q.due_now), s: q.error ? "база занята" : `можно сейчас; всего ждут ${fmt(q.waiting)}`,
+    const qs = q.error ? "база занята" : `можно сейчас${q.whole_site ? " (весь сайт)" : ""}; всего ждут ${fmt(q.waiting)}`
+      + (q.other_sites_waiting ? `, из них на других сайтах ${fmt(q.other_sites_waiting)}` : "");
+    stats.push({ l: "Очередь", n: fmt(q.due_now), s: qs,
       cls: !c.running && q.due_now ? "warn" : "" });
     stats.push({ l: "Анализ лиц", n: bg.running ? "в фоне" : fg.running ? "идёт" : "не идёт",
       s: jp.pending ? `заданий ждут: ${fmt(jp.pending)}` : a.db ? a.db : "новых заданий нет",
@@ -608,6 +610,10 @@
         open("stop_collector", "Остановить сбор"), "сейчас"]);
     } else if (q.due_now) {
       out.push([`В очереди ${fmt(q.due_now)} страниц можно разобрать сейчас.`, open("queue", "Разобрать очередь"), "сбор"]);
+    }
+    if (!c.running && !q.whole_site && q.own_sites_due > q.due_now) {
+      out.push([`Страниц ваших сайтов можно разобрать сейчас целиком: ${fmt(q.own_sites_due)}. Возьмёт «Разобрать очередь» с галкой `
+        + `«Весь сайт»; ссылки на другие сайты (${fmt(q.other_sites_waiting || 0)}) при этом ждут.`, open("queue", "Разобрать очередь"), "сбор"]);
     }
     if (q.queue_file_not_imported) {
       out.push([`В queue.txt ${fmt(q.queue_file_not_imported)} новых ссылок — «Разобрать очередь» подхватит их сама.`, open("queue", "Разобрать очередь"), "сбор"]);

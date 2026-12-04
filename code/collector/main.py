@@ -1692,6 +1692,8 @@ def _config_snapshot(args) -> str:
         "min_image_side", "min_image_width", "min_image_height", "max_image_mb", "unattended", "queue_only",
         # пачка --only-given: досбор другого сбора не забирает ссылки идущей пачки (D-102)
         "batch_id",
+        # «весь сайт»: без него «Разобрать очередь» и счётчик очереди продолжали бы на глубине 0
+        "crawl_whole_site", "same_domain_only",
     )
     data = {k: getattr(args, k, None) for k in keys}
     # замок своего сбора (collector.lock / .runN) — по нему дашборд сопоставляет прогон и сбор
