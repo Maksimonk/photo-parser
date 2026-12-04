@@ -24,6 +24,7 @@
     env status|check|sync [--force]                  окружение под код (обычно само при запуске, D-077)
     verify [--hash]   согласованность БД и файлов (только чтение)
     sweep [--apply]   сироты: *.tmp, файлы без строк (в карантин), строки без файлов
+    quarantine list|purge --older-than 30d [--yes]   карантин удалённых фото: объём; очистка вручную
     migrate           перевести старую БД на новую схему (--dry-run — на копии)
     db backup|backups|restore FILE --yes   копии баз: сделать, список, вернуть из копии
     doctor            самопроверка установки (то же — последний шаг --upgrade)
@@ -1780,6 +1781,10 @@ def build_parser() -> argparse.ArgumentParser:
     sw = sub.add_parser("sweep", help="сироты: отчёт; --apply — убрать (файлы в карантин)")
     sw.add_argument("--apply", action="store_true")
     sw.set_defaults(func=cmd_sweep)
+
+    from .quarantine_files import add_cli as _add_quarantine_cli
+
+    _add_quarantine_cli(sub)  # quarantine list | purge --older-than 30d [--yes] (F8)
 
     rn = sub.add_parser("renumber-files",
                         help="сырые фото и видео — плоско, по номеру: raw_all/<номер>.<ext>; --apply — перенести")
