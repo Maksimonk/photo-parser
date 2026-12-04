@@ -215,22 +215,63 @@ def test_images_cached_with_etag(dataset, monkeypatch):
 def test_health_checks_optional_and_501_without_module(dataset, monkeypatch):
     import sys
 
-    status, _, body = _get("/api/health")
-    data = json.loads(body)
-    assert status == 200 and data["app"] == server.APP_NAME and "health" not in data
-    monkeypatch.setitem(sys.modules, "parser.health", None)  # модуля нет — ImportError
-    status, _, body = _get("/api/health?deep=1")
-    assert status == 501 and json.loads(body)["app"] == server.APP_NAME
-    fake = SimpleNamespace(collect=lambda data_dir, deep=False: {"ok": True, "checks": [], "deep": deep,
-                                                                 "at": "x"})
-    monkeypatch.setitem(sys.modules, "parser.health", fake)
     import parser
 
-    monkeypatch.setattr(parser, "health", fake, raising=False)
+    server._health_cache.clear()
+    monkeypatch.setitem(sys.modules, "parser.health", None)  # модуля нет — ImportError
+    status, _, body = _get("/api/health")
+    data = json.loads(body)
+    assert status == 200 and data["app"] == server.APP_NAME and data["ok"] is True and "checks" not in data
     status, _, body = _get("/api/health?deep=1")
-    assert status == 200 and json.loads(body)["health"]["deep"] is True
-    status, _, body = _get("/api/health?checks=1")
-    assert json.loads(body)["health"]["deep"] is False
+    assert status == 501 and json.loads(body)["app"] == server.APP_NAME
+    calls = []
+
+    def collect(data_dir, deep=False):
+        calls.append(deep)
+        return {"ok": False, "at": "2026-12-04T10:00:00+00:00", "deep": deep,
+                "checks": [{"name": "Диск", "ok": False, "level": "fail", "detail": "мало места"}]}
+
+    fake = SimpleNamespace(collect=collect)
+    monkeypatch.setitem(sys.modules, "parser.health", fake)
+    monkeypatch.setattr(parser, "health", fake, raising=False)
+    status, _, body = _get("/api/health")
+    data = json.loads(body)
+    # как ждёт интерфейс: checks/at наверху; ok — «сервер жив», итог проверок — healthy
+    assert status == 200 and data["ok"] is True and data["healthy"] is False
+    assert data["checks"][0]["level"] == "fail" and data["at"].startswith("2026-12-04") and data["pid"]
+    _get("/api/health")
+    assert calls == [False]  # быстрые проверки — из кэша
+    status, _, body = _get("/api/health?deep=1")
+    assert status == 200 and json.loads(body)["health"]["deep"] is True and calls == [False, True]
+    status, _, body = _get("/api/health?probe=1")
+    assert "checks" not in json.loads(body) and calls == [False, True]
+    server._health_cache.clear()
+
+
+def test_health_reports_interrupted_upgrade(dataset, monkeypatch):
+    from parser import upgrade
+
+    monkeypatch.setitem(__import__("sys").modules, "parser.health", None)
+    state = {"status": "running", "step": "migrate", "interrupted": True, "alive": False}
+    monkeypatch.setattr(upgrade, "read_state", lambda: state, raising=False)
+    monkeypatch.setattr(upgrade, "describe_state",
+                        lambda s: "обновление прервано на шаге «migrate»" if s and s.get("interrupted") else None,
+                        raising=False)
+    data = json.loads(_get("/api/health")[2])
+    assert data["upgrade"]["interrupted"] is True and "migrate" in data["upgrade"]["detail"]
+    state["interrupted"] = False
+    assert "upgrade" not in json.loads(_get("/api/health")[2])
+
+
+def test_facets_report_capped_columns(monkeypatch):
+    rows = [{"domain": f"d{i}.ru", "status": "ok"} for i in range(server.FACET_CAP + 5)]
+    monkeypatch.setitem(server._TABLE_FACETS, "links", ("domain", "status"))
+    monkeypatch.setattr(server, "_rows_for_kind", lambda kind, db, data: rows)
+    data = server.live_facets("links", "/x/db", "/x")
+    assert len(data["facets"]["domain"]) == server.FACET_CAP
+    assert data["capped"] == {"domain": True, "status": False}
+    rows[:] = rows[: server.FACET_CAP]  # ровно столько, сколько помещается, — не «обрезано»
+    assert server.live_facets("links", "/x/db", "/x")["capped"]["domain"] is False
 
 
 def test_restart_fallback_keeps_host(monkeypatch):

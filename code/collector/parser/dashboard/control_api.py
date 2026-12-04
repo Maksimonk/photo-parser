@@ -2525,7 +2525,8 @@ def quick_links(body: dict[str, Any], ctx: Any) -> dict[str, Any]:
     running = locked_holder_pid(monitor.lock_path()) or any(t.get("kind") == "monitor" for t in running_tasks())
     task = None
     if not running:
-        task = start_task("monitor", {"sites": monitor.format_lines(sites)}, ctx)
+        # «_merge»: только добавить к списку — правка списка в другой вкладке за это время не теряется
+        task = start_task("monitor", {"sites": monitor.format_lines(new), "_merge": True}, ctx)
     return {"mode": mode, "added": len(new), "total": len(sites), "bad": bad, "started": task is not None,
             "task": task}
 

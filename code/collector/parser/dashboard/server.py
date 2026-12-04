@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import activity as activity_journal
 from .. import analysis_db, clock, config, console
-from .filters import apply_filters, facets_for, parse_filters
+from .filters import apply_filters, display_value, facets_for, parse_filters
 from .xlsx import build_xlsx
 from ..block import load_blocklist
 from ..errors import count_entries, read_entries, report as report_error
@@ -835,9 +835,57 @@ def _db_stamp(db_path: str) -> tuple[Any, ...]:
     return _file_stamp(db_path) + wal_part
 
 
+HEALTH_TTL = 10.0  # с: значок «самопроверка» опрашивает каждая открытая страница — проверки не чаще
+_health_cache: dict[Any, tuple[float, dict[str, Any]]] = {}
+
+
+def _health_checks(data_dir: str, *, deep: bool) -> Optional[dict[str, Any]]:
+    """``parser.health.collect`` (None — модуля нет). Быстрые проверки — из кэша на HEALTH_TTL, глубокие — всегда
+    заново (по кнопке «Полная проверка»)."""
+    try:
+        from .. import health
+    except ImportError:
+        return None
+    key = (data_dir, deep)
+    now = time.monotonic()
+    hit = _health_cache.get(key)
+    if hit and not deep and now - hit[0] < HEALTH_TTL:
+        return hit[1]
+    try:
+        result = health.collect(data_dir, deep=deep)
+    except Exception as exc:  # noqa: BLE001 — сломанная проверка не роняет /api/health
+        result = {"ok": False, "at": None, "checks": [
+            {"name": "health", "ok": False, "level": "warn", "detail": f"проверки упали: {type(exc).__name__}: {exc}"}]}
+    _health_cache[key] = (now, result)
+    return result
+
+
+def _upgrade_state() -> Optional[dict[str, Any]]:
+    """Прерванное / упавшее обновление (``parser.upgrade.read_state`` / ``describe_state``) — для строки в
+    шапке. None — всё в порядке, идёт или в этой версии нет состояния обновления."""
+    try:
+        from .. import upgrade
+    except Exception:  # noqa: BLE001
+        return None
+    read_state = getattr(upgrade, "read_state", None)
+    describe = getattr(upgrade, "describe_state", None)
+    if read_state is None or describe is None:
+        return None
+    try:
+        state = read_state()
+        detail = describe(state)
+    except Exception:  # noqa: BLE001
+        return None
+    if not detail:
+        return None
+    return {"interrupted": bool(state and state.get("interrupted")), "ok": False,
+            "status": (state or {}).get("status"), "step": (state or {}).get("step"), "detail": detail}
+
+
 def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, Any]:
     payload = _empty_overview(db_path, data_dir, analysis_path)
-    payload["quarantine_files"] = _quarantine_volume(data_dir)
+    # объём карантина файлов: «quarantine» (как ждёт интерфейс) и прежнее имя «quarantine_files»
+    payload["quarantine"] = payload["quarantine_files"] = _quarantine_volume(data_dir)
     db = _open_collector(db_path)
     if db is None:
         payload["analysis"]["total"] = analysis_db.count_rows(analysis_path)
@@ -1235,7 +1283,19 @@ _EXPORT_SHEETS = {
 def live_facets(kind: str, db_path: str, data_dir: str) -> dict[str, Any]:
     columns = _TABLE_FACETS[kind]
     rows = _rows_for_kind(kind, db_path, data_dir)
-    return {"kind": kind, "facets": facets_for(rows, columns)}
+    facets = facets_for(rows, columns, cap=FACET_CAP)
+    # capped: значений больше, чем показано, — снятая галка в окне фильтра значит «исключить это»
+    capped = {}
+    for column, values in facets.items():
+        capped[column] = len(values) >= FACET_CAP and _more_values(rows, column, set(values))
+    return {"kind": kind, "facets": facets, "capped": capped}
+
+
+FACET_CAP = 400
+
+
+def _more_values(rows: list[dict[str, Any]], column: str, shown: set[str]) -> bool:
+    return any(display_value(row.get(column)) not in shown for row in rows)
 
 
 def _rows_for_kind(kind: str, db_path: str, data_dir: str) -> list[dict[str, Any]]:
@@ -1565,15 +1625,20 @@ def _make_handler(ctx: _DashboardContext):
                     "service": os.environ.get("PHOTO_PARSER_SERVICE") == "1",
                 }
                 deep = (query.get("deep") or [""])[0] == "1"
-                if deep or (query.get("checks") or [""])[0] == "1":
-                    # проверки «здоровья» (parser.health); без параметров — только «я жив» (по нему узнают
-                    # прежний дашборд при запуске — должно быть мгновенно)
-                    try:
-                        from .. import health
-                    except ImportError as exc:
-                        self._send_json({**payload, "error": f"проверки недоступны: {exc}"}, status=501)
+                if (query.get("probe") or [""])[0] != "1":
+                    # самопроверка (parser.health) — для значка в шапке; ?probe=1 (узнать прежний дашборд при
+                    # запуске) — только «я жив», мгновенно
+                    checks = _health_checks(ctx.data_dir, deep=deep)
+                    if checks is None and deep:
+                        self._send_json({**payload, "error": "проверки недоступны: нет parser.health"}, status=501)
                         return
-                    payload["health"] = health.collect(ctx.data_dir, deep=deep)
+                    if checks is not None:
+                        # «ok» остаётся «сервер жив» (по нему ждут запуска); итог проверок — «healthy»
+                        payload.update(checks=checks.get("checks") or [], at=checks.get("at"),
+                                       healthy=bool(checks.get("ok")), health=checks)
+                    upgrade = _upgrade_state()
+                    if upgrade is not None:
+                        payload["upgrade"] = upgrade
                 self._send_json(payload)
                 return
             if path == "/api/console":

@@ -137,7 +137,8 @@ def test_quarantine_files_view_and_overview(dataset, monkeypatch):
     deadline = time.time() + 5
     while time.time() < deadline and server._quarantine_volume(ctx.data_dir) is None:
         time.sleep(0.02)
-    assert server.live_overview(ctx.db_path, ctx.data_dir, ctx.analysis_path)["quarantine_files"]["files"] == 3
+    again = server.live_overview(ctx.db_path, ctx.data_dir, ctx.analysis_path)
+    assert again["quarantine"]["files"] == 3 and again["quarantine_files"] == again["quarantine"]
     server._quarantine_files.clear()
 
 
