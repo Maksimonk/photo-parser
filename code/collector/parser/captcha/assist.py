@@ -127,14 +127,20 @@ def _consume_enter() -> None:
 
 def wait_for_captcha_clear(page, *, timeout_seconds: Optional[int],
                            turn: Optional[FrontTurn] = None) -> str:
-    """Ждать, пока капча пропадёт, или Enter. Возвращает solved/enter/timeout.
+    """Ждать, пока капча пропадёт, или Enter. Возвращает solved/enter/timeout/stop.
 
     ``turn`` — режим «вкладки»: время ожидания идёт, только пока вкладка впереди.
+    ``stop`` — просили остановить сбор (``stopflag``): дальше не ждём.
     """
+    from .. import stopflag
+
     deadline = None
     print("[!] Похоже на капчу. Пройдите её в окне браузера.")
     print("[!] Enter в терминале — продолжить сразу; иначе жду, пока капча исчезнет.")
     while True:
+        if stopflag.requested():
+            print("[*] Ожидание капчи прервано: просили остановиться")
+            return "stop"
         if not page_captcha_reason(page):
             print("[+] Капча, похоже, пройдена")
             return "solved"
