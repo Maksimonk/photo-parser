@@ -2674,6 +2674,7 @@ def _capture_page(
         level="ok",
     )
 
+    tabs_pace.mark("scrolled")  # итог страницы (F16): прокрутка и подписи кончились
     dom_meta = collect_dom_image_meta(page)
     if dom_meta:
         updated = store.apply_dom_meta(dom_meta, page_url=page.url)
@@ -2689,6 +2690,7 @@ def _capture_page(
         dom_candidates = []
     raw_candidates = [u for u, _kind in dom_candidates]
     candidates = [u for u in upgrade_candidates(raw_candidates) if u not in capture.seen_urls]
+    tabs_pace.mark("candidates")
     if downloader is not None:
         candidates = candidates[:MAX_QUEUED_CANDIDATES]
         try:
@@ -2728,6 +2730,7 @@ def _capture_page(
         print(f"[*] Догружено крупных версий: {extra}")
         if extra:
             activity_log("hires", url, f"extra={extra} candidates={len(candidates)}")
+    tabs_pace.mark("drained")
     wait_until_quiet(page, capture, quiet_ms=quiet_ms)
     _safe_emit_hrefs(page, on_hrefs)
     return page

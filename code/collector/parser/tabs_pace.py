@@ -90,6 +90,9 @@ class PageTiming:
     idle_s: Optional[float] = None       # тишина в сети
     timeout: bool = False                # переход оборвался по тайм-ауту
     nav: dict = field(default_factory=dict)  # Navigation Timing браузера, мс: ttfb, dcl, load
+    # прочие этапы страницы (с начала перехода, с): scrolled — прокрутка кончилась, candidates — найдены
+    # крупные версии в DOM, drained — докачка в браузере кончилась (итог страницы в журнале, F16)
+    stages: dict = field(default_factory=dict)
 
     def as_record(self, *, slot: int, domain: str) -> dict:
         now = time.time()
@@ -115,10 +118,41 @@ def begin_page() -> PageTiming:
 
 
 def mark(stage: str) -> None:
-    """Отметить этап загрузки текущей страницы: ``opened`` / ``load`` / ``idle``."""
+    """Отметить этап текущей страницы: загрузка — ``opened`` / ``load`` / ``idle``; дальше — ``scrolled`` /
+    ``candidates`` / ``drained`` (для итога страницы)."""
     if not current.started:
         return
-    setattr(current, f"{stage}_s", time.monotonic() - current.started)
+    elapsed = time.monotonic() - current.started
+    if stage in ("opened", "load", "idle"):
+        setattr(current, f"{stage}_s", elapsed)
+    else:
+        current.stages[stage] = elapsed
+
+
+def stage_seconds(timing: Optional["PageTiming"] = None, total: Optional[float] = None) -> dict[str, Optional[float]]:
+    """Длительность этапов страницы, с: загрузка, прокрутка, кандидаты, докачка (этапа не было — None).
+
+    Загрузка — до тишины в сети (или ``load`` / документа, что известно); остальное — между отметками.
+    ``total`` — вся страница (вместе с тем, что после докачки: ожидание тишины, ссылки)."""
+    timing = timing or current
+    out: dict[str, Optional[float]] = {"load": None, "scroll": None, "candidates": None, "drain": None,
+                                       "total": None if total is None else round(float(total), 1)}
+    if not timing.started:
+        return out
+    load = next((v for v in (timing.idle_s, timing.load_s, timing.opened_s) if v is not None), None)
+    out["load"] = _r1(load)
+    previous = load
+    for key, stage in (("scroll", "scrolled"), ("candidates", "candidates"), ("drain", "drained")):
+        at = timing.stages.get(stage)
+        if at is None:
+            continue
+        out[key] = _r1(max(0.0, at - (previous or 0.0)))
+        previous = at
+    return out
+
+
+def _r1(value: Optional[float]) -> Optional[float]:
+    return None if value is None else round(float(value), 1)
 
 
 def is_timeout(exc: BaseException) -> bool:

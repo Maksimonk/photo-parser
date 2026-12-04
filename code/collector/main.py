@@ -14,11 +14,12 @@ import os
 import shutil
 import sys
 import time
+from collections import Counter
 from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Optional
 
-from parser import config, live_tune, tabs_pace
+from parser import config, live_tune, stopflag, tabs_pace
 from parser.block import load_policy, notify_blocked
 from parser.browser import (
     _run_capture_on_page,
@@ -42,13 +43,18 @@ from parser.db import (
 )
 from parser.locks import LockBusy, ProcessLock, owner_id
 from parser.outcomes import (
+    STOP_FALLBACK_SECONDS,
     CaptchaBlocked,
     CrawlInterrupted,
     DiskLow,
     DomainPaused,
     StopRequested,
     TimeLimitReached,
+    add_saver,
+    crawl_finished,
+    crawl_started,
     graceful_signals,
+    remove_saver,
 )
 from parser.watchdog import PageWatchdog, browser_rss_mb, kill_browser_processes
 from parser.outcomes import PageOutcome
@@ -817,9 +823,11 @@ def _run_capture_with_lock(args, images, runs, links) -> int:
     lock_path = config.collector_lock_path() if slot is None else (
         f"{config.collector_lock_path()}.w{int(slot)}"
     )
+    # страховочный срок после сигнала, если обход так и не вышел, — с запасом над сторожем страницы
+    safety = _page_deadline(args) + STOP_FALLBACK_SECONDS
     if getattr(args, "lock_held", False):
         # автосбор (scraper watch) держит блокировку всю сессию и сам запустил фоновый анализ
-        with graceful_signals():
+        with graceful_signals(safety_seconds=safety):
             return _run_capture_locked(args, images, runs, links)
     try:
         if slot is None:
@@ -844,7 +852,7 @@ def _run_capture_with_lock(args, images, runs, links) -> int:
         start_background_analysis()
     forced = False
     try:
-        with graceful_signals():
+        with graceful_signals(safety_seconds=safety):
             return _run_capture_locked(args, images, runs, links)
     except KeyboardInterrupt:
         forced = True  # Ctrl+C / второй сигнал — принудительная остановка
@@ -1128,10 +1136,42 @@ def _run_capture_locked(args, images, runs, links) -> int:
     page_seconds: list[float] = []
     browser_memory_mb: list[float] = []
     crawl_stats = None
+    # своя статистика страниц: обход, прерванный исключением, свою не возвращает (было pages=0)
+    pages_done = [0]
+    verdicts: Counter = Counter()
     status = "finished"
     stop_reason: Optional[str] = None
     exit_code = EXIT_OK
     pending_exc: Optional[BaseException] = None
+
+    def current_deadline() -> float:
+        """Сторож и аренда — по нынешним лимитам прокрутки (их меняют на ходу, D-103)."""
+        return _page_deadline(SimpleNamespace(
+            page_deadline_seconds=getattr(args, "page_deadline_seconds", None),
+            max_scroll_seconds=page_kwargs.get("max_seconds"),
+            scroll_passes=page_kwargs.get("scroll_passes")))
+
+    run_saved = [False]
+
+    def last_resort_save() -> None:
+        """Аварийный выход по сигналу (обход не вышел вовремя): строка прогона не остаётся running."""
+        if runs is None or run_saved[0]:
+            return
+        try:
+            store.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        stats = crawl_stats or _fallback_crawl_stats(pages_done[0], verdicts)
+        runs.finish(run_no, saved=len(store.saved), skipped_duplicates=store.skipped_duplicates,
+                    skipped_empty=store.skipped_empty, capture_errors=capture.errors, status="interrupted",
+                    stop_reason="stop_timeout",
+                    stats_json=_run_stats_json(store, stats, holder, time.monotonic() - started,
+                                               downloader=downloader, throttle=throttle,
+                                               page_seconds=page_seconds, browser_memory_mb=browser_memory_mb))
+        run_saved[0] = True
+
+    add_saver(last_resort_save)
+    crawl_started()
     try:
         holder.open()
         watchdog.start()
@@ -1177,11 +1217,13 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 except Exception as exc:  # noqa: BLE001 — учёт не останавливает сбор
                     print(f"[!] domains.xlsx: сверка не удалась: {type(exc).__name__}: {exc}")
             page_started = time.monotonic()
+            saved_before = len(store.saved)
             succeeded = False
             throttled = False
             verdict_page = False
             tabs_pace.current = tabs_pace.PageTiming()  # не записать прошлую страницу второй раз
-            watchdog.arm(url)
+            # прокрутку могли поменять на ходу (D-103): сторож — с запасом над нынешними лимитами
+            watchdog.arm(url, current_deadline())
             try:
                 page = _run_capture_on_page(
                     holder.page,
@@ -1201,6 +1243,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     getattr(outcome, "throttled", False)
                 )
                 verdict_page = True  # 4xx/5xx/капча — ответ сайта, а не скорость загрузки
+                verdicts[outcome.link_status] += 1
                 raise
             finally:
                 watchdog.disarm()
@@ -1208,25 +1251,16 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 page_seconds.append(time.monotonic() - page_started)
                 if pace_slot is not None and not verdict_page:
                     tabs_pace.record_page(pace_slot, domain)
-                if downloader is not None:
-                    # что делает фон, пока браузер идёт дальше
-                    st = downloader.stats
-                    try:
-                        queued = downloader.repo.remaining(
-                            exclude_domains=sorted(downloader.dead_domains))
-                    except Exception:  # noqa: BLE001
-                        queued = -1
-                    print(f"[*] Страница {page_seconds[-1]:.0f} с · фоновые загрузки: "
-                          f"скачано {st['done']}, в очереди {queued}, ошибки "
-                          f"{st['failed'] + st['dead']} — иду дальше, они качаются параллельно",
-                          flush=True)
+                # одна итоговая строка на страницу: этапы, новые фото, что делает фон (F16)
+                _page_summary(url, page_seconds[-1], len(store.saved) - saved_before, downloader,
+                              ok=succeeded)
                 if len(page_seconds) % 10 == 1:
                     rss = browser_rss_mb()
                     if rss:
                         browser_memory_mb.append(rss)
             holder.page = page
             # сбор ссылок из DOM тоже под сторожем: зависшая вкладка не держит воркер вечно
-            watchdog.arm(url)
+            watchdog.arm(url, current_deadline())
             try:
                 hrefs = HrefList(collect_site_links(page))
             finally:
@@ -1242,6 +1276,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 sites.record_ok(page_domain(url))
             if runs is not None:
                 runs.heartbeat(run_no)
+            pages_done[0] += 1  # для статистики прерванного прогона (обход не вернул свою)
             return hrefs
 
         def on_outcome(url: str, outcome) -> None:
@@ -1316,7 +1351,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
                         or tuner.timed_out()
                     ),
                     owner=owner,
-                    lease_seconds=_page_deadline(args) + 300,
+                    # аренда — по нынешним лимитам прокрутки: изменили на ходу — страница не «бесхозная»
+                    lease_seconds=lambda: current_deadline() + 300,
                     max_attempts=max_attempts,
                     on_browser_crash=holder.restart,
                     on_outcome=on_outcome,
@@ -1330,6 +1366,8 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     follow_queue=follow_queue,
                     tune=tuner.refresh,
                 )
+        # обход вышел: жёсткий срок после сигнала отсчитывается отсюда, а не от сигнала
+        crawl_finished()
         # страницы разобраны: браузер больше не нужен (загрузки идут по HTTP) — окно / вкладка
         # закрываются сейчас, а не после докачки
         watchdog.stop()
@@ -1347,8 +1385,10 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 print(f"[*] Страницы разобраны, докачиваю фоновую очередь: {left} "
                       f"(до {int(downloader.per_item_seconds)} с на фото, "
                       f"{downloader.workers} потоков; ждём, пока есть движение)")
+            # докачка тоже слушает сигнал (stopflag) и «стоп»: остаток ждёт в очереди загрузок
             if downloader.drain(timeout=cap, progress=True,
-                                should_stop=lambda: stop_requested(run_started_at) or coordinator_gone()):
+                                should_stop=lambda: stopflag.requested() or stop_requested(run_started_at)
+                                or coordinator_gone()):
                 if left:
                     print("[+] Фоновая очередь загрузок докачана")
         store.flush()
@@ -1360,6 +1400,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
         ):
             exit_code = EXIT_LIMIT  # свой лимит исчерпан: координатор это место не поднимает
     except (CrawlInterrupted, KeyboardInterrupt) as exc:
+        crawl_finished()
         # мягкая остановка: всё собранное уже в БД, ссылка вернулась в очередь
         status = "interrupted"
         stop_reason = getattr(exc, "stop_reason", None) or (
@@ -1371,6 +1412,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
         pending_exc = exc
         print(f"\n[!] Прогон остановлен ({stop_reason}): {exc}")
     except BaseException as exc:
+        crawl_finished()
         status = "failed"
         stop_reason = f"{type(exc).__name__}: {exc}"[:300]
         pending_exc = exc
@@ -1386,7 +1428,10 @@ def _run_capture_locked(args, images, runs, links) -> int:
         report_exc("db_flush", f"run_id={run_no}", flush_error)
         if status == "finished":
             status, stop_reason, exit_code = "failed", "db_flush", EXIT_FAILED
-    if runs is not None:
+    if crawl_stats is None:
+        crawl_stats = _fallback_crawl_stats(pages_done[0], verdicts)
+    remove_saver(last_resort_save)
+    if runs is not None and not run_saved[0]:
         try:
             runs.finish(
                 run_no,
@@ -1462,6 +1507,41 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 f"спарсено с предупреждением {crawl_stats.blocked_warned}"
             )
     return exit_code
+
+
+def _fallback_crawl_stats(pages: int, verdicts: Counter):
+    """Статистика обхода, который вышел исключением (stop, лимит времени, сигнал): что успели."""
+    from parser.crawl import CrawlStats
+
+    return CrawlStats(pages=int(pages), outcomes=Counter(verdicts))
+
+
+def _fmt_seconds(value: float) -> str:
+    return f"{value:.1f}" if value < 10 else f"{value:.0f}"
+
+
+def _page_summary(url: str, seconds: float, new_photos: int, downloader, *, ok: bool) -> None:
+    """Итог страницы одной строкой (F16): время этапов, новые фото, фоновые загрузки; то же — в журнал."""
+    stages = tabs_pace.stage_seconds(total=seconds)
+    labels = (("load", "загрузка"), ("scroll", "прокрутка"), ("candidates", "кандидаты"), ("drain", "докачка"))
+    parts = [f"{label} {_fmt_seconds(stages[key])} с" for key, label in labels if stages.get(key) is not None]
+    text = f"[+] Страница за {_fmt_seconds(seconds)} с" if ok else f"[*] Страница без итога за {_fmt_seconds(seconds)} с"
+    if parts:
+        text += f" ({', '.join(parts)})"
+    text += f" · фото +{new_photos}"
+    if downloader is not None:
+        st = downloader.stats
+        try:
+            queued = downloader.repo.remaining(exclude_domains=sorted(downloader.dead_domains))
+        except Exception:  # noqa: BLE001 — база занята: без числа очереди
+            queued = None
+        text += (f" · фон: скачано {st['done']}, в очереди {'?' if queued is None else queued}, "
+                 f"ошибки {st['failed'] + st['dead']}")
+    print(text, flush=True)
+    detail = " ".join(f"{key}={stages[key]}" for key in ("total", "load", "scroll", "candidates", "drain")
+                      if stages.get(key) is not None)
+    activity_log("page_summary", url, f"{detail} photos=+{new_photos} ok={int(ok)}",
+                 level="ok" if ok else "warn")
 
 
 def _min_image(args, name: str, index: int) -> int:
