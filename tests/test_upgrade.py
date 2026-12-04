@@ -90,11 +90,15 @@ def test_backup_is_consistent_and_rotated(repos):
     assert manifest["git_commit"] == git(user, "rev-parse", "HEAD")
     assert "settings.json" in manifest["files"] and os.path.isfile(os.path.join(dest, "block", "domains.txt"))
     for i in range(12):
-        upgrade.backup(str(user), stamp=f"20261013T0000{i:02d}Z")
-    assert len(os.listdir(os.path.dirname(dest))) == 13  # по умолчанию хранятся все
+        upgrade.backup(str(user), stamp=f"20261013T0000{i:02d}Z", keep=0)
+    assert len(os.listdir(os.path.dirname(dest))) == 13  # keep=0 — хранятся все
     upgrade.prune_backups(os.path.dirname(dest), 10)
     kept = sorted(os.listdir(os.path.dirname(dest)))
     assert len(kept) == 10 and max(kept, key=upgrade._saved_key).endswith("saved-2026-10-13_00-00-11Z")
+    upgrade.backup(str(user), stamp="20261014T000000Z")  # по умолчанию — 3 последние (решение 04.12.2026)
+    kept = sorted(os.listdir(os.path.dirname(dest)))
+    assert len(kept) == 3 and max(kept, key=upgrade._saved_key).endswith("saved-2026-10-14_00-00-00Z")
+    assert not any(n.endswith(".partial") for n in kept)
 
 
 def test_pull_fast_forward_and_divergence(repos):
@@ -238,3 +242,11 @@ def test_backups_never_land_in_git(repos, monkeypatch):
     (user / ".gitignore").write_text("backups/\n")
     status, _text, dest = upgrade.backup(str(user))
     assert status == "ok" and git(user, "status", "--porcelain", "--untracked-files=all") == "?? .gitignore"
+
+
+def test_pull_without_upstream_says_so(repos):
+    _server, _dev, user = repos
+    git(user, "switch", "-q", "-c", "local-only")
+    _out, report = lines()
+    with pytest.raises(RuntimeError, match="upstream"):
+        upgrade.pull(str(user), report)

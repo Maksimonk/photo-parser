@@ -363,12 +363,16 @@ def _reap() -> None:
     _children[:] = [p for p in _children if p.poll() is None]
 
 
-def spawn(*, force: bool = False) -> Optional[int]:
-    """``python -m scraper env sync --auto`` отдельным процессом (своя сессия: Ctrl+C его не прерывает)."""
+def spawn(*, force: bool = False, skip_packages: bool = False) -> Optional[int]:
+    """``python -m scraper env sync --auto`` отдельным процессом (своя сессия: Ctrl+C его не прерывает).
+
+    ``skip_packages`` — библиотеки не трогать (их сейчас загружает сбор или анализ, запустивший проверку)."""
     _reap()
     cmd = [sys.executable, "-m", "scraper", "env", "sync", "--auto"] + (["--force"] if force else [])
     os.makedirs(config.database_dir(), exist_ok=True)
     env = dict(os.environ, PHOTO_PARSER_DASHBOARD="0", PYTHONUNBUFFERED="1")
+    if skip_packages:
+        env[SKIP_PACKAGES_ENV] = "1"
     try:
         log_fh = open(log_path(), "a", encoding="utf-8")
     except OSError:
@@ -385,7 +389,7 @@ def spawn(*, force: bool = False) -> Optional[int]:
 
 
 def ensure(root: str = PROJECT_ROOT, *, force: bool = False, log: Optional[Callable[[str], None]] = None,
-           starter: Optional[Callable[..., Optional[int]]] = None) -> dict[str, Any]:
+           starter: Optional[Callable[..., Optional[int]]] = None, skip_packages: bool = False) -> dict[str, Any]:
     """Проверить и, если окружение отстало от кода, запустить фоновую синхронизацию (не ждёт её).
 
     ``force`` — запустить и при совпавшем отпечатке, и до срока повтора после ошибки (кнопка
@@ -399,7 +403,17 @@ def ensure(root: str = PROJECT_ROOT, *, force: bool = False, log: Optional[Calla
         return result
     if result["state"] in ("ok", "error") and not force:
         return result
-    pid = (starter or spawn)(force=force)
+    stale = list(result.get("stale") or [])
+    if "packages" in stale and not force:
+        why = "эта команда сейчас загрузит библиотеки" if skip_packages else packages_busy()
+        if why:
+            skip_packages = True
+            if stale == ["packages"]:
+                # ставить нечего, кроме пакетов, а их сейчас нельзя: подождать простоя (следующая проверка)
+                result["state"] = "deferred"
+                result["reason"] = f"библиотеки отстали от кода — поставлю, когда освободится ({why})"
+                return result
+    pid = (starter or spawn)(force=force, **({"skip_packages": True} if skip_packages else {}))
     if pid:
         result["state"] = "running"
         result["pid"] = pid
@@ -411,6 +425,32 @@ def ensure(root: str = PROJECT_ROOT, *, force: bool = False, log: Optional[Calla
 
 
 # --- сама синхронизация (отдельный процесс, под замком) -------------------------------------
+
+
+DEFER_PACKAGES_SECONDS = 10 * 60.0  # отложенная установка пакетов — повтор не раньше
+SKIP_PACKAGES_ENV = "PHOTO_PARSER_ENV_SYNC_SKIP_PACKAGES"  # запуск из run/analyze: эта команда сейчас их загрузит
+
+
+def packages_busy() -> Optional[str]:
+    """Почему сейчас нельзя менять пакеты: работающие процессы сбора/анализа держат их загруженными (pip
+    подменил бы onnxruntime/playwright под живым процессом, ленивые импорты упали бы посреди прогона)."""
+    try:
+        from .upkeep import busy_reason
+
+        why = busy_reason(include_env_sync=False)
+    except Exception:  # noqa: BLE001 — не смогли проверить: считаем, что можно (как раньше)
+        return None
+    if why:
+        return why
+    try:
+        from .locks import is_locked
+        from .monitor import lock_path as monitor_lock
+
+        if is_locked(monitor_lock()):
+            return "идёт бесконечный парсинг"
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 def sync_packages(root: str, report: Any) -> tuple[str, str]:
@@ -539,7 +579,15 @@ def _sync_locked(root: str, *, force: bool, auto: bool, out: Callable[[str], Non
     dists_before = installed_distributions()
     holder: dict[str, Any] = {}
     results: dict[str, Any] = {}
+    deferred = ""
     for comp in COMPONENTS:
+        if comp == "packages" and comp in todo:
+            deferred = ("библиотеки загружает команда, запустившая проверку"
+                        if os.environ.get(SKIP_PACKAGES_ENV) == "1" else (packages_busy() or ""))
+            if deferred:
+                # pip под живым сбором подменил бы пакеты посреди прогона — откладываем до простоя
+                report.line(f"\n== {STEP_TITLES[comp]}\n   [–] отложено: {deferred}")
+                continue
         if comp != "packages" and not force:
             # библиотеки могли сменить версию Playwright / поставить анализ — сверяем заново
             if comp not in evaluate(root, state=load_state())["stale"]:
@@ -589,6 +637,15 @@ def _sync_locked(root: str, *, force: bool, auto: bool, out: Callable[[str], Non
         report.summary()
         return EXIT_FAILED
     message = "; ".join(f"{TITLES[c]}: {results[c].detail}" for c in warns)
+    if deferred:
+        text = f"библиотеки отложены: {deferred}"
+        update_state(status="deferred", message=text,
+                     failed={"digest": after["digest"], "retry_at": now() + DEFER_PACKAGES_SECONDS, "error": text,
+                             "at": now()})
+        report.line(f"[*] Окружение: {text} — повторю через {DEFER_PACKAGES_SECONDS / 60:.0f} мин или после "
+                    "окончания сбора")
+        report.summary()
+        return EXIT_OK
     update_state(status="warn" if warns else "ok", message=message, failed=None, last_ok_at=now())
     code = report.summary()
     if changed:
@@ -624,8 +681,15 @@ def mark_synced(root: str = PROJECT_ROOT, *, source: str = "upgrade") -> bool:
         return False
 
 
+class EnvSyncBusy(RuntimeError):
+    """Фоновая синхронизация окружения идёт дольше, чем обновление готово ждать."""
+
+
 class hold:
-    """``with envsync.hold(wait=…):`` — замок синхронизации для ``--upgrade`` (ждёт идущую фоновую)."""
+    """``with envsync.hold(wait=…):`` — замок синхронизации для ``--upgrade`` (ждёт идущую фоновую).
+
+    Не дождались — ``EnvSyncBusy``: два pip одновременно (фоновый и обновления) ломают окружение,
+    поэтому без замка обновление не идёт."""
 
     def __init__(self, *, wait: float = 1800.0, log: Callable[[str], None] = print, poll: float = 2.0):
         self.wait, self.log, self.poll = wait, log, poll
@@ -642,8 +706,8 @@ class hold:
                 return self
             except LockBusy:
                 if time.monotonic() >= deadline:
-                    self.log("[!] фоновая синхронизация окружения всё ещё идёт — продолжаю без замка")
-                    return self
+                    raise EnvSyncBusy(f"фоновая синхронизация окружения идёт дольше {self.wait / 60:.0f} мин "
+                                      f"(журнал {log_path()})") from None
                 if not told:
                     self.log(f"[*] идёт фоновая синхронизация окружения — жду её окончания (журнал {log_path()})")
                     told = True

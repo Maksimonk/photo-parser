@@ -1,6 +1,6 @@
 """Точка входа ``python -m scraper <команда>`` — список команд: ``python -m scraper --help``.
 
-``upgrade``, ``doctor``, ``browser``, ``service`` и ``env`` запускаются до проверки зависимостей:
+``upgrade``, ``doctor``, ``health``, ``browser``, ``service`` и ``env`` запускаются до проверки зависимостей:
 первая их ставит, вторая объясняет, чего не хватает, ``browser`` ставит Chromium (CI,
 сервер), ``service`` управляет службой systemd, ``env`` докачивает нужное коду (D-077) — всё
 только на стандартной библиотеке.
@@ -22,6 +22,11 @@ if __name__ == "__main__" and sys.argv[1:2] == ["doctor"]:
     from parser.doctor import main as _doctor  # noqa: E402
 
     sys.exit(_doctor(sys.argv[2:]))
+if __name__ == "__main__" and sys.argv[1:2] == ["health"]:
+    # для cron: код выхода 0/1/2 (в порядке / предупреждения / сбой); только stdlib
+    from parser.health import main as _health  # noqa: E402
+
+    sys.exit(_health(sys.argv[2:]))
 if __name__ == "__main__" and sys.argv[1:2] == ["browser"]:
     # Chromium ставится и до библиотек (CI, ./setup.sh): модуль только на stdlib
     from parser.browsers import main as _browser  # noqa: E402

@@ -269,6 +269,17 @@ def restart_later(log: Callable[[str], None] = print) -> None:
     if not supported()[0] or not installed():
         return
     log(f"[*] обновление шло из службы — перезапускаю {UNIT} новым кодом (дашборд вернётся через несколько секунд)")
+    # перезапуск — отдельным временным юнитом через 3 с: при «restart» изнутри своей группы процессов
+    # systemd гасит и задачу «Обновить» (KillMode=control-group), и она записывается «остановлено»
+    if shutil.which("systemd-run"):
+        try:
+            proc = subprocess.run(["systemd-run", "--user", "--collect", "--on-active=3",
+                                   "systemctl", "--user", "restart", UNIT],
+                                  capture_output=True, text=True, timeout=30)
+            if proc.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     try:
         _systemctl("--no-block", "restart", UNIT, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:

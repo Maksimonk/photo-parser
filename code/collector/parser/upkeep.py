@@ -15,6 +15,10 @@
   служба systemd — выходом с кодом 75 (её ``Restart=`` поднимает новый код), меню и автосбор — только
   сообщением (у них в процессе может идти сбор). Запущенный сбор и анализ никогда не прерываются.
 
+Ещё поток раз в сутки делает копии обеих баз и экспорт ручной разметки (``db_maintenance.daily_care``:
+пока идёт сбор или анализ — ждёт, но не дольше суток от прошлой копии) и раз в час обрезает растущие
+журналы (``trim_logs``); ``PHOTO_PARSER_DAILY_CARE=0`` — не делать.
+
 ``PHOTO_PARSER_AUTO_RESTART=0`` — только сообщение, без перезапуска; ``PHOTO_PARSER_UPKEEP=0`` — поток не
 запускается вовсе. Модуль только на стандартной библиотеке.
 """
@@ -36,6 +40,11 @@ ENV_CHECK_MINUTES = 30.0
 RESTART_SWITCH = "PHOTO_PARSER_AUTO_RESTART"
 UPKEEP_SWITCH = "PHOTO_PARSER_UPKEEP"
 SERVICE_RESTART_CODE = 75  # EX_TEMPFAIL: служба выходит, systemd (Restart=) запускает новый код
+CARE_SWITCH = "PHOTO_PARSER_DAILY_CARE"
+CARE_MINUTES = 10.0  # как часто спрашивать «нужна ли сегодня копия» (дёшево: список файлов)
+LOG_TRIM_MINUTES = 60.0
+LOG_MAX_BYTES = 64 * 1024 * 1024  # свои журналы, которые растут, пока процесс жив
+LOG_KEEP_BYTES = 16 * 1024 * 1024
 _WATCH_DIRS = (os.path.join("code", "collector"), "scraper")
 _WATCH_FILES = ("main.py",)
 _WATCH_EXT = (".py", ".html", ".js", ".css")
@@ -122,15 +131,24 @@ def code_signature(root: str = PROJECT_ROOT) -> str:
 # --- что сейчас идёт -------------------------------------------------------------------------
 
 
-def busy_reason() -> Optional[str]:
-    """Почему перезапускать нельзя: сбор, анализ, задача «Управления», синхронизация окружения."""
+def busy_reason(*, include_env_sync: bool = True) -> Optional[str]:
+    """Почему перезапускать нельзя: сбор, бесконечный парсинг, анализ, задача «Управления», синхронизация
+    окружения (``include_env_sync=False`` — без неё: так спрашивает сама синхронизация)."""
     from .analysis_background import follow_lock_path
     from .locks import is_locked
 
-    for path, why in ((config.collector_lock_path(), "идёт сбор"),
-                      (config.analysis_lock_path(), "идёт анализ"),
-                      (follow_lock_path(), "идёт фоновый анализ"),
-                      (envsync.lock_path(), "идёт синхронизация окружения")):
+    checks = [(config.collector_lock_path(), "идёт сбор"),
+              (config.analysis_lock_path(), "идёт анализ"),
+              (follow_lock_path(), "идёт фоновый анализ")]
+    try:
+        from .monitor import lock_path as monitor_lock
+
+        checks.append((monitor_lock(), "идёт бесконечный парсинг"))
+    except Exception:  # noqa: BLE001
+        pass
+    if include_env_sync:
+        checks.append((envsync.lock_path(), "идёт синхронизация окружения"))
+    for path, why in checks:
         if is_locked(path):
             return why
     from .locks import any_collecting
@@ -152,6 +170,26 @@ def busy_reason() -> Optional[str]:
                 pass
             return f"идёт задача «{title}»" if title else "идёт задача «Управления»"
     return None
+
+
+def trim_logs(database_dir: Optional[str] = None) -> list[str]:
+    """Обрезать на месте (``errors.trim_log``) журналы, которые пишут долгоживущие процессы: фоновый анализ,
+    синхронизация окружения, обновление, задачи «Управления». Вернуть обрезанные."""
+    from .errors import trim_log
+
+    folder = database_dir or config.database_dir()
+    names = ["analysis.log", "env_sync.log", "upgrade.log"]
+    try:
+        names += [os.path.join("tasks", n) for n in os.listdir(os.path.join(folder, "tasks")) if n.endswith(".log")]
+    except OSError:
+        pass
+    done = []
+    for name in names:
+        path = os.path.join(folder, name)
+        if trim_log(path, max_bytes=LOG_MAX_BYTES, keep_bytes=LOG_KEEP_BYTES,
+                    header=f"# … начало журнала обрезано (больше {LOG_MAX_BYTES // 2**20} МБ)\n"):
+            done.append(path)
+    return done
 
 
 # --- поток -------------------------------------------------------------------------------------
@@ -185,6 +223,9 @@ class Upkeep:
         self.restarting = False
         self._told: Optional[str] = None
         self._noticed: Optional[str] = None
+        self.last_care = 0.0
+        self.last_trim = 0.0
+        self.care: dict[str, Any] = {}
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -265,12 +306,32 @@ class Upkeep:
                 "mode": "auto" if self.auto_restart() else "message", "process": self.label,
                 "started_at": self.started_at, "pid": os.getpid()}
 
+    def housekeep(self, now: Optional[float] = None) -> None:
+        """Раз в ``CARE_MINUTES``: ежедневные копии баз и экспорт разметки (F10); раз в ``LOG_TRIM_MINUTES`` —
+        обрезка растущих журналов. ``PHOTO_PARSER_DAILY_CARE=0`` — не делать."""
+        now = time.time() if now is None else now
+        if os.environ.get(CARE_SWITCH, "1") == "0":
+            return
+        if now - self.last_care >= CARE_MINUTES * 60:
+            self.last_care = now
+            from .db_maintenance import daily_care
+
+            self.care = daily_care(config.db_path(), config.analysis_db_path(),
+                                   busy=busy_reason(include_env_sync=False), log=self.log)
+        if now - self.last_trim >= LOG_TRIM_MINUTES * 60:
+            self.last_trim = now
+            trim_logs()
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
                 self.step()
             except Exception as exc:  # noqa: BLE001 — фон не роняет процесс; попробуем в следующий такт
                 self.log(f"[!] обслуживание ({self.label}): {type(exc).__name__}: {exc}")
+            try:
+                self.housekeep()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"[!] ежедневное обслуживание ({self.label}): {type(exc).__name__}: {exc}")
             if self._stop.wait(self.tick):
                 return
 
@@ -317,6 +378,7 @@ def ensure_environment(log: Optional[Callable[[str], None]] = None) -> None:
     if os.environ.get(UPKEEP_SWITCH, "1") == "0":
         return
     try:
-        envsync.ensure(log=log or (lambda text: print(text, flush=True)))
+        # библиотеки эта команда сейчас загрузит сама (сбор, анализ): pip под ней — не сейчас, а в простое
+        envsync.ensure(log=log or (lambda text: print(text, flush=True)), skip_packages=True)
     except Exception:  # noqa: BLE001 — проверка окружения не мешает работе команды
         pass

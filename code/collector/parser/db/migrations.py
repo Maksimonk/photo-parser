@@ -15,7 +15,11 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from ..clock import stamp
-from .connection import Database
+from .connection import Database, DatabaseError
+
+
+class SchemaTooNew(DatabaseError):
+    """База создана более новой версией парсера — старый код её не трогает."""
 
 
 @dataclass(frozen=True)
@@ -297,30 +301,149 @@ _002_VIDEOS = (
 
 
 
+# Копии перед миграциями (``<имя>.v<N>.…``, ``<имя>.pre-<NNN>.…``, ``<имя>.premigrate-v<N>.…``): хранятся
+# 3 последние на базу (решение владельца 04.12.2026); ежедневные, перед восстановлением и прочие не трогаются.
+KEEP_PRE_MIGRATION = 3
+PRE_MIGRATION_RE = r"\.(?:v\d+|pre-\d+|premigrate-v\d+)\.\d{8}T\d{6}Z\.bak"
+# стадия 2 обновления: каталог копии, которую только что сделала стадия 1 (база с тех пор не менялась —
+# сбор и анализ стоят), — вторая полная копия той же базы не нужна
+UPGRADE_BACKUP_ENV = "PHOTO_PARSER_UPGRADE_BACKUP"
+REUSE_SECONDS = 600.0
+_MADE: dict[str, tuple[str, float]] = {}
+
+
+def _key(path: str) -> str:
+    import os
+
+    return os.path.realpath(os.path.abspath(path))
+
+
+def remember_backup(db_path: str, backup_path: str) -> None:
+    """Эта база только что скопирована (в этом процессе): следующие миграции не копируют её ещё раз."""
+    import time
+
+    _MADE[_key(db_path)] = (backup_path, time.monotonic())
+
+
+def fresh_backup(db_path: str) -> Optional[str]:
+    """Свежая проверенная копия этой базы: сделанная в этом процессе за ``REUSE_SECONDS`` или
+    копия обновления (``PHOTO_PARSER_UPGRADE_BACKUP``). None — копировать заново."""
+    import os
+    import time
+
+    made = _MADE.get(_key(db_path))
+    if made and os.path.isfile(made[0]) and time.monotonic() - made[1] < REUSE_SECONDS:
+        return made[0]
+    folder = os.environ.get(UPGRADE_BACKUP_ENV) or ""
+    if folder:
+        candidate = os.path.join(folder, os.path.basename(db_path))
+        if os.path.isfile(candidate) and _key(candidate) != _key(db_path):
+            return candidate
+    return None
+
+
+def verified_copy_check(path: str) -> str:
+    """``PRAGMA integrity_check`` файла только на чтение (``ok`` — копия цела)."""
+    import os
+    import pathlib
+    import sqlite3
+
+    conn = sqlite3.connect(f"{pathlib.Path(os.path.abspath(path)).as_uri()}?mode=ro", uri=True)
+    try:
+        rows = conn.execute("PRAGMA integrity_check").fetchall()
+    finally:
+        conn.close()
+    return "; ".join(str(r[0]) for r in rows)
+
+
+def prune_pre_migration_backups(db_path: str, keep: int = KEEP_PRE_MIGRATION) -> list[str]:
+    """Оставить ``keep`` последних копий перед миграциями этой базы (только по шаблону имени, только
+    в ``<каталог базы>/backups/``). Остальные копии (ежедневные, перед восстановлением…) не трогаются."""
+    import os
+    import re
+
+    folder = os.path.join(os.path.dirname(os.path.abspath(db_path)), "backups")
+    if keep <= 0 or not os.path.isdir(folder):
+        return []
+    pattern = re.compile(re.escape(os.path.basename(db_path)) + PRE_MIGRATION_RE)
+    stamp_re = re.compile(r"(\d{8}T\d{6}Z)\.bak$")
+    ours = sorted((n for n in os.listdir(folder) if pattern.fullmatch(n)),
+                  key=lambda n: stamp_re.search(n).group(1))  # type: ignore[union-attr]
+    removed = []
+    for name in ours[:-keep]:
+        try:
+            os.remove(os.path.join(folder, name))
+            removed.append(os.path.join(folder, name))
+        except OSError:
+            pass
+    return removed
+
+
+def clear_stale_tmp(folder: str, prefix: str) -> None:
+    """Недописанные ``<имя>.….bak.tmp`` (kill или нехватка места посреди копии) — мусор: убрать."""
+    import os
+
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith(prefix + ".") and name.endswith(".bak.tmp"):
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
+
+
+def has_rows(db: Database) -> bool:
+    """Есть ли в базе хоть одна строка данных (служебные таблицы не в счёт)."""
+    tables = [r["name"] for r in db.query_all(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+        "AND name NOT IN ('schema_migrations', 'meta_columns')")]
+    return any(db.query_one(f'SELECT 1 AS x FROM "{t}" LIMIT 1') is not None for t in tables)
+
+
 def pre_migration_backup(db: Database, label: str) -> Optional[str]:
-    """Копия непустой базы-файла в ``<каталог>/backups/<имя>.<label>.<UTC>.bak``
-    (``VACUUM INTO``: согласованная, без открытой транзакции). Возвращает путь."""
+    """Копия непустой базы-файла в ``<каталог>/backups/<имя>.<label>.<UTC>.bak``. Возвращает путь.
+
+    ``VACUUM INTO`` во временный ``….bak.tmp`` → ``integrity_check`` → переименование: оборванная
+    копия (kill, нет места) не остаётся под видом настоящей. Свежая копия этой базы (этот процесс,
+    обновление) не повторяется. Копия не прошла проверку — ``RuntimeError``: без копии не мигрируем.
+    """
     import os
     import time
 
     if not db.path or db.path == ":memory:" or not os.path.isfile(db.path):
         return None
-    tables = [r["name"] for r in db.query_all(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
-        "AND name NOT IN ('schema_migrations', 'meta_columns')")]
-    if not any(db.query_one(f'SELECT 1 AS x FROM "{t}" LIMIT 1') is not None for t in tables):
+    if not has_rows(db):
         return None
+    reuse = fresh_backup(db.path)
+    if reuse:
+        return reuse
     backups = os.path.join(os.path.dirname(os.path.abspath(db.path)), "backups")
     os.makedirs(backups, exist_ok=True)
-    # initialize_database только что сделал общую копию перед миграцией — вторая не нужна
-    prefix = os.path.basename(db.path) + "."
-    for name in os.listdir(backups):
-        full = os.path.join(backups, name)
-        if name.startswith(prefix) and name.endswith(".bak") and time.time() - os.path.getmtime(full) < 120:
-            return full
+    name = os.path.basename(db.path)
+    clear_stale_tmp(backups, name)
     stamp_ = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    dest = os.path.join(backups, f"{os.path.basename(db.path)}.{label}.{stamp_}.bak")
-    db.execute("VACUUM INTO ?", (dest,))
+    dest = os.path.join(backups, f"{name}.{label}.{stamp_}.bak")
+    tmp = f"{dest}.tmp"
+    try:
+        db.execute("VACUUM INTO ?", (tmp,))
+        with open(tmp, "rb") as fh:
+            os.fsync(fh.fileno())
+        check = verified_copy_check(tmp)
+        if check != "ok":
+            raise RuntimeError(f"копия {dest} перед миграцией не прошла integrity_check: {check[:200]}")
+        os.replace(tmp, dest)
+    except BaseException:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
+    remember_backup(db.path, dest)
+    prune_pre_migration_backups(db.path)
     return dest
 
 
@@ -706,11 +829,46 @@ def current_version(db: Database) -> int:
     return int(row["v"]) if row else 0
 
 
+def applied_versions(db: Database) -> set[int]:
+    """Версии, записанные в ``schema_migrations`` (нет таблицы — пусто)."""
+    exists = db.query_one(
+        "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    )
+    if exists is None:
+        return set()
+    return {int(r["version"]) for r in db.query_all("SELECT version FROM schema_migrations")}
+
+
+def pending_migrations(db: Database, migrations: Optional[tuple[Migration, ...]] = None) -> list[Migration]:
+    """Миграции цепочки, которых в базе ещё нет (в порядке цепочки)."""
+    done = applied_versions(db)
+    return [m for m in (migrations if migrations is not None else MIGRATIONS) if m.version not in done]
+
+
+def check_not_newer(db: Database, migrations: Optional[tuple[Migration, ...]] = None) -> None:
+    """``SchemaTooNew``, если база прошла миграцию, которой этот код не знает (новее кода)."""
+    chain = migrations if migrations is not None else MIGRATIONS
+    known = {m.version for m in chain}
+    unknown = sorted(v for v in applied_versions(db) if v not in known)
+    if not unknown:
+        return
+    latest = chain[-1].version
+    newest = unknown[-1]
+    what = (f"схема {db.path} версии {newest}, а код знает только до {latest}" if newest > latest
+            else f"база {db.path} прошла миграции {', '.join(f'v{v}' for v in unknown)}, которых нет в этом коде")
+    raise SchemaTooNew(
+        f"{what}: обновите парсер (python main.py --upgrade) — старый код не трогает новую базу. "
+        "Вернуться на старый код с базой — только из копии: python -m scraper db backups, "
+        "затем db restore <копия pre-…/v…>"
+    )
+
+
 def apply_migrations(
     db: Database,
     upto: Optional[int] = None,
     *,
     migrations: Optional[tuple[Migration, ...]] = None,
+    backup: bool = True,
 ) -> list[str]:
     """Донакатывает недостающие миграции. Возвращает имена применённых.
 
@@ -718,11 +876,14 @@ def apply_migrations(
     проверяют переход между версиями схемы.
     ``migrations`` — другой набор (например analysis.sqlite); по умолчанию коллектор.
 
+    Применяется всё, чего нет в ``schema_migrations`` (по набору версий). Перед первой — проверенная
+    копия непустой базы в ``backups/`` (``backup=False`` — без неё). Схема новее кода — ``SchemaTooNew``.
+
     Под замком ``<база>.migrate.lock`` (ждёт): два процесса, стартовавших одновременно (параллельные
     сборы D-082, сбор и дашборд), не накатывают одну миграцию дважды — второй увидит, что всё сделано.
     """
     with _migrate_lock(getattr(db, "path", None)):
-        return _apply_migrations(db, upto, migrations=migrations)
+        return _apply_migrations(db, upto, migrations=migrations, backup=backup)
 
 
 def _migrate_lock(path):
@@ -765,14 +926,25 @@ def _apply_migrations(
     upto: Optional[int] = None,
     *,
     migrations: Optional[tuple[Migration, ...]] = None,
+    backup: bool = True,
 ) -> list[str]:
     _ensure_migrations_table(db)
     chain = migrations if migrations is not None else MIGRATIONS
     check_history(db, chain)
+    # до любых записей: старый код не трогает базу, которую уже мигрировал более новый
+    # (иначе _after_migrations перезаписал бы словарь колонок старым)
+    check_not_newer(db, chain)
     applied: list[str] = []
-    version = current_version(db)
+    # по НАБОРУ применённых версий, а не по максимуму: миграция с меньшим номером, добавленная позже
+    # (параллельные ветки), иначе молча не выполнилась бы никогда
+    done = applied_versions(db)
+    todo = [m for m in chain if m.version not in done and (upto is None or m.version <= upto)]
+    if todo and backup and done:
+        # одна проверенная копия перед всеми миграциями прогона (и перед «разовыми правками данных» —
+        # это тоже миграции); копии внутри отдельных миграций её переиспользуют
+        pre_migration_backup(db, f"pre-{todo[0].version:03d}")
     for migration in chain:
-        if migration.version <= version:
+        if migration.version in done:
             continue
         if upto is not None and migration.version > upto:
             break

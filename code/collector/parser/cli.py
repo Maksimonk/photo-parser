@@ -27,6 +27,7 @@
     migrate           перевести старую БД на новую схему (--dry-run — на копии)
     db backup|backups|restore FILE --yes   копии баз: сделать, список, вернуть из копии
     doctor            самопроверка установки (то же — последний шаг --upgrade)
+    health [--deep] [--json]   всё ли живо (для cron: код 0 — в порядке, 1 — предупреждения, 2 — сбой)
     upgrade           обновить всё (= python main.py --upgrade)
 
 Анализ лиц (если установлены зависимости анализа): analyze, reanalyze, export, photos,
@@ -1432,6 +1433,12 @@ def cmd_import(ns: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_health(ns: argparse.Namespace) -> int:
+    from .health import main as health_main
+
+    return health_main((["--json"] if ns.json else []) + (["--deep"] if ns.deep else []))
+
+
 def cmd_doctor(ns: argparse.Namespace) -> int:
     from .doctor import main as doctor_main
 
@@ -1522,31 +1529,55 @@ def cmd_db(ns: argparse.Namespace) -> int:
 
 
 def _db_restore(ns: argparse.Namespace, dm) -> int:
-    """Вернуть базу из копии ``backups/``: проверка, план, затем (с ``--yes``) замена."""
+    """Вернуть базу (или пару баз) из копии ``backups/``: проверка, план, затем (с ``--yes``) замена."""
     if not ns.file:
-        print("[!] укажите файл копии: python -m scraper db restore <путь> (список — python -m scraper db backups)")
+        print("[!] укажите файл копии: python -m scraper db restore <путь> [<копия второй базы>] "
+              "(список — python -m scraper db backups)")
         return EXIT_PROBLEMS
+    partner = getattr(ns, "file2", "") or None
     try:
-        plan = dm.restore_plan(ns.file)
+        plan = dm.restore_plan(ns.file, partner)
     except dm.RestoreRefused as exc:
         print(f"[!] {exc}")
         return EXIT_PROBLEMS
-    print(f"[*] копия {plan['source']}: {plan['kind']}, схема v{plan['schema']} (код v{plan['latest']}), "
-          f"integrity_check {plan['check']}, {plan['bytes'] / 2**20:.1f} МБ")
-    print(f"[*] заменит {plan['target']}; текущая база сначала копируется в backups/ (*.pre-restore.*.bak)")
+    for item in [plan] + ([plan["partner"]] if plan["partner"] else []):
+        print(f"[*] копия {item['source']}: {item['kind']}, схема v{item['schema']} (код v{item['latest']}), "
+              f"integrity_check {item['check']}, {item['bytes'] / 2**20:.1f} МБ → заменит {item['target']}")
+    print("[*] текущие базы сначала копируются в backups/ (*.pre-restore.*.bak)")
+    link = plan["link"]
+    print(f"[*] связь баз после восстановления (номер + sha256 фото): строк анализа {link['rows']}, "
+          f"без фото в базе сбора {link['orphans']}, фото с другим sha256 {link['sha_mismatch']}")
+    if plan.get("beyond_copy"):
+        print(f"[!] в базе анализа {plan['beyond_copy']} строк с номерами фото новее копии — эти номера "
+              "не будут выданы новым фото (заглушка), но их лица останутся без снимков в базе сбора")
+    if plan["needs_pair"]:
+        print("[!] восстанавливается одна база, а во второй есть данные — базы разойдутся.")
+        if plan["suggested_partner"]:
+            print(f"    копия второй базы того же времени: {plan['suggested_partner']}")
+            print(f"    восстановить пару: python -m scraper db restore {plan['source']} "
+                  f"{plan['suggested_partner']} --yes")
+        if not ns.force:
+            print("[!] ничего не сделано: восстановите пару или добавьте --force (одна база, осознанно)")
+            return EXIT_PROBLEMS
     if not ns.yes:
         print("[!] ничего не сделано: добавьте --yes, чтобы восстановить")
         return EXIT_PROBLEMS
     try:
-        res = dm.restore_backup(ns.file)
+        res = dm.restore_backup(ns.file, partner=partner, force=ns.force)
     except dm.RestoreRefused as exc:
         print(f"[!] {exc}")
         return EXIT_PROBLEMS
-    if res["safety_copy"]:
-        print(f"[+] прежняя база сохранена: {res['safety_copy']}")
-    print(f"[+] восстановлено: {res['target']} (quick_check {res['restored_check']}); схема догонится "
-          "при следующем открытии. Открытый дашборд лучше перезапустить.")
-    activity_log("db_restore", res["target"], f"from={res['source']} safety={res['safety_copy']}", level="warn")
+    for kind, safety in (res.get("safety_copies") or {}).items():
+        if safety:
+            print(f"[+] прежняя база ({kind}) сохранена: {safety}")
+    if res.get("id_placeholder"):
+        print(f"[*] номера фото до {res['id_placeholder']} уже были выданы — новые фото начнутся после него "
+              "(строка-заглушка, уберётся сама)")
+    print(f"[+] восстановлено: {res['target']}" + (f" и {res['partner']['target']}" if res["partner"] else "")
+          + f" (quick_check {res['restored_check']}); схема догонится при следующем открытии. "
+          "Открытый дашборд лучше перезапустить.")
+    activity_log("db_restore", res["target"], f"from={res['source']} partner="
+                 f"{res['partner']['source'] if res['partner'] else ''} safety={res['safety_copies']}", level="warn")
     return EXIT_OK
 
 
@@ -1810,6 +1841,12 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--quick", action="store_true", help="без запуска Chromium и моделей")
     dr.set_defaults(func=cmd_doctor)
 
+    hl = sub.add_parser("health", help="всё ли живо: служба, сбор, монитор, анализ, место, ошибки, копии, обновление",
+                        description="Код выхода для cron: 0 — в порядке, 1 — предупреждения, 2 — сбой.")
+    hl.add_argument("--deep", action="store_true", help="ещё quick_check баз и связь баз по sha256")
+    hl.add_argument("--json", action="store_true", help="результат в JSON")
+    hl.set_defaults(func=cmd_health)
+
     dom = sub.add_parser("domains", help="Excel/domains.xlsx — спарсенные домены для учёта: сверить с базой",
                          description="Один столбец без заголовка: домены, которые спарсены или парсятся сейчас. "
                                      "Источник правды — база; лишнее в файле убирается, из файла в базу ничего не идёт. "
@@ -1821,12 +1858,15 @@ def build_parser() -> argparse.ArgumentParser:
     dbp = sub.add_parser("db", help="обслуживание баз: копия за день, архив старых ответов, повторы флагов")
     dbp.add_argument("db_action", choices=("backup", "backups", "restore", "archive-predictions", "dedupe-flags"),
                      help="backup — ежедневная копия обеих баз (7 дневных + 4 недельных); "
-                          "backups — список копий; restore <файл> --yes — вернуть базу из копии "
+                          "backups — список копий; restore <файл> [<файл второй базы>] --yes — вернуть базы из копий "
                           "(проверка integrity, при остановленных сборе и анализе); "
                           "archive-predictions — старые версии ответов моделей в архив; "
                           "dedupe-flags — закрыть повторы открытых флагов")
     dbp.add_argument("file", nargs="?", default="", help="restore: файл копии из backups/")
-    dbp.add_argument("--force", action="store_true", help="backup: сделать копию, даже если за сегодня есть")
+    dbp.add_argument("file2", nargs="?", default="",
+                     help="restore: копия второй базы того же времени (пара сбор + анализ)")
+    dbp.add_argument("--force", action="store_true",
+                     help="backup: сделать копию, даже если за сегодня есть; restore: одну базу без второй")
     dbp.add_argument("--yes", action="store_true", help="restore: подтвердить замену базы")
     dbp.set_defaults(func=cmd_db)
 

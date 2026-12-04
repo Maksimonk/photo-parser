@@ -239,36 +239,42 @@ def check_disk(ctx: dict[str, Any]) -> tuple[str, str, str]:
     return "ok", text, ""
 
 
-def _db_state(path: str) -> tuple[str, int]:
+def _db_state(path: str) -> tuple[str, set[int]]:
+    """(quick_check, набор применённых версий миграций) — только чтение."""
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
     try:
         verdict = conn.execute("PRAGMA quick_check").fetchone()[0]
         try:
-            version = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
+            versions = {int(r[0]) for r in conn.execute("SELECT version FROM schema_migrations")}
         except sqlite3.Error:
-            version = 0
-        return str(verdict), int(version or 0)
+            versions = set()
+        return str(verdict), versions
     finally:
         conn.close()
 
 
-def latest_versions() -> dict[str, int]:
+def known_versions() -> dict[str, set[int]]:
+    """Версии миграций, которые знает код: {база: набор}."""
     from .analysis_db import ANALYSIS_MIGRATIONS
-    from .db.migrations import LATEST_VERSION
+    from .db.migrations import MIGRATIONS
 
-    return {"сбор": LATEST_VERSION, "анализ": ANALYSIS_MIGRATIONS[-1].version}
+    return {"сбор": {m.version for m in MIGRATIONS}, "анализ": {m.version for m in ANALYSIS_MIGRATIONS}}
+
+
+def latest_versions() -> dict[str, int]:
+    return {label: max(versions) for label, versions in known_versions().items()}
 
 
 def check_databases(ctx: dict[str, Any]) -> tuple[str, str, str]:
     cfg = _config()
-    latest = latest_versions()
+    known_all = known_versions()
     parts, status, hints = [], "ok", []
     for label, path in (("сбор", cfg.db_path()), ("анализ", cfg.analysis_db_path())):
         if not os.path.isfile(path):
             parts.append(f"{label}: ещё нет (создастся при первом запуске)")
             continue
         try:
-            verdict, version = _db_state(path)
+            verdict, done = _db_state(path)
         except sqlite3.Error as exc:
             parts.append(f"{label}: не открывается ({exc})")
             status = "fail"
@@ -279,13 +285,17 @@ def check_databases(ctx: dict[str, Any]) -> tuple[str, str, str]:
             status = "fail"
             hints.append("восстановите базу из data/database/backups/")
             continue
-        known = latest[label]
-        if version > known:
-            parts.append(f"{label}: схема v{version}, код знает v{known} — код старее базы")
+        known = known_all[label]
+        version = max(done, default=0)
+        unknown = sorted(done - known)
+        missing = sorted(known - done) if done else []
+        if unknown:
+            parts.append(f"{label}: схема v{version}, в базе миграции {', '.join(f'v{v}' for v in unknown)}, "
+                         f"которых нет в коде (код знает до v{max(known)}) — код старее базы")
             status = "fail"
             hints.append("обновите код: python main.py --upgrade")
-        elif version < known:
-            parts.append(f"{label}: схема v{version} < v{known}")
+        elif missing:
+            parts.append(f"{label}: схема v{version}, не применены {', '.join(f'v{v}' for v in missing)}")
             status = "warn" if status == "ok" else status
             hints.append("миграции: python main.py --upgrade (или python -m scraper migrate)")
         else:
@@ -601,6 +611,56 @@ def check_datasets(ctx: dict[str, Any]) -> tuple[str, str, str]:
             "python main.py --upgrade (или python -m scraper datasets download)")
 
 
+def _folder_sizes(database: str) -> str:
+    """Сколько занимают копии баз и журналы (на сервере растут незаметно)."""
+    def size_of(folder: str) -> int:
+        total = 0
+        for root, _dirs, files in os.walk(folder):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+        return total
+
+    backups = size_of(os.path.join(database, "backups"))
+    logs = 0
+    for folder in (database, os.path.join(database, "tasks")):
+        try:
+            logs += sum(os.path.getsize(os.path.join(folder, n)) for n in os.listdir(folder) if n.endswith(".log"))
+        except OSError:
+            pass
+    parts = [f"копии баз {backups / 2**30:.1f} ГБ" if backups else "",
+             f"журналы {logs / 2**20:.0f} МБ" if logs else ""]
+    return ", ".join(p for p in parts if p)
+
+
+def check_operations(ctx: dict[str, Any]) -> tuple[str, str, str]:
+    """Прерванное обновление (run/upgrade.json), возраст ежедневных копий баз, служба — как в ``health``."""
+    from parser import health
+
+    rank = {"ok": 0, "warn": 1, "fail": 2}
+    found = []
+    now = time.time()
+    paths = health._Paths(None)
+    for fn in (health.check_upgrade, health.check_backups, health.check_service):
+        try:
+            found.append(fn(paths, now))
+        except Exception as exc:  # noqa: BLE001
+            found.append({"name": fn.__name__, "level": "warn", "detail": f"{type(exc).__name__}: {exc}"})
+    level = max((c["level"] for c in found), key=rank.__getitem__)
+    detail = "; ".join(f"{c['name']}: {c['detail']}" for c in found)
+    sizes = _folder_sizes(paths.database)
+    if sizes:
+        detail += f"; {sizes}"
+    hint = ""
+    if any(c["name"] == "Обновление" and c["level"] == "fail" for c in found):
+        hint = "./setup.sh (или python main.py --upgrade) — повторить обновление; копия баз — в строке выше"
+    elif level != "ok":
+        hint = "python -m scraper health — подробности"
+    return level, detail, hint
+
+
 # --- прогон -------------------------------------------------------------------------------
 
 CHECKS: tuple[tuple[str, str, bool], ...] = (
@@ -614,6 +674,7 @@ CHECKS: tuple[tuple[str, str, bool], ...] = (
     ("Запись в data/", "check_write", False),
     ("Место на диске", "check_disk", False),
     ("Базы данных", "check_databases", False),
+    ("Обновление, копии, служба", "check_operations", False),
     ("Веса моделей", "check_weights", False),
     ("Наборы для выбора моделей", "check_datasets", False),
     ("FAISS", "check_faiss", True),
@@ -680,6 +741,9 @@ def main(argv: Optional[Sequence[str]] = None, *, out: Callable[[str], None] = p
     ap.add_argument("--deep", action="store_true", help="пересчитать sha256 всех весов (без кэша)")
     ap.add_argument("--quick", action="store_true", help="без Chromium, FAISS и загрузки моделей")
     args = ap.parse_args(list(argv) if argv is not None else None)
+    from .upgrade import _to_project_root
+
+    _to_project_root(PROJECT_ROOT, (lambda _t: None) if args.json else out)
     try:
         from .envfile import load_dotenv
 
