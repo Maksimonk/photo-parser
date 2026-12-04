@@ -41,16 +41,11 @@ def log(
     path = config.activity_log_path()
     encoded = line.encode("utf-8", errors="replace")
     try:
-        parent = os.path.dirname(os.path.abspath(path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with _LOCK:
-            _rotate_if_needed(path)
-            write_header = not os.path.isfile(path) or os.path.getsize(path) == 0
-            with open(path, "ab") as fh:
-                if write_header:
-                    fh.write(_HEADER.encode("utf-8"))
-                fh.write(encoded)
+        from .console import shared_append
+
+        # пишут несколько процессов (вкладки сбора): обрезка и запись — под общим замком файла
+        shared_append(path, encoded, max_bytes=_MAX_BYTES, keep_bytes=_KEEP_BYTES,
+                      header=_HEADER.encode("utf-8"))
     except OSError:
         # журнал — вспомогательный: нет прав/места/только чтение — команда не должна
         # падать после уже сделанной работы (раньше migrate терял свой отчёт)
@@ -96,21 +91,3 @@ def count_entries() -> int:
             if raw and not raw.startswith("#"):
                 total += 1
     return total
-
-
-def _rotate_if_needed(path: str) -> None:
-    if not os.path.isfile(path):
-        return
-    size = os.path.getsize(path)
-    if size <= _MAX_BYTES:
-        return
-    with open(path, "rb") as fh:
-        fh.seek(max(0, size - _KEEP_BYTES), os.SEEK_SET)
-        tail = fh.read()
-    if b"\n" in tail:
-        tail = tail.split(b"\n", 1)[1]
-    tmp = f"{path}.tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(_HEADER.encode("utf-8"))
-        fh.write(tail)
-    os.replace(tmp, path)
