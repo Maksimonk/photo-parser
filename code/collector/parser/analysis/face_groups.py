@@ -253,13 +253,58 @@ def _face_domains(db: Database) -> dict[int, list[str]]:
     return out
 
 
+# пара персон, о лицах которых человек сказал «разные люди» (manual_face_constraints)
+_NOT_APART = """NOT EXISTS (
+    SELECT 1 FROM manual_face_constraints c
+      JOIN face_person x ON x.face_id = c.face_a JOIN face_person y ON y.face_id = c.face_b
+     WHERE c.superseded_by IS NULL AND c.kind = 'different_person'
+       AND ((x.person_id = p.person_a AND y.person_id = p.person_b)
+         OR (x.person_id = p.person_b AND y.person_id = p.person_a)))"""
+
+
+def manual_decisions_fingerprint(db: Database) -> str:
+    """Отпечаток ручных решений о лицах и людях и их итога в персонах (для пересчёта «Критериев годных»).
+
+    Меняется, когда меняется что-то из: решения по лицам и парам дублей («Сделать лучшим», скрыть /
+    оставить, отмена), ручной лучший кадр, перенос / объединение, «один человек» / «разные люди», и сам
+    итог — состав персон, лучшие кадры, скрытые лица (число скрытых при «Сделать лучшим» не меняется,
+    меняется — какое лицо скрыто). Таблицы нет (старая база) — её часть пропускается."""
+    import hashlib
+
+    parts = []
+    for sql in (
+        "SELECT COUNT(*) AS a, MAX(id) AS b, MAX(created_at) AS c FROM face_dup_face_decisions",
+        "SELECT COUNT(*) AS a, MAX(id) AS b, MAX(created_at) AS c FROM face_dup_decisions",
+        "SELECT COUNT(*) AS a, MAX(id) AS b, SUM(face_id) AS c FROM manual_best_face WHERE superseded_by IS NULL",
+        "SELECT COUNT(*) AS a, MAX(id) AS b, SUM(face_id * 7 + person_id) AS c FROM manual_person_assignments "
+        "WHERE superseded_by IS NULL",
+        "SELECT COUNT(*) AS a, MAX(id) AS b, SUM(face_a * 3 + face_b) AS c FROM manual_face_constraints "
+        "WHERE superseded_by IS NULL",
+        "SELECT COUNT(*) AS a, SUM(face_id * person_id) AS b, SUM(is_best * face_id) AS c FROM face_person",
+        "SELECT COUNT(*) AS a, SUM(person_id * COALESCE(best_face_id, 0)) AS b FROM persons",
+        "SELECT COUNT(*) AS a, SUM(face_id) AS b, SUM(face_id * face_id % 1000003) AS c FROM excluded_faces",
+    ):
+        try:
+            row = db.query_one(sql)
+            parts.append("|".join(str(row[k]) for k in row.keys()) if row is not None else "-")
+        except Exception:  # noqa: BLE001 — таблицы нет в старой базе
+            parts.append("-")
+    return hashlib.sha256("#".join(parts).encode()).hexdigest()[:12]
+
+
 def merge_candidates(db: Database, *, after: Optional[list] = None, limit: int = 20) -> dict[str, Any]:
     """«Возможно один человек»: пары персон, чьи лица похожи (кластер мог разбить человека).
 
     По паре персон — одна строка (самая похожая пара лиц), пока человек не решил.
+
+    Вид пары (``kind``) — снимок на момент поиска: пара «одна персона» (same_person / near_identical),
+    чьи лица потом разошлись по разным персонам (разделение, перекластеризация), — тоже вопрос «один ли
+    это человек». Персоны, о лицах которых человек уже сказал «разные люди», не предлагаются.
     """
-    where = ["p.kind = 'maybe_same'", "(d.decision IS NULL OR d.decision = 'undone')",
-             "p.person_a IS NOT NULL", "p.person_b IS NOT NULL", "p.person_a != p.person_b"]
+    where = ["p.kind IN ('maybe_same', 'same_person', 'near_identical')",
+             "(d.decision IS NULL OR d.decision = 'undone')",
+             "p.person_a IS NOT NULL", "p.person_b IS NOT NULL", "p.person_a != p.person_b",
+             _NOT_APART]
     params: list[Any] = []
     if after:
         where.append("(best.sim < ? OR (best.sim = ? AND best.pair_id > ?))")
@@ -273,10 +318,10 @@ def merge_candidates(db: Database, *, after: Optional[list] = None, limit: int =
                                       ORDER BY p.similarity DESC) AS rn
               FROM v_face_pairs p
               LEFT JOIN face_dup_decisions d ON d.pair_id = p.pair_id AND d.superseded_by IS NULL
-             WHERE {' AND '.join(where[:5])}
+             WHERE {' AND '.join(where[:6])}
         ), best AS (SELECT * FROM ranked WHERE rn = 1)
         SELECT p.* FROM best JOIN v_face_pairs p ON p.pair_id = best.pair_id
-         {('WHERE ' + where[5]) if len(where) > 5 else ''}
+         {('WHERE ' + where[6]) if len(where) > 6 else ''}
          ORDER BY best.sim DESC, best.pair_id LIMIT ?
         """,
         (*params, int(limit)),
