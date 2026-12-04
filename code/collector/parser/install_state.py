@@ -6,7 +6,8 @@
 * профиль: ``--profile`` → ``install.json`` → ``analysis_settings.json`` → ``max``
   (как у анализа по умолчанию);
 * группы — по профилю: ``fast`` — база + analysis; ``balanced`` / ``max`` — ещё
-  analysis-full (torch: CLIP, FaceNet, FairFace, CR-FIQA);
+  analysis-full (torch: CLIP, FaceNet, FairFace, CR-FIQA); профиль анализа из дашборда
+  (``analysis_settings.json``) другой — группы обоих профилей (иначе его модели не встанут);
 * ``--with dev`` / ``--without analysis`` поверх профиля, запоминаются.
 
 Модуль только на стандартной библиотеке: им пользуется обновление до установки
@@ -121,6 +122,11 @@ def resolve_choice(*, profile: Optional[str] = None, with_groups: Optional[Seque
     extra = list(with_groups) if with_groups is not None else list(state.get("with") or [])
     minus = list(without_groups) if without_groups is not None else list(state.get("without") or [])
     groups = set(PROFILE_GROUPS[chosen]) | set(extra) | {"base"}
+    active = analysis_profile_setting()
+    if profile is None and active and active != chosen:
+        # профиль анализа переключили в дашборде (max), а установка помнит fast: модели max без torch не
+        # скачаются и не запустятся — ставим библиотеки обоих профилей
+        groups |= set(PROFILE_GROUPS[active])
     for group in extra:  # --with analysis-full тянет analysis
         dep = _DEPENDS.get(group)
         while dep:
@@ -132,6 +138,7 @@ def resolve_choice(*, profile: Optional[str] = None, with_groups: Optional[Seque
     groups -= removed
     return {
         "profile": chosen,
+        "analysis_profile": active or chosen,
         "groups": _ordered(groups),
         "with": _ordered(extra),
         "without": _ordered(minus),

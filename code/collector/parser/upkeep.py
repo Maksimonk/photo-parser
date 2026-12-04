@@ -122,15 +122,24 @@ def code_signature(root: str = PROJECT_ROOT) -> str:
 # --- что сейчас идёт -------------------------------------------------------------------------
 
 
-def busy_reason() -> Optional[str]:
-    """Почему перезапускать нельзя: сбор, анализ, задача «Управления», синхронизация окружения."""
+def busy_reason(*, include_env_sync: bool = True) -> Optional[str]:
+    """Почему перезапускать нельзя: сбор, бесконечный парсинг, анализ, задача «Управления», синхронизация
+    окружения (``include_env_sync=False`` — без неё: так спрашивает сама синхронизация)."""
     from .analysis_background import follow_lock_path
     from .locks import is_locked
 
-    for path, why in ((config.collector_lock_path(), "идёт сбор"),
-                      (config.analysis_lock_path(), "идёт анализ"),
-                      (follow_lock_path(), "идёт фоновый анализ"),
-                      (envsync.lock_path(), "идёт синхронизация окружения")):
+    checks = [(config.collector_lock_path(), "идёт сбор"),
+              (config.analysis_lock_path(), "идёт анализ"),
+              (follow_lock_path(), "идёт фоновый анализ")]
+    try:
+        from .monitor import lock_path as monitor_lock
+
+        checks.append((monitor_lock(), "идёт бесконечный парсинг"))
+    except Exception:  # noqa: BLE001
+        pass
+    if include_env_sync:
+        checks.append((envsync.lock_path(), "идёт синхронизация окружения"))
+    for path, why in checks:
         if is_locked(path):
             return why
     from .locks import any_collecting
@@ -317,6 +326,7 @@ def ensure_environment(log: Optional[Callable[[str], None]] = None) -> None:
     if os.environ.get(UPKEEP_SWITCH, "1") == "0":
         return
     try:
-        envsync.ensure(log=log or (lambda text: print(text, flush=True)))
+        # библиотеки эта команда сейчас загрузит сама (сбор, анализ): pip под ней — не сейчас, а в простое
+        envsync.ensure(log=log or (lambda text: print(text, flush=True)), skip_packages=True)
     except Exception:  # noqa: BLE001 — проверка окружения не мешает работе команды
         pass
