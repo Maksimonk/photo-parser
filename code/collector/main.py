@@ -1057,6 +1057,9 @@ def _run_capture_locked(args, images, runs, links) -> int:
         humanize=getattr(args, "humanize", True) is not False,
         downloader=downloader,
         video_mode=getattr(args, "video_mode", None) or "ignore",
+        # докачка в браузере: бюджет на страницу (остаток — фоновому загрузчику), 0 — без лимита
+        in_page_budget_s=(30 if getattr(args, "in_page_budget_s", None) is None
+                          else int(args.in_page_budget_s) or None),
     )
 
     def install_popups(page) -> None:
@@ -1380,6 +1383,10 @@ def _run_capture_locked(args, images, runs, links) -> int:
         watchdog.stop()
         holder.close()
 
+    try:
+        capture.close()  # поток записи пойманных тел: дописать до закрытия store
+    except Exception:  # noqa: BLE001
+        pass
     try:
         store.close()
     except Exception as flush_error:  # noqa: BLE001

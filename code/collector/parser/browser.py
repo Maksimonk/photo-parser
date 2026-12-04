@@ -26,6 +26,7 @@ from .humanize.pointer import CURSOR_OVERLAY_JS
 from .humanize.timing import scale_ms
 from .stay import StayOnPage
 from . import scroller
+from . import stopflag
 from .network_capture import NetworkImageCapture
 from .storage import ImageStore
 from .stopkey import pause_keys
@@ -34,7 +35,8 @@ from .tabs import BLOCK_WINDOW_OPEN_JS, install_popup_guard, open_url_in_new_tab
 DEFAULT_VIEWPORT = {"width": 1920, "height": 1080}
 # спекулятивные URL из srcset/ресайза: без потолка 20 с × N легко съедают весь прогон
 MAX_HIRES_CANDIDATES = 150
-# в очередь загрузок со страницы — не больше (каждый URL качается один раз навсегда)
+# в очередь загрузок со страницы — не больше (каждый URL качается один раз навсегда);
+# обрезка — после отсева уже известных базе и после сортировки «настоящие адреса раньше догадок»
 MAX_QUEUED_CANDIDATES = 1000
 # getComputedStyle по каждому узлу DOM — O(N) layout; больше 4000 почти не даёт новых URL
 MAX_BG_STYLE_NODES = 4000
@@ -329,6 +331,7 @@ def adaptive_scroll(
     stay: Optional[StayOnPage] = None,
     known_stop: int = 0,
     report: Optional[dict[str, Any]] = None,
+    candidates: Optional[dict[str, str]] = None,
 ) -> tuple[int, bool]:
     """Крутим ленту, пока приходят новые картинки или растёт страница.
 
@@ -337,8 +340,14 @@ def adaptive_scroll(
     ``known_stop`` (D-097): лента растёт, а ``known_stop`` экранов подряд приходят только уже
     собранные фото (повторы по sha256, ни одного нового) — дальше она уже собрана, стоп.
     0 — правило выключено (прошлый заход не докрутил ленту до конца: крутим глубже).
-    ``report`` — сюда пишется итог: ``reason`` (end / known / limit / left), ``grew`` (лента росла),
+    ``report`` — сюда пишется итог: ``reason`` (end / known / limit / left / stop), ``grew`` (лента росла),
     ``clicks`` («Показать ещё» / «Далее»).
+    ``candidates`` — сюда по ходу прокрутки (раз в 10 шагов и в конце) сливаются кандидаты из DOM
+    (url → вид): ленты выгружают старые карточки, и к концу прокрутки их srcset и ссылок уже нет.
+
+    Прокрутка всегда начинается сверху: карусели и вкладки до неё сдвигают страницу вниз, и
+    картинки выше них (их создаёт скрипт при появлении на экране) иначе не запрашиваются.
+    ``stopflag.requested()`` — выход сразу (``reason=stop``), собранное остаётся.
 
     Останавливаемся, когда idle_rounds подряд ничего нового не появилось
     (лента закончилась) либо сработал лимит по числу прокруток/времени/картинок.
@@ -439,20 +448,40 @@ def adaptive_scroll(
 
     if scroll_step <= 0:
         _safe_emit_hrefs(page, on_hrefs)
+        _collect_candidates_into(page, candidates)
         return 0, False
 
+    # наверх: карусели и скрытые панели до прокрутки увели страницу к себе (scroll_into_view)
+    scroller.reset(page)
+    page.wait_for_timeout(scale_ms(300))
+    last_height = max(last_height, int(scroller.metrics(page).get("height") or 0))
     try_accept_cookies(page, wait_ms=0)
     try_dismiss_auth(page)
     out = report if report is not None else {}
     out.setdefault("clicks", 0)
     out.setdefault("grew", False)
     out["reason"] = "end"
-    saved_prev, dups_prev = len(store.saved), int(getattr(store, "skipped_duplicates", 0) or 0)
+
+    def page_saved() -> int:
+        # новые файлы самой страницы: фоновый загрузчик пишет в тот же store
+        own = getattr(capture, "page_saved", None)
+        return len(store.saved) if own is None else int(own)
+
+    def page_dups() -> int:
+        own = getattr(capture, "page_duplicates", None)
+        return int(getattr(store, "skipped_duplicates", 0) or 0) if own is None else int(own)
+
+    saved_prev, dups_prev = page_saved(), page_dups()
     known_streak = 0  # экранов подряд: лента подгружает, но только уже собранное
     first_height = last_height  # высота не растёт — страница конечная, а не бесконечная лента
     extend_top = 0  # позиция при прошлом продлении: продлеваем, только если прокрутка движется
     at_bottom = False  # прошлый шаг упёрся в дно
     while True:
+        if stopflag.requested():
+            print(f"[*] Стоп прокрутки: просили остановиться (прокруток: {scrolls}) — собранное сохраняю")
+            activity_log("scroll_stop", page.url, f"reason=stop scrolls={scrolls} images={len(store.saved)}")
+            out["reason"] = "stop"
+            break
         if scrolls >= scroll_budget:
             # лимит прокруток — защита от бесконечной ленты; конечную страницу (высота не
             # менялась с начала) долистываем до низа — время всё равно ограничено
@@ -553,12 +582,12 @@ def adaptive_scroll(
 
         if grew:
             out["grew"] = True
-        dups_now = int(getattr(store, "skipped_duplicates", 0) or 0)
-        if count > saved_prev:
+        own_now, dups_now = page_saved(), page_dups()
+        if own_now > saved_prev:
             known_streak = 0
         elif (got_new or grew) and dups_now > dups_prev:
             known_streak += 1
-        saved_prev, dups_prev = count, dups_now
+        saved_prev, dups_prev = own_now, dups_now
         if known_stop and known_streak >= known_stop:
             print(f"[*] Стоп: дальше лента уже собрана — {known_streak} экранов подряд только уже известные фото "
                   f"(прокруток: {scrolls}, картинок: {count})")
@@ -598,6 +627,7 @@ def adaptive_scroll(
         if scrolls % 10 == 0:
             print(f"[*] Прокруток: {scrolls}, картинок: {count}, высота: {height}px")
             _safe_emit_hrefs(page, on_hrefs)
+            _collect_candidates_into(page, candidates)
 
         last_count = seen
         last_height = max(height, last_height)
@@ -611,9 +641,24 @@ def adaptive_scroll(
             dismiss_modals(page)
 
     _safe_emit_hrefs(page, on_hrefs)
+    _collect_candidates_into(page, candidates)
     scroller.reset(page)
     page.wait_for_timeout(scale_ms(500))
     return scrolls, limited
+
+
+def _collect_candidates_into(page, pool: Optional[dict[str, str]]) -> int:
+    """Кандидаты из DOM — в общий словарь страницы (первый вид остаётся). Сбой не мешает прокрутке."""
+    if pool is None:
+        return 0
+    try:
+        found = collect_dom_candidates(page)
+    except Exception:  # noqa: BLE001 — страница в переходе: соберём в следующий раз / в конце
+        return 0
+    before = len(pool)
+    for url, kind in found:
+        pool.setdefault(url, kind)
+    return len(pool) - before
 
 
 AUTH_SKIP_LABELS = (
@@ -1345,6 +1390,8 @@ def advance_social_slides(
     idle = 0
     limit = MAX_STORY_STEPS if stories else MAX_ALBUM_SLIDES
     for _ in range(limit):
+        if stopflag.requested():
+            break
         try_dismiss_auth(page)
         try:
             now = page.url or ""
@@ -1470,6 +1517,8 @@ def advance_carousel_bullets(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE
             continue
         idle = 0
         for bi in range(1, min(count, MAX_SLIDE_STEPS * 3)):
+            if stopflag.requested():
+                break
             bullet = bullets.nth(bi)
             try:
                 if in_viewport_only and not _in_viewport(bullet):
@@ -1543,6 +1592,8 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
             continue
         idle = 0
         for _ in range(MAX_SLIDE_STEPS):
+            if stopflag.requested():
+                break
             try:
                 if _control_disabled(btn):
                     break
@@ -1661,7 +1712,7 @@ def click_load_more(
     """
     clicked = 0
     idle = 0
-    while clicked < max_clicks:
+    while clicked < max_clicks and not stopflag.requested():
         try:
             found = int(page.evaluate(_MARK_LOAD_MORE_JS) or 0)
         except Exception:  # noqa: BLE001
@@ -1747,6 +1798,8 @@ def reveal_hidden_panels(page, store=None, *, pause_ms: int = REVEAL_PAUSE_MS,
         n = 0
     seen: set[str] = set()
     for i in range(min(n, max_clicks)):
+        if stopflag.requested():
+            break
         try:
             btn = loc.nth(i)
             if not btn.is_visible():
@@ -1929,7 +1982,7 @@ def try_dismiss_auth(page) -> int:
 
 
 def wait_until_quiet(page, capture: NetworkImageCapture, quiet_ms: int = 2500,
-                     max_ms: int = 20000) -> None:
+                     max_ms: int = 20000, min_ms: int = 0) -> None:
     """Ждать, пока страница затихнет: ``quiet_ms`` без новых ответов и без запросов
     картинок в полёте (реклама и lazy-load подтягиваются не сразу).
 
@@ -1937,6 +1990,8 @@ def wait_until_quiet(page, capture: NetworkImageCapture, quiet_ms: int = 2500,
     фоновый загрузчик, и раньше каждая его загрузка сбрасывала ожидание браузера.
     Медленная картинка в полёте теперь держит ожидание (раньше его мог закончить
     случайный тихий промежуток), а пустая страница отпускается через ``quiet_ms``.
+    ``min_ms`` — не раньше (пауза «дать странице подумать» внутри того же ожидания),
+    ``max_ms`` — не дольше. Просьба остановиться (``stopflag``) — выход сразу.
     """
     step = 100
     waited = 0
@@ -1944,7 +1999,9 @@ def wait_until_quiet(page, capture: NetworkImageCapture, quiet_ms: int = 2500,
     last = getattr(capture, "responses", None)
     if last is None:  # старый объект без счётчиков (тесты-подделки)
         last = len(capture.store.saved)
-    while waited < max_ms:
+    while waited < max(max_ms, min_ms):
+        if stopflag.requested():
+            return
         page.wait_for_timeout(step)
         waited += step
         current = getattr(capture, "responses", None)
@@ -1953,7 +2010,7 @@ def wait_until_quiet(page, capture: NetworkImageCapture, quiet_ms: int = 2500,
         busy = capture.inflight() if hasattr(capture, "inflight") else 0
         if current == last and busy == 0:
             stable_for += step
-            if stable_for >= quiet_ms:
+            if stable_for >= quiet_ms and waited >= min_ms:
                 return
         else:
             stable_for = 0
@@ -1969,6 +2026,13 @@ LAZY_URL_ATTRS = (
 LAZY_SRCSET_ATTRS = ("srcset", "data-srcset", "data-lazy-srcset")
 # у любого элемента: фон, который проставит скрипт ленивой загрузки
 LAZY_BG_ATTRS = ("data-bg", "data-background", "data-background-image", "data-bg-src")
+# галереи с увеличением: у ссылки/блока (не у <img>) — адрес оригинала, без сомнений
+LIGHTBOX_ATTRS = (
+    "data-pswp-src", "data-zoom-image", "data-zoom-src", "data-full-src", "data-hi-res-src",
+    "data-large_image", "data-download-url", "data-lg-src", "data-big", "data-src-full",
+)
+# общие имена (data-src у <div> бывает и HTML-кусок, и видео): только если похоже на файл картинки
+LIGHTBOX_LOOSE_ATTRS = ("data-src", "data-full", "data-original", "data-large", "data-image", "data-href")
 
 # Сбор кандидатов из DOM. Возвращает пары [url, вид]; вид нужен для статистики
 # и для очереди загрузок. Разбор srcset — по алгоритму HTML: URL идёт до пробела,
@@ -2063,9 +2127,38 @@ _DOM_CANDIDATES_JS = r"""(opts) => {
       for (const el of root.querySelectorAll('[' + attr + ']')) push(el.getAttribute(attr), 'data-bg');
     }
   }
+  const imgExt = /\.(jpe?g|png|webp|gif|avif|bmp|tiff?|heic)(\?|#|$)/i;
+  const originalPath = /download|original|\/orig\/|fullsize|full[-_]?size|\/full\/|\/raw\/|\/uploads?\/|\/media\/|\/storage\/|\/files?\//i;
   for (const a of document.querySelectorAll('a[href]')) {
     const href = a.getAttribute('href') || '';
-    if (/\.(jpe?g|png|webp|gif|avif|bmp|tiff?)(\?|#|$)/i.test(href)) push(href, 'href-original');
+    if (imgExt.test(href)) push(href, 'href-original');
+    // ссылка без расширения вокруг миниатюры (/api/download/…, /media/123/original): догадка,
+    // в очередь — в самом конце (на сайте без таких оригиналов загрузчик быстро перестанет гадать)
+    else if (originalPath.test(href) && a.querySelector('img')) push(href, 'href-link');
+  }
+  // галереи с увеличением (lightbox): оригинал в атрибуте ссылки/блока, а не в <img>
+  // PhotoSwipe (data-pswp-src, href с data-pswp-width), Fancybox/lightGallery (data-src у <a>/<div>),
+  // zoom-плагины (data-zoom-image), «полный размер» (data-full, data-original, data-large…)
+  for (const root of roots) {
+    for (const attr of opts.lightboxAttrs) {
+      for (const el of root.querySelectorAll('[' + attr + ']')) {
+        if (el.tagName === 'IMG') continue;  // у <img> — уже выше
+        push(el.getAttribute(attr), 'lightbox');
+      }
+    }
+    for (const attr of opts.lightboxLooseAttrs) {
+      for (const el of root.querySelectorAll('[' + attr + ']')) {
+        if (/^(IMG|IFRAME|SCRIPT|VIDEO|AUDIO|SOURCE|TRACK)$/.test(el.tagName)) continue;
+        const v = el.getAttribute(attr) || '';
+        // data-src у <div> бывает и HTML-кусок / видео: берём только похожее на файл картинки
+        if (/\.(mp4|webm|m3u8|mpd|mov|html?|php)(\?|#|$)/i.test(v)) continue;
+        if (imgExt.test(v) || originalPath.test(v)) push(v, 'lightbox');
+      }
+    }
+    for (const a of root.querySelectorAll('a[data-pswp-width], a[data-size], a[data-fancybox], a[data-lightbox], a[rel^="lightbox"]')) {
+      const href = a.getAttribute('href') || '';
+      if (href && !href.startsWith('#')) push(href, imgExt.test(href) ? 'lightbox' : 'href-link');
+    }
   }
   const metaSel = [
     'meta[property="og:image"]', 'meta[property="og:image:url"]', 'meta[property="og:image:secure_url"]',
@@ -2121,6 +2214,8 @@ def collect_dom_candidates(page) -> list[tuple[str, str]]:
             "urlAttrs": list(LAZY_URL_ATTRS),
             "srcsetAttrs": list(LAZY_SRCSET_ATTRS),
             "bgAttrs": list(LAZY_BG_ATTRS),
+            "lightboxAttrs": list(LIGHTBOX_ATTRS),
+            "lightboxLooseAttrs": list(LIGHTBOX_LOOSE_ATTRS),
             "maxBgNodes": MAX_BG_STYLE_NODES,
             "maxShadowScan": 20000,
         },
@@ -2252,9 +2347,11 @@ def _enqueue_videos(page, capture: NetworkImageCapture, downloader, page_url: st
 # Догрузка кандидатов самим браузером в текущей вкладке: new Image() с пулом.
 # Сеть браузера (его TLS, HTTP/2, cookies) — защиты вроде Akamai, которые «вешают»
 # не-браузерные клиенты, её пропускают. Тело ловит NetworkImageCapture.
+# ``budgetMs`` — после этого новые не начинаются (останутся без ответа — фоновому загрузчику).
 _LOAD_IN_PAGE_JS = """
-async ({urls, ms, parallel}) => {
+async ({urls, ms, parallel, budgetMs}) => {
   const out = {};
+  const t0 = Date.now();
   let next = 0;
   const one = (u) => new Promise((resolve) => {
     const img = new Image();
@@ -2268,13 +2365,15 @@ async ({urls, ms, parallel}) => {
       out[u] = result;
       resolve();
     };
-    const timer = setTimeout(() => finish('timeout'), ms);
+    const left = budgetMs ? Math.max(1, budgetMs - (Date.now() - t0)) : ms;
+    const timer = setTimeout(() => finish('timeout'), Math.min(ms, left));
     img.onload = () => finish('load');
     img.onerror = () => finish('error');
     img.src = u;
   });
   const worker = async () => {
     while (next < urls.length) {
+      if (budgetMs && Date.now() - t0 >= budgetMs) return;
       const u = urls[next++];
       await one(u);
     }
@@ -2284,50 +2383,116 @@ async ({urls, ms, parallel}) => {
 }
 """
 
+# одновременно в браузере: по темпу домена (фоновый загрузчик учит его AIMD), не больше этого
 IN_PAGE_PARALLEL = 16
+IN_PAGE_PARALLEL_DEFAULT = 4
 IN_PAGE_CHUNK = 48
 IN_PAGE_PER_IMAGE_MS = 30000
+# бюджет докачки в браузере на страницу (решение владельца 4.12.2026): остальное — фоновому
+# загрузчику; настройка in_page_budget_s
+IN_PAGE_BUDGET_SECONDS = 30
+# домен после 429/503/капчи «одна страница за раз» (sites.solo_since) — и в браузере по одной
+SOLO_RECENT_SECONDS = 12 * 3600
+
+
+def in_page_parallel(downloader, page_url: str) -> int:
+    """Сколько картинок браузер качает одновременно: темп домена страницы, а не фиксированные 16."""
+    from .urls import normalize_domain
+
+    domain = normalize_domain(page_url) or ""
+    conc: Optional[int] = None
+    throttle = getattr(downloader, "throttle", None)
+    if throttle is not None and domain:
+        try:
+            state = throttle.snapshot().get(domain)
+        except Exception:  # noqa: BLE001
+            state = None
+        if state:
+            conc = int(state.get("concurrency") or 0) or None
+        if conc is None:
+            conc = int(getattr(throttle, "start_concurrency", 0) or 0) or None
+    conc = conc or IN_PAGE_PARALLEL_DEFAULT
+    repo = getattr(downloader, "repo", None)
+    db = getattr(repo, "db", None)
+    if db is not None and domain:
+        try:
+            row = db.query_one("SELECT solo_since FROM sites WHERE domain = ?", (domain,))
+            if row is not None and row["solo_since"] and float(row["solo_since"]) >= time.time() - SOLO_RECENT_SECONDS:
+                conc = 1
+        except Exception:  # noqa: BLE001 — старая схема / база занята: темп загрузчика
+            pass
+    return max(1, min(IN_PAGE_PARALLEL, int(conc)))
 
 
 def load_in_page(page, capture: NetworkImageCapture, urls: list[str], *,
                  per_image_ms: int = IN_PAGE_PER_IMAGE_MS,
-                 parallel: int = IN_PAGE_PARALLEL) -> list[str]:
+                 parallel: int = IN_PAGE_PARALLEL,
+                 budget_s: Optional[float] = None,
+                 progress: Optional[dict[str, Any]] = None) -> list[str]:
     """Докачать кандидатов браузером в этой же вкладке. Вернуть то, что не вышло.
 
     До ``per_image_ms`` на картинку, ``parallel`` одновременно; готовая сразу
-    уступает место следующей. Отдаются фоновому загрузчику только оборванные по
-    времени и не пойманные перехватом; ``error`` (404, HTML вместо картинки) — нет.
-    Порция целиком без единой картинки — сайт браузеру не отдаёт, дальше не ждём.
+    уступает место следующей. Отдаются фоновому загрузчику оборванные по
+    времени, не начатые (бюджет ``budget_s`` на всю докачку, просьба остановиться)
+    и не пойманные перехватом; ``error`` (404, HTML вместо картинки) — нет.
+    Порция, где больше половины — таймауты, а не одна картинка не пришла, — сайт
+    браузеру не отдаёт, дальше не ждём. ``progress["errors"]`` — адреса с ``error``
+    (вызывающему: если вкладка умерла посреди докачки, остаток он ставит в очередь сам).
     """
+    errors: set[str] = progress.setdefault("errors", set()) if progress is not None else set()
     leftovers: list[str] = []
     loaded_urls: list[str] = []
     total = len(urls)
     loaded = failed = 0
+    parallel = max(1, int(parallel))
+    chunk_size = max(8, min(IN_PAGE_CHUNK, parallel * 3))
     started = time.monotonic()
-    for start in range(0, total, IN_PAGE_CHUNK):
-        chunk = urls[start:start + IN_PAGE_CHUNK]
+    deadline = started + float(budget_s) if budget_s else None
+    start = 0
+    while start < total:
+        if stopflag.requested():
+            print(f"[*] Докачка в браузере: просили остановиться — остаток {total - start} фоновому загрузчику")
+            break
+        left_ms: Optional[int] = None
+        if deadline is not None:
+            left_ms = int((deadline - time.monotonic()) * 1000)
+            if left_ms <= 0:
+                print(f"[*] Докачка в браузере: бюджет {budget_s:.0f} с исчерпан — остаток {total - start} "
+                      "фоновому загрузчику (адрес страницы и cookies сайта — с ним)")
+                activity_log("in_page_budget", getattr(capture, "page_url", ""),
+                             f"budget={budget_s:.0f}s left={total - start}", level="info")
+                break
+        chunk = urls[start:start + chunk_size]
+        ms = per_image_ms if left_ms is None else max(1, min(per_image_ms, left_ms))
         try:
-            result = page.evaluate(_LOAD_IN_PAGE_JS,
-                                   {"urls": chunk, "ms": per_image_ms, "parallel": parallel}) or {}
+            result = page.evaluate(_LOAD_IN_PAGE_JS, {"urls": chunk, "ms": ms, "parallel": parallel,
+                                                      "budgetMs": left_ms or 0}) or {}
         except Exception as exc:  # noqa: BLE001 — вкладка ушла: остаток — загрузчику
             if is_browser_dead(exc):
                 raise
-            leftovers.extend(urls[start:])
             break
-        loaded_urls.extend(u for u in chunk if result.get(u) == "load")
-        ok = sum(1 for u in chunk if result.get(u) == "load")
-        loaded += ok
-        failed += sum(1 for u in chunk if result.get(u) == "error")
+        start += len(chunk)
+        ok = [u for u in chunk if result.get(u) == "load"]
+        bad = [u for u in chunk if result.get(u) == "error"]
+        timeouts = sum(1 for u in chunk if result.get(u) == "timeout")
+        loaded_urls.extend(ok)
+        errors.update(bad)
+        loaded += len(ok)
+        failed += len(bad)
         leftovers.extend(u for u in chunk if result.get(u) not in ("load", "error"))
-        done = min(start + len(chunk), total)
-        print(f"[*] Браузер докачивает: {done}/{total} (есть {loaded}, нет {failed}, "
+        print(f"[*] Браузер докачивает: {start}/{total} (есть {loaded}, нет {failed}, "
               f"не успели {len(leftovers)}) · {time.monotonic() - started:.0f} с", flush=True)
-        if ok == 0 and len(chunk) >= 4 and all(result.get(u) == "timeout" for u in chunk):
+        # таймауты из-за своего бюджета (ms урезан) — не признак сайта
+        if ms >= per_image_ms and len(chunk) >= 4 and timeouts * 2 > len(chunk):
             print("[!] Сайт не отдаёт картинки браузеру — остаток фоновому загрузчику")
-            leftovers.extend(urls[start + len(chunk):])
             break
-    # ответы приходят событиями: дать перехвату дописать тела
-    wait_until_quiet(page, capture, quiet_ms=500, max_ms=5000)
+    leftovers.extend(urls[start:])
+    if loaded_urls:
+        # ответы приходят событиями: дать перехвату дописать тела
+        wait_until_quiet(page, capture, quiet_ms=500, max_ms=5000)
+    drain = getattr(capture, "drain", None)
+    if drain is not None:
+        drain()
     # загрузилось, но перехват не сохранил (тело вытеснено из буфера браузера) — загрузчику
     leftovers.extend(u for u in loaded_urls if u not in capture.seen_urls)
     return list(dict.fromkeys(leftovers))
@@ -2377,6 +2542,42 @@ def fetch_hires_candidates(page, urls: list[str], store: ImageStore, page_url: s
                 except Exception:  # noqa: BLE001
                     pass
     return saved
+
+
+# ожидание networkidle (реклама и счётчики часто не дают ему наступить)
+NETWORKIDLE_MS = 15000
+NETWORKIDLE_MAX_MS = 30000
+# множитель тайм-аутов при перегрузке сети (tabs_pace.congestion) — не больше
+TIMEOUT_FACTOR_MAX = 3.0
+# тайм-аут перехода с множителем — не дольше (сторож страницы всё равно ограничивает её целиком)
+NAV_TIMEOUT_MAX_MS = 180000
+
+
+def congestion_timeout_factor() -> float:
+    """Во сколько раз удлинить тайм-ауты загрузки: ``tabs_pace.congestion()`` (1.0…3.0).
+
+    Нет функции / сбой — 1.0. «Тишина сети» и settle_ms не растягиваются: у них свой потолок."""
+    from . import tabs_pace
+
+    probe = getattr(tabs_pace, "congestion", None)
+    if probe is None:
+        return 1.0
+    try:
+        state = probe() or {}
+        factor = float(state.get("timeout_factor") or 1.0)
+    except Exception:  # noqa: BLE001 — файл темпа занят/битый: без множителя
+        return 1.0
+    if factor != factor:  # NaN
+        return 1.0
+    return max(1.0, min(TIMEOUT_FACTOR_MAX, factor))
+
+
+def scaled_timeout_ms(base_ms: int, factor: float, *, cap_ms: int = NAV_TIMEOUT_MAX_MS) -> int:
+    """Тайм-аут × множитель, но не меньше исходного и не больше ``cap_ms``."""
+    base = int(base_ms or 0)
+    if base <= 0:
+        return base
+    return max(base, min(int(cap_ms), int(base * max(1.0, float(factor)))))
 
 
 def _run_capture_on_page(page, url: str, store: ImageStore, capture: NetworkImageCapture,
@@ -2464,19 +2665,28 @@ def _capture_page(
     confirm_extend: Optional[ConfirmExtend] = None,
     downloader=None,
     video_mode: str = "ignore",
+    in_page_budget_s: Optional[float] = IN_PAGE_BUDGET_SECONDS,
 ):
     print(f"[*] Открываю: {url}")
     activity_log("page_open", url)
+    begin = getattr(capture, "begin_page", None)
+    if begin is not None:
+        begin(url)  # адрес для новой вкладки и снятие паузы прошлой страницы (stay.py)
     response = None
     from . import tabs_pace
 
     timing = tabs_pace.begin_page()  # скорость загрузки — для подбора числа вкладок (D-101)
+    # сеть не успевает (до 100 вкладок): страницу не сбрасываем по тайм-ауту, а дожидаемся загрузки
+    factor = congestion_timeout_factor()
+    nav_timeout_ms = scaled_timeout_ms(timeout_ms, factor)
+    if factor > 1.0:
+        print(f"[*] Сеть перегружена: тайм-ауты загрузки ×{factor:.1f} ({nav_timeout_ms // 1000} с)")
     try:
         if new_tab:
             page = open_url_in_new_tab(
                 page,
                 url,
-                timeout_ms=timeout_ms,
+                timeout_ms=nav_timeout_ms,
                 on_created=capture.attach if attach else None,
             )
             response = getattr(page, "_parser_nav_response", None)
@@ -2484,7 +2694,7 @@ def _capture_page(
             if attach:
                 capture.attach(page)
             # вперёд не выводим (D-087): окно сбора не всплывает поверх других программ
-            response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            response = page.goto(url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
     except Exception as e:  # noqa: BLE001
         timing.timeout = tabs_pace.is_timeout(e)
         report(
@@ -2520,13 +2730,14 @@ def _capture_page(
 
     grab_title()
     try:
-        page.wait_for_load_state("load", timeout=timeout_ms)
+        page.wait_for_load_state("load", timeout=nav_timeout_ms)
         tabs_pace.mark("load")  # всё загружено: картинки, стили, скрипты
     except Exception:  # noqa: BLE001
         pass
     grab_title()
     try:
-        page.wait_for_load_state("networkidle", timeout=15000)
+        page.wait_for_load_state("networkidle", timeout=scaled_timeout_ms(NETWORKIDLE_MS, factor,
+                                                                          cap_ms=NETWORKIDLE_MAX_MS))
         tabs_pace.mark("idle")
     except Exception:  # noqa: BLE001
         pass
@@ -2587,8 +2798,10 @@ def _capture_page(
         _safe_emit_hrefs(page, on_hrefs)
 
     if settle_ms > 0:
-        print(f"[*] Даю странице догрузиться {settle_ms} ms …")
-        page.wait_for_timeout(settle_ms)
+        # settle_ms — потолок (решение владельца 4.12.2026): ждём, пока сеть затихнет, но не дольше
+        print(f"[*] Жду, пока страница догрузится (не дольше {settle_ms} ms) …")
+        wait_until_quiet(page, capture, quiet_ms=max(100, min(quiet_ms or settle_ms, settle_ms)),
+                         max_ms=settle_ms)
         grab_title()
         try_accept_cookies(page, wait_ms=0)
         try_dismiss_auth(page)
@@ -2597,6 +2810,9 @@ def _capture_page(
             stay.check()
         _safe_emit_hrefs(page, on_hrefs)
 
+    # кандидаты из DOM по ходу прокрутки: ленты выгружают старые карточки (url → вид)
+    dom_pool: dict[str, str] = {}
+    stopped = False
     if scroll:
         def page_shape() -> tuple[int, int, int]:
             try:
@@ -2625,12 +2841,14 @@ def _capture_page(
                 stay=stay,
                 known_stop=known_stop,
                 report=feed_report,
+                candidates=dom_pool,
             )
             feed_scrolls += done_scrolls
-            if feed_report.get("reason") == "known":
+            if feed_report.get("reason") in ("known", "stop"):
                 feeds.record(feed_db, url, feed_report, scrolls=feed_scrolls,
                              new_images=len(store.saved) - feed_saved0)
-                break  # дальше уже собрано — второй проход не нужен
+                stopped = feed_report.get("reason") == "stop"
+                break  # дальше уже собрано / просили остановиться — второй проход не нужен
             shape_scrolled = page_shape()
             if stay.check():
                 continue  # вернулись на страницу — следующий проход прокрутки
@@ -2642,12 +2860,13 @@ def _capture_page(
             stay.check()
             wait_until_quiet(page, capture, quiet_ms=quiet_ms)
             _safe_emit_hrefs(page, on_hrefs)
-            if limited or i == scroll_passes or page_shape() == shape_scrolled:
+            shape_now = page_shape()
+            if limited or i == scroll_passes or shape_now == shape_scrolled:
                 feeds.record(feed_db, url, feed_report, scrolls=feed_scrolls,
                              new_images=len(store.saved) - feed_saved0)
             if limited:
                 break
-            if i < scroll_passes and page_shape() == shape_scrolled:
+            if i < scroll_passes and shape_now == shape_scrolled:
                 # после прокрутки ничего не догрузилось (высота, картинки, сохранённое) — второй проход
                 # прошёл бы по тому же самому (D-083: тратило время)
                 print("[*] Скролл: повторный проход не нужен — после прокрутки ничего не догрузилось")
@@ -2659,13 +2878,19 @@ def _capture_page(
             click_load_more(page, store, on_hrefs=on_hrefs, humanize=motion)
         stay.check()
         _safe_emit_hrefs(page, on_hrefs)
+    stopped = stopped or stopflag.requested()
 
-    if wait_ms > 0:
-        print(f"[*] Пауза {wait_ms} ms …")
-        page.wait_for_timeout(wait_ms)
-    wait_until_quiet(page, capture, quiet_ms=quiet_ms)
-    stay.check()
+    if stopped:
+        # остановка: не ждём «тишины» целиком — только то, что уже в полёте (до 3 с)
+        wait_until_quiet(page, capture, quiet_ms=300, max_ms=3000)
+    else:
+        if wait_ms > 0:
+            print(f"[*] Пауза {wait_ms} ms и тишина сети …")
+        # wait_ms — нижняя граница внутри того же ожидания тишины (раньше: пауза, потом ещё ожидание)
+        wait_until_quiet(page, capture, quiet_ms=quiet_ms, min_ms=wait_ms)
+        stay.check()
     _safe_emit_hrefs(page, on_hrefs)
+    _drain_capture(capture)
     print(f"[*] После загрузки страницы собрано: {len(store.saved)}")
     activity_log(
         "page_done",
@@ -2681,44 +2906,23 @@ def _capture_page(
 
     print("[*] Ищу максимальные варианты (srcset / без resize-параметров) …")
     try:
-        dom_candidates = collect_dom_candidates(page)
+        for found_url, kind in collect_dom_candidates(page):
+            dom_pool.setdefault(found_url, kind)
     except Exception as e:  # noqa: BLE001 — DOM уже разобран, картинки собраны
         if is_browser_dead(e):
+            _hand_over_body_lost(capture, downloader, page, None, store)
             raise
         report("srcset", url, f"{type(e).__name__}: {e}")
-        dom_candidates = []
-    raw_candidates = [u for u, _kind in dom_candidates]
-    candidates = [u for u in upgrade_candidates(raw_candidates) if u not in capture.seen_urls]
+    lost_here = _hand_over_body_lost(capture, downloader, page, url, store)
+    kinds = {u: BODY_LOST_KIND for u in lost_here}
+    for found_url, kind in dom_pool.items():
+        kinds.setdefault(found_url, kind)
+    candidates = order_candidates(kinds, capture.seen_urls)
     if downloader is not None:
-        candidates = candidates[:MAX_QUEUED_CANDIDATES]
-        try:
-            # уже скачанное/отбракованное раньше (значки и логотипы оформления сайта
-            # повторяются на каждой странице) — ни браузер, ни фон заново не грузят
-            seen_before = downloader.repo.known(candidates)
-        except Exception:  # noqa: BLE001 — проверка не обязательна для сбора
-            seen_before = set()
-        if seen_before:
-            candidates = [u for u in candidates if u not in seen_before]
-            print(f"[*] Уже известны базе, не докачиваю: {len(seen_before)}")
-        if candidates:
-            # сначала сам браузер, в этой же вкладке и параллельно: его сеть пропускают
-            # защиты, которые «вешают» не-браузерные клиенты; остаток — фоновому HTTP-пулу
-            print(f"[*] Докачиваю найденное в DOM в браузере: {len(candidates)} "
-                  f"(до {IN_PAGE_PER_IMAGE_MS // 1000} с на фото, {IN_PAGE_PARALLEL} одновременно)")
-            candidates = load_in_page(page, capture, candidates)
-        kinds = dict(dom_candidates)
-        pairs = [(u, kinds.get(u, "speculative")) for u in candidates]
-        try:
-            cookies = page.context.cookies()
-        except Exception:  # noqa: BLE001
-            cookies = []
-        added = downloader.enqueue(pairs, page_url=url, run_id=store.run_no, cookies=cookies)
-        if pairs:
-            print(f"[*] Фоновому загрузчику: {added} новых из {len(pairs)} не докачанных браузером")
+        _queue_page_candidates(page, capture, downloader, store, url, candidates, kinds,
+                               budget_s=in_page_budget_s, skip_browser=stopped)
         if video_mode == "frames":
             _enqueue_videos(page, capture, downloader, url, store.run_no)
-        if added:
-            activity_log("hires_queued", url, f"added={added} candidates={len(pairs)}")
     else:
         if len(candidates) > MAX_HIRES_CANDIDATES:
             print(f"[*] Кандидатов {len(candidates)}, беру первые {MAX_HIRES_CANDIDATES}")
@@ -2728,9 +2932,141 @@ def _capture_page(
         print(f"[*] Догружено крупных версий: {extra}")
         if extra:
             activity_log("hires", url, f"extra={extra} candidates={len(candidates)}")
-    wait_until_quiet(page, capture, quiet_ms=quiet_ms)
     _safe_emit_hrefs(page, on_hrefs)
+    _drain_capture(capture)
+    if stopped:
+        from .outcomes import StopRequested
+
+        # страница прервана: собранное записано, кандидаты — в очереди загрузок; ссылка вернётся
+        # в очередь обхода (StopRequested), а не станет «готово» с недокрученной лентой
+        raise StopRequested("остановка: страница прервана, собранное сохранено")
     return page
+
+
+# вид в очереди загрузок для фото, чьё тело браузер поймал, но не смог прочитать
+BODY_LOST_KIND = "capture-retry"
+# порядок кандидатов: настоящие адреса (оригиналы, srcset, src) раньше догадок
+_KIND_RANK = {
+    BODY_LOST_KIND: 0, "lightbox": 0, "href-original": 1,
+    "img:srcset": 2, "source": 2, "noscript:srcset": 2,
+    "href-link": 8, "speculative": 9,
+}
+# в очереди загрузок: ссылка без расширения вокруг миниатюры — та же «догадка об оригинале»
+# (downloader.GUESS_KINDS: на домене без попаданий загрузчик перестаёт гадать)
+_QUEUE_KIND = {"href-link": "href-original"}
+
+
+def _kind_rank(kind: str) -> int:
+    return _KIND_RANK.get(kind, 3)
+
+
+def order_candidates(kinds: dict[str, str], seen: Any = ()) -> list[str]:
+    """Кандидаты по порядку: настоящие адреса со страницы (по виду), потом догадки «оригинала»
+    (``upgrade_candidates``), в самом конце — ссылки без расширения вокруг миниатюр.
+    Уже пойманные перехватом — мимо. ``kinds`` дополняется видом ``speculative`` для догадок."""
+    real = sorted(kinds, key=lambda u: _kind_rank(kinds[u]))  # sorted устойчив: порядок DOM внутри вида
+    guesses = [u for u in upgrade_candidates([u for u in real if kinds[u] != "href-link"]) if u not in kinds]
+    for u in guesses:
+        kinds[u] = "speculative"
+    ordered = [u for u in real if kinds[u] != "href-link"]
+    ordered += guesses
+    ordered += [u for u in real if kinds[u] == "href-link"]
+    return [u for u in dict.fromkeys(ordered) if u not in seen]
+
+
+def _drain_capture(capture, timeout: float = 60.0) -> None:
+    drain = getattr(capture, "drain", None)
+    if drain is not None and not drain(timeout):
+        print(f"[!] Запись пойманных картинок не успела за {timeout:.0f} с — допишется в фоне")
+
+
+def _page_cookies(page) -> list:
+    try:
+        return page.context.cookies()
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _hand_over_body_lost(capture, downloader, page, page_url: Optional[str], store) -> list[str]:
+    """Фото с непрочитанным телом. Своей страницы (``page_url``) — вернуть вызывающему (сначала
+    браузер, остаток — загрузчику); чужих (поздние ответы прошлой вкладки) — сразу в очередь загрузок
+    с их страницей как referer. Без загрузчика чужие — как раньше, failed в истории."""
+    take = getattr(capture, "take_body_lost", None)
+    if take is None:
+        return []
+    lost = take()
+    mine = [u for u, p in lost.items() if page_url is not None and p == page_url]
+    others: dict[str, list[str]] = {}
+    for u, p in lost.items():
+        if page_url is None or p != page_url:
+            others.setdefault(p, []).append(u)
+    for referer, group in others.items():
+        if downloader is not None:
+            try:
+                added = downloader.enqueue([(u, BODY_LOST_KIND) for u in group], page_url=referer,
+                                           run_id=store.run_no, cookies=_page_cookies(page))
+                if added:
+                    print(f"[*] Фото, чьё тело браузер не отдал: {added} — фоновому загрузчику")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[!] Не удалось поставить в очередь загрузок {len(group)} фото: {type(exc).__name__}: {exc}")
+        else:
+            for u in group:
+                store.record_failure(url=u, page_url=referer, error="body_lost: тело ответа не прочиталось")
+    return mine
+
+
+def _queue_page_candidates(page, capture, downloader, store, url: str, candidates: list[str],
+                           kinds: dict[str, str], *, budget_s: Optional[float], skip_browser: bool) -> None:
+    """Сначала отсеять известные базе, потом обрезать; браузер докачивает в пределах бюджета;
+    всё, что не поймано, — в очередь загрузок с адресом страницы и cookies сайта (в т. ч. если
+    вкладка умерла посреди докачки или просили остановиться)."""
+    if candidates:
+        try:
+            # уже скачанное/отбракованное раньше (значки и логотипы оформления сайта
+            # повторяются на каждой странице) — ни браузер, ни фон заново не грузят
+            seen_before = downloader.repo.known(candidates)
+        except Exception:  # noqa: BLE001 — проверка не обязательна для сбора
+            seen_before = set()
+        if seen_before:
+            candidates = [u for u in candidates if u not in seen_before]
+            print(f"[*] Уже известны базе, не докачиваю: {len(seen_before)}")
+    if len(candidates) > MAX_QUEUED_CANDIDATES:
+        print(f"[*] Новых кандидатов {len(candidates)}, беру первые {MAX_QUEUED_CANDIDATES} "
+              "(настоящие адреса — раньше догадок; остальное — при следующем визите)")
+        activity_log("candidates_capped", url, f"total={len(candidates)} kept={MAX_QUEUED_CANDIDATES}")
+        candidates = candidates[:MAX_QUEUED_CANDIDATES]
+    progress: dict[str, Any] = {}
+    leftovers = list(candidates)
+    finished = False
+    try:
+        if candidates and not skip_browser and not stopflag.requested():
+            parallel = in_page_parallel(downloader, url)
+            budget = f", не дольше {budget_s:.0f} с" if budget_s else ""
+            # сначала сам браузер, в этой же вкладке и параллельно: его сеть пропускают
+            # защиты, которые «вешают» не-браузерные клиенты; остаток — фоновому HTTP-пулу
+            print(f"[*] Докачиваю найденное в DOM в браузере: {len(candidates)} "
+                  f"(до {IN_PAGE_PER_IMAGE_MS // 1000} с на фото, {parallel} одновременно{budget})")
+            leftovers = load_in_page(page, capture, candidates, parallel=parallel,
+                                     budget_s=budget_s, progress=progress)
+        finished = True
+    finally:
+        if not finished:
+            # вкладка умерла / исключение посреди докачки: не потерять ни одного кандидата
+            _drain_capture(capture, timeout=10.0)
+            errors = progress.get("errors", set())
+            leftovers = [u for u in candidates if u not in capture.seen_urls and u not in errors]
+        pairs = [(u, _QUEUE_KIND.get(kinds.get(u, "speculative"), kinds.get(u, "speculative")))
+                 for u in leftovers]
+        try:
+            added = downloader.enqueue(pairs, page_url=url, run_id=store.run_no, cookies=_page_cookies(page))
+            if pairs:
+                print(f"[*] Фоновому загрузчику: {added} новых из {len(pairs)} не докачанных браузером")
+            if added:
+                activity_log("hires_queued", url, f"added={added} candidates={len(pairs)}")
+        except Exception as exc:  # noqa: BLE001
+            if finished:
+                raise
+            print(f"[!] Не удалось поставить в очередь загрузок {len(pairs)} фото: {type(exc).__name__}: {exc}")
 
 
 def collect_site_links(page) -> list[str]:
