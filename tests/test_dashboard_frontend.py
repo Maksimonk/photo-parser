@@ -253,3 +253,15 @@ def test_control_polls_only_visible_tab():
     assert "document.hidden ? 15000" not in js and "document.hidden ? 60000" not in js
     css = _read("control.html")
     assert "@media (max-width: 760px)" in css and "overflow-x:auto" in css.replace(" ", "")
+
+
+# --- общая панель (nav.js) -------------------------------------------------------------------------
+
+def test_nav_health_indicator_connection_and_hidden_tab():
+    """Самопроверка — по /api/health (нет checks — нет значка); два сбоя подряд — «нет связи»; скрытая вкладка
+    не опрашивает; после обновления страница ждёт перезапуска дашборда (другой pid) и обновляется сама."""
+    js = _read("nav.js")
+    assert '"/api/health"' in js and "Array.isArray(h.checks)" in js
+    assert "fails !== 2" in js and "нет связи с дашбордом" in js
+    assert "document.hidden ? 30000" not in js and "if (!document.hidden) timer = setTimeout(poll" in js
+    assert "waitRestart()" in js and "location.reload()" in js and "обновление прервано" in js
