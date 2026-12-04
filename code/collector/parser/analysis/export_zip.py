@@ -324,11 +324,14 @@ def export_zip(cfg: Optional[AnalysisConfig] = None, *, filters: Optional[Export
                out_dir: Optional[str] = None, analysis_db: Optional[str] = None,
                collector_db: Optional[str] = None, data_dir: Optional[str] = None,
                include_originals: bool = False, xlsx: bool = False, keep_alpha: bool = False,
-               log: Callable[[str], None] = print) -> dict[str, Any]:
+               split: Optional[Any] = None, log: Callable[[str], None] = print) -> dict[str, Any]:
     """Собрать архив. Вернуть сводку (путь, число лиц, sha256 архива).
 
     ``keep_alpha`` — кропы снимков с прозрачностью в PNG с альфой (без заливки).
+    ``split`` — доли и seed разбиения train/val/test (``split.SplitSettings``; по умолчанию 80/10/10, seed 0).
     """
+    from .split import SplitSettings
+
     from ..analysis_db import initialize_analysis_database
     from .lock import analysis_lock
 
@@ -342,7 +345,12 @@ def export_zip(cfg: Optional[AnalysisConfig] = None, *, filters: Optional[Export
     dataset_root = data_dir or base_config.data_dir()
     if not os.path.isfile(analysis_path):
         return {"error": f"нет {analysis_path}"}
-    initialize_analysis_database(analysis_path).close()  # схема догнана до чтения
+    split = split or SplitSettings()
+    db = initialize_analysis_database(analysis_path)  # схема догнана до чтения
+    try:
+        _fresh_verdicts(db, cfg, collector_path, log)
+    finally:
+        db.close()
     os.makedirs(root, exist_ok=True)
     name = f"faces-export-{time.strftime('%Y%m%d-%H%M%S')}"
     final = os.path.join(root, f"{name}.zip")
@@ -354,7 +362,7 @@ def export_zip(cfg: Optional[AnalysisConfig] = None, *, filters: Optional[Export
         try:
             summary = _write_all(conn, has_collector, archive, cfg, filters, dataset_root,
                                  include_originals, xlsx, analysis_path, collector_path, log,
-                                 keep_alpha=keep_alpha)
+                                 keep_alpha=keep_alpha, split=split)
             archive.close()
             os.replace(part, final)
         except BaseException:
@@ -382,10 +390,41 @@ def export_zip(cfg: Optional[AnalysisConfig] = None, *, filters: Optional[Export
     return summary
 
 
+def _fresh_verdicts(db: Any, cfg: AnalysisConfig, collector_path: str, log: Callable[[str], None]) -> None:
+    """«Критерии годных» включены, а вердикты устарели (решения о дублях, лучший кадр, новые замеры) —
+    пересчитать до выгрузки: и отбор ``--accepted-only``, и столбец ``accepted`` — по свежим вердиктам."""
+    from . import criteria
+
+    if not criteria.custom_good():
+        return
+    try:
+        out = criteria.refresh_if_stale(db, cfg, collector_path=collector_path)
+    except Exception as exc:  # noqa: BLE001 — база занята: выгрузка по прежним вердиктам, с предупреждением
+        log(f"[!] export --zip: вердикты критериев не пересчитаны ({type(exc).__name__}: {exc}) — могли устареть")
+        return
+    if out is not None:
+        log(f"[*] export --zip: вердикты критериев устарели — пересчитаны (годных {out.get('good')})")
+
+
+def _accepted(conn: sqlite3.Connection, selected: Sequence[dict[str, Any]]) -> dict[int, int]:
+    """Лицо → годно ли: по «Критериям годных» владельца, если включены, иначе по правилам анализа;
+    скрытое дублем — не годно. Тот же смысл, что у ``--accepted-only``."""
+    from .criteria import custom_good
+
+    if not custom_good():
+        return {int(f["face_id"]): int(f["reject_reason"] is None and not f["excluded"]) for f in selected}
+    good: set[int] = set()
+    ids = [int(f["face_id"]) for f in selected]
+    for part in _chunks(ids):
+        good |= {int(r[0]) for r in conn.execute(
+            f"SELECT face_id FROM face_verdicts WHERE good = 1 AND face_id IN ({_marks(len(part))})", list(part))}
+    return {int(f["face_id"]): int(int(f["face_id"]) in good and not f["excluded"]) for f in selected}
+
+
 def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive, cfg: AnalysisConfig,
                filters: ExportFilters, dataset_root: str, include_originals: bool, xlsx: bool,
                analysis_path: str, collector_path: str, log: Callable[[str], None], *,
-               keep_alpha: bool = False) -> dict[str, Any]:
+               keep_alpha: bool = False, split: Any = None) -> dict[str, Any]:
     import numpy as np
 
     from .decode import DecodeError, MissingFileError, decode, decode_rgba, measure_alpha, read_bytes, to_bgr
@@ -423,6 +462,11 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
         selected = [f for f in selected if is_cutout[f["sha256"]] == (filters.cutouts == "only")]
     ids = [int(f["face_id"]) for f in selected]
     log(f"[*] export --zip: отобрано лиц {len(ids)}")
+    from . import split as splitting
+
+    split = split or splitting.SplitSettings()
+    split_of, split_summary = splitting.assign(conn, ids, split)  # компонента личности — целиком в одной части
+    accepted_of = _accepted(conn, selected)
     counts: dict[str, int] = {}
 
     # 2) кропы (по снимку — одно чтение файла; тот же декодер, что в анализе), выровненные к 0°
@@ -517,7 +561,7 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                  "x", "y", "w", "h", "image_width", "image_height", "det_score", "detector", "detector_version",
                  "embedder", "reject_reason", *POSE_COLUMNS, *[f"quality_{c}" for c in QUALITY_FIELDS],
                  "person_id", "is_best",
-                 "accepted", "excluded", "open_flags", "crop_file", "crop_black_fill", "crop_blurred_faces", "crop_error",
+                 "accepted", "split", "excluded", "open_flags", "crop_file", "crop_black_fill", "crop_blurred_faces", "crop_error",
                  "head_tilt", "crop_rotated", "crop_rotation_note",
                  "alpha_share", "cutout", "crop_bg_file", "bg_face_line", "bg_light", "bg_std", "bg_check",
                  "crop_mask_file", "bg_engine"]
@@ -540,14 +584,14 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
                 f = info_by_id[fid]
                 src = sources.get(f["sha256"]) or {}
                 ci = crop_info.get(fid, {})
-                accepted = int(f["reject_reason"] is None and not f["excluded"])
+                accepted = accepted_of[fid]
                 row = [fid, src.get("image_id") or f["image_id"] or f["a_image_id"], f["sha256"], src.get("domain"),
                        src.get("source_url"), src.get("page_url"), src.get("page_title"),
                        _r(f["x"]), _r(f["y"]), _r(f["w"]), _r(f["h"]), f["img_w"], f["img_h"], _r(f["det_score"]),
                        f["detector"], f["detector_version"], f["embedder"], f["reject_reason"],
                        *[_r(f[c]) if isinstance(f[c], float) else f[c] for c in POSE_COLUMNS],
                        *[_r(f[f"q_{c}"]) for c in QUALITY_FIELDS], f["person_id"], int(f["is_best"] or 0),
-                       accepted, int(bool(f["excluded"])), int(f["open_flags"] or 0), ci.get("file"),
+                       accepted, split_of.get(fid), int(bool(f["excluded"])), int(f["open_flags"] or 0), ci.get("file"),
                        ci.get("black_fill"), ci.get("blurred_others"), ci.get("error"),
                        f["level"].measured if f.get("level") else None, ci.get("rotated"), ci.get("level_note"), _r(alpha_of.get(f["sha256"])),
                        int(is_cutout.get(f["sha256"], False)), ci.get("bg_file"), ci.get("bg_face_line"),
@@ -688,7 +732,8 @@ def _write_all(conn: sqlite3.Connection, has_collector: bool, archive: _Archive,
 
     archive.put("LICENSES.md", _licenses(sensitive, filters.include_sensitive).encode("utf-8"))
     manifest = _manifest(conn, has_collector, cfg, filters, crop, CROP_CODE_VERSION, counts, archive.files,
-                         hidden, sensitive, analysis_path, collector_path, include_originals, keep_alpha)
+                         hidden, sensitive, analysis_path, collector_path, include_originals, keep_alpha,
+                         split_summary=split_summary)
     archive.put("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
     return {"faces": len(ids), "crops": crops, "crop_errors": errors, "originals": originals,
             "counts": counts, "manifest": manifest}
@@ -747,7 +792,9 @@ def _bg_manifest(cfg: AnalysisConfig) -> dict[str, Any]:
 def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig, filters: ExportFilters,
               crop: Any, crop_code: int, counts: dict[str, int], files: dict[str, dict[str, Any]],
               hidden: set[str], sensitive: frozenset[str], analysis_path: str, collector_path: str,
-              include_originals: bool, keep_alpha: bool = False) -> dict[str, Any]:
+              include_originals: bool, keep_alpha: bool = False,
+              split_summary: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    from . import criteria
     from .decode import ALPHA_FILL_TAG
 
     def one(sql: str) -> Any:
@@ -769,18 +816,24 @@ def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig
     if has_collector:
         migrations["collector"] = [r[0] for r in conn.execute("SELECT name FROM c.schema_migrations ORDER BY version")]
         watermarks["max_collector_image_id"] = one("SELECT MAX(image_id) FROM c.images")
-    return {
-        "format": "photo-parser-faces-zip/1",
+    manifest = {
+        "format": "photo-parser-faces-zip/2",
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_commit": _git_commit(),
-        "databases": {"analysis": os.path.abspath(analysis_path),
-                      "collector": os.path.abspath(collector_path) if has_collector else None},
+        # имена файлов баз, а не пути машины выгрузки (архив переносимый)
+        "databases": {"analysis": os.path.basename(analysis_path),
+                      "collector": os.path.basename(collector_path) if has_collector else None},
         "migrations": migrations,
         "filters": {**asdict(filters), "false_detections_excluded": list(FALSE_FACES),
                     "include_originals": include_originals},
         "sensitive_attributes": {"known": sorted(sensitive), "included": bool(filters.include_sensitive),
                                  "excluded": sorted(hidden)},
-        "accepted_definition": "reject_reason IS NULL AND лицо не в excluded_faces",
+        "accepted_definition": criteria.accepted_definition(),
+        "selection_criteria": _criteria_manifest(conn),
+        "split": split_summary,
+        "clustering": _clustering_manifest(conn, cfg),
+        "algorithm_versions": _algorithm_versions(conn, crop_code),
+        "settings": _settings_manifest(cfg),
         "verified_definition": "текущая ручная метка со значением или ручное решение keep/drop по дублю",
         "crop": {**asdict(crop), "key": crop.key(), "code_version": crop_code,
                  "jpeg_quality": cfg.export_jpeg_quality, "alpha_fill": ALPHA_FILL_TAG, "keep_alpha": keep_alpha},
@@ -794,6 +847,95 @@ def _manifest(conn: sqlite3.Connection, has_collector: bool, cfg: AnalysisConfig
         "row_counts": counts,
         "files": dict(sorted(files.items())),
     }
+    return _portable(manifest)
+
+
+_SECRET_PARTS = ("service", "secret", "token", "password", "_key")
+
+
+def _settings_manifest(cfg: AnalysisConfig) -> dict[str, Any]:
+    """Настройки анализа, от которых зависят ответы (как в проверке полноты), без адресов и ключей сервисов;
+    файлы выбора (пороги, правила) — их sha по относительным именам."""
+    from . import completeness
+
+    out: dict[str, Any] = {"analysis": {}, "configs": {}}
+    try:
+        settings = json.loads(json.dumps(completeness.settings_digest(cfg), default=str))
+        out["analysis"] = {k: v for k, v in settings.items() if not any(p in k for p in _SECRET_PARTS)}
+    except Exception as exc:  # noqa: BLE001 — манифест не роняет выгрузку
+        out["analysis"] = {"error": f"{type(exc).__name__}: {exc}"}
+    try:
+        out["configs"] = {(k if k.startswith("$") else k.replace(os.sep, "/")): v
+                          for k, v in completeness.configs_digest().items()}
+    except Exception as exc:  # noqa: BLE001
+        out["configs"] = {"error": f"{type(exc).__name__}: {exc}"}
+    return out
+
+
+def _criteria_manifest(conn: sqlite3.Connection) -> dict[str, Any]:
+    """«Критерии годных» и «Удаление из базы» (D-088): включены ли, значения, ключ; отметка вердиктов в базе."""
+    from . import criteria
+
+    data = criteria.load()
+    try:
+        row = conn.execute("SELECT MAX(criteria_key) AS k, COUNT(*) AS n, SUM(good) AS g FROM face_verdicts").fetchone()
+        verdicts = {"stamp": row["k"], "faces": row["n"], "good": row["g"]}
+    except sqlite3.Error:
+        verdicts = None
+    return {"file": criteria.FILENAME, "key": criteria.key(data), "good": data["good"], "drop": data["drop"],
+            "verdicts": verdicts}
+
+
+def _clustering_manifest(conn: sqlite3.Connection, cfg: AnalysisConfig) -> dict[str, Any]:
+    """Модель и порог кластеризации людей, пороги «тот же человек» (LFW), правило «одно лицо человека»."""
+    from . import identity
+
+    try:
+        built_with = [r[0] for r in conn.execute(
+            "SELECT DISTINCT embedder FROM persons WHERE embedder IS NOT NULL ORDER BY 1")]
+    except sqlite3.Error:
+        built_with = []
+    try:
+        same_person = identity.thresholds()
+    except Exception:  # noqa: BLE001
+        same_person = {}
+    return {"embedder": cfg.cluster_embedder, "threshold": cfg.threshold_for(cfg.cluster_embedder),
+            "cluster_thresholds": dict(cfg.cluster_thresholds), "sface_threshold": cfg.cluster_threshold,
+            "persons_built_with": built_with, "same_person_thresholds": same_person,
+            "person_one_face": bool(cfg.person_one_face), "face_dup_auto_remove": bool(cfg.face_dup_auto_remove)}
+
+
+def _algorithm_versions(conn: sqlite3.Connection, crop_code: int) -> dict[str, Any]:
+    from . import completeness
+    from .background import BG_CODE_VERSION
+    from .split import ALGO_VERSION
+
+    def distinct(sql: str) -> list[Any]:
+        try:
+            return [r[0] for r in conn.execute(sql)]
+        except sqlite3.Error:
+            return []
+
+    try:
+        code = completeness.code_digest()
+    except Exception:  # noqa: BLE001
+        code = None
+    return {"analysis_code": code, "crop": crop_code, "passport_background": BG_CODE_VERSION, "split": ALGO_VERSION,
+            "pose_filter": distinct("SELECT DISTINCT filter_version FROM face_pose_decision "
+                                    "WHERE filter_version IS NOT NULL ORDER BY 1"),
+            "ensemble_rules": distinct("SELECT DISTINCT rule_version FROM face_attribute_ensemble "
+                                       "WHERE rule_version IS NOT NULL ORDER BY 1")}
+
+
+def _portable(value: Any) -> Any:
+    """Без путей машины выгрузки: абсолютный путь → имя файла (папка данных, домашняя — не в архив)."""
+    if isinstance(value, dict):
+        return {k: _portable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_portable(v) for v in value]
+    if isinstance(value, str) and len(value) > 1 and (os.path.isabs(value) or value.startswith("~")):
+        return os.path.basename(value.rstrip("/\\")) or value
+    return value
 
 
 def _licenses(sensitive: frozenset[str], included: bool) -> str:

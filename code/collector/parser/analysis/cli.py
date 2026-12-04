@@ -1067,6 +1067,9 @@ def _register_dups_and_zip(subparsers: Any, export: argparse.ArgumentParser) -> 
                              "exclude — без них, only — только они")
     export.add_argument("--keep-alpha", action="store_true",
                         help="zip: кропы прозрачных снимков — PNG с прозрачностью (иначе JPEG на сером фоне)")
+    export.add_argument("--split", default=None, metavar="TRAIN/VAL/TEST",
+                        help="zip: доли столбца split (по умолчанию 80/10/10); один человек — целиком в одной части")
+    export.add_argument("--split-seed", type=int, default=None, metavar="N", help="zip: seed разбиения (по умолчанию 0)")
 
 
 def cmd_dups(args: argparse.Namespace, *, out: Callable[[str], None] = print) -> int:
@@ -1118,8 +1121,11 @@ def cmd_export_zip(args: argparse.Namespace, *, out: Callable[[str], None] = pri
         return 1
     from .lock import AnalysisLockedError
 
+    from .split import SplitSettings
+
     try:
         attrs = parse_attribute_filters(args.attribute)
+        split = SplitSettings.parse(getattr(args, "split", None), getattr(args, "split_seed", None))
     except ValueError as exc:
         out(f"[!] {exc}")
         return 2
@@ -1132,7 +1138,7 @@ def cmd_export_zip(args: argparse.Namespace, *, out: Callable[[str], None] = pri
     try:
         result = export_zip(filters=filters, out_dir=args.out, analysis_db=analysis_db,
                             collector_db=collector_db, include_originals=args.include_originals,
-                            xlsx=args.xlsx, keep_alpha=args.keep_alpha, log=out)
+                            xlsx=args.xlsx, keep_alpha=args.keep_alpha, split=split, log=out)
     except AnalysisLockedError:
         out("[!] export: другая выгрузка в этот каталог ещё идёт — повторите позже")
         return 2
