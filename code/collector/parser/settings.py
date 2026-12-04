@@ -829,23 +829,72 @@ def help_text(key: Optional[str] = None) -> str:
     return "\n".join(lines)
 
 
+_BROKEN_WARNED: set[str] = set()
+
+
+def _read_json_dict(path: str) -> Optional[dict]:
+    """Словарь из JSON-файла; пустой/битый/не словарь — ``None``."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _newest_backup(path: str) -> Optional[tuple[str, dict]]:
+    """Последняя читаемая копия файла настроек (``<database>/settings_backups/<имя>-*``, пишет дашборд)."""
+    folder = os.path.join(config.database_dir(), "settings_backups")
+    stem, ext = os.path.splitext(os.path.basename(path))
+    try:
+        names = sorted((n for n in os.listdir(folder) if n.startswith(stem + "-") and n.endswith(ext or ".bak")),
+                       reverse=True)
+    except OSError:
+        return None
+    for name in names:
+        data = _read_json_dict(os.path.join(folder, name))
+        if data is not None:
+            return os.path.join(folder, name), data
+    return None
+
+
 def load_settings(path: Optional[str] = None) -> RunSettings:
+    """Настройки сбора. Пустой или битый файл (запись оборвалась) не роняет ``run``: берётся последняя
+    копия из ``settings_backups``, а нет её — умолчания; сам файл не трогаем (его можно поправить)."""
     path = path or settings_path()
     if not os.path.isfile(path):
         return RunSettings()
-    with open(path, encoding="utf-8") as f:
-        raw = json.load(f)
-    if not isinstance(raw, dict):
-        return RunSettings()
-    return RunSettings.from_json(raw)
+    raw = _read_json_dict(path)
+    if raw is not None:
+        return RunSettings.from_json(raw)
+    backup = _newest_backup(path)
+    if path not in _BROKEN_WARNED:
+        _BROKEN_WARNED.add(path)
+        where = f"беру последнюю копию {backup[0]}" if backup else "беру умолчания"
+        print(f"[!] Файл настроек пуст или испорчен: {path} — {where}. "
+              "Поправьте файл или пересохраните настройки в меню (python main.py) или дашборде", file=sys.stderr)
+    return RunSettings.from_json(backup[1]) if backup else RunSettings()
 
 
 def save_settings(settings: RunSettings, path: Optional[str] = None) -> str:
+    """Записать атомарно (временный файл + rename): оборванная запись не оставляет пустой settings.json."""
     path = path or settings_path()
     directory = os.path.dirname(os.path.abspath(path))
     if directory:
         os.makedirs(directory, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(settings.to_json(), f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    tmp = f"{path}.tmp{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(settings.to_json(), f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    _BROKEN_WARNED.discard(path)
     return path
