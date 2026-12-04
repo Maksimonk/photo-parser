@@ -261,7 +261,7 @@ def test_gray_zone_merges_only_with_consensus(adb, lfw_thresholds, arc, others, 
     assert (plan[0].person_id == m[fa]) is merged
 
 
-def test_settings_change_triggers_full_recluster(adb, lfw_thresholds):
+def test_settings_change_triggers_full_recluster(adb, lfw_thresholds, tmp_path):
     import os
     from types import SimpleNamespace
 
@@ -281,6 +281,7 @@ def test_settings_change_triggers_full_recluster(adb, lfw_thresholds):
     # база, где персоны строились до D-NEW (отпечатка нет), — один полный проход
     adb.execute("DELETE FROM analysis_state WHERE key = ?", (C.SETTINGS_KEY,))
     assert C.recluster_reason(adb, cfg, now=5.0)
+    assert list((tmp_path / "backups").glob("*pre-identity-recluster*"))  # копия перед разовой пересборкой
 
 
 def test_new_manual_decision_is_applied_by_next_pass(adb):

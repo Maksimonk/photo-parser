@@ -1082,6 +1082,13 @@ def recluster_reason(db: Database, cfg: Any, *, now: float) -> Optional[str]:
                 db.execute("DELETE FROM analysis_state WHERE key = ?", (SETTINGS_KEY,))
         return None
     if have is None:
+        # разовая пересборка после обновления (D-NEW): копия базы перед ней, как перед миграцией
+        try:
+            from ..db.migrations import pre_migration_backup
+
+            pre_migration_backup(db, "pre-identity-recluster")
+        except Exception:  # noqa: BLE001 — нет места / права: пересборка производных таблиц и без копии
+            pass
         return "первый проход с ручными решениями и согласием моделей"
     changed = [k for k in ("model", "threshold", "low", "consensus", "algo") if have.get(k) != want.get(k)]
     names = {"model": "модель", "threshold": "порог", "low": "нижний порог",
