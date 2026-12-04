@@ -323,8 +323,9 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec(
         "wait_ms", "wait_ms", "int",
-        "Пауза после прокрутки страницы, мс (не меньше; дальше — пока сеть не затихнет).",
-        minimum=0, group="page", default="3000",
+        "Наименьшее ожидание после прокрутки страницы, мс (0 — без постоянной паузы: ждём только "
+        "тишины сети; дальше — пока сеть не затихнет).",
+        minimum=0, group="page", default="0",
     ),
     SettingSpec(
         "in_page_budget_s", "in_page_budget_s", "int",

@@ -2571,7 +2571,7 @@ def fetch_hires_candidates(page, urls: list[str], store: ImageStore, page_url: s
 
 
 # ожидание networkidle (реклама и счётчики часто не дают ему наступить)
-NETWORKIDLE_MS = 15000
+NETWORKIDLE_MS = 5000  # дольше не ждём: реклама и счётчики сеть не отпускают
 NETWORKIDLE_MAX_MS = 30000
 # множитель тайм-аутов при перегрузке сети (tabs_pace.congestion) — не больше
 TIMEOUT_FACTOR_MAX = 3.0

@@ -97,3 +97,14 @@ def test_shared_pace_counts_from_page_end(dataset):
         assert again == last
     finally:
         db.close()
+
+
+def test_no_fixed_wait_after_load_by_default():
+    """Постоянной паузы после загрузки нет: ждём только событий (тишина сети), networkidle — до ~5 с."""
+    import main as collector_main
+    from parser import browser
+    from parser.settings import SPECS_BY_KEY
+
+    assert collector_main.build_parser().parse_args([]).wait_ms == 0
+    assert SPECS_BY_KEY["wait_ms"].default in ("0", 0)
+    assert browser.NETWORKIDLE_MS <= 5000

@@ -296,7 +296,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Печатать «ссылка уже в базе» (по умолчанию выключено)",
     )
     ap.add_argument("--quiet-ms", type=int, default=2500)
-    ap.add_argument("--wait-ms", type=int, default=3000)
+    # без постоянной паузы: ждём только по событиям (тишина сети, settle_ms — верхняя граница);
+    # явный --wait-ms N — нижняя граница того же ожидания
+    ap.add_argument("--wait-ms", type=int, default=0)
     ap.add_argument("--device-scale-factor", type=float, default=2.0)
     ap.add_argument("--slow-mo", type=int, default=0)
     ap.add_argument("--depth", dest="crawl_depth", type=int, default=None, metavar="N",
