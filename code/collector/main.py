@@ -673,6 +673,14 @@ def _main() -> int:
 
         if not args.url:
             ap.error("нужен --url")
+        # как у python -m scraper run URL: settings.json (пороги, robots, профиль, объём), явные флаги — важнее
+        given = explicit_dests(ap, sys.argv[1:]) - {"url"}
+        kept = {dest: getattr(args, dest) for dest in given if hasattr(args, dest)}
+        load_settings().apply_to_args(args)
+        for dest, value in kept.items():
+            setattr(args, dest, value)
+        if getattr(args, "crawl_whole_site", False):
+            args.same_domain_only = True
         if args.crawl_depth is None:
             args.crawl_depth = 0
 

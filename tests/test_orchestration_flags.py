@@ -75,3 +75,12 @@ def test_main_url_keeps_computer_awake(dataset, monkeypatch):
     monkeypatch.setattr("sys.argv", ["main.py", "--url", "https://example.com/", "--no-dashboard"])
     assert collector_main.main() == 0
     assert events == ["start", "run", "stop proc"]
+
+
+def test_main_url_reads_settings_but_flags_win(dataset, monkeypatch):
+    save_settings(RunSettings(max_images=70, crawl_depth=2, analysis_mode="manual"))
+    seen = _capture(monkeypatch)
+    monkeypatch.setattr("sys.argv", ["main.py", "--url", "https://example.com/", "--no-dashboard",
+                                     "--max-images", "4"])
+    assert collector_main.main() == 0
+    assert seen[0].max_images == 4 and seen[0].crawl_depth == 2 and seen[0].analysis_mode == "manual"
