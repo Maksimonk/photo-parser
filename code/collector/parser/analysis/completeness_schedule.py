@@ -268,5 +268,13 @@ class Watcher:
             except Exception as exc:  # noqa: BLE001 — фон не роняет сайт; попробуем позже
                 self.log(f"[!] проверка полноты: {type(exc).__name__}: {exc}")
                 first = False
+            try:
+                # суточная уборка 04:00 (ревью 4.12 п. 7): «лиц нет» и мелкие фото — в карантин пакетами,
+                # и во время сбора (база занята — отступает); журнал — analysis.log
+                from . import housekeeping
+
+                housekeeping.run_if_due()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"[!] уборка 04:00: {type(exc).__name__}: {exc}")
             if self._stop.wait(self.tick):
                 return

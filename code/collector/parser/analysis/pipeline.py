@@ -1940,6 +1940,10 @@ def run_analysis(
                     f"нет каталога датасета {os.path.abspath(dataset_root)}: проверьте "
                     "PHOTO_PARSER_DATA_DIR — иначе все картинки отбраковались бы как missing_file"
                 )
+            if STAGE_PREFILTER in stage_list and limit is None and not reanalyze:
+                # фото меньше минимального размера (настройки min_image_width / min_image_height) — в карантин
+                # до разбора: владелец их не хранит (задача F2 от владельца, 4.12)
+                summary["small_photos"] = _quarantine_small(db, collector_path, dataset_root, now, log)
             if STAGE_PREFILTER in stage_list:
                 summary["sync"] = pipeline.sync(collector_path)
                 if "error" in summary["sync"]:
@@ -2083,6 +2087,20 @@ def run_analysis(
         level="ok",
     )
     return summary
+
+
+def _quarantine_small(db: Database, collector_path: str, data_dir: str, now: Callable[[], float],
+                      log: Callable[[str], None]) -> dict[str, Any]:
+    """Старт прохода: мелкие фото — в карантин (``housekeeping``). База сбора занята — одна короткая попытка
+    отступить, остальное — суточной уборкой или следующим проходом. Ошибка не роняет анализ."""
+    from . import housekeeping
+
+    try:
+        return housekeeping.quarantine_small(db, collector_path, data_dir=data_dir, now=now(), skip_busy=False,
+                                             retries=1, log=log)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[!] мелкие фото не убраны: {type(exc).__name__}: {exc}")
+        return {"error": f"{type(exc).__name__}: {exc}"}
 
 
 def _photo_dups_recheck(db: Database, queue: JobQueue, data_dir: str, now: Callable[[], float],

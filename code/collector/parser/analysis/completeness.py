@@ -530,7 +530,8 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
 
         return [Item("no_face_delete", "Фото без лиц ждут автоудаления (в карантин)",
                      len(auto_candidates(db, collector_path)), "best",
-                     detail="удаляются после прохода анализа; во время сбора — после него")]
+                     detail="удаляются после прохода анализа (во время сбора — после него) и суточной уборкой в 04:00 "
+                            "(она — и во время сбора, малыми пакетами)")]
 
     def changed_items() -> list[Item]:
         changes = fingerprint_changes(manifest.get("fingerprint"), fingerprint(cfg))
