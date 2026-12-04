@@ -1886,18 +1886,19 @@ def run_analysis(
                 if flt is None:
                     flt = PoseFilter.from_config(cfg, override=pose_backend, log=log)
                     note(f"поза: {flt.source}")
-                # базы до этапа позы и смена выбора/порогов — досчитать позу по сохранённым лицам
+                # базы до этапа позы и смена оценщиков — досчитать позу (пороги — без моделей, ниже)
                 missing = pose_store.images_missing_pose(db, flt.version(), iso_tags())
                 if missing:
                     note(f"поза головы: досчитать на {queue.requeue(missing, STAGE_POSE)} картинках")
-                # правила, решаемые по сохранённым ответам (единогласие оценщиков, D-062): без моделей
+                # пороги и правила решения (конус, наклон, «не уверен», единогласие D-062; F13) — по сохранённым
+                # ответам оценщиков, без моделей
                 with db.transaction():
                     redecided = pose_store.redecide(db, flt, now())
                     for sha in sorted(redecided):
                         queue.requeue_one(sha, STAGE_QUALITY)
                 if redecided:
                     note(f"поза головы: решение по сохранённым ответам сменилось на {len(redecided)} картинках "
-                         f"(единогласие оценщиков: {'да' if cfg.pose_unanimous else 'нет'})")
+                         f"(пороги и правила: {flt.rules_key()})")
             stage_embedders = list(extra_embedders) or ([active_embedder] if active_embedder is not None else [])
             if STAGE_EMBED in stage_list and stage_embedders and not reanalyze and not identity_wait:
                 # в профиль добавили эмбеддер — досчитать его векторы на старых лицах (D-069);

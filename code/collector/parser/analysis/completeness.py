@@ -389,7 +389,10 @@ def audit(db: Database, cfg: Any = None, *, collector_path: Optional[str] = None
         faces = pose_store.faces_missing_pose(db, flt.version(), tags())
         images, detail = _plural_faces(faces)
         return [Item("pose", "Поворот головы не посчитан или посчитан прежним фильтром", images, "pose",
-                     detail=detail)]
+                     detail=detail),
+                # пороги позы сменились: решения — по сохранённым ответам, модели не перезапускаются (F13)
+                Item("pose_rules", "Решения о повороте головы по прежним порогам", pose_store.rules_stale(db, flt),
+                     "pose", unit="лиц", detail="пересчёт по сохранённым ответам, без моделей")]
 
     def attribute_items() -> list[Item]:
         from . import multimodel

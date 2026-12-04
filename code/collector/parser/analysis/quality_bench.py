@@ -327,7 +327,7 @@ def run(*, limit: int = 600, log: Callable[[str], None] = print) -> dict[str, An
         raise RuntimeError("нет моделей качества (crfiqa_l, crfiqa_s, magface): python -m scraper models download")
     detector = Detector(log=log)
     pose_filter = PoseFilter.from_config(cfg, log=log)
-    tag = hashlib.sha1(f"{detector.tag}|{pose_filter.version()}|d{DEGRADE_VERSION}".encode()).hexdigest()[:10]
+    tag = hashlib.sha1(f"{detector.tag}|{pose_filter.decision_key()}|d{DEGRADE_VERSION}".encode()).hexdigest()[:10]
     rows = run_rows(items, models, detector, pose_filter,
                     os.path.join(cache_dir(), "quality_bench", f"rows@{tag}.jsonl"), log=log)
     frontal = sum(1 for r in rows if r.frontal)

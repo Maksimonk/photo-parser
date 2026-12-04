@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
@@ -146,16 +147,22 @@ class PoseFilter:
         return self.ensemble.name if self.ensemble else (self.choice_backend or "")
 
     def version(self) -> str:
-        """Версия фильтра (для кэша решений в базе): выбор + пороги + версии оценщиков.
+        """Версия ответов оценщиков (для кэша в базе): выбор, страховка, отражение, классы оценщиков.
 
-        Единогласие (``unanimous``) в версию не входит: его решение пересчитывается по сохранённым
-        ответам оценщиков (``store.redecide``) — смена настройки не гоняет модели позы заново.
+        Пороги и правила решения (конус, наклон, полоса, расхождение, сдвиг, предел страховки, «не уверен»,
+        единогласие) в версию не входят (F13, ревью 4.12): решение пересчитывается по сохранённым ответам
+        (``store.redecide``) — движение порога не гоняет модели позы заново по всем лицам.
         """
-        parts = [self.name, f"cone{self.rules.max_cone:g}", f"roll{self.rules.max_roll}",
-                 f"m{self.rules.margin:g}", f"s{self.rules.max_spread}", f"g{self.guard}>{self.rules.guard_max}",
-                 f"shift{self.rules.shift:g}", f"mirror{int(self.mirror)}", f"u:{self.uncertain}"]
+        parts = [self.name, f"g{self.guard}", f"mirror{int(self.mirror)}"]
         parts += [f"{n}={backends.BACKENDS[n].cls}" for n in self.primary if n in backends.BACKENDS]
         return "|".join(parts)
+
+    def rules_key(self) -> str:
+        """Правила решения по сохранённым ответам (сменились — ``store.redecide``, без моделей)."""
+        r = self.rules
+        return "|".join([f"cone{r.max_cone:g}", f"roll{r.max_roll}", f"m{r.margin:g}", f"s{r.max_spread}",
+                         f"gmax{r.guard_max}", f"shift{r.shift:g}", f"u:{self.uncertain}",
+                         f"un{int(r.unanimous)}:{r.unanimous_slack:g}", f"minconf{self.min_confidence:g}"])
 
     def _ok(self, e: PoseEstimate) -> bool:
         return e.ok and e.confidence >= self.min_confidence
@@ -215,14 +222,37 @@ class PoseFilter:
         return PoseOutcome(final, resolve(decision, self.uncertain), estimates, used, fell_back)
 
     def decision_key(self) -> str:
-        """Версия фильтра вместе с правилами, решаемыми по сохранённым ответам (кэш разбора позы)."""
-        return f"{self.version()}|un{int(self.rules.unanimous)}:{self.rules.unanimous_slack:g}"
+        """Версия ответов вместе с правилами решения (кэш разбора позы, ``store.redecide``)."""
+        return f"{self.version()}#{self.rules_key()}"
 
     def member_cones(self, estimates: dict[str, PoseEstimate]) -> Optional[list[float]]:
         """Конусы ответивших участников ансамбля (для единогласия); не ансамбль — None."""
         if self.ensemble is None:
             return None
         return [estimates[n].cone for n in self.ensemble.members if n in estimates and self._ok(estimates[n])]
+
+
+_RULE_PART = re.compile(r"^(?:cone-?[\d.e+-]+|roll.*|shift-?[\d.e+-]+|m-?[\d.e+-]+|s(?:None|-?[\d.e+-]+)|u:.*)$")
+_GUARD_PART = re.compile(r"^g(.*?)>.*$")
+_ISO_SUFFIX = re.compile(r"\+iso\d+$")
+
+
+def model_version(version: Optional[str]) -> str:
+    """Версия из базы → версия ответов оценщиков (как ``PoseFilter.version``), с припиской «+iso», если была.
+
+    До F13 (ревью 4.12) в версию фильтра входили и пороги (``…|cone15|roll15.0|m0|sNone|gX>Y|shift…|u:…|…``):
+    такие строки приводятся к нынешнему виду, чтобы смена порога не перезапускала модели позы."""
+    text = str(version or "")
+    m = _ISO_SUFFIX.search(text)
+    tail = m.group(0) if m else ""
+    parts = (text[: m.start()] if m else text).split("|")
+    out = parts[:1]
+    for part in parts[1:]:
+        if "=" not in part and _RULE_PART.match(part):
+            continue
+        g = _GUARD_PART.match(part) if "=" not in part else None
+        out.append(f"g{g.group(1)}" if g else part)
+    return "|".join(out) + tail
 
 
 def required_weights(cfg, *, selection: Optional[dict] = None, fallback_heads: int = 2) -> dict[str, list[str]]:
