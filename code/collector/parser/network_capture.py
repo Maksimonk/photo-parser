@@ -93,6 +93,8 @@ class NetworkImageCapture:
         # что записал именно перехват (не фоновый загрузчик): новые файлы и повторы по sha256
         self.page_saved = 0
         self.page_duplicates = 0
+        # из повторов: адрес уже был в базе — тело не читали вовсе (D-128)
+        self.page_known = 0
         # видео-ответы страницы (video_mode=frames качает их целиком отдельно)
         self.video_urls: set[str] = set()
         # тело картинки не прочиталось (вкладка закрылась, ресурс вытеснен): url → страница.
@@ -269,6 +271,12 @@ class NetworkImageCapture:
                 # страница просила картинку, сервер отказал — это часть истории URL
                 self._submit(url, lambda: self._record_failure(url, page_url, status))
                 return
+            known = self._known_image(url)
+            if known is not None:
+                # D-128: адрес уже сохранён — тело не читаем (повторная прокрутка после падения страницы,
+                # общие картинки сайта); только вхождение на этой странице и счёт «уже собранного»
+                self._submit(url, lambda: self._write_known(url, known, page_url))
+                return
             try:
                 body = response.body()
             except Exception:  # noqa: BLE001 — вкладка закрылась, ресурс вытеснен из кэша…
@@ -328,6 +336,34 @@ class NetworkImageCapture:
             elif dup:
                 self.page_duplicates += 1
         except Exception:  # noqa: BLE001 — фатальную ошибку записи store запомнил сам (fatal_error)
+            self.errors += 1
+        finally:
+            with self._lock:
+                self._queued.discard(url)
+
+    def _known_image(self, url: str) -> Optional[int]:
+        """image_id уже сохранённого адреса (``ImageStore.known_url_image``) или None — читать тело."""
+        lookup = getattr(self.store, "known_url_image", None)
+        if lookup is None:
+            return None
+        try:
+            found = lookup(url)
+        except Exception:  # noqa: BLE001 — проверка не мешает перехвату
+            return None
+        return int(found) if isinstance(found, int) else None
+
+    def _write_known(self, url: str, image_id: int, page_url: str) -> None:
+        """Уже сохранённый адрес встретился снова: вхождение на странице; для прокрутки — «уже собранное»."""
+        try:
+            note = getattr(self.store, "note_known_url", None)
+            if note is not None:
+                note(image_id, page_url)
+            with self._lock:
+                self.seen_urls.add(url)
+                self.body_lost.pop(url, None)
+            self.page_duplicates += 1
+            self.page_known += 1
+        except Exception:  # noqa: BLE001
             self.errors += 1
         finally:
             with self._lock:

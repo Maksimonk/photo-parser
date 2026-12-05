@@ -126,7 +126,9 @@ _COLLECTOR: dict[str, dict[str, Any]] = {
         "title": _c("Атрибут title"),
         "caption": _c("Подпись рядом с картинкой (figcaption и т.п.)"),
         "metadata_json": _c("Выжимка EXIF, контекст страницы и сведения ответа: color_mode, etag, "
-                            "last_modified, frame_url (до D-067 — свои колонки)", J),
+                            "last_modified, frame_url (до D-067 — свои колонки); near_duplicate — уменьшенная "
+                            "копия фото этого же сайта, файл не сохранялся (D-128): of — оригинал, его path и "
+                            "sha256 в строке, а width/height/bytes/sha256/phash — самой копии", J),
         "created_at": _c("Строка создана", S),
         "updated_at": _c("Строка изменена", S,
                          note="Триггер пишет ISO (2026-10-12T19:38:26Z), код — дд.мм.гггг"),

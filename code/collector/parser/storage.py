@@ -322,6 +322,14 @@ class ImageStore:
         # процесса, а нужен почти всегда только len() — на долгих прогонах сервера это память
         self.saved = _SavedLog()
         self.skipped_duplicates = 0
+        # из них (D-128): то же фото сайта другим размером/сжатием; адрес уже в базе — тело не читали
+        self.skipped_near_duplicates = 0
+        self.skipped_known_urls = 0
+        # своё соединение только для чтения: «адрес уже сохранён?» спрашивает обработчик ответов браузера,
+        # и он не должен ждать замка записи (писатель может ждать базу, занятую другими вкладками)
+        self._ro_conn: Any = None
+        self._ro_lock = threading.Lock()
+        self._known_urls: "OrderedDict[str, int]" = OrderedDict()
         self.skipped_empty = 0
         self.skipped_trackers = 0
         self.skipped_svg = 0
@@ -443,6 +451,23 @@ class ImageStore:
         """Проверенные байты → файл и строка (под ``self._lock``)."""
         info = verdict.info
         original = self._known(digest) or self._known_copy(digest, url)
+        if original is None:
+            # D-128: то же фото этого сайта другим размером / сжатием — дополнительно к sha256
+            near = self._near_duplicate(body=body, url=url, page_url=page_url, info=info, phash=verdict.phash)
+            if near is not None and near.new_not_larger:
+                self.skipped_duplicates += 1
+                self.skipped_near_duplicates += 1
+                self._queue_near_duplicate(near, body=body, url=url, page_url=page_url, digest=digest,
+                                           frame_url=frame_url, phash=verdict.phash, info=info)
+                activity_log(
+                    "image_near_duplicate",
+                    url,
+                    f"page={page_url} of={int(near.row['image_id'])} dhash_bits={near.distance} "
+                    f"diff={near.mean_diff:.1f} own={info.width}x{info.height} "
+                    f"kept={near.row['width']}x{near.row['height']}",
+                    level="ok",
+                )
+                return None
         if original is not None:
             # тот же файл уже есть на диске: второй копии не создаём,
             # но URL сохраняем отдельной строкой со ссылкой на оригинал
@@ -804,6 +829,137 @@ class ImageStore:
                 record, None, duplicate_of_item=original.item, occurrence_page=page_url
             )
 
+    # --- D-128: похожие фото сайта и уже сохранённые адреса -------------------------------------
+
+    def _near_duplicate(self, *, body: bytes, url: str, page_url: str, info: Any,
+                        phash: Optional[str]):
+        """То же фото этого сайта другим размером или сжатием (``near_dups``); проверка не мешает записи."""
+        from . import near_dups
+
+        if self.images is None or not phash or self.source_type != "website" or not near_dups.enabled():
+            return None
+        domain = None
+        if page_url:
+            domain = urls.normalize_domain(urls.stored_http_url(page_url))
+        domain = domain or urls.normalize_domain(urls.stored_http_url(url))
+        if not domain:
+            return None
+        try:
+            return near_dups.find(self.images.db, body=body, domain=domain, phash=phash, width=info.width,
+                                  height=info.height, data_dir=config.data_dir())
+        except Exception as exc:  # noqa: BLE001 — старая схема, база занята: сохраняем как раньше
+            activity_log("image_near_duplicate_check", url, f"{type(exc).__name__}: {exc}"[:200], level="warn")
+            return None
+
+    def _queue_near_duplicate(self, near: Any, *, body: bytes, url: str, page_url: str, digest: str,
+                              frame_url: Optional[str], phash: Optional[str], info: Any) -> None:
+        """Строка-дубль похожего фото: путь, размеры и sha256 — найденного (файл один, анализ разберёт его
+        один раз), свои байты — только в metadata_json (``near_duplicate``)."""
+        if self.images is None:
+            return
+        row = near.row
+        if urls.url_key(urls.stored_http_url(url)) == row["source_url_key"]:
+            # тот же адрес отдал другие байты того же фото: строка уже есть — только вхождение
+            self.images.add_occurrence(int(row["image_id"]), page_url, self.run_no)
+            return
+        fields = self._meta_fields(url, info.exif)
+        metadata = dict(fields.get("metadata") or {})
+        metadata["near_duplicate"] = {
+            "of": int(row["image_id"]), "check": "dhash8+gray32", "dhash_bits": int(near.distance),
+            "mean_diff": round(float(near.mean_diff), 2), "block_diff": round(float(near.block_diff), 2),
+            "width": info.width, "height": info.height, "bytes": len(body), "sha256": digest, "phash": phash,
+        }
+        fields["metadata"] = metadata
+        record = ImageRecord(
+            source_url=url,
+            page_url=page_url,
+            page_title=self.title_for(page_url),
+            source_type=self.source_type,
+            run_id=self.run_no,
+            path=row["path"],
+            format=row["format"],
+            file_size=row["file_size"],
+            width=row["width"],
+            height=row["height"],
+            sha256=row["sha256"],
+            phash=row["phash"],
+            phash_algo=imageinfo.PHASH_ALGO if row["phash"] else None,
+            frame_url=frame_url,
+            download_status=DOWNLOAD_DUPLICATE,
+            download_attempts=1,
+            **fields,
+        )
+        record.duplicate_of = self.images.resolve_original(int(row["image_id"]))
+        self._queue(record, None, occurrence_page=page_url)
+
+    def _read_only(self):
+        """Соединение только для чтения (создаётся при первом вопросе); нет базы — None."""
+        if self._ro_conn is None and self.images is not None:
+            import pathlib
+            import sqlite3
+
+            path = getattr(self.images.db, "path", None)
+            if not path or not os.path.isfile(path):
+                return None
+            uri = f"{pathlib.Path(os.path.abspath(path)).as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0, isolation_level=None, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            self._ro_conn = conn
+        return self._ro_conn
+
+    def known_url_image(self, url: str) -> Optional[int]:
+        """Адрес уже сохранён (своим файлом или ссылкой на оригинал) и файл на месте → его image_id.
+
+        Для перехвата браузера (D-128): такой ответ не читается вовсе (ни тела, ни декодирования, ни sha256) —
+        повторная прокрутка после падения страницы и общие картинки сайта не перекачиваются. Ответ «нет» — None
+        (и при любой ошибке: тогда всё идёт как раньше)."""
+        key = urls.url_key(urls.stored_http_url(url))
+        if not key:
+            return None
+        with self._ro_lock:
+            hit = self._known_urls.get(key)
+            if hit is not None:
+                self._known_urls.move_to_end(key)
+                return hit
+            try:
+                conn = self._read_only()
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT image_id, path FROM images WHERE source_url_key = ? "
+                    "AND download_status IN ('downloaded', 'duplicate') AND path IS NOT NULL", (key,)).fetchone()
+            except Exception:  # noqa: BLE001 — база занята / старая схема: читаем тело, как раньше
+                return None
+            if row is None or not os.path.isfile(os.path.join(config.data_dir(), str(row["path"]))):
+                return None
+            image_id = int(row["image_id"])
+            self._known_urls[key] = image_id
+            while len(self._known_urls) > KNOWN_SHA_CACHE:
+                self._known_urls.popitem(last=False)
+            return image_id
+
+    def note_known_url(self, image_id: int, page_url: Optional[str]) -> None:
+        """Уже сохранённый адрес встретился снова (тело не читали): вхождение на странице, если его ещё нет;
+        в счётчиках — как прежний повтор того же адреса («уже собранное» для правила лент, D-097)."""
+        with self._lock:
+            self.skipped_duplicates += 1
+            self.skipped_known_urls += 1
+            if self.images is None or not page_url:
+                return
+            key = urls.page_url_key(urls.stored_http_url(page_url))
+            if not key:
+                return
+            try:
+                with self._ro_lock:
+                    conn = self._read_only()
+                    seen = conn is not None and conn.execute(
+                        "SELECT 1 FROM image_occurrences WHERE image_id = ? AND page_key = ?",
+                        (int(image_id), key)).fetchone() is not None
+            except Exception:  # noqa: BLE001
+                seen = False
+            if not seen:
+                self.images.add_occurrence(int(image_id), page_url, self.run_no)
+
     def flush(self) -> int:
         """Слить накопленные строки ОДНОЙ транзакцией.
 
@@ -952,6 +1108,13 @@ class ImageStore:
 
     def close(self) -> None:
         self.flush()
+        with self._ro_lock:
+            conn, self._ro_conn = self._ro_conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _known_copy(self, digest: str, url: str) -> Optional[_Original]:
         """Строка с тем же sha256, файл которой ещё лежит на диске."""

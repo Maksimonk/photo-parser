@@ -1408,6 +1408,9 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     print(f"[!] domains.xlsx: сверка не удалась: {type(exc).__name__}: {exc}")
             page_started = time.monotonic()
             saved_before = len(store.saved)
+            # D-128: уже сохранённые адреса (тело не читали) и похожие фото сайта — для итога страницы
+            known_before = int(getattr(store, "skipped_known_urls", 0) or 0)
+            near_before = int(getattr(store, "skipped_near_duplicates", 0) or 0)
             succeeded = False
             throttled = False
             verdict_page = False
@@ -1443,7 +1446,9 @@ def _run_capture_locked(args, images, runs, links) -> int:
                     tabs_pace.record_page(pace_slot, domain)
                 # одна итоговая строка на страницу: этапы, новые фото, что делает фон (F16)
                 _page_summary(url, page_seconds[-1], len(store.saved) - saved_before, downloader,
-                              ok=succeeded)
+                              ok=succeeded,
+                              known=int(getattr(store, "skipped_known_urls", 0) or 0) - known_before,
+                              near=int(getattr(store, "skipped_near_duplicates", 0) or 0) - near_before)
                 if len(page_seconds) % 10 == 1:
                     rss = browser_rss_mb()
                     if rss:
@@ -1738,8 +1743,11 @@ def _fmt_seconds(value: float) -> str:
     return f"{value:.1f}" if value < 10 else f"{value:.0f}"
 
 
-def _page_summary(url: str, seconds: float, new_photos: int, downloader, *, ok: bool) -> None:
-    """Итог страницы одной строкой (F16): время этапов, новые фото, фоновые загрузки; то же — в журнал."""
+def _page_summary(url: str, seconds: float, new_photos: int, downloader, *, ok: bool, known: int = 0,
+                  near: int = 0) -> None:
+    """Итог страницы одной строкой (F16): время этапов, новые фото, фоновые загрузки; то же — в журнал.
+
+    ``known`` — адресов уже в базе (тело не читали, D-128), ``near`` — то же фото сайта другим размером."""
     stages = tabs_pace.stage_seconds(total=seconds)
     labels = (("load", "загрузка"), ("scroll", "прокрутка"), ("candidates", "кандидаты"), ("drain", "докачка"))
     parts = [f"{label} {_fmt_seconds(stages[key])} с" for key, label in labels if stages.get(key) is not None]
@@ -1747,6 +1755,10 @@ def _page_summary(url: str, seconds: float, new_photos: int, downloader, *, ok: 
     if parts:
         text += f" ({', '.join(parts)})"
     text += f" · фото +{new_photos}"
+    if known > 0:
+        text += f" · уже в базе {known} (не перекачивал)"
+    if near > 0:
+        text += f" · похожих на сохранённые {near} (второй копии нет)"
     if downloader is not None:
         st = downloader.stats
         try:
@@ -1758,7 +1770,8 @@ def _page_summary(url: str, seconds: float, new_photos: int, downloader, *, ok: 
     print(text, flush=True)
     detail = " ".join(f"{key}={stages[key]}" for key in ("total", "load", "scroll", "candidates", "drain")
                       if stages.get(key) is not None)
-    activity_log("page_summary", url, f"{detail} photos=+{new_photos} ok={int(ok)}",
+    activity_log("page_summary", url, f"{detail} photos=+{new_photos} ok={int(ok)}"
+                 + (f" known={known}" if known > 0 else "") + (f" near={near}" if near > 0 else ""),
                  level="ok" if ok else "warn")
 
 

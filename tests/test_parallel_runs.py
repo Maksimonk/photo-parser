@@ -52,14 +52,14 @@ def test_browsers_times_tabs_share_queue(site, chromium, tmp_path):
                             "--fixed-tabs"],  # сразу все вкладки (D-123: иначе начинает с одной)
                           cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
-    assert "браузеров: 2, вкладок в каждом: 2" in proc.stdout
+    assert "Браузеров 2 × вкладок 2: один сбор до 4 вкладок" in proc.stdout  # D-128: один координатор
     pages = _pages(site)
     fan = {k: n for k, n in pages.items() if "/fan/" in k}
     assert len(fan) == FAN_PAGES + 1 and all(n == 1 for n in fan.values()), fan
     conn = sqlite3.connect(tmp_path / "data" / "database" / "database.sqlite")
     try:
         assert conn.execute("SELECT COUNT(*) FROM links WHERE status = 'parsing'").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] >= 4  # 2 браузера × 2 вкладки
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] >= 4  # 4 вкладки (2 браузера × 2)
     finally:
         conn.close()
 

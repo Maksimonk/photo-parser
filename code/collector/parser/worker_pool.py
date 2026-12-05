@@ -51,6 +51,7 @@ class WorkerPool:
         exit_interrupted: int = 4,
         ready: Optional[Callable[[], bool]] = None,
         place: Optional[Callable[[int], bool]] = None,
+        on_exit: Optional[Callable[[int, object, int], None]] = None,
     ):
         self.maximum = max(1, int(maximum))
         self.spawn_fn = spawn
@@ -62,6 +63,7 @@ class WorkerPool:
         self.exit_interrupted = exit_interrupted
         self.ready_fn = ready  # перед запуском: всё ли готово (общий браузер открыт); False — позже
         self.place_fn = place  # перед запуском места: выбрать ему браузер (D-126); False — позже
+        self.on_exit_fn = on_exit  # вкладка вышла (место, процесс, код) — группы процессов (D-128)
         self.procs: dict[int, object] = {}
         self.codes: dict[int, int] = {}          # последний код выхода места
         self.respawn_at: dict[int, float] = {}   # упавшее место: когда поднять
@@ -131,6 +133,11 @@ class WorkerPool:
                 continue
             del self.procs[slot]
             self.codes[slot] = int(code)
+            if self.on_exit_fn is not None:
+                try:
+                    self.on_exit_fn(slot, proc, int(code))
+                except Exception:  # noqa: BLE001 — наблюдатель не мешает подъёму вкладок
+                    pass
             self._exited(slot, int(code), now)
         for slot, since in list(self.given_up.items()):
             if now - since >= RESPAWN_WINDOW_SECONDS:  # окно прошло — попробовать снова

@@ -83,6 +83,10 @@ RECOVER_SHARE = 0.85
 # запас машины большой (процессор занят меньше этого) и загрузка не медленнее обычного — разгон ×1.25 и после сбавления
 CPU_HEADROOM = 0.60
 HEADROOM_SLOW = 1.15
+# запас очень большой (процессор занят меньше этого, сторож памяти спокоен и памяти хватит на прибавку) — ×1.5
+# (D-128: «открывать ссылок побольше, следя за ресурсами» — до потолка быстрее)
+CPU_PLENTY = 0.40
+PLENTY_FACTOR = 1.5
 # «очередь» (D-126): столько вкладок из живых ждут работы, а не грузят страницу, — новые вкладки ничего не дадут;
 # подбор держит число (не сбавляет и не считает это плато сети). Только если и работы для них нет: свободных
 # мест для страниц (с учётом «страниц одного сайта сразу») не больше, чем ждущих вкладок, — вкладка между двумя
@@ -362,6 +366,9 @@ class TabController:
         self.recover_to = 0                       # после сбавления — быстрый разгон до этого числа
         self.supply = supply                      # вкладки и работа: {"alive", "busy", "ready"} (D-126)
         self.starved = False
+        # сторож памяти координатора (D-128, ``mem_guard.MemoryGuard``): hold() — тесно, не разгоняться;
+        # room_for(n) — хватит ли памяти ещё на n вкладок; level — ok/tight/high/critical
+        self.guard: Any = None
 
     # обычная скорость: среднее логарифмов — шум в обе стороны не сдвигает её к быстрому
     # (раньше «к быстрому — наполовину» давал медиану отношения ≈1.3 и ложное «медленнее»)
@@ -456,6 +463,18 @@ class TabController:
             return "down"
         self.note = f"одна вкладка: {why}"
         return "hold"
+
+    def force_down(self, why: str, factor: float = 0.8) -> Optional[str]:
+        """Сторож памяти (D-128): сбавить сразу, не дожидаясь окна; разгон обратно — по одной вкладке.
+        → «down» или None (уже одна вкладка)."""
+        before = self.allowed
+        if before <= 1:
+            return None
+        self._congest(1.5)
+        self._down(why, "память", to=max(1, int(before * factor)))
+        self.window = []
+        self.changed_at = self.clock()
+        return "down" if self.allowed < before else None
 
     def decide(self, *, settling: bool = False) -> Optional[str]:
         """Пора решить? Возвращает «up» / «down» / «hold» или None (окно ещё не набралось).
@@ -595,7 +614,12 @@ class TabController:
         if self.ceiling is not None and now >= self.ceiling_until:
             self.ceiling = None  # срок плато вышел — можно пробовать снова
             self.plateau_windows = 0
+        guard = self.guard
         if fine and self.allowed < self.maximum:
+            if guard is not None and guard.hold():
+                self.reason = "память"
+                self.note = f"держу {self.allowed}: {guard.note or 'памяти мало'}"
+                return "hold"
             if mem_low or cpu_high:
                 self.reason = "память" if mem_low else "процессор"
                 self.note = (f"держу {self.allowed}: " + (
@@ -610,6 +634,11 @@ class TabController:
             fast = max(1, math.ceil(self.allowed * (SLOW_START_FACTOR - 1)))
             headroom = (cpu is not None and cpu < CPU_HEADROOM and not mem_low
                         and (slow is None or slow <= HEADROOM_SLOW) and timeouts <= FINE_TIMEOUTS / 2)
+            plenty = (headroom and cpu is not None and cpu < CPU_PLENTY
+                      and (guard is None or (getattr(guard, "level", "ok") == "ok"
+                                             and guard.room_for(math.ceil(self.allowed * (PLENTY_FACTOR - 1))))))
+            if plenty:
+                fast = max(fast, math.ceil(self.allowed * (PLENTY_FACTOR - 1)))
             if self.slow_start or headroom:
                 step = fast
             elif self.allowed < self.recover_to:
@@ -618,6 +647,18 @@ class TabController:
                 step = 1
             if self.ceiling is not None:
                 step = min(step, max(1, self.ceiling - self.allowed))
+            if guard is not None and not guard.room_for(step):
+                # памяти хватит не на всю прибавку (по средней памяти вкладки) — сколько влезет
+                fit = 0
+                while fit < step and guard.room_for(fit + 1):
+                    fit += 1
+                if fit == 0:
+                    per_tab = getattr(guard, "per_tab", None)
+                    self.reason = "память"
+                    self.note = (f"держу {self.allowed}: памяти не хватит ещё на одну вкладку"
+                                 + (f" (≈{int(per_tab) // (1024 * 1024)} МБ на вкладку)" if per_tab else ""))
+                    return "hold"
+                step = fit
             self.allowed = min(self.maximum, self.allowed + step)
             self.changed_wall = time.time()
             self.reason = ""

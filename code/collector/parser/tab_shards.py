@@ -41,6 +41,9 @@ GROW_COOL_SECONDS = 600.0     # памяти мало, а браузеры не 
 GROW_STEP = 2
 MEM_TIGHT_SHARE = 0.15        # «памяти мало»: свободно меньше этой доли (как подбор вкладок)
 MOVE_AT_ONCE = 4              # вкладок переезжает за раз (остальные — на следующих замерах)
+# браузер, который падал чаще лимита перезапусков (D-128: его убивали systemd-oomd / ядро при нехватке памяти),
+# закрывается, его вкладки переезжают в другие; открыть его снова можно не раньше чем через столько секунд
+FAILED_HOST_COOLDOWN = 600.0
 
 
 class SharedPlaywright:
@@ -87,16 +90,20 @@ class BrowserShards:
     профилем); ``first`` — уже открытый первый браузер. ``per_browser`` задан — подбор выключен."""
 
     def __init__(self, make_host: Callable[[int], Any], *, first: Any = None, per_browser: Optional[int] = None,
-                 clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print):
+                 clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print,
+                 start: Optional[int] = None):
         self.make_host = make_host
         self.auto = per_browser is None
-        self.per_browser = max(1, int(per_browser or PER_BROWSER_START))
+        # ``start`` — с какого числа вкладок на браузер начать подбор (D-128: «браузеров × вкладок» из дашборда —
+        # стартовая раскладка, дальше сбор сам решает, сколько браузеров нужно)
+        self.per_browser = max(1, int(per_browser or start or PER_BROWSER_START))
         self.clock = clock
         self.log = log
         self.hosts: dict[int, Any] = {}
         if first is not None:
             self.hosts[0] = first
         self.slot_host: dict[int, int] = {}
+        self.cooldown: dict[int, float] = {}   # браузер → до какого времени не открывать (падал слишком часто)
         self.move: set[int] = set()
         self.hot: dict[int, int] = {}
         self.changed_at = -1e18
@@ -147,15 +154,35 @@ class BrowserShards:
         if room:
             index = min(room, key=lambda i: (counts.get(i, 0), i))
         else:
+            now = self.clock()
             reopen = [i for i, h in sorted(self.hosts.items())
-                      if i not in usable and (h.page is None or getattr(h, "idle_closed", False))]
+                      if i not in usable and (h.page is None or getattr(h, "idle_closed", False))
+                      and self.cooldown.get(i, -1e18) <= now]
             index = reopen[0] if reopen else (max(self.hosts) + 1 if self.hosts else 0)
+            self.cooldown.pop(index, None)
             if not self._open(index):
                 if not usable:
                     return None
                 index = min(usable, key=lambda i: (counts.get(i, 0), i))  # лучше тесно, чем без вкладки
         self.slot_host[slot] = index
         return self.hosts[index].path
+
+    def retire(self, index: int) -> None:
+        """Браузер падал чаще лимита перезапусков (D-128): закрыть, вкладки переедут в другие браузеры; открыть
+        снова — не раньше чем через FAILED_HOST_COOLDOWN (новым браузером с тем же номером)."""
+        host = self.hosts.get(index)
+        if host is None:
+            return
+        try:
+            host.release()
+        except Exception:  # noqa: BLE001
+            pass
+        host.idle_closed = True
+        if hasattr(host, "_recent"):
+            host._recent = []  # noqa: SLF001 — после паузы — новый счёт перезапусков
+        self.cooldown[index] = self.clock() + FAILED_HOST_COOLDOWN
+        _activity("tabs_browsers", f"браузер {index + 1}", "падал слишком часто — закрыт, вкладки переедут в другие",
+                  level="warn")
 
     def profiles(self) -> dict[str, str]:
         return {str(i): getattr(h, "user_data_dir_used", "") for i, h in self.hosts.items() if self._usable(h)}

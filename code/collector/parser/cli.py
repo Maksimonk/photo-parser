@@ -272,7 +272,46 @@ REOPEN_ON_PASTE = ("parsed", "failed", "dead", "captcha")
 
 
 def cmd_run(ns: argparse.Namespace) -> int:
+    """``run`` / ``resume`` / ``worker``. Вокруг сбора (D-128): вкладка в своей группе процессов привязывается
+    к координатору; сам сбор пишет признак жизни, а перед стартом объясняет молчаливую смерть прошлого."""
     _bootstrap()
+    if getattr(ns, "slot", None) is not None:
+        from .tab_scopes import bind_to_coordinator, prefer_oom_victim
+
+        if bind_to_coordinator() is False:
+            print("[!] Координатор вкладок уже завершился — вкладка не запускается")
+            return 4
+        prefer_oom_victim()
+        return _cmd_run(ns)
+    life = _begin_life()
+    try:
+        return _cmd_run(ns)
+    finally:
+        if life is not None:
+            life.end()
+
+
+def _begin_life():
+    """Признак жизни сбора и разбор прошлых (``collect_life``); сбой — сбор идёт как раньше."""
+    try:
+        from . import collect_life
+
+        collect_life.check_previous(log=lambda line: print(line, flush=True))
+        life = collect_life.begin("run")
+    except Exception as exc:  # noqa: BLE001 — разбор прошлых сборов не мешает этому
+        print(f"[!] Признак жизни сбора не записан: {type(exc).__name__}: {exc}")
+        return None
+    if life is not None:
+        try:
+            from .outcomes import add_saver
+
+            add_saver(life.end)  # «последнее средство» при остановке (os._exit) — тоже чистый выход
+        except Exception:  # noqa: BLE001
+            pass
+    return life
+
+
+def _cmd_run(ns: argparse.Namespace) -> int:
     db = _open_db(ns.db)
     try:
         import main as collector_main
@@ -382,7 +421,9 @@ def cmd_run(ns: argparse.Namespace) -> int:
         if browsers > 1 and slot is None and parallel_mode(ns) == "tabs":
             db.close()
             db = None
-            return _run_browsers(ns, args, browsers, max(1, workers))
+            if os.environ.get(SEPARATE_BROWSERS_ENV, "") == "1":
+                return _run_browsers(ns, args, browsers, max(1, workers))  # прежний вид: отдельные сборы
+            return _run_browser_tabs(ns, args, browsers, max(1, workers))
         if workers > 1 and slot is None:
             db.close()
             db = None
@@ -464,6 +505,38 @@ def _exit_code(code: Optional[int]) -> int:
     if code is None:
         return 1
     return 1 if code < 0 else int(code)
+
+
+# прежний вид «браузеров × вкладок» (D-082): B отдельных сборов, у каждого свой браузер на T вкладок
+SEPARATE_BROWSERS_ENV = "PHOTO_PARSER_SEPARATE_BROWSERS"
+
+
+def _run_browser_tabs(ns: argparse.Namespace, args: argparse.Namespace, browsers: int, tabs: int) -> int:
+    """B браузеров × T вкладок — один сбор до B·T вкладок (D-128).
+
+    Раньше это были B отдельных сборов со своим браузером и подбором каждый: ни один не видел память всей
+    машины, и при нехватке systemd-oomd убил их всех разом. Теперь один координатор (D-126): B·T — максимум
+    вкладок, начинает по T вкладок на браузер, а сколько браузеров нужно — решает сам по замерам процессора и
+    памяти; при нехватке памяти сбавляет вкладки и закрывает самую тяжёлую страницу (``mem_guard``).
+    T = 1 — по одной вкладке на браузер (отдельные окна) так и остаётся. Прежний вид —
+    ``PHOTO_PARSER_SEPARATE_BROWSERS=1``."""
+    from .tabs_pace import MAX_TABS
+
+    total = browsers * tabs
+    if total > MAX_TABS:
+        print(f"[!] Браузеров {browsers} × вкладок {tabs} = {total}: больше {MAX_TABS} вкладок не бывает — до {MAX_TABS}")
+        total = MAX_TABS
+    if getattr(ns, "tabs_per_browser", None) is None:
+        if tabs == 1:
+            ns.tabs_per_browser = 1  # «отдельные окна»: по одной вкладке на браузер, как просили
+        else:
+            ns.tabs_per_browser_start = tabs
+    how = ("по одной вкладке в каждом браузере" if tabs == 1 and getattr(ns, "tabs_per_browser", None) == 1
+           else f"начинаю по {tabs} вкладок на браузер, сколько браузеров нужно — решаю по замерам процессора и памяти")
+    print(f"[*] Браузеров {browsers} × вкладок {tabs}: один сбор до {total} вкладок; {how}", flush=True)
+    activity_log("scraper_browsers", "run", f"browsers={browsers} tabs={tabs} total={total} coordinator=one",
+                 level="ok")
+    return _run_workers(ns, args, total)
 
 
 def _run_browsers(ns: argparse.Namespace, args: argparse.Namespace, browsers: int, tabs: int) -> int:
@@ -580,6 +653,13 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     raised = proc_stats.raise_open_files_limit()
     if raised:
         print(f"[*] Лимит открытых файлов для браузеров: {raised[0]} → {raised[1]}")
+    # D-128: каждая вкладка — в своей группе процессов (cgroup), вкладки одного браузера — в общем срезе:
+    # systemd-oomd при нехватке памяти убьёт вкладку или браузер, а не весь сбор
+    from .tab_scopes import TabScopes
+
+    scopes = TabScopes()
+    if scopes.enabled or sys.platform.startswith("linux"):
+        print(scopes.describe(), flush=True)
     host = None
     shards = None
     playwright = None
@@ -592,7 +672,8 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
             return collector_main.EXIT_FAILED
         per_browser = getattr(ns, "tabs_per_browser", None) or None
         shards = BrowserShards(lambda index: _shared_host(args, workers, index, playwright),
-                               first=host, per_browser=per_browser, log=lambda line: print(line, flush=True))
+                               first=host, per_browser=per_browser, log=lambda line: print(line, flush=True),
+                               start=getattr(ns, "tabs_per_browser_start", None))
     common = worker_flags(ns, args)
     since = time.time()
     from .shared_browser import last_run_id
@@ -637,6 +718,14 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
                                          resources=tabs_pace.machine_resources, supply=supply)
     if not auto:
         controller.note = "подбор выключен: работают все вкладки"
+    # D-128: сторож памяти — каждые 2 с; тесно — не разгоняться, мало — сразу меньше вкладок, на грани — закрыть
+    # самую тяжёлую страницу (раньше ядра и systemd-oomd). Подбор выключен — только последнее
+    from . import mem_guard
+
+    # подбор можно включить и выключить на ходу (live_tune) — сторож смотрит, включён ли он сейчас
+    guard = mem_guard.MemoryGuard(down=lambda why: controller.force_down(why) if tuner.auto else None,
+                                  log=lambda line: print(line, flush=True))
+    controller.guard = guard
 
     def alive_slots() -> list[int]:
         pool_now = pool_ref.get("pool")
@@ -648,6 +737,7 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         state = controller.state()
         if shards is not None:
             state.update(shards.state(alive_slots()))
+        state.update(guard.state())
         tabs_pace.write_allowed(state, tabs_pace.tabs_path(lock_path))
 
     write_state()
@@ -675,7 +765,12 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         db_flag = ["--db", ns.db] if ns.db else []
         cdp = ["--cdp-file", placed[slot]] if shards is not None and slot in placed else []
         cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *common, *cdp]
-        return subprocess.Popen(cmd, **child_process_options(f"вкл {slot + 1}"))
+        options = child_process_options(f"вкл {slot + 1}")
+        options["env"] = scopes.env(options["env"])
+        browser = shards.slot_host.get(slot) if shards is not None else None
+        proc = subprocess.Popen(scopes.wrap(cmd, slot=slot, browser=browser), **options)
+        scopes.spawned(proc.pid)
+        return proc
 
     pool = WorkerPool(
         workers, spawn,
@@ -684,6 +779,7 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         deadline=deadline,
         exit_interrupted=collector_main.EXIT_INTERRUPTED,
         place=place if shards is not None else None,
+        on_exit=lambda _slot, proc, code: scopes.exited(proc.pid, code, log=lambda line: print(line, flush=True)),
     )
     pool_ref["pool"] = pool
     sampler = proc_stats.ProcessSampler()
@@ -736,6 +832,8 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         if sample is not None:
             item.update(sample.as_dict())
             item["hosts"] = {str(int(k) + 1): v for k, v in sample.hosts.items()}
+        item.update(guard.state())
+        item["scopes"] = bool(scopes.enabled)
         item["why"] = tab_metrics.why_not_more(item)
         tab_metrics.append(metrics_file, item)
     tuner = live_tune.CoordinatorTuner(live, pool=pool, controller=controller, workers=workers, auto=auto,
@@ -752,8 +850,17 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
                 pass
 
     def step() -> None:
-        """Раз в полсекунды: параметры на ходу; скорость загрузки → разрешённые вкладки; упавшие — поднять."""
+        """Раз в полсекунды: параметры на ходу; память; скорость загрузки → разрешённые вкладки; упавшие — поднять."""
         if tuner.step():
+            write_state()
+        before_guard = controller.allowed
+        alert = guard.step(len(alive_slots()))
+        if alert:
+            print(f"[!] {alert}", flush=True)
+            if controller.allowed != before_guard:
+                print(f"[*] Вкладок в работе: {controller.allowed} из {controller.maximum} — {controller.note}",
+                      flush=True)
+                activity_log("tabs_pace", f"{before_guard}->{controller.allowed}", controller.note[:200])
             write_state()
         records = reader.read()
         if tuner.auto:
@@ -780,7 +887,9 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
         terminal = sig in (signal.SIGHUP, signal.SIGINT)
         previous[sig] = signal.signal(sig, signal.SIG_IGN if from_parent and terminal else forward)
     per_site = clamp_per_site(getattr(args, "per_site", None))
-    what = "вкладок в одном браузере" if host is not None else "браузеров (окон)"
+    what = ("вкладок (браузеров — сколько нужно, по замерам)" if shards is not None and shards.auto
+            else f"вкладок (по {shards.per_browser} в браузере)" if shards is not None
+            else "браузеров (окон)")
     pace_note = (f"; начинаю с {controller.allowed} и добавляю, пока страницы грузятся быстро и полностью "
                  "(--fixed-tabs — сразу все)") if auto else ""
     print(f"[*] Запускаю {what}: до {workers} (страниц одного сайта сразу — не больше {per_site}; "
@@ -999,6 +1108,16 @@ def _supervise_tabs(pool, shards, stopping: dict, forward, step) -> None:
             if stopping["flag"]:
                 host.release()  # остановка: браузер не поднимаем, воркеры выходят
             elif not host.restart("браузер закрылся"):
+                others = [i for i in shards.open_hosts() if i != index]
+                if others:
+                    # D-128: этот браузер убивали чаще лимита (systemd-oomd / ядро при нехватке памяти) — закрыть его,
+                    # вкладки переедут в другие браузеры; весь сбор из-за одного браузера не останавливается
+                    from .tab_shards import FAILED_HOST_COOLDOWN
+
+                    print(f"[!] Браузер {index + 1} падает слишком часто — закрываю его на "
+                          f"{int(FAILED_HOST_COOLDOWN // 60)} мин; его вкладки переедут в другие браузеры", flush=True)
+                    shards.retire(index)
+                    continue
                 print("[!] Общий браузер не поднять — останавливаю вкладки")
                 broken = True
                 break
@@ -2015,10 +2134,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="страниц параллельно (до 100): вкладок одного браузера (по умолчанию) или окон, "
                             "см. --mode; это максимум — подбор учитывает скорость, процессор и память")
         p.add_argument("--tabs", type=_tabs_type, default=None, metavar="N",
-                       help="то же, что --workers N --mode tabs: до N (≤ 100) вкладок в одном браузере")
+                       help="то же, что --workers N --mode tabs: до N (≤ 100) вкладок; сколько браузеров нужно, "
+                            "сбор решает сам по замерам процессора и памяти (D-126, D-128)")
         p.add_argument("--browsers", type=int, default=None, metavar="B",
-                       help="браузеров параллельно (режим «вкладки»): у каждого --tabs вкладок; больше 8 — "
-                            "может подвисать")
+                       help="режим «вкладки»: B × --tabs T — один сбор до B·T вкладок, начинает по T вкладок на "
+                            "браузер, дальше сам решает, сколько браузеров нужно (D-128); T = 1 — отдельные окна")
         p.add_argument("--fixed-tabs", action="store_true",
                        help="сразу все N вкладок, без подбора по скорости загрузки (auto_tabs в настройках)")
         p.add_argument("--tabs-per-browser", type=_tabs_type, default=None, metavar="K",
