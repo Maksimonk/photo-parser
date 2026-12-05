@@ -307,6 +307,9 @@ ACCESS_BODY_MARKERS: tuple[str, ...] = (
     "{rm:",
     "you don't have permission to access",
     "your ip address has been blocked",
+    # Cloudflare без проверки (WAF, сервер 05.12.2026: «Attention Required!» ×19): «Sorry, you have been blocked»
+    "sorry, you have been blocked",
+    "you are unable to access",
     "access from your country",
     "access from your location",
     "недоступен в вашей стране",

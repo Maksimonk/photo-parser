@@ -197,6 +197,9 @@ class PageWatchdog:
 
     @staticmethod
     def _default_fire(label: str) -> None:
+        from .manual_close import note_own_close
+
+        note_own_close()  # браузер гасит сам сбор — не ручное закрытие (D-121)
         killed = kill_browser_processes()
         print(f"\n[!] Сторож: страница не уложилась в дедлайн — перезапускаю браузер ({label})")
         activity_log("watchdog_fire", label, f"killed={killed}", level="error")

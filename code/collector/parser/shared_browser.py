@@ -36,6 +36,9 @@ from typing import Any, Callable, Optional
 from . import config
 
 ENDPOINT_SUFFIX = ".cdp.json"
+# вкладка, открытая человеком: через столько секунд всё ещё пустая — закрыть (D-121)
+FOREIGN_TAB_GRACE = 2.0
+FOREIGN_TAB_URLS = ("", "about:blank", "chrome://newtab/", "chrome://new-tab-page/", "chrome-search://local-ntp/local-ntp.html")
 CAPTCHA_FRONT_SUFFIX = ".captcha"
 MODES = ("tabs", "windows")
 DEFAULT_MODE = "tabs"
@@ -247,6 +250,8 @@ class SharedBrowserHost:
         self._closed = False
         try:
             self.page.context.on("close", lambda *_: setattr(self, "_closed", True))
+            self._foreign = []
+            self.page.context.on("page", lambda pg: self._foreign.append((pg, time.monotonic())))
         except Exception:  # noqa: BLE001
             pass
         self._show_home()
@@ -302,7 +307,45 @@ class SharedBrowserHost:
             self.page.wait_for_timeout(int(seconds * 1000))
         except Exception:  # noqa: BLE001 — страница/браузер закрыты
             return False
+        self._close_foreign_tabs()
         return not self._closed
+
+    def _close_foreign_tabs(self) -> int:
+        """Вкладку открыли руками («+» / Ctrl+T) — закрыть (D-121): в браузере сбора только вкладки сбора.
+
+        Вкладки воркеров (адрес-метка ``about:blank#photo-parser-…``, потом сайт) и их всплывающие окна (есть
+        opener — их закрывают сами воркеры) не трогаем. Решение — через ``FOREIGN_TAB_GRACE`` с после
+        появления: вкладка всё ещё пустая (новая вкладка / about:blank) — значит, не наша."""
+        pending = getattr(self, "_foreign", None)
+        if not pending:
+            return 0
+        now = time.monotonic()
+        keep, closed = [], 0
+        for page, seen in pending:
+            if now - seen < FOREIGN_TAB_GRACE:
+                keep.append((page, seen))
+                continue
+            try:
+                if page is self.page or page.is_closed():
+                    continue
+                url = page.url or ""
+                opener = page.opener()
+            except Exception:  # noqa: BLE001
+                continue
+            if opener is not None or url not in FOREIGN_TAB_URLS:
+                continue
+            try:
+                page.close()
+                closed += 1
+            except Exception:  # noqa: BLE001
+                continue
+        self._foreign = keep
+        if closed:
+            print(f"[*] Закрыл вкладку, открытую вручную в браузере сбора ({closed})")
+            from .activity import log as activity_log
+
+            activity_log("foreign_tab_closed", "tabs", f"n={closed}")
+        return closed
 
     def worker_tabs(self) -> int:
         """Сколько вкладок воркеров открыто сейчас (кроме первой — таблички)."""

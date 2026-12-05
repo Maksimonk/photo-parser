@@ -737,6 +737,13 @@ class _BrowserHolder:
         self._recent: list[float] = []
         self.page = None
         self._stack: Optional[ExitStack] = None
+        # D-121: адрес страницы, которая сейчас открыта (домен ручного закрытия), и что делать с доменами,
+        # ушедшими в конец очереди (main ставит SiteRepository.demote)
+        self.current_url: Optional[str] = None
+        self.on_demote = None
+        self.manual_closes = 0
+        self.last_manual: Optional[str] = None  # последний перезапуск — после ручного закрытия (вид) или None
+        self._manual_recent: list[float] = []
 
     def open(self):
         stack = ExitStack()
@@ -765,10 +772,54 @@ class _BrowserHolder:
         except Exception as exc:  # noqa: BLE001 — мёртвый браузер закрывается с ошибкой
             report_exc("browser_close", "session", exc)
 
+    # ручные закрытия лимит перезапусков не тратят (вкладка открывается снова сколько угодно), но не чаще
+    # этого за окно — защита от петли, если «закрытие» на деле сбой браузера
+    MANUAL_REOPEN_LIMIT = 60
+
+    def _manual_close(self, reason: BaseException) -> Optional[str]:
+        """Вкладку / браузер закрыли руками (D-121): учесть; порог превышен — домены в конец очереди."""
+        from parser import manual_close
+
+        kind = manual_close.classify(self.page, reason)
+        if kind is None:
+            return None
+        now = time.monotonic()
+        self._manual_recent = [t for t in self._manual_recent if now - t < self.RESTART_WINDOW_SECONDS]
+        if len(self._manual_recent) >= self.MANUAL_REOPEN_LIMIT:
+            return None  # подозрительно часто — считаем сбоем, общий лимит
+        self._manual_recent.append(now)
+        self.manual_closes += 1
+        domain = page_domain(self.current_url) if self.current_url else ""
+        try:
+            demote = manual_close.record(kind, [domain] if domain else [])
+        except OSError as exc:
+            report_exc("manual_close", domain or "session", exc)
+            demote = []
+        what = manual_close.KIND_TITLE[kind]
+        print(f"[!] {what.capitalize()} сбора закрыли вручную — открываю заново"
+              + (f" (страница {self.current_url})" if self.current_url else ""))
+        activity_log("manual_close", domain or "session", f"kind={kind}", level="warn")
+        if demote and self.on_demote is not None:
+            try:
+                self.on_demote(demote, kind)
+            except Exception as exc:  # noqa: BLE001 — перенос в очереди не роняет сбор
+                report_exc("manual_close_demote", ", ".join(demote)[:200], exc)
+        return kind
+
     def restart(self, reason: BaseException) -> bool:
         """Закрыть упавшую сессию, добить остатки Chromium, открыть новую."""
         now = time.monotonic()
         self._recent = [t for t in self._recent if now - t < self.RESTART_WINDOW_SECONDS]
+        self.last_manual = self._manual_close(reason)
+        if self.last_manual is not None:
+            self.close()
+            kill_browser_processes()
+            try:
+                self.open()
+            except Exception as exc:  # noqa: BLE001
+                report_exc("browser_restart", "session", exc)
+                return False
+            return True
         if len(self._recent) >= self.max_restarts:
             report("browser_restart_limit", "session",
                    f"перезапусков за {self.RESTART_WINDOW_SECONDS // 60} мин: {len(self._recent)}, "
@@ -804,8 +855,10 @@ def _tab_watchdog_fire(label: str) -> None:
     обход переподключается и повторяет страницу. Не вышло — гасим свой драйвер Playwright
     (тот же эффект для этого процесса, браузер цел).
     """
+    from parser.manual_close import note_own_close
     from parser.shared_browser import close_current_tab_http
 
+    note_own_close()  # вкладку закрывает сам сбор — не ручное закрытие (D-121)
     if close_current_tab_http():
         how = "закрыл зависшую вкладку"
     else:
@@ -1326,6 +1379,7 @@ def _run_capture_locked(args, images, runs, links) -> int:
                 raise TimeLimitReached("лимит времени прогона исчерпан")
             check_disk()
             capture.page_url = url
+            holder.current_url = url  # D-121: домен страницы, если вкладку закроют руками
             # глубина обхода: «1/3» — ссылка первого уровня из трёх; «весь сайт» — без предела глубины
             # (внутри это 1 000 000 — UNLIMITED_DEPTH, человеку число ни к чему)
             level = (f"глубина {depth}, весь сайт" if tuner.depth >= UNLIMITED_DEPTH
@@ -1413,6 +1467,22 @@ def _run_capture_locked(args, images, runs, links) -> int:
             if cookies is not None and getattr(holder.page, "context", None) is not None:
                 cookies.maybe_save(holder.page.context)  # раз в минуту
             return hrefs
+
+        def on_demote(domains: list[str], kind: str) -> None:
+            """D-121: больше 3 ручных закрытий за 10 минут — домены со всеми ссылками в конец очереди."""
+            from parser import manual_close
+
+            if sites is None:
+                return
+            done = sites.demote(domains, manual_close.DEMOTE_SECONDS,
+                                reason=f"закрывали {manual_close.KIND_TITLE.get(kind, kind)} вручную "
+                                       f"больше {manual_close.THRESHOLD} раз за {manual_close.WINDOW_SECONDS // 60} мин")
+            if done:
+                print(f"[*] В конец очереди (закрывали {manual_close.KIND_TITLE.get(kind, kind)} вручную): "
+                      f"{', '.join(done[:10])}{' …' if len(done) > 10 else ''} — сначала другие сайты")
+
+        if hasattr(holder, "on_demote"):
+            holder.on_demote = on_demote
 
         def on_outcome(url: str, outcome) -> None:
             """Пауза домена: 429/503 и капча — сразу; прочие 5xx — только серией.

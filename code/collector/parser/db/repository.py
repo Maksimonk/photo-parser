@@ -907,7 +907,7 @@ ROTATION_CANDIDATES = 8
 
 def rotation_order(candidates: Sequence[dict], now: float, *, rng: Any = None) -> list[str]:
     """Домены-кандидаты в порядке выбора: ``domain``, ``busy`` (страниц у соседей), ``min_depth``,
-    ``last_at`` (начало последней страницы, 0 — не было).
+    ``last_at`` (начало последней страницы, 0 — не было), ``demoted`` (в конце очереди, D-121).
 
     Сначала без соседей; среди отдохнувших — с самой неглубокой страницей, при равенстве случайно;
     неотдохнувшие — после них, кого дольше не было — раньше.
@@ -919,7 +919,8 @@ def rotation_order(candidates: Sequence[dict], now: float, *, rng: Any = None) -
     def key(c: dict) -> tuple:
         last = float(c.get("last_at") or 0.0)
         rested = now - last >= ROTATION_REST_SECONDS
-        return (int(c.get("busy") or 0), 0 if rested else 1,
+        # D-121: домены «в конце очереди» (закрывали вкладку/браузер руками) — после всех остальных
+        return (int(c.get("demoted") or 0), int(c.get("busy") or 0), 0 if rested else 1,
                 int(c.get("min_depth") or 0) if rested else 0, 0.0 if rested else last, rng.random())
 
     return [c["domain"] for c in sorted(candidates, key=key)]
@@ -1673,6 +1674,16 @@ class LinkRepository:
             (decrement, key),
         )
 
+    def forgive_attempt(self, url: str, *, forget_run: bool = False, keep_attempt: bool = False) -> None:
+        """Страницу уже вернули в очередь с засчитанной попыткой (падение браузера), а это было ручное
+        закрытие вкладки (D-121): попытку откатить (``keep_attempt`` — нет); ``forget_run`` — в этом прогоне
+        её можно взять снова."""
+        key = urls.page_url_key(urls.stored_http_url(url))
+        forget = ", last_run_id = NULL" if forget_run else ""
+        self.db.execute(
+            f"UPDATE links SET attempts = MAX(attempts - ?, 0){forget} WHERE url_key = ? AND status IS NULL",
+            (0 if keep_attempt else 1, key))
+
     def reclaim_stale(self, owner: Optional[str] = None) -> int:
         """После kill -9: ``parsing`` мёртвых владельцев и просроченные — снова в очередь.
 
@@ -2074,10 +2085,27 @@ class LinkRepository:
         if not first:
             return None
         rested = self._last_page_times(list(first))
+        demoted = self._demoted(list(first))
         order = rotation_order(
-            [{"domain": d, "busy": 0, "min_depth": int(r["depth"]), "last_at": rested.get(d, 0.0)}
-             for d, r in first.items()], now)
+            [{"domain": d, "busy": 0, "min_depth": int(r["depth"]), "last_at": rested.get(d, 0.0),
+              "demoted": int(d in demoted)} for d, r in first.items()], now)
         return first[order[0]]
+
+    def _demoted(self, domains: Sequence[str]) -> set[str]:
+        out: set[str] = set()
+        now = _now()
+        for i in range(0, len(domains), 500):
+            part = [d for d in domains[i:i + 500] if d]
+            if not part:
+                continue
+            try:
+                rows = self.db.query_all(
+                    f"SELECT domain FROM sites WHERE demoted_until > ? AND domain IN ({','.join('?' * len(part))})",
+                    [now, *part])
+            except DatabaseError:  # база до 013
+                return set()
+            out.update(r["domain"] for r in rows)
+        return out
 
     def _last_page_times(self, domains: Sequence[str]) -> dict[str, float]:
         out: dict[str, float] = {}
@@ -2139,18 +2167,20 @@ class LinkRepository:
         candidates = self.db.query_all(
             f"""
             SELECT c.domain, c.min_depth, COALESCE(s.last_page_at, 0) AS last_at,
+                   CASE WHEN COALESCE(s.demoted_until, 0) > ? THEN 1 ELSE 0 END AS demoted,
                    (SELECT COUNT(*) FROM links b WHERE b.domain = c.domain AND b.status = 'parsing'
                      AND b.lease_owner IS NOT ? AND b.lease_expires_at >= ?) AS busy
               FROM (SELECT domain, MIN(depth) AS min_depth FROM links
                      WHERE domain IS NOT NULL AND {where} GROUP BY domain) c
               LEFT JOIN sites s ON s.domain = c.domain
-             ORDER BY busy, CASE WHEN COALESCE(s.last_page_at, 0) <= ? THEN 0 ELSE 1 END,
+             ORDER BY CASE WHEN COALESCE(s.demoted_until, 0) > ? THEN 1 ELSE 0 END,
+                      busy, CASE WHEN COALESCE(s.last_page_at, 0) <= ? THEN 0 ELSE 1 END,
                       CASE WHEN COALESCE(s.last_page_at, 0) <= ? THEN c.min_depth ELSE 0 END,
                       CASE WHEN COALESCE(s.last_page_at, 0) <= ? THEN 0 ELSE s.last_page_at END,
                       random()
              LIMIT ?
             """,
-            [busy_owner, now, *params, *([now - ROTATION_REST_SECONDS] * 3), ROTATION_CANDIDATES],
+            [now, busy_owner, now, *params, now, *([now - ROTATION_REST_SECONDS] * 3), ROTATION_CANDIDATES],
         )
         for chosen in rotation_order([dict(r) for r in candidates], now):
             row = self._first_row("domain = ?", [chosen], where, params)
@@ -2514,6 +2544,29 @@ class SiteRepository:
             "WHERE domain = ?", (until, SITE_IP_BLOCKED, _now(), domain))
         activity_log("site_ip_blocked", domain, reason, level="warn")
         return until
+
+    def demote(self, domains: Iterable[str], seconds: float, *, reason: str) -> list[str]:
+        """Домены — в конец очереди на ``seconds`` (D-121: вкладку/браузер закрывали вручную): их ссылки
+        берутся, только когда у других сайтов брать нечего. Повтор продлевает срок."""
+        done = []
+        until = _now() + max(0.0, float(seconds))
+        for domain in dict.fromkeys(d for d in domains if d):
+            self.ensure(domain)
+            self.db.execute("UPDATE sites SET demoted_until = MAX(COALESCE(demoted_until, 0), ?), updated_at = ? "
+                            "WHERE domain = ?", (until, _now(), domain))
+            done.append(domain)
+        if done:
+            activity_log("site_demoted", ", ".join(done)[:200], reason, level="warn")
+        return done
+
+    def is_demoted(self, domain: str) -> bool:
+        if not domain:
+            return False
+        try:
+            row = self.db.query_one("SELECT demoted_until FROM sites WHERE domain = ?", (domain,))
+        except DatabaseError:  # база до 013 (только чтение)
+            return False
+        return bool(row) and float(row["demoted_until"] or 0) > _now()
 
     def ip_blocked(self) -> list[sqlite3.Row]:
         """Сайты с меткой «запрещено подключение с IP сервера» (пауза могла и истечь — метка остаётся до удачи)."""

@@ -736,6 +736,14 @@ def crawl_site(
             except Exception as exc:  # noqa: BLE001 — пауза домена не должна ронять обход
                 report("site_backoff", url, f"{type(exc).__name__}: {exc}")
 
+    def _demoted(url: str) -> bool:
+        from .db.repository import SiteRepository
+
+        try:
+            return SiteRepository(links.db).is_demoted(page_domain(url))
+        except Exception:  # noqa: BLE001 — проверка не роняет обход
+            return False
+
     def process_with_restarts(url: str, depth: int, is_first: bool) -> None:
         """Падение браузера на странице: перезапуск и повтор (не больше N раз подряд)."""
         crashes = 0
@@ -755,6 +763,17 @@ def crawl_site(
                 if not on_browser_crash(exc):
                     raise
                 stats.browser_restarts += 1
+                manual = getattr(getattr(on_browser_crash, "__self__", None), "last_manual", None)
+                if manual:
+                    crashes -= 1  # закрыли руками — не сбой страницы: ни попытки, ни счёта падений
+                if not (same_domain_only and not resume) and _demoted(url):
+                    # D-121: вкладку/браузер закрывали вручную — домен в конце очереди, и эта страница тоже
+                    links.forgive_attempt(url, forget_run=True, keep_attempt=not manual)
+                    attempted.discard(urls.page_url_key(url))
+                    print(f"[*] {url}: сайт ушёл в конец очереди — страница подождёт, беру другой сайт")
+                    return
+                if manual:
+                    links.forgive_attempt(url)
                 row = links.get(url)
                 if row is not None and row["status"] not in (None, "parsing"):
                     return  # страница уже получила вердикт (например, dead)

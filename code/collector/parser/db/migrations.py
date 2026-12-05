@@ -875,6 +875,15 @@ def _download_retries(db: Database) -> None:
             )
 
 
+# --- 013: домен «в конец очереди» после ручных закрытий вкладок / браузера (D-121) ----------------------
+# Только новая колонка (ADD COLUMN без DEFAULT — мгновенно); NULL — как раньше. Откат не нужен: старый код
+# колонку не читает.
+def _013_site_demotion(db: Database) -> None:
+    tables = {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "sites" in tables and "demoted_until" not in _table_columns(db, "sites"):
+        db.execute("ALTER TABLE sites ADD COLUMN demoted_until REAL")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
@@ -889,6 +898,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(10, "010_queue_order_patterns", run=_010_queue_order, atomic=True),
     Migration(11, "011_cookies", _COOKIES),
     Migration(12, "012_download_retries_hosts", run=_download_retries, atomic=True),
+    Migration(13, "013_site_demotion", run=_013_site_demotion, atomic=True),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

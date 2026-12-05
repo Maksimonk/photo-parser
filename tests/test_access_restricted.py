@@ -24,6 +24,9 @@ from parser.outcomes import ACCESS_RETRY_SECONDS, AccessRestricted
     dict(status=403, title="Access Denied", text="You don't have permission to access", visible_text_len=200),
     dict(status=200, title="Notice", text="This website is unavailable for legal reasons (GDPR)",
          visible_text_len=300),
+    dict(status=403, title="Attention Required! | Cloudflare",
+         text="Sorry, you have been blocked\nYou are unable to access example.com", visible_text_len=600),
+    dict(status=403, title="Sucuri Website Firewall - Access Denied", text="", visible_text_len=400),
 ])
 def test_access_block_pages(kw):
     assert access_block_reason(**kw)
@@ -34,6 +37,9 @@ def test_access_block_pages(kw):
     dict(status=403, title="Access to this page has been denied", text="Press & Hold",
          selector_hits=["#px-captcha"], visible_text_len=100),
     dict(status=403, title="Access denied", text="", selector_hits=["#px-captcha"], visible_text_len=50),
+    # Cloudflare с проверкой (виджет) — капча
+    dict(status=403, title="Attention Required! | Cloudflare", text="Sorry, you have been blocked",
+         iframe_srcs=["https://challenges.cloudflare.com/turnstile/v0"], visible_text_len=300),
     # длинная статья про «access denied» — не запрет
     dict(status=200, title="Access denied: how GDPR changed the web", text="x" * 10, visible_text_len=20000),
     dict(status=200, title="Top 451 photos", text="", visible_text_len=100),  # число в заголовке страницы с 200
