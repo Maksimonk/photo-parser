@@ -9,7 +9,7 @@
 * ``/img/<name>.<ext>?w=&h=`` — уникальная картинка (jpg/png/webp/gif/avif);
 * ``/redirect/<n>?to=/path`` — цепочка 302 длиной n; ``/redirect-loop/a`` ↔ ``b``;
 * ``/moved/<path>`` — 301 на ``/<path>``;
-* ``/status/<code>`` — ответ с кодом (429/503 с ``Retry-After``);
+* ``/status/<code>`` — ответ с кодом (429/503 с ``Retry-After``); ``/empty-status/<code>`` — без тела;
 * ``/slow/<ms>/<path>`` — задержка перед ответом;
 * ``/special/<name>`` — «плохие» картинки: пустая, HTML вместо JPEG, обрезанная,
   огромная, пиксель, иконка, SVG, анимированные GIF/WebP, CMYK, EXIF-поворот;
@@ -280,6 +280,14 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/moved/"):
             self._send(301, {"Location": "/" + path[len("/moved/"):]}, b"", head=head)
+            return
+        if path.startswith("/empty-status/"):
+            # код ошибки без тела: Chromium отвечает net::ERR_HTTP_RESPONSE_CODE_FAILURE (сервер, 05.12.2026)
+            try:
+                code = int(path.rsplit("/", 1)[1])
+            except ValueError:
+                code = 403
+            self._send(code, {"Content-Length": "0"}, b"", head=head)
             return
         if path.startswith("/status/"):
             try:

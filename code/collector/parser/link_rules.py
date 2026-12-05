@@ -223,7 +223,9 @@ _NETWORK_TEXT = re.compile(
 # не сеть, но тоже временно: падение браузера, капча/антибот, недоступный robots.txt, «HTTP 5xx/429/403»
 _TRANSIENT_TEXT = re.compile(
     r"browser crashed|target (?:page, context or browser|closed)|has been closed|browser has disconnected|"
-    r"капча|антибот|captcha|robots\.txt недоступен|\bHTTP (?:5\d\d|429|403|408)\b", re.I)
+    r"капча|антибот|captcha|robots\.txt недоступен|\bHTTP (?:5\d\d|429|403|408)\b|"
+    # Chrome: ответ 4xx/5xx без тела (код неизвестен — не «мёртвая» ссылка; сервер, 05.12.2026)
+    r"err_http_response_code_failure", re.I)
 
 
 def is_transient_status(http_status: Optional[int]) -> bool:

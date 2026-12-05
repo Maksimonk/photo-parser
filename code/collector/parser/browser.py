@@ -2683,6 +2683,39 @@ def check_redirect_target(requested: str, final: Optional[str]) -> None:
         raise BlockedRedirect(final, why)
 
 
+def _watch_document_status(page, out: dict[str, Any]) -> None:
+    """Запомнить код ответа главного документа: Chrome на ответ 4xx/5xx без тела бросает
+    ``net::ERR_HTTP_RESPONSE_CODE_FAILURE``, и код из ``goto`` не достать (сервер, 05.12.2026: 1034 такие ошибки
+    на 326 сайтах — ссылки уходили в dead как «прочая ошибка»)."""
+    def on_response(resp) -> None:
+        try:
+            req = resp.request
+            if req.is_navigation_request() and req.frame.parent_frame is None:
+                out["status"], out["url"] = int(resp.status), resp.url
+                out["retry_after"] = (resp.headers or {}).get("retry-after")
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        page.on("response", on_response)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _raise_empty_error_response(exc: BaseException, doc_status: dict[str, Any]) -> None:
+    """``ERR_HTTP_RESPONSE_CODE_FAILURE`` и известен код документа ≥ 400 → тот же вердикт, что у ответа с телом:
+    451 — запрет с IP сервера, прочее — ``HttpErrorPage`` (403/5xx — повтор с паузой, 404 — gone)."""
+    if "err_http_response_code_failure" not in str(exc).lower():
+        return
+    status = int(doc_status.get("status") or 0)
+    if status < 400:
+        return
+    if status == 451:
+        raise AccessRestricted("HTTP 451 (пустой ответ)", http_status=451, final_url=doc_status.get("url")) from exc
+    raise HttpErrorPage(status, retry_after=parse_retry_after(doc_status.get("retry_after")),
+                        final_url=doc_status.get("url")) from exc
+
+
 def _check_access(page, status: Optional[int]) -> None:
     """Сайт не пускает с IP сервера (451 / «Access Restricted» / «Access denied» без капчи) — сразу
     ``AccessRestricted``: ни ждать человека, ни карантин капчи тут не помогут."""
@@ -2786,21 +2819,28 @@ def _capture_page(
     nav_timeout_ms = scaled_timeout_ms(timeout_ms, factor)
     if factor > 1.0:
         print(f"[*] Сеть перегружена: тайм-ауты загрузки ×{factor:.1f} ({nav_timeout_ms // 1000} с)")
+    doc_status: dict[str, Any] = {}
+
+    def watch_document(pg) -> None:
+        if attach:
+            capture.attach(pg)
+        _watch_document_status(pg, doc_status)
+
     try:
         if new_tab:
             page = open_url_in_new_tab(
                 page,
                 url,
                 timeout_ms=nav_timeout_ms,
-                on_created=capture.attach if attach else None,
+                on_created=watch_document,
             )
             response = getattr(page, "_parser_nav_response", None)
         else:
-            if attach:
-                capture.attach(page)
+            watch_document(page)
             # вперёд не выводим (D-087): окно сбора не всплывает поверх других программ
             response = page.goto(url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
     except Exception as e:  # noqa: BLE001
+        _raise_empty_error_response(e, doc_status)  # пустой ответ 4xx/5xx — это HTTP-статус, а не сбой
         timing.timeout = tabs_pace.is_timeout(e)
         report(
             "page_open",

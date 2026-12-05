@@ -377,6 +377,15 @@ def crawl_site(
     if cleaned:
         print(f"[*] убрал tracking-метки у {cleaned} ссылок в базе")
         activity_log("link_strip_tracking", "links", f"count={cleaned}", level="ok")
+    # правила ошибок стали мягче — ссылки, «умершие» по старым, снова в очереди (до выбора первой страницы)
+    try:
+        revived = links.revive_transient_dead()
+    except (sqlite3.OperationalError, DatabaseError) as exc:
+        report("revive_dead", "links", f"{type(exc).__name__}: {exc}")
+        revived = 0
+    if revived:
+        print(f"[*] Снова в очереди ссылок, «умерших» на временной ошибке: {revived}")
+        activity_log("queue_revive_dead", "links", f"count={revived}", level="ok")
 
     planned: Optional[set[str]] = None
     resume_domains: Optional[list[str]] = None

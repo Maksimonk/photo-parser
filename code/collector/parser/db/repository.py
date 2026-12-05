@@ -1674,6 +1674,15 @@ class LinkRepository:
             (decrement, key),
         )
 
+    def revive_transient_dead(self) -> int:
+        """``dead`` с временной причиной (по нынешним ``link_rules``) — снова в очередь, с паузой, разнесённой
+        до 6 ч. Зовётся при каждом старте сбора: правила стали мягче — ссылки, умершие по старым, возвращаются сами
+        (сервер, 05.12.2026: «ERR_HTTP_RESPONSE_CODE_FAILURE» — пустой ответ 4xx/5xx — уводил ссылки в dead)."""
+        from .migrations import _revive_transient_dead
+
+        with self.db.transaction():
+            return _revive_transient_dead(self.db)
+
     def forgive_attempt(self, url: str, *, forget_run: bool = False, keep_attempt: bool = False) -> None:
         """Страницу уже вернули в очередь с засчитанной попыткой (падение браузера), а это было ручное
         закрытие вкладки (D-121): попытку откатить (``keep_attempt`` — нет); ``forget_run`` — в этом прогоне
