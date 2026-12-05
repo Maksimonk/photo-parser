@@ -739,8 +739,37 @@ def _open_collector(db_path: str) -> Optional[Database]:
 _SORTABLE = ("(CASE WHEN {c} LIKE '__.__.____%' THEN substr({c}, 7, 4) || '-' || substr({c}, 4, 2) || '-' || "
              "substr({c}, 1, 2) || ' ' || substr({c}, 12, 8) ELSE substr(replace({c}, 'T', ' '), 1, 19) END)")
 _RECENT_TTL = 20.0  # с: главная опрашивает часто — счёт за час/сутки не чаще
-_RECENT_IMAGES = 50_000  # фото за сутки ищутся среди последних строк (номера растут со временем)
+# фото за сутки ищутся с конца кусками по номерам строк (номера растут со временем): раньше — только последние
+# 50 000 строк, и при сборе быстрее 50 000 фото в сутки счётчик упирался в «+50 000»
+_RECENT_IMAGES = 50_000
+_RECENT_QUIET_CHUNKS = 2         # столько кусков подряд без фото за сутки — дальше старое, хватит
+_RECENT_MAX_ROWS = 20_000_000    # предел просмотра (на случай перепутанных номеров)
 _recent_cache: dict[str, tuple[float, dict[str, int]]] = {}
+
+
+def _recent_images(db: Any, img: str, hour: str, day: str) -> tuple[int, int]:
+    """Фото, скачанные за час и за сутки: с последних номеров строк назад кусками по ``_RECENT_IMAGES``, пока
+    в кусках есть скачанные за сутки (без потолка — сколько бы ни собрали)."""
+    top = int((db.query_one("SELECT MAX(image_id) AS m FROM images") or {"m": 0})["m"] or 0)
+    hours = days = 0
+    quiet = 0
+    high = top
+    while high > 0 and top - high < _RECENT_MAX_ROWS:
+        low = high - _RECENT_IMAGES
+        row = db.query_one(
+            f"SELECT SUM({img} >= ?) AS h, SUM({img} >= ?) AS d, COUNT(*) AS n FROM images "
+            "WHERE image_id > ? AND image_id <= ? AND downloaded_at IS NOT NULL", (hour, day, low, high))
+        found = int(row["d"] or 0)
+        hours += int(row["h"] or 0)
+        days += found
+        if found:
+            quiet = 0
+        elif int(row["n"] or 0):
+            quiet += 1  # скачанные есть, но все старше суток
+            if quiet >= _RECENT_QUIET_CHUNKS:
+                break
+        high = low
+    return hours, days
 
 
 def _recent_counts(db: Any, key: str) -> dict[str, int]:
@@ -758,10 +787,7 @@ def _recent_counts(db: Any, key: str) -> dict[str, int]:
     page = _SORTABLE.format(c="parsed_at")
     out = {"images_hour": 0, "images_day": 0, "pages_hour": 0, "pages_day": 0}
     try:
-        row = db.query_one(
-            f"SELECT SUM({img} >= ?) AS h, SUM({img} >= ?) AS d FROM (SELECT downloaded_at FROM images "
-            f"WHERE downloaded_at IS NOT NULL ORDER BY image_id DESC LIMIT {_RECENT_IMAGES})", (hour, day))
-        out["images_hour"], out["images_day"] = int(row["h"] or 0), int(row["d"] or 0)
+        out["images_hour"], out["images_day"] = _recent_images(db, img, hour, day)
         row = db.query_one(f"SELECT SUM({page} >= ?) AS h, SUM({page} >= ?) AS d FROM links "
                            f"WHERE status = 'parsed' AND parsed_at IS NOT NULL", (hour, day))
         out["pages_hour"], out["pages_day"] = int(row["h"] or 0), int(row["d"] or 0)
@@ -945,6 +971,56 @@ def live_overview(db_path: str, data_dir: str, analysis_path: str) -> dict[str, 
         return payload
     finally:
         db.close()
+
+
+LINK_DOMAINS_TTL = 2.0      # с: окно «домены статуса» опрашивается каждые 3 с — счёт не чаще
+LINK_DOMAINS_LIMIT = 500    # доменов в ответе (самые большие); всего доменов — числом
+_LINK_STATUS = re.compile(r"^[a-z_]{1,32}$")
+_link_domains_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_link_domains_lock = threading.Lock()
+
+
+def live_link_domains(db_path: str, status: str) -> dict[str, Any]:
+    """Главная, «Страницы сайтов»: нажали на статус — какие домены в нём и сколько страниц у каждого (вживую).
+
+    Для статусов с ошибкой — пример текста ошибки домена; для «сейчас» — сколько разных сборов держат страницы."""
+    status = (status or "").strip()
+    if not _LINK_STATUS.match(status):
+        return {"status": status, "error": "нет такого статуса", "domains": [], "domains_total": 0, "links_total": 0}
+    key = (db_path, status)
+    now = time.monotonic()
+    with _link_domains_lock:
+        hit = _link_domains_cache.get(key)
+        # долгий счёт (миллионы «разобрано») — обновлять реже: не дольше трети времени на подсчёт
+        if hit and now - hit[0] < max(LINK_DOMAINS_TTL, 3 * float(hit[1].get("took_s") or 0)):
+            return hit[1]
+    out: dict[str, Any] = {"status": status, "domains": [], "domains_total": 0, "links_total": 0}
+    db = _open_collector(db_path)
+    if db is None:
+        return out
+    started = time.monotonic()
+    try:
+        rows = db.query_all(
+            "SELECT domain, COUNT(*) AS n, MAX(last_error) AS error, COUNT(DISTINCT lease_owner) AS owners "
+            "FROM links WHERE " + ("(status IS NULL OR status = ?)" if status == "pending" else "status = ?")
+            + " GROUP BY domain ORDER BY n DESC, domain", (status,))  # «в очереди» — статус пустой (NULL)
+    except Exception as exc:  # noqa: BLE001 — база занята: окно покажет ошибку и спросит снова
+        out["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        return out
+    finally:
+        db.close()
+    out["domains_total"] = len(rows)
+    out["links_total"] = sum(int(r["n"] or 0) for r in rows)
+    with_error = status in ("failed", "dead", "captcha", "gone", "robots", "blocked")
+    out["domains"] = [{"domain": r["domain"] or "", "n": int(r["n"] or 0),
+                       **({"error": " ".join(str(r["error"]).split())[:200]} if with_error and r["error"] else {}),
+                       **({"owners": int(r["owners"] or 0)} if status == "parsing" else {})}
+                      for r in rows[:LINK_DOMAINS_LIMIT]]
+    out["updated"] = round(time.time(), 3)
+    out["took_s"] = round(time.monotonic() - started, 3)
+    with _link_domains_lock:
+        _link_domains_cache[key] = (time.monotonic(), out)
+    return out
 
 
 def _collect_images(db_path: str, data_dir: str) -> list[dict[str, Any]]:
@@ -1696,6 +1772,9 @@ def _make_handler(ctx: _DashboardContext):
                 self._send_json(
                     live_links(ctx.db_path, limit, offset, _filters_of(query))
                 )
+                return
+            if path == "/api/link-domains":
+                self._send_json(live_link_domains(ctx.db_path, (query.get("status") or [""])[0]))
                 return
             if path == "/api/runs":
                 limit = _parse_page_limit((query.get("limit") or [None])[0])

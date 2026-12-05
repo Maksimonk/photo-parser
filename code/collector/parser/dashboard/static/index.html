@@ -85,6 +85,25 @@
     .groups .g-items span { cursor: help; white-space: nowrap; }
     .groups .g-items b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
     .groups .g-items .zero { opacity: .55; }
+    /* «Страницы сайтов»: статус нажимается — какие домены в нём (вживую) */
+    .groups .g-items span[data-status] { cursor: pointer; border-radius: 4px; padding: 0 3px; margin: 0 -3px; }
+    .groups .g-items span[data-status]:hover { color: var(--ink); background: #f1f4fb; }
+    .groups .g-items span[data-status].on { color: var(--ink); background: #e3ebfb; outline: 1px solid #b9cdf3; }
+    .ld { margin-top: 10px; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 12px; }
+    .ld-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .ld-meta { color: var(--muted); }
+    .ld-head input { margin-left: auto; font: inherit; padding: 2px 6px; width: 160px; }
+    .ld-head button { font: inherit; border: 1px solid var(--line); background: var(--paper); border-radius: 4px; cursor: pointer; }
+    .ld-list { max-height: 340px; overflow: auto; margin-top: 6px; }
+    .ld-list table { width: 100%; border-collapse: collapse; }
+    .ld-list td { padding: 2px 6px 2px 0; border-top: 1px solid #eee; vertical-align: top; }
+    .ld-list td.n { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+    .ld-list td.dom { white-space: nowrap; }
+    .ld-list td.share { width: 70px; min-width: 70px; }
+    .ld-list td.share i { display: block; height: 6px; border-radius: 3px; margin-top: 5px; }
+    /* max-width: 0 + ширина — многоточие у длинной ошибки внутри таблицы без фиксированной раскладки */
+    .ld-list td.err { color: var(--muted); max-width: 0; width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ld-list .more { color: var(--muted); padding-top: 4px; }
     .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }
     @media (max-width: 900px) {
       .grid2, .grid3 { grid-template-columns: 1fr; }
@@ -259,6 +278,12 @@
             <div class="sect-head" style="margin-top:14px"><h2>Страницы сайтов (очередь ссылок)</h2><span class="rate" id="link-rate"></span></div>
             <div class="bar" id="link-bar"></div>
             <div class="groups" id="link-groups"></div>
+            <div id="link-domains" class="ld" hidden>
+              <div class="ld-head"><b id="ld-title"></b><span id="ld-meta" class="ld-meta"></span>
+                <input id="ld-filter" type="search" placeholder="найти домен" spellcheck="false">
+                <button type="button" id="ld-close" title="Закрыть">✕</button></div>
+              <div id="ld-list" class="ld-list"></div>
+            </div>
           </div>
           <div class="card" style="margin-top:8px">
             <h2 id="run-title">Последний прогон</h2>
@@ -625,6 +650,8 @@
     const RUN_RU = { running: "идёт", finished: "завершён", interrupted: "прерван", failed: "с ошибкой" };
     function num(n) { return Number(n || 0).toLocaleString("ru-RU"); }
     function renderStatusGroups(prefix, groups, count, rate) {
+      const clickable = prefix === "link";  // у страниц: статус нажимается — домены в нём
+      const selected = clickable ? linkDomains.status : "";
       const all = groups.flatMap(([, items]) => items.map(([k, label, color, help]) => ({ k, label, color, help, n: count(k) })));
       const total = all.reduce((s, p) => s + p.n, 0);
       const pct = (n) => (total ? ` (${(100 * n / total).toLocaleString("ru-RU", { maximumFractionDigits: n / total < 0.01 ? 1 : 0 })}%)` : "");
@@ -636,12 +663,77 @@
         const sum = part.reduce((s, p) => s + p.n, 0);
         const shown = part.filter((p, j) => p.n || j === 0);  // нули не показываем, кроме главного в группе
         return `<span class="g-name">${esc(name)}</span><span class="g-total">${num(sum)}</span><span class="g-items">`
-          + shown.map((p) => `<span class="${p.n ? "" : "zero"}" title="${esc(p.help)}${p.n ? " — " + num(p.n) + pct(p.n) : ""}">`
+          + shown.map((p) => `<span class="${p.n ? "" : "zero"}${clickable && p.k === selected ? " on" : ""}"`
+            + (clickable ? ` data-status="${esc(p.k)}"` : "")
+            + ` title="${esc(p.help)}${p.n ? " — " + num(p.n) + pct(p.n) : ""}${clickable ? " · нажмите: какие домены" : ""}">`
             + `<i class="dot" style="background:${p.color}"></i>${esc(p.label)} <b>${num(p.n)}</b></span>`).join("") + "</span>";
       }).join("");
       const rateEl = document.getElementById(`${prefix}-rate`);
       if (rateEl) rateEl.innerHTML = rate || "";
     }
+    // «Страницы сайтов»: нажали на статус — домены в нём, обновление каждые 3 с, пока окно открыто
+    const linkDomains = { status: "", label: "", data: null };
+    const LINK_DOMAINS_PERIOD = 3000;
+    function linkStatusLabel(status) {
+      for (const [, items] of LINK_GROUPS) for (const [k, label] of items) if (k === status) return label;
+      return status;
+    }
+    function renderLinkDomains() {
+      const box = document.getElementById("link-domains");
+      box.hidden = !linkDomains.status;
+      if (!linkDomains.status) return;
+      document.getElementById("ld-title").textContent = `Домены: ${linkDomains.label}`;
+      const data = linkDomains.data;
+      const meta = document.getElementById("ld-meta");
+      const list = document.getElementById("ld-list");
+      if (!data) { meta.textContent = "считаю…"; list.innerHTML = ""; return; }
+      const when = data.updated ? new Date(data.updated * 1000).toLocaleTimeString("ru-RU") : "";
+      meta.textContent = data.error ? `ошибка: ${data.error}`
+        : `${num(data.domains_total)} доменов · ${num(data.links_total)} страниц` + (when ? ` · обновлено ${when}` : "");
+      const query = document.getElementById("ld-filter").value.trim().toLowerCase();
+      const rows = (data.domains || []).filter((d) => !query || d.domain.toLowerCase().includes(query));
+      const top = Math.max(1, ...(data.domains || []).map((d) => d.n));
+      const color = (LINK_GROUPS.flatMap(([, items]) => items).find(([k]) => k === linkDomains.status) || [])[2] || "#7aa3ea";
+      if (!rows.length) { list.innerHTML = `<div class="more">${query ? "нет таких доменов" : "доменов нет"}</div>`; return; }
+      list.innerHTML = "<table>" + rows.map((d) =>
+        `<tr><td class="dom">${esc(d.domain || "—")}</td><td class="n">${num(d.n)}</td>`
+        + `<td class="share"><i style="width:${Math.max(2, 100 * d.n / top)}%;background:${color}"></i></td>`
+        + (d.owners != null ? `<td class="err">сборов: ${num(d.owners)}</td>` : "")
+        + (d.error ? `<td class="err" title="${esc(d.error)}">${esc(d.error)}</td>` : (d.owners == null ? "<td></td>" : ""))
+        + "</tr>").join("") + "</table>"
+        + (data.domains_total > (data.domains || []).length
+          ? `<div class="more">показаны ${num((data.domains || []).length)} самых больших из ${num(data.domains_total)}</div>` : "");
+    }
+    async function loadLinkDomains() {
+      const status = linkDomains.status;
+      if (!status || state.tab !== "overview") return;
+      try {
+        const data = await getJSON(`/api/link-domains?status=${encodeURIComponent(status)}`);
+        if (linkDomains.status !== status) return;  // пока считали, выбрали другой статус
+        linkDomains.data = data;
+      } catch (err) {
+        if (linkDomains.status !== status) return;
+        linkDomains.data = { error: String(err && err.message || err), domains: [] };
+      }
+      renderLinkDomains();
+    }
+    const linkDomainsPoll = PP.poll(loadLinkDomains, LINK_DOMAINS_PERIOD);
+    function selectLinkStatus(status) {
+      linkDomains.status = linkDomains.status === status ? "" : status;  // второе нажатие — закрыть
+      linkDomains.label = linkStatusLabel(status);
+      linkDomains.data = null;
+      document.querySelectorAll("#link-groups span[data-status]").forEach((el) =>
+        el.classList.toggle("on", el.dataset.status === linkDomains.status));
+      renderLinkDomains();
+      if (linkDomains.status) linkDomainsPoll.kick();
+    }
+    document.getElementById("link-groups").addEventListener("click", (event) => {
+      const item = event.target.closest("span[data-status]");
+      if (item) selectLinkStatus(item.dataset.status);
+    });
+    document.getElementById("ld-close").addEventListener("click", () => selectLinkStatus(linkDomains.status));
+    document.getElementById("ld-filter").addEventListener("input", renderLinkDomains);
+
     function legend(el, parts) {
       el.innerHTML = parts.map((p) =>
         `<span><i class="dot" style="background:${p.color}"></i>${esc(p.label)} <b>${p.n}</b></span>`

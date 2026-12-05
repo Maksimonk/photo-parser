@@ -647,3 +647,10 @@ def test_index_has_running_collects_and_no_bottom_panels():
     for gone in ("overview-console", "overview-activity", "overview-errors"):
         assert gone not in page
     assert 'id="console-log"' in page and 'id="error-table"' in page and 'id="activity-table"' in page
+
+
+def test_link_domains_endpoint(dashboard):
+    status, _headers, body = _get(dashboard.url.rstrip("/") + "/api/link-domains?status=parsed")
+    data = json.loads(body)
+    assert status == 200
+    assert data["status"] == "parsed" and "domains" in data
