@@ -63,6 +63,7 @@
     if (tab === "tasks") loadExports();  // после выгрузки список архивов — новый
     if (tab === "categories") { loadCategories(); loadEmptyPatterns(); }
     if (tab === "quarantine") loadQuarantine();
+    if (tab === "now" && typeof loadCollect === "function") loadCollect();
     if (tab === "criteria") loadCriteria();
     if (tab === "external") loadExternal();
   }
@@ -668,6 +669,7 @@
     const c = s.collector || {}, a = s.analysis || {};
     const rows = [];
     for (const t of ours) {
+      if (t.conflict === "collector") continue;  // сбор и автопродолжения — в карточке «Сбор» (D-124)
       rows.push(`<div class="proc"><span class="st ${t.status}">${esc(STATUS[t.status] || t.status)}</span><span class="what"><b>${esc(t.title)}</b>`
         + ` <span class="muted small">с ${when(t.started_at)}, ${dur(taskSeconds(t))}</span></span>`
         + `<button class="btn" data-view="${t.id}">Журнал</button>`
@@ -675,7 +677,7 @@
         + `</div>`);
     }
     const oursCollector = ours.some((t) => t.conflict === "collector");
-    if (c.running && !oursCollector) {
+    if (false && c.running && !oursCollector) {  // сбор не отсюда — тоже в карточке «Сбор»
       rows.push(`<div class="proc"><span class="st running">идёт</span><span class="what"><b>${c.purpose === "watch" ? "Автосбор" : "Сбор"}</b>`
         + ` <span class="muted small">запущен не отсюда (меню / терминал), pid ${esc(c.pid || "?")}${c.since ? ", с " + esc(c.since) : ""}</span></span>`
         + `<button class="btn" data-ext="console">Терминал</button> <button class="btn" data-open="tune" title="Вкладки, лимиты, пауза, сайты — без перезапуска">Параметры на ходу</button> <button class="btn danger" data-open="stop_collector">Остановить</button></div>`);
@@ -714,10 +716,188 @@
     }
   });
 
+  // --- карточка «Сбор» (D-124): что идёт, параметры на ходу, автопродолжение, «Остановить всё», события --------
+  const UNLIMITED_DEPTH = 1000000;
+  const col = { data: null, formBuilt: false, timer: null, loading: false };
+
+  function logStamp(at) {  // «05.12.2026 08:19:46 UTC» → местное время
+    const m = /^(\d\d)\.(\d\d)\.(\d{4}) (\d\d):(\d\d):(\d\d)/.exec(at || "");
+    if (!m) return esc(at || "");
+    return when(Date.UTC(+m[3], +m[2] - 1, +m[1], +m[4], +m[5], +m[6]) / 1000);
+  }
+
+  function buildColForm(specs) {
+    const parts = [];
+    for (const sp of specs) {
+      if (sp.key === "paused") continue;  // пауза — кнопкой в заголовке
+      const id = `colv_${sp.key}`;
+      let input;
+      if (sp.kind === "bool") {
+        input = `<select id="${id}" data-key="${sp.key}"><option value="">как при запуске</option><option value="on">да</option><option value="off">нет</option></select>`;
+      } else if (sp.kind === "choice") {
+        input = `<select id="${id}" data-key="${sp.key}"><option value="">как при запуске</option>`
+          + sp.choices.map((c) => `<option value="${esc(c)}">${esc({ ignore: "пропускать", frames: "кадры с лицами" }[c] || c)}</option>`).join("") + `</select>`;
+      } else {
+        input = `<input id="${id}" data-key="${sp.key}" inputmode="decimal" placeholder="как при запуске">`;
+      }
+      if (sp.key === "depth") {
+        input += ` <label style="flex-direction:row;gap:4px"><input type="checkbox" id="colWhole"> весь сайт</label>`;
+      }
+      parts.push(`<label title="${esc(sp.help || "")}"><span>${esc(sp.label)} <span class="set" id="${id}_now"></span></span>${input}</label>`);
+    }
+    $("colForm").innerHTML = parts.join("");
+    $("colWhole").addEventListener("change", () => { $("colv_depth").disabled = $("colWhole").checked; });
+    col.formBuilt = true;
+  }
+
+  function showVal(key, v) {
+    if (v === true) return "да";
+    if (v === false) return "нет";
+    if (key === "depth" && v >= UNLIMITED_DEPTH) return "весь сайт";
+    if (key === "time_limit") return v ? dur(v) : "без лимита";
+    if (key === "max_images" && !v) return "без предела";
+    return String(v);
+  }
+
+  function renderCollect(d) {
+    col.data = d;
+    if (!col.formBuilt && d.specs) buildColForm(d.specs);
+    const running = d.running;
+    const live = (d.collects[0] || {}).values || {};
+    const paused = d.collects.some((c) => (c.values || {}).paused);
+    $("colState").className = "st small " + (running ? "running" : "stopped");
+    $("colState").textContent = running ? (paused ? "на паузе" : "идёт") : "не идёт";
+    $("colBtns").innerHTML = running
+      ? `<button class="btn" id="colPause">${paused ? "Продолжить" : "Пауза"}</button>
+         <button class="btn danger" id="colStop" title="Сбор и автопродолжения после капчи: текущие страницы дособираются">Остановить всё</button>
+         <button class="btn danger" id="colStopNow" title="Сразу: текущие страницы вернутся в очередь">Сразу</button>`
+      : `<button class="btn primary" data-open="queue">Разобрать очередь</button> <button class="btn" data-open="collect">Собрать по ссылкам</button>`;
+    // что идёт
+    const q = (state.status && state.status.queue) || {};
+    const lines = [];
+    for (const c of d.collects) {
+      lines.push(`<div><b>Сбор${d.collects.length > 1 ? " №" + c.number : ""}</b> — ${esc(c.purpose || "сбор")}`
+        + (c.started_at ? `, с ${when(c.started_at)} (${dur(Date.now() / 1000 - c.started_at)})` : "")
+        + (c.tabs_allowed ? ` · вкладок сейчас: <b>${fmt(c.tabs_allowed)}</b>${c.values && c.values.tabs ? " из " + fmt(c.values.tabs) : ""}` : "")
+        + (c.changed ? ` · <span class="muted">изменено на ходу: ${esc(c.changed)}</span>` : "") + `</div>`);
+    }
+    for (const t of d.tasks) {
+      lines.push(`<div>«${esc(t.title)}» — ${esc(STATUS[t.status] || t.status)} <button class="link" data-view="${esc(t.id)}">журнал</button></div>`);
+    }
+    if (running) {
+      lines.push(`<div>Скорость за ${d.speed.window_min} мин: <b>${fmt(d.speed.pages_per_min)}</b> стр/мин, <b>${fmt(d.speed.photos_per_min)}</b> фото/мин</div>`);
+    }
+    lines.push(`<div>Очередь: можно разобрать сейчас <b>${fmt(q.due_now)}</b>, всего ждут ${fmt(q.waiting)}</div>`);
+    if (d.active.length) {
+      lines.push(`<div>Открыто сейчас:</div><ol class="active-pages">` + d.active.map((a) =>
+        `<li><b>${esc(a.domain || "")}</b> — <a href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.url.slice(0, 90))}</a>`
+        + (a.seconds != null ? ` <span class="muted">${dur(a.seconds)}</span>` : "") + `</li>`).join("") + `</ol>`);
+    }
+    $("colNow").className = "small";
+    $("colNow").innerHTML = lines.join("");
+    // автопродолжение — одной строкой
+    const a = d.auto_resume;
+    let auto = "Автопродолжение после капчи: ";
+    if (!a.enabled) auto += "выключено в настройках";
+    else if (a.held) auto += `<b>на паузе</b> (${esc(a.held.reason || "сбор остановили")}) <button class="btn" id="colAutoGo">Разрешить</button>`;
+    else {
+      auto += a.running.length ? `продолжаю ${a.running.length === 1 ? "" : a.running.length + " сбора: "}`
+        + a.running.map((r) => `${esc(r.sites)} <button class="link" data-view="${esc(r.id)}">журнал</button>`).join("; ") : "сейчас никого";
+      auto += ` <button class="btn" id="colAutoHold" title="Не запускать новые сборы после карантина, пока не разрешите">Пауза</button>`;
+    }
+    if (a.waiting.length) auto += ` · ждут места: ${a.waiting.length} (${esc(a.waiting.slice(0, 5).join(", "))}${a.waiting.length > 5 ? " …" : ""})`;
+    auto += ` · <button class="link" data-tab-go="quarantine">карантин</button>`;
+    $("colAuto").innerHTML = auto;
+    // параметры
+    $("colTune").hidden = !running;
+    for (const sp of d.specs || []) {
+      const now = $(`colv_${sp.key}_now`);
+      if (now) now.textContent = sp.key in live ? `сейчас: ${showVal(sp.key, live[sp.key])}` : "";
+    }
+    $("colWhich").innerHTML = d.collects.length > 1
+      ? `К какому сбору: <select id="colCollect"><option value="all">ко всем</option>`
+        + d.collects.map((c) => `<option value="${c.number}">№${c.number} — ${esc(c.purpose || "")}</option>`).join("") + `</select>`
+      : "";
+    $("colPaused").innerHTML = d.paused_sites.length ? "на паузе: " + d.paused_sites.map((x) =>
+      `${esc(x)} <button class="link" data-unpause="${esc(x)}">снять</button>`).join(", ") : "";
+    // события
+    $("colEventList").innerHTML = d.events.length ? d.events.map((e) =>
+      `<li class="${esc(e.level)}"><span class="muted">${logStamp(e.at)}</span> <span class="ic">${esc(e.icon)}</span>`
+      + `<b>${esc(e.title)}</b> ${esc(e.where)}${e.detail ? ` <span class="muted">— ${esc(e.detail.slice(0, 160))}</span>` : ""}</li>`).join("")
+      : `<li class="muted">событий нет</li>`;
+  }
+
+  async function loadCollect() {
+    clearTimeout(col.timer); col.timer = null;
+    if (col.loading) return;
+    col.loading = true;
+    try { renderCollect(await api("/api/control/collect")); }
+    catch (e) { $("colNow").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+    finally { col.loading = false; }
+    clearTimeout(col.timer); col.timer = null;
+    if (!document.hidden && state.tab === "now") col.timer = setTimeout(loadCollect, 4000);
+  }
+
+  async function colTune(body, okText) {
+    const which = $("colCollect") ? $("colCollect").value : "all";
+    try {
+      const r = await api("/api/control/collect/tune", { collect: which, ...body });
+      const said = r.applied.map((x) => x.changes.join("; ")).join(" | ");
+      $("colMsg").textContent = okText || (said ? `применено: ${said}` : "готово");
+      $("colMsg").className = "small";
+      loadCollect();
+      return true;
+    } catch (err) { $("colMsg").textContent = err.message; $("colMsg").className = "small err"; return false; }
+  }
+
+  $("collectCard").addEventListener("click", async (e) => {
+    const t = e.target;
+    if (t.id === "colPause") {
+      const paused = col.data && col.data.collects.some((c) => (c.values || {}).paused);
+      await colTune({ values: { paused: paused ? "off" : "on" } }, paused ? "пауза снята" : "сбор на паузе: вкладки доделывают страницу и ждут");
+    } else if (t.id === "colStop" || t.id === "colStopNow") {
+      const now = t.id === "colStopNow";
+      if (!confirm(now ? "Остановить сбор сразу? Текущие страницы вернутся в очередь; автопродолжение после капчи встанет на паузу."
+        : "Остановить сбор и автопродолжения? Текущие страницы дособираются.")) return;
+      try {
+        const r = await api("/api/control/collect/stop-all", { now });
+        $("colMsg").textContent = r.problems.length ? r.problems.join("; ") : "останавливаю… (в событиях появится «прогон прерван»)";
+      } catch (err) { alert(err.message); }
+      refreshStatus(true); loadCollect();
+    } else if (t.id === "colAutoHold" || t.id === "colAutoGo") {
+      try { await api("/api/control/collect/auto", { hold: t.id === "colAutoHold" }); } catch (err) { alert(err.message); }
+      loadCollect();
+    } else if (t.id === "colApply") {
+      const values = {};
+      for (const el of document.querySelectorAll("#colForm [data-key]")) {
+        if (el.disabled) continue;
+        const v = (el.value || "").trim();
+        if (v !== "") values[el.dataset.key] = v;
+      }
+      if ($("colWhole").checked) values.depth = String(UNLIMITED_DEPTH);
+      if (!Object.keys(values).length) { $("colMsg").textContent = "ничего не изменено"; return; }
+      if (await colTune({ values })) {
+        for (const el of document.querySelectorAll("#colForm [data-key]")) el.value = "";
+        $("colWhole").checked = false; $("colv_depth").disabled = false;
+      }
+    } else if (t.id === "colReset") {
+      if (confirm("Вернуть все параметры сбора к тем, с которыми он начинался?")) await colTune({ reset: true }, "всё как при запуске");
+    } else if (t.id === "colPauseBtn") {
+      const sites = $("colPauseSites").value.trim();
+      if (!sites) return;
+      if (await colTune({ pause_domains: sites }, `на паузе: ${sites}`)) $("colPauseSites").value = "";
+    } else if (t.dataset.unpause) {
+      await colTune({ resume_domains: t.dataset.unpause }, `пауза снята: ${t.dataset.unpause}`);
+    } else if (t.dataset.tabGo) {
+      e.preventDefault(); setTab(t.dataset.tabGo);
+    }
+  });
+
   let statusTimer = null;
   async function refreshStatus(fresh) {
     clearTimeout(statusTimer);
     try { renderStatus(await api("/api/control/status" + (fresh ? "?fresh=1" : ""))); } catch (_e) { /* следующий раз */ }
+    if (state.tab === "now" && !col.loading && !col.timer) loadCollect();
     clearTimeout(statusTimer);
     if (!document.hidden) statusTimer = setTimeout(refreshStatus, 3000);
   }

@@ -880,7 +880,7 @@ def _runner_alive(task_id: str) -> bool:
 
 _PUBLIC = ("id", "kind", "title", "group", "conflict", "display", "status", "started_at", "running_at",
            "finished_at", "exit_code", "seconds", "stoppable", "soft_stop", "stop", "skipped_urls", "urls_count",
-           "params", "long", "error", "unit")
+           "params", "long", "error", "unit", "auto")
 
 
 def task_state(task_id: str) -> Optional[dict[str, Any]]:
@@ -2829,6 +2829,10 @@ def handle_get(path: str, query: dict[str, list[str]], ctx: Any) -> Optional[tup
             return 200, update_view()
         if route == "categories":  # категории сайтов (D-099)
             return 200, categories_view(ctx, _one(query, "category") or "", _one(query, "q") or "")
+        if route == "collect":  # карточка «Сбор» на вкладке «Сейчас» (D-124)
+            from . import collect_view
+
+            return 200, collect_view.view(ctx)
         if route == "quarantine":  # карантин доменов после капчи (D-086)
             return 200, quarantine_view(ctx)
         if route == "criteria":  # критерии годных и удаления из базы (D-088)
@@ -2886,6 +2890,14 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
             return 200, criteria_save(body, ctx)
         if route == "criteria/drop":
             return 200, criteria_drop_now(ctx)
+        if route in ("collect/tune", "collect/stop-all", "collect/auto"):  # карточка «Сбор» (D-124)
+            from . import collect_view
+
+            if route == "collect/tune":
+                return 200, collect_view.tune(body, ctx)
+            if route == "collect/auto":
+                return 200, collect_view.auto_resume(body)
+            return 200, collect_view.stop_all(body, ctx)
         if route == "quarantine/ip-retry":  # «запрещено подключение с IP сервера» — попробовать снова (D-120)
             return 200, quarantine_ip_retry(body.get("domain"), ctx)
         if route == "quarantine/resume":

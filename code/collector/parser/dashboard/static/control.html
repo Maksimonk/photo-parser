@@ -73,6 +73,18 @@
     .proc { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-top: 1px solid var(--soft); flex-wrap: wrap; }
     .proc:first-of-type { border-top: 0; }
     .proc .what { flex: 1; min-width: 200px; }
+    details.col { margin-top: 10px; border-top: 1px solid var(--soft); padding-top: 6px; }
+    details.col > summary { cursor: pointer; font-weight: 600; }
+    .tuneform { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 6px 14px; margin-top: 6px; }
+    .tuneform label { display: flex; flex-direction: column; gap: 2px; }
+    .tuneform input, .tuneform select { max-width: 200px; }
+    .tuneform .set { color: var(--run); }
+    ul.events { list-style: none; padding: 0; margin: 6px 0 0; max-height: 320px; overflow: auto; }
+    ul.events li { padding: 3px 0; border-top: 1px solid var(--soft); }
+    ul.events li:first-child { border-top: 0; }
+    ul.events .ic { display: inline-block; width: 1.4em; text-align: center; }
+    ul.events .warn { color: var(--warn); } ul.events .error { color: var(--bad); }
+    .active-pages { margin: 4px 0 0; padding-left: 18px; }
     /* задачи */
     .group { margin-bottom: 12px; }
     .group > h2 { margin: 0 0 6px; }
@@ -190,12 +202,38 @@
           <div id="envRestart" hidden style="margin-top:4px"></div>
         </div>
         <div class="stats" id="stats"></div>
+        <div class="card" id="collectCard">
+          <div class="actions" style="justify-content: space-between; margin-bottom: 6px">
+            <h2 style="margin:0">Сбор <span id="colState" class="st small"></span></h2>
+            <span id="colBtns" class="actions"></span>
+          </div>
+          <div id="colNow" class="small muted">загрузка…</div>
+          <div id="colAuto" class="small" style="margin-top:6px"></div>
+          <details id="colTune" class="col" open>
+            <summary>Параметры на ходу <span class="muted small">— со следующей страницы, без перезапуска; пустое поле — как
+              при запуске сбора</span></summary>
+            <div id="colWhich" class="small"></div>
+            <div id="colForm" class="tuneform small"></div>
+            <div class="actions small" style="margin-top:6px">
+              <label>Сайты на паузу <input id="colPauseSites" placeholder="site.ru, other.ru" size="28"></label>
+              <button class="btn" id="colPauseBtn" title="Для всех сборов сразу, до снятия; открытая страница доделывается">На паузу</button>
+              <span id="colPaused"></span>
+            </div>
+            <div class="actions" style="margin-top:6px"><button class="btn primary" id="colApply">Применить</button>
+              <button class="btn" id="colReset" title="Забыть все изменения на ходу (паузу сайтов не снимает)">Всё как при запуске</button>
+              <span id="colMsg" class="small"></span></div>
+          </details>
+          <details id="colEvents" class="col" open>
+            <summary>События сбора <span class="muted small">— капчи, запреты по IP, закрытые вручную вкладки, паузы сайтов</span></summary>
+            <ul id="colEventList" class="events small"><li class="muted">загрузка…</li></ul>
+          </details>
+        </div>
         <div class="card">
           <h2>Что дальше</h2>
           <ul class="next" id="next"><li class="muted">загрузка…</li></ul>
         </div>
         <div class="card">
-          <h2>Идёт сейчас</h2>
+          <h2>Идёт сейчас <span class="muted small">(кроме сбора — он выше)</span></h2>
           <div id="procs" class="muted">загрузка…</div>
         </div>
         <div class="card" id="completeness">

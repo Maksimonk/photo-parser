@@ -1136,7 +1136,9 @@ def cmd_stop(ns: argparse.Namespace) -> int:
     from .captcha import quarantine
 
     # остановили сбор — и автопродолжение после карантина капчи не запускает новых, пока не запустят сбор
-    quarantine.hold_auto("python -m scraper stop")
+    # уже на паузе (кнопка в дашборде) — причину оставляем ту, что видна человеку
+    if quarantine.auto_held() is None:
+        quarantine.hold_auto("python -m scraper stop")
     holders = collecting_holders()
     if not holders:
         print("[*] Сбор не идёт — останавливать нечего")
