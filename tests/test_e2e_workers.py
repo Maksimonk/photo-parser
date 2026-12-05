@@ -28,7 +28,7 @@ def test_two_workers_share_queue_without_double_work(site, chromium, tmp_path):
     b = site.url("/static_gallery.html").replace("127.0.0.1", "localhost")
     site.stats.reset()
     proc = subprocess.run(
-        [sys.executable, "-m", "scraper", "run", a, b, "--depth", "1", "--workers", "2", "--fast",
+        [sys.executable, "-m", "scraper", "run", a, b, "--depth", "1", "--workers", "2", "--fixed-tabs", "--fast",
          "--headless"],
         cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600,
     )

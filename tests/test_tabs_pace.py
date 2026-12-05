@@ -34,6 +34,13 @@ def fill(ctl, clock, n, **kw):
 # --- контроллер --------------------------------------------------------------------------------
 
 
+def test_start_is_a_quarter_of_the_maximum_rounded_up_at_most_30():
+    from parser.tabs_pace import start_tabs
+
+    assert [start_tabs(n) for n in (1, 2, 4, 5, 8, 40, 100, 120, 121, 500)] == [1, 1, 1, 2, 2, 10, 25, 30, 30, 30]
+    assert TabController(40).allowed == 10 and TabController(300).allowed == 30
+
+
 def test_ramps_up_while_pages_load_fine():
     clock = Clock()
     ctl = TabController(5, clock=clock)
@@ -85,7 +92,7 @@ def test_waits_for_enough_pages_and_time():
 def test_files_roundtrip(tmp_path):
     lock = str(tmp_path / "collector.lock.run2")
     assert tabs_pace.read_allowed(tabs_pace.tabs_path(lock)) is None
-    ctl = TabController(4)
+    ctl = TabController(8)  # старт — четверть: 2
     tabs_pace.write_allowed(ctl.state(), tabs_pace.tabs_path(lock))
     assert tabs_pace.read_allowed(tabs_pace.tabs_path(lock)) == 2
     timing = tabs_pace.PageTiming(started=1.0, opened_s=0.4, load_s=1.2, idle_s=2.0)

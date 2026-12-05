@@ -1,6 +1,6 @@
 """Сколько вкладок работает сразу — по скорости загрузки страниц (D-101).
 
-Человек задаёт *максимум* вкладок. Координатор сбора стартует с ``START_TABS`` и «разгоняется»
+Человек задаёт *максимум* вкладок. Координатор сбора стартует с четверти максимума (``start_tabs``, не больше 30) и «разгоняется»
 по одной вкладке, пока страницы грузятся так же быстро и полностью; стали грузиться медленнее,
 не догружаться или отваливаться по тайм-ауту — сразу сбавляет (AIMD, как TCP).
 
@@ -28,8 +28,17 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-# с какого числа вкладок начинается разгон
-START_TABS = 2
+# с какого числа вкладок начинается разгон (решение владельца 05.12.2026): четверть максимума с округлением вверх,
+# но не больше START_TABS_CAP сразу (раньше — всегда с 2)
+START_SHARE = 0.25
+START_TABS_CAP = 30
+
+
+def start_tabs(maximum: int) -> int:
+    """Сколько вкладок открыть сразу при максимуме ``maximum``: 25 % вверх, от 1 до 30."""
+    import math
+
+    return max(1, min(START_TABS_CAP, int(maximum), math.ceil(max(1, int(maximum)) * START_SHARE)))
 # решение — не чаще раза в столько секунд и не раньше, чем наберётся столько страниц
 MIN_WINDOW_SECONDS = 20.0
 MIN_WINDOW_PAGES = 8
@@ -276,7 +285,7 @@ class TabController:
     def __init__(self, maximum: int, *, start: Optional[int] = None, clock: Callable[[], float] = time.monotonic,
                  resources: Optional[Callable[[], dict]] = None):
         self.maximum = max(1, int(maximum))
-        self.allowed = max(1, min(self.maximum, int(start if start is not None else START_TABS)))
+        self.allowed = max(1, min(self.maximum, int(start if start is not None else start_tabs(self.maximum))))
         self.clock = clock
         self.resources = resources
         self.window: list[dict] = []
