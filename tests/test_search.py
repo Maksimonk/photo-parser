@@ -179,3 +179,42 @@ def test_table_csv_has_every_face_with_turn_axes(adb):
     row6 = next(x for x in lines[1:] if x.startswith("6;")).split(";")
     assert row6[1] == "не годно" and row6[3] == "25.0" and row6[4] == "-25.0"
     assert len(lines) - 1 == len(ids(adb, status="all"))
+
+
+def test_header_count_matches_found_tab(adb, tmp_path, monkeypatch):
+    """Шапка, «Сейчас» и значок «Найдено» считают годных ровно как «Лица → Годные»."""
+    import sqlite3
+
+    from parser import overview
+    from parser.analysis import criteria
+
+    monkeypatch.setenv("PHOTO_PARSER_CRITERIA", str(tmp_path / "criteria.json"))
+
+    def both():
+        total = search.search(adb, search.Query(), CFG, limit=1)["total"]
+        good, pending = adb.query_one(criteria.good_count_sql())
+        conn = sqlite3.connect(adb.path)
+        try:
+            assert overview._good_faces(conn) == (good, pending)  # noqa: SLF001
+        finally:
+            conn.close()
+        return total, good, pending
+
+    assert both() == (2, 2, 0)
+    # лицо нашли, а поворот ещё ждёт анализа (сбор шёл без анализа в фоне, анализ остановили на полпути):
+    # раньше шапка считала его годным, «Лица» — нет
+    now = time.time()
+    with adb.transaction():
+        adb.execute("INSERT INTO faces (face_id, sha256, x, y, w, h, det_score, reject_reason, created_at) "
+                    "VALUES (20, 's', 0, 0, 90, 90, 0.9, NULL, ?)", (now,))
+        adb.execute("INSERT INTO analysis_jobs (sha256, stage, status, attempts, created_at, updated_at) "
+                    "VALUES ('s', 'pose', 'pending', 0, ?, ?)", (now, now))
+    assert both() == (2, 2, 1)
+    # «Критерии годных» владельца: годно по вердикту — и отклонённое правилами анализа (3), и не годное (1)
+    criteria.save({"good": {"enabled": True, "values": {}}})
+    with adb.transaction():
+        for fid, good in ((1, 0), (2, 1), (3, 1)):
+            adb.execute("INSERT INTO face_verdicts (face_id, good, why, drop_match, criteria_key, computed_at) "
+                        "VALUES (?, ?, NULL, 0, 'k', ?)", (fid, good, now))
+    assert both() == (2, 2, 1)
+    assert ids(adb) == [2, 3]

@@ -93,6 +93,17 @@ def _scalar(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> Optional[
     return int(row[0]) if row is not None and row[0] is not None else 0
 
 
+def _good_faces(conn: sqlite3.Connection) -> tuple[Optional[int], Optional[int]]:
+    """(годных, ждут анализа поворота) — тем же запросом, что значок «Найдено» (analysis.criteria)."""
+    try:
+        from .analysis.criteria import good_count_sql
+
+        row = conn.execute(good_count_sql()).fetchone()
+    except (sqlite3.Error, ImportError, OSError, ValueError):
+        return None, None
+    return (int(row[0] or 0), int(row[1] or 0)) if row is not None else (0, 0)
+
+
 def _analysis() -> dict[str, Any]:
     from .analysis_background import analysis_log_path, follow_lock_path
 
@@ -117,11 +128,8 @@ def _analysis() -> dict[str, Any]:
             pass
         out["jobs"] = jobs
         out["faces"] = _scalar(conn, "SELECT COUNT(*) FROM faces")
-        # как вкладка «Найдено»: годные, не скрытые дублем, на неотбракованных картинках
-        out["faces_kept"] = _scalar(
-            conn, "SELECT COUNT(*) FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 "
-                  "AND a.status != 'rejected' WHERE f.reject_reason IS NULL "
-                  "AND f.face_id NOT IN (SELECT face_id FROM excluded_faces)")
+        # ровно как «Лица → Годные»: с «Критериями годных» и без лиц, чей поворот ещё ждёт анализа
+        out["faces_kept"], out["faces_pending"] = _good_faces(conn)
         if out["faces_kept"] is None:  # база старой схемы (нет решений по дублям)
             out["faces_kept"] = _scalar(conn, "SELECT COUNT(*) FROM faces WHERE reject_reason IS NULL")
         out["persons"] = _scalar(conn, "SELECT COUNT(*) FROM persons")

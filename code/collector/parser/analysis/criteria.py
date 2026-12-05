@@ -228,6 +228,31 @@ def custom_good(file: Optional[str] = None) -> bool:
     return bool(load(file)["good"]["enabled"])
 
 
+# --- сколько годных: одно число для шапки, «Сейчас», значка «Найдено» и вкладки «Лица» ---------------
+
+
+def good_count_sql(custom: Optional[bool] = None, *, file: Optional[str] = None) -> str:
+    """SQL → одна строка ``(good, pending)``: годные — ровно как «Лица → Годные» по умолчанию
+    (``search._inner_sql``, ``st = 'good'``), но без тяжёлых соединений — шапка спрашивает часто.
+
+    ``pending`` — лица, у которых поворот ещё не посчитан, а задание анализа ждёт: «Лица» их не
+    показывают (ни годными, ни отклонёнными); раньше шапка считала их годными — числа не сходились,
+    особенно когда сбор шёл без анализа в фоне и анализ доделывал очередь позже.
+    """
+    custom = custom_good(file) if custom is None else custom
+    pending = ("f.reject_reason IS NULL AND d.face_id IS NULL AND EXISTS (SELECT 1 FROM analysis_jobs j "
+               "WHERE j.sha256 = f.sha256 AND j.stage IN ('pose', 'attributes') "
+               "AND j.status NOT IN ('done', 'skipped', 'failed'))")
+    # критерии владельца: годно по вердикту; без вердикта (ещё не пересчитан) — по правилам анализа
+    good = "(fv.good = 1 OR (fv.good IS NULL AND f.reject_reason IS NULL))" if custom else "f.reject_reason IS NULL"
+    verdicts = "LEFT JOIN face_verdicts fv ON fv.face_id = f.face_id" if custom else ""
+    return (f"SELECT COALESCE(SUM(CASE WHEN {pending} THEN 0 WHEN {good} THEN 1 ELSE 0 END), 0) AS good, "
+            f"COALESCE(SUM(CASE WHEN {pending} THEN 1 ELSE 0 END), 0) AS pending "
+            "FROM faces f JOIN analysis_images a ON a.sha256 = f.sha256 AND a.status != 'rejected' "
+            f"LEFT JOIN face_pose_decision d ON d.face_id = f.face_id {verdicts} "
+            "WHERE f.face_id NOT IN (SELECT face_id FROM excluded_faces)")
+
+
 # --- замеры лиц -----------------------------------------------------------------------------------
 
 
@@ -638,6 +663,6 @@ def view(db: Optional[Any], collector_path: Optional[str] = None) -> dict[str, A
     return out
 
 
-__all__ = ["FIELDS", "load", "save", "defaults", "custom_good", "recompute", "drop_candidates", "drop_now", "view",
+__all__ = ["FIELDS", "load", "save", "defaults", "custom_good", "good_count_sql", "recompute", "drop_candidates", "drop_now", "view",
            "good_verdict", "drop_match", "check", "CRITERIA_REASON", "RELAXED", "HARD", "stale", "refresh_if_stale",
            "fingerprint", "decisions_fingerprint", "accepted_definition", "refresh_soon"]

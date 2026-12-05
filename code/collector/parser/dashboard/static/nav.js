@@ -125,8 +125,10 @@ html{scroll-padding-top:var(--pp-appbar-h,0px)}
         tasks.map((t) => t.title).join(", ")));
     }
     if (a.faces_kept != null) {
+      const later = a.faces_pending ? `; ещё ${Number(a.faces_pending).toLocaleString("ru-RU")} — ждут анализа поворота, `
+        + "в «Лицах» появятся после него" : "";
       box.appendChild(chip("годных лиц", Number(a.faces_kept).toLocaleString("ru-RU"), "", "/review#tab=found",
-        "Годные лица в анфас — «Лица»"));
+        "Годные лица в анфас — ровно столько в «Лицах»" + later));
     }
     if (a.review_open_faces) {
       box.appendChild(chip("ждут разметки", String(a.review_open_faces), "pp-warn", "/review#tab=label"));

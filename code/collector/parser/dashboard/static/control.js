@@ -603,7 +603,8 @@
     stats.push({ l: "Анализ лиц", n: bg.running ? "в фоне" : fg.running ? "идёт" : "не идёт",
       s: jp.pending ? `заданий ждут: ${fmt(jp.pending)}` : a.db ? a.db : "новых заданий нет",
       cls: bg.running || fg.running ? "live" : jp.pending ? "warn" : "" });
-    stats.push({ l: "Годных лиц", n: fmt(a.faces_kept), s: `всего лиц ${fmt(a.faces)}, людей ${fmt(a.persons)}`, href: "/review#tab=found" });
+    stats.push({ l: "Годных лиц", n: fmt(a.faces_kept), href: "/review#tab=found",
+      s: `всего лиц ${fmt(a.faces)}, людей ${fmt(a.persons)}` + (a.faces_pending ? `; ещё ${fmt(a.faces_pending)} ждут анализа поворота` : "") });
     stats.push({ l: "Ждут разметки", n: fmt(a.review_open_faces), s: `ручных меток ${fmt(a.manual_labels)}`, href: "/review#tab=label",
       cls: a.review_open_faces ? "warn" : "" });
     if (s.disk_free_mb != null) stats.push({ l: "Свободно на диске", n: `${fmt(Math.round(s.disk_free_mb / 1024))} ГБ`, s: "" ,
