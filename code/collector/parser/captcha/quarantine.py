@@ -67,7 +67,7 @@ def view(db_path: str, now: Optional[float] = None) -> list[dict[str, Any]]:
                    (SELECT COUNT(*) FROM links l WHERE l.domain = s.domain AND l.status = 'parsing'
                      AND l.lease_expires_at > ?) AS busy
               FROM sites s
-             WHERE s.captcha_hits > 0
+             WHERE s.captcha_hits > 0 AND COALESCE(s.status, 'active') != 'ip_blocked'
                AND (COALESCE(s.backoff_until, 0) > ?
                     OR EXISTS (SELECT 1 FROM links l WHERE l.domain = s.domain AND l.status = 'captcha'))
              ORDER BY COALESCE(s.backoff_until, 0)
@@ -88,6 +88,49 @@ def view(db_path: str, now: Optional[float] = None) -> list[dict[str, Any]]:
         return out
     finally:
         conn.close()
+
+
+def ip_blocked_view(db_path: str, now: Optional[float] = None) -> list[dict[str, Any]]:
+    """Сайты с меткой «запрещено подключение с IP сервера» (D-120): не капча — в карантин не попадают и сами
+    не продолжаются; ссылки ждут до срока или кнопки «Попробовать снова»."""
+    now = time.time() if now is None else now
+    conn = _ro(db_path)
+    if conn is None:
+        return []
+    try:
+        try:
+            rows = conn.execute(
+                """
+                SELECT s.domain, s.backoff_until,
+                       (SELECT COUNT(*) FROM links l WHERE l.domain = s.domain
+                         AND (l.status IS NULL OR l.status IN ('failed', 'captcha', 'parsing'))) AS left_pages,
+                       (SELECT COUNT(*) FROM links l WHERE l.domain = s.domain AND l.status = 'parsed') AS parsed_pages,
+                       (SELECT last_error FROM links l WHERE l.domain = s.domain AND l.status = 'failed'
+                         AND l.last_error LIKE 'запрещено подключение с IP сервера: %'
+                         ORDER BY COALESCE(l.last_attempt_at, 0) DESC LIMIT 1) AS note
+                  FROM sites s WHERE s.status = 'ip_blocked' ORDER BY s.domain
+                """).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [{"domain": r["domain"], "until": float(r["backoff_until"] or 0) or None,
+                 "left_seconds": max(0, int(float(r["backoff_until"] or 0) - now)),
+                 "left_pages": int(r["left_pages"]), "parsed_pages": int(r["parsed_pages"]),
+                 "note": r["note"]} for r in rows]
+    finally:
+        conn.close()
+
+
+def ip_retry(db: Any, domain: str) -> int:
+    """«Попробовать снова»: снять метку и паузу домена, его отложенные ссылки — в очередь. → сколько ссылок."""
+    from ..db.repository import LinkRepository, SiteRepository
+
+    with db.transaction():
+        SiteRepository(db).resume_manual(domain)
+        n = LinkRepository(db).reopen_access_restricted(domain)
+    from ..activity import log as activity_log
+
+    activity_log("site_ip_retry", domain, f"снова в очереди ссылок: {n}", level="ok")
+    return n
 
 
 def due(db_path: str, now: Optional[float] = None) -> list[dict[str, Any]]:

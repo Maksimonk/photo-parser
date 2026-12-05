@@ -18,8 +18,8 @@ from .consent import AGE_GATE_PATTERN, is_cookie_accept_label  # noqa: F401 — 
 from .errors import report
 from .filters import is_image
 from .hostenv import sandbox_for
-from .outcomes import (BlockedRedirect, BrowserCrashed, CaptchaBlocked, HttpErrorPage, PageOutcome,
-                       parse_retry_after)
+from .outcomes import (AccessRestricted, BlockedRedirect, BrowserCrashed, CaptchaBlocked, HttpErrorPage,
+                       PageOutcome, parse_retry_after)
 from .humanize import Humanize, click_locator, from_flag, human_scroll_down
 from .humanize.input_guard import INPUT_SHIELD_JS, mark_shielded, own_input, user_control
 from .humanize.input_guard import click as guarded_click
@@ -2683,6 +2683,21 @@ def check_redirect_target(requested: str, final: Optional[str]) -> None:
         raise BlockedRedirect(final, why)
 
 
+def _check_access(page, status: Optional[int]) -> None:
+    """Сайт не пускает с IP сервера (451 / «Access Restricted» / «Access denied» без капчи) — сразу
+    ``AccessRestricted``: ни ждать человека, ни карантин капчи тут не помогут."""
+    from .captcha.detect import page_access_block
+
+    reason = page_access_block(page, status)
+    if not reason:
+        return
+    try:
+        final_url = page.url
+    except Exception:  # noqa: BLE001
+        final_url = None
+    raise AccessRestricted(reason, http_status=status if status and status >= 400 else None, final_url=final_url)
+
+
 def _check_document(page, response, *, captcha_assist: bool = False,
                     captcha_timeout: Optional[int] = 300, headed: bool = True) -> None:
     """HTTP-статус документа и капча сразу после перехода.
@@ -2692,6 +2707,7 @@ def _check_document(page, response, *, captcha_assist: bool = False,
     страницу (раньше капча при открытии сразу откладывала страницу).
     """
     status = getattr(response, "status", None) if response is not None else None
+    _check_access(page, status)
     if status is None or status < 400:
         return
     reason, blocking = page_captcha_verdict(page)
@@ -2847,6 +2863,7 @@ def _capture_page(
         try_dismiss_auth(page)
         dismiss_modals(page)
     motion = from_flag(humanize)
+    _check_access(page, None)  # заглушка-запрет могла дорисоваться скриптом уже после открытия
     handle_if_captcha(
         page,
         enabled=captcha_assist,

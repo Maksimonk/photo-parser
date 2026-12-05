@@ -974,6 +974,9 @@ def _now() -> float:
 POLICY_NOTE_PREFIX = "в запрете: "
 # переход на запрещённый адрес (outcomes.BlockedRedirect): открывается, когда адрес назначения разрешат
 REDIRECT_NOTE_PREFIX = "переход на запрещённый адрес: "
+# сайт не пускает с IP сервера (outcomes.AccessRestricted, D-120): ссылка ждёт, домен — sites.status='ip_blocked'
+ACCESS_NOTE_PREFIX = "запрещено подключение с IP сервера: "
+SITE_IP_BLOCKED = "ip_blocked"
 
 
 def _policy_note(hit: Any) -> str:
@@ -1815,6 +1818,24 @@ class LinkRepository:
             "lease_owner = NULL, lease_expires_at = NULL WHERE url_key = ? AND status IS NOT 'parsed'",
             (note[:500], key))
 
+    def mark_access_restricted(self, url: str, note: str, *, retry_in: float,
+                               http_status: Optional[int] = None) -> None:
+        """Сайт не пускает с IP сервера: ``failed`` до ``retry_in``, попытка не засчитана (страница не виновата,
+        в ``dead`` не уйдёт). Не parsed — не трогаем."""
+        _stored, key, _ = self._stored_page(url)
+        self.db.execute(
+            "UPDATE links SET status = 'failed', last_error = ?, http_status = COALESCE(?, http_status), "
+            "next_retry_at = ?, attempts = MAX(attempts - 1, 0), parsed_at = NULL, lease_owner = NULL, "
+            "lease_expires_at = NULL WHERE url_key = ? AND (status IS NULL OR status IN ('parsing', 'failed', 'captcha'))",
+            (note[:500], http_status, _now() + max(0.0, float(retry_in)), key))
+
+    def reopen_access_restricted(self, domain: str) -> int:
+        """Домену снова разрешили попробовать: его ссылки с пометкой «запрещено с IP» — в очередь сейчас."""
+        cur = self.db.execute(
+            "UPDATE links SET next_retry_at = NULL WHERE domain = ? AND status = 'failed' AND last_error LIKE ?",
+            (domain, ACCESS_NOTE_PREFIX + "%"))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
     def mark_blocked(
         self,
         url: str,
@@ -2481,6 +2502,24 @@ class SiteRepository:
         activity_log("site_pause_manual", domain, reason, level="warn")
         return until
 
+    def mark_ip_blocked(self, domain: str, seconds: float, *, reason: str) -> float:
+        """Сайт не пускает с IP сервера (D-120): метка ``status='ip_blocked'`` и пауза ``seconds``; ошибки и капчи
+        не считаются. Возвращает срок."""
+        if not domain:
+            return 0.0
+        self.ensure(domain)
+        until = _now() + max(0.0, float(seconds))
+        self.db.execute(
+            "UPDATE sites SET backoff_until = MAX(COALESCE(backoff_until, 0), ?), status = ?, updated_at = ? "
+            "WHERE domain = ?", (until, SITE_IP_BLOCKED, _now(), domain))
+        activity_log("site_ip_blocked", domain, reason, level="warn")
+        return until
+
+    def ip_blocked(self) -> list[sqlite3.Row]:
+        """Сайты с меткой «запрещено подключение с IP сервера» (пауза могла и истечь — метка остаётся до удачи)."""
+        return self.db.query_all(
+            "SELECT * FROM sites WHERE status = ? ORDER BY domain", (SITE_IP_BLOCKED,))
+
     def resume_manual(self, domain: str) -> bool:
         """Снять паузу сайта (ручную и любую другую): ``backoff_until`` — нет. True — сайт был на паузе."""
         if not domain:
@@ -2555,8 +2594,8 @@ class SiteRepository:
             return
         self.ensure(domain)
         self.db.execute(
-            "UPDATE sites SET consecutive_errors = 0, pages_ok = pages_ok + 1, updated_at = ? "
-            "WHERE domain = ?",
+            "UPDATE sites SET consecutive_errors = 0, pages_ok = pages_ok + 1, updated_at = ?, "
+            f"status = CASE WHEN status = '{SITE_IP_BLOCKED}' THEN 'active' ELSE status END WHERE domain = ?",
             (_now(), domain),
         )
 

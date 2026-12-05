@@ -43,7 +43,9 @@ from parser.db import (
 )
 from parser.locks import LockBusy, ProcessLock, owner_id
 from parser.outcomes import (
+    ACCESS_RETRY_SECONDS,
     STOP_FALLBACK_SECONDS,
+    AccessRestricted,
     CaptchaBlocked,
     CrawlInterrupted,
     DiskLow,
@@ -1421,6 +1423,12 @@ def _run_capture_locked(args, images, runs, links) -> int:
             if sites is None:
                 return
             domain = page_domain(url)
+            if isinstance(outcome, AccessRestricted):
+                # не пускает с IP сервера (D-120): метка домена и пауза на неделю, остальные сайты — дальше
+                sites.mark_ip_blocked(domain, ACCESS_RETRY_SECONDS, reason=outcome.detail)
+                print(f"[*] Домен {domain}: {outcome.detail}. Его ссылки сохранены и ждут; попробую снова через "
+                      f"{ACCESS_RETRY_SECONDS // 86400} дн. (раньше — «Управление → Карантин → Попробовать снова»)")
+                return
             throttled = isinstance(outcome, CaptchaBlocked) or getattr(outcome, "throttled", False)
             if not throttled:
                 if (outcome.http_status or 0) < 500:

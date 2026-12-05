@@ -90,6 +90,25 @@ class BlockedRedirect(PageOutcome):
         self.target = target
 
 
+class AccessRestricted(PageOutcome):
+    """Сайт не пускает с IP сервера (451, GDPR, «Access Restricted», «Access denied» без капчи).
+
+    Не капча и не ошибка страницы: домен получает метку ``sites.status='ip_blocked'`` и паузу
+    ``ACCESS_RETRY_SECONDS``; его ссылки остаются в базе и ждут, попытка не засчитывается
+    (сервер, 05.12.2026: такие сайты висели в карантине капчи по кругу)."""
+
+    link_status = "failed"
+    NOTE_PREFIX = "запрещено подключение с IP сервера: "
+
+    def __init__(self, reason: str, *, http_status: Optional[int] = None, final_url: Optional[str] = None):
+        super().__init__(f"{self.NOTE_PREFIX}{reason}", http_status=http_status, final_url=final_url)
+        self.reason = reason
+
+
+# пауза домена, который не пускает с IP сервера: неделя, потом одна пробная страница
+ACCESS_RETRY_SECONDS = 7 * 24 * 3600
+
+
 class CrawlInterrupted(RuntimeError):
     """Остановить обход; текущую ссылку вернуть в очередь."""
 

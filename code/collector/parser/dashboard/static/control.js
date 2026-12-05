@@ -314,7 +314,26 @@
           title="Снять карантин и продолжить сбор этого домена с места остановки в новом браузере">Продолжить сейчас</button></td></tr>`).join("")
       + "</tbody></table>"
       : "в карантине никого — капчи не было или все домены уже продолжены";
+    const ip = d.ip_blocked || [];
+    $("ipList").innerHTML = ip.length ? `<table><thead><tr><th>Домен</th><th>Снова попробую</th><th>Ответ сайта</th>
+        <th>Ждут ссылок</th><th>Разобрано</th><th></th></tr></thead><tbody>`
+      + ip.map((r) => `<tr><td><b>${esc(r.domain)}</b></td><td>${r.left_seconds ? esc(left(r.left_seconds)) : "при следующем сборе"}</td>
+        <td>${esc((r.note || "").replace(/^запрещено подключение с IP сервера: /, ""))}</td>
+        <td>${fmt(r.left_pages)}</td><td>${fmt(r.parsed_pages)}</td>
+        <td><button class="btn" data-ipretry="${esc(r.domain)}" title="Снять метку: ссылки сайта — снова в очередь">Попробовать снова</button></td></tr>`).join("")
+      + "</tbody></table>"
+      : "таких сайтов нет";
   }
+  $("ipList").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-ipretry]");
+    if (!b) return;
+    b.disabled = true;
+    try {
+      const r = await api("/api/control/quarantine/ip-retry", { domain: b.dataset.ipretry });
+      $("ipMsg").textContent = `${r.domain}: снова в очереди ссылок — ${r.reopened}`;
+      loadQuarantine();
+    } catch (err) { $("ipMsg").textContent = err.message; b.disabled = false; }
+  });
   $("qList").addEventListener("click", async (e) => {
     const b = e.target.closest("[data-qgo]");
     if (!b) return;

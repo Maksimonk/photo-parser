@@ -27,8 +27,8 @@ from .errors import report
 from .filters import IMAGE_EXT
 from . import netguard
 from .netguard import NetworkDown
-from .outcomes import (BlockedRedirect, BrowserCrashed, CrawlInterrupted, DomainPaused, HttpErrorPage,
-                       PageOutcome)
+from .outcomes import (ACCESS_RETRY_SECONDS, AccessRestricted, BlockedRedirect, BrowserCrashed, CrawlInterrupted,
+                       DomainPaused, HttpErrorPage, PageOutcome)
 from .stopkey import pause_keys
 
 # первая пауза перед повтором временного отказа (429/503/5xx), дальше ×2
@@ -700,6 +700,19 @@ def crawl_site(
             stats.blocked_skipped += 1
             print(f"[!] {url}: {outcome.detail} — не собираю")
             activity_log("page_blocked_redirect", url, outcome.detail, level="warn")
+            return
+        if isinstance(outcome, AccessRestricted):
+            # сайт не пускает с IP сервера: ссылка ждёт, попытка не засчитана; метку и паузу домену ставит on_outcome
+            links.mark_access_restricted(url, outcome.detail, retry_in=ACCESS_RETRY_SECONDS,
+                                         http_status=outcome.http_status)
+            stats.outcomes["ip_blocked"] += 1
+            print(f"[!] {url}: {outcome.detail} — сайт откладываю, ссылки сохранены")
+            activity_log("page_ip_blocked", url, outcome.detail, level="warn")
+            if on_outcome is not None:
+                try:
+                    on_outcome(url, outcome)
+                except Exception as exc:  # noqa: BLE001
+                    report("site_backoff", url, f"{type(exc).__name__}: {exc}")
             return
         if status == "failed":
             retry_in = outcome.retry_after

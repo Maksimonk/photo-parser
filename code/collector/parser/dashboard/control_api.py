@@ -2635,11 +2635,27 @@ def quarantine_view(ctx: Any) -> dict[str, Any]:
     from ..settings import load_settings
 
     st = load_settings()
-    return {"domains": quarantine.view(ctx.db_path),
+    return {"domains": quarantine.view(ctx.db_path), "ip_blocked": quarantine.ip_blocked_view(ctx.db_path),
             "minutes": st.captcha_quarantine_minutes or quarantine.DEFAULT_QUARANTINE_MINUTES,
             "auto": st.captcha_auto_resume is not False,
             "auto_held": quarantine.auto_held(),
             "wait_seconds": st.captcha_timeout if st.captcha_timeout is not None else 300}
+
+
+def quarantine_ip_retry(domain: Any, ctx: Any) -> dict[str, Any]:
+    """Сайт с меткой «запрещено подключение с IP сервера» — попробовать снова (D-120): ссылки в очередь сейчас."""
+    from ..captcha import quarantine
+    from ..db.connection import Database
+
+    name = str(domain or "").strip().lower()
+    if name not in {d["domain"] for d in quarantine.ip_blocked_view(ctx.db_path)}:
+        raise ApiError(404, f"{name or 'домен'}: метки «запрещено с IP сервера» нет")
+    db = Database(ctx.db_path)
+    try:
+        reopened = quarantine.ip_retry(db, name)
+    finally:
+        db.close()
+    return {"domain": name, "reopened": reopened}
 
 
 def quarantine_resume(domain: Any, ctx: Any, *, wait_captcha: bool = True) -> dict[str, Any]:
@@ -2870,6 +2886,8 @@ def handle_post(path: str, body: dict[str, Any], headers: Any, ctx: Any) -> Opti
             return 200, criteria_save(body, ctx)
         if route == "criteria/drop":
             return 200, criteria_drop_now(ctx)
+        if route == "quarantine/ip-retry":  # «запрещено подключение с IP сервера» — попробовать снова (D-120)
+            return 200, quarantine_ip_retry(body.get("domain"), ctx)
         if route == "quarantine/resume":
             return 200, quarantine_resume(body.get("domain"), ctx, wait_captcha=body.get("wait_captcha") is not False)
         if route == "update":

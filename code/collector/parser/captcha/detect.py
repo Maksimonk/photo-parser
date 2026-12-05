@@ -62,6 +62,9 @@ BODY_MARKERS: tuple[str, ...] = (
     "press & hold",
     "press and hold to confirm",
     "please confirm you are a human",
+    # PerimeterX по-русски (wspa.com, 05.12.2026): «Прежде чем мы продолжим… Нажмите и удерживайте»
+    "нажмите и удерживайте",
+    "прежде чем мы продолжим",
 )
 
 
@@ -274,6 +277,97 @@ _PROBE_JS = """
   };
 }
 """
+
+
+# --- «сайт не пускает с этого IP» (гео/юридический запрет) -----------------------------------------
+# Не капча: проходить нечего, ждать человека бессмысленно — с этого IP сайт закрыт (451 «по закону»,
+# GDPR для не-ЕС, «Access Restricted {RM:102}», Akamai/Cloudflare «Access denied» без виджета капчи).
+# Раньше такие страницы шли в карантин капчи и автопродолжение возвращало их по кругу (сервер, 05.12.2026).
+ACCESS_BLOCK_LABEL = "запрещено подключение с IP сервера"
+ACCESS_TITLE_MARKERS: tuple[str, ...] = (
+    "access restricted",
+    "access denied",
+    "unavailable for legal reasons",
+    "451",
+    "not available in your country",
+    "not available in your region",
+    "доступ ограничен",
+    "доступ запрещён",
+    "доступ запрещен",
+)
+ACCESS_BODY_MARKERS: tuple[str, ...] = (
+    "unavailable for legal reasons",
+    "not available in your country",
+    "not available in your region",
+    "not available in your location",
+    "unable to allow access",
+    "unable to provide access",
+    "from the european economic area",
+    "visitors from the eea",
+    "{rm:",
+    "you don't have permission to access",
+    "your ip address has been blocked",
+    "access from your country",
+    "access from your location",
+    "недоступен в вашей стране",
+    "недоступен в вашем регионе",
+    "доступ из вашей страны",
+    "доступ с вашего ip",
+)
+# страница-запрет — короткая; длинная статья со словами «access denied» — не запрет
+ACCESS_BLOCK_MAX_TEXT = 3000
+
+
+def access_block_reason(
+    *,
+    status: Optional[int] = None,
+    title: str = "",
+    text: str = "",
+    visible_text_len: Optional[int] = None,
+    iframe_srcs: Sequence[str] = (),
+    selector_hits: Sequence[str] = (),
+) -> Optional[str]:
+    """Почему страница — запрет доступа с этого IP (не капча), или None.
+
+    Есть элемент капчи — это капча (её можно пройти руками), не запрет. 451 — запрет всегда.
+    Иначе — фраза в заголовке или тексте короткой страницы.
+    """
+    if has_captcha_element(iframe_srcs, selector_hits):
+        return None
+    if status == 451:
+        return "HTTP 451"
+    if visible_text_len is not None and visible_text_len > ACCESS_BLOCK_MAX_TEXT:
+        return None
+    low_title = (title or "").lower()
+    for marker in ACCESS_TITLE_MARKERS:
+        if marker == "451" and not (status and status >= 400):
+            continue  # «451» в заголовке страницы с 200 — просто число
+        if marker in low_title:
+            return f"заголовок: {title.strip()[:80]}" + (f" (HTTP {status})" if status and status >= 400 else "")
+    low_text = (text or "").lower()
+    for marker in ACCESS_BODY_MARKERS:
+        if marker in low_text:
+            return f"текст: {marker}" + (f" (HTTP {status})" if status and status >= 400 else "")
+    return None
+
+
+def page_access_block(page, status: Optional[int] = None) -> Optional[str]:
+    """Живая страница: причина «не пускает с этого IP» или None (не смогли проверить — None)."""
+    selectors = list(DEFAULT_SELECTORS) + extra_selectors()
+    try:
+        snapshot = page.evaluate(_PROBE_JS, selectors)
+    except Exception:  # noqa: BLE001
+        return "HTTP 451" if status == 451 else None
+    if not isinstance(snapshot, dict):
+        return "HTTP 451" if status == 451 else None
+    return access_block_reason(
+        status=status,
+        title=snapshot.get("title") or "",
+        text=snapshot.get("text") or "",
+        visible_text_len=snapshot.get("visible_text_len"),
+        iframe_srcs=snapshot.get("iframe_srcs") or (),
+        selector_hits=snapshot.get("selector_hits") or (),
+    )
 
 
 def page_captcha_verdict(page) -> tuple[Optional[str], bool]:
