@@ -78,6 +78,18 @@ class CaptchaBlocked(PageOutcome):
         self.strong = strong
 
 
+class BlockedRedirect(PageOutcome):
+    """Адрес не в запретах, но перевёл на запрещённый домен (owner 05.12.2026: ссылка на YouTube через
+    свой сокращатель): страницу не собираем, ссылка — ``blocked`` с пометкой (запреты её не откроют)."""
+
+    link_status = "blocked"
+    NOTE_PREFIX = "переход на запрещённый адрес: "
+
+    def __init__(self, target: str, reason: str = ""):
+        super().__init__(f"{self.NOTE_PREFIX}{target}" + (f" ({reason})" if reason else ""), final_url=target)
+        self.target = target
+
+
 class CrawlInterrupted(RuntimeError):
     """Остановить обход; текущую ссылку вернуть в очередь."""
 

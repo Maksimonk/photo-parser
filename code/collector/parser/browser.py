@@ -18,7 +18,8 @@ from .consent import AGE_GATE_PATTERN, is_cookie_accept_label  # noqa: F401 — 
 from .errors import report
 from .filters import is_image
 from .hostenv import sandbox_for
-from .outcomes import BrowserCrashed, CaptchaBlocked, HttpErrorPage, parse_retry_after
+from .outcomes import (BlockedRedirect, BrowserCrashed, CaptchaBlocked, HttpErrorPage, PageOutcome,
+                       parse_retry_after)
 from .humanize import Humanize, click_locator, from_flag, human_scroll_down
 from .humanize.input_guard import INPUT_SHIELD_JS, mark_shielded, own_input, user_control
 from .humanize.input_guard import click as guarded_click
@@ -2633,7 +2634,7 @@ def _run_capture_on_page(page, url: str, store: ImageStore, capture: NetworkImag
     """
     try:
         page = _capture_page(page, url, store, capture, **kwargs)
-    except (HttpErrorPage, CaptchaBlocked):
+    except PageOutcome:  # HTTP-ошибка, капча, запрет с IP, переход на запрещённый адрес
         raise
     except Exception as exc:
         if store.fatal_error is not None:
@@ -2644,6 +2645,42 @@ def _run_capture_on_page(page, url: str, store: ImageStore, capture: NetworkImag
     if store.fatal_error is not None:
         raise store.fatal_error
     return page
+
+
+_POLICY_CACHE: dict[str, Any] = {}
+POLICY_CACHE_SECONDS = 60.0
+
+
+def _block_policy():
+    """Запреты (domains/urls/шаблоны и настройки allow_*) — перечитываются раз в минуту."""
+    now = time.monotonic()
+    if _POLICY_CACHE.get("at") is None or now - _POLICY_CACHE["at"] > POLICY_CACHE_SECONDS:
+        try:
+            from .block.policy import load_policy
+
+            _POLICY_CACHE["policy"] = load_policy()
+        except Exception:  # noqa: BLE001 — запреты не прочитались: проверка не мешает сбору
+            _POLICY_CACHE["policy"] = None
+        _POLICY_CACHE["at"] = now
+    return _POLICY_CACHE.get("policy")
+
+
+def check_redirect_target(requested: str, final: Optional[str]) -> None:
+    """Адрес перевёл на запрещённый (сокращатель → YouTube): ``BlockedRedirect``. Тот же адрес — не проверяем
+    (сам адрес уже прошёл запреты при выборе из очереди)."""
+    if not final or not final.startswith(("http://", "https://")):
+        return
+    from . import urls as _urls
+
+    if _urls.page_url_key(final) == _urls.page_url_key(requested):
+        return
+    policy = _block_policy()
+    if policy is None:
+        return
+    hit = policy.evaluate(final)
+    if hit.skip:
+        why = ", ".join(hit.matched_lines[:2]) if getattr(hit, "matched_lines", None) else ""
+        raise BlockedRedirect(final, why)
 
 
 def _check_document(page, response, *, captcha_assist: bool = False,
@@ -2758,6 +2795,11 @@ def _capture_page(
     tabs_pace.mark("opened")
     if on_page is not None:
         on_page(page)
+    try:
+        landed = page.url
+    except Exception:  # noqa: BLE001
+        landed = None
+    check_redirect_target(url, landed)  # до любого сбора: фото запрещённого сайта не берём
     _check_document(page, response, captcha_assist=captcha_assist,
                     captcha_timeout=captcha_timeout, headed=headed)
     print(f"[*] Загружено: {page.url}")

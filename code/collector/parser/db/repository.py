@@ -972,6 +972,8 @@ def _now() -> float:
 
 
 POLICY_NOTE_PREFIX = "в запрете: "
+# переход на запрещённый адрес (outcomes.BlockedRedirect): открывается, когда адрес назначения разрешат
+REDIRECT_NOTE_PREFIX = "переход на запрещённый адрес: "
 
 
 def _policy_note(hit: Any) -> str:
@@ -1247,6 +1249,10 @@ class LinkRepository:
                 elif err.startswith(POLICY_NOTE_PREFIX) or (not err and policy is not None):
                     if policy is not None and not policy.evaluate(url).skip:
                         to_open.append(int(row["link_id"]))  # запрет владельца снят (как reopen_unblocked)
+                elif err.startswith(REDIRECT_NOTE_PREFIX) and policy is not None:
+                    target = err[len(REDIRECT_NOTE_PREFIX):].split(" (", 1)[0].strip()
+                    if target and not policy.evaluate(target).skip:
+                        to_open.append(int(row["link_id"]))  # адрес, куда переводила ссылка, разрешили
                 continue
             if note is None and policy is not None:
                 hit = policy.evaluate(url)
@@ -1799,6 +1805,15 @@ class LinkRepository:
         n = cursor.rowcount or 0
         activity_log("link_retry_failed", domain or "links", f"count={n}", level="ok")
         return n
+
+    def mark_redirect_blocked(self, url: str, note: str) -> None:  # note — с REDIRECT_NOTE_PREFIX
+        """Страница перевела на запрещённый адрес: ``blocked`` с пометкой (не parsed — не трогаем).
+        Пометка не похожа на запрет владельца и «не страницу» — правила очереди её не открывают."""
+        _stored, key, _ = self._stored_page(url)
+        self.db.execute(
+            f"UPDATE links SET status = '{LINK_BLOCKED}', last_error = ?, next_retry_at = NULL, parsed_at = NULL, "
+            "lease_owner = NULL, lease_expires_at = NULL WHERE url_key = ? AND status IS NOT 'parsed'",
+            (note[:500], key))
 
     def mark_blocked(
         self,

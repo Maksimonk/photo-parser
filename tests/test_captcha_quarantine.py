@@ -65,7 +65,7 @@ def test_resume_now_and_auto_resume_start_a_whole_site_collect(dataset, monkeypa
 
     started = []
 
-    def fake_start(kind, params, ctx):
+    def fake_start(kind, params, ctx, **kw):
         started.append((kind, params))
         return {"id": f"t{len(started)}", "status": "running"}
 
@@ -126,7 +126,7 @@ def test_auto_resume_runs_at_most_two_collects_and_queues_the_rest(dataset, monk
 
     started: list[tuple[str, dict]] = []
 
-    def fake_start(kind, params, ctx):
+    def fake_start(kind, params, ctx, **kw):
         started.append((kind, params))
         return {"id": f"t{len(started)}", "status": "running"}
 
@@ -163,3 +163,35 @@ def test_auto_resume_runs_at_most_two_collects_and_queues_the_rest(dataset, monk
     live = {t["id"] for t in running}
     assert len({tid for tid in resumer.launched.values() if tid in live}) <= control_api.AUTO_RESUME_MAX
     db.close()
+
+
+def test_stop_holds_auto_resume_until_a_collect_is_started_by_hand(dataset, monkeypatch):
+    """Остановили сбор — автопродолжение после карантина не запускает новый сбор «с одной ссылкой»,
+    пока человек сам не запустит сбор (сервер, 05.12.2026: остановленный сбор шёл дальше)."""
+    from parser import config
+    from parser.dashboard import control_api
+
+    started = []
+    real_start = control_api.start_task
+    monkeypatch.setattr(control_api.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(control_api, "systemd_run_available", lambda: False)
+
+    def spy(kind, params, ctx, **kw):
+        started.append((kind, kw))
+        return real_start(kind, params, ctx, **kw)
+
+    monkeypatch.setattr(control_api, "start_task", spy)
+    monkeypatch.setattr(control_api, "running_tasks", lambda: [])
+    ctx = SimpleNamespace(db_path=config.db_path(), analysis_path=config.analysis_db_path(),
+                          data_dir=config.data_dir())
+    db = _world(dataset, until=time.time() - 1)  # карантин уже истёк
+    db.close()
+    quarantine.hold_auto("тест: остановили сбор")
+    resumer = control_api.QuarantineResumer(ctx)
+    assert resumer.tick() == [] and not started and resumer.waiting == ["declarator.org"]
+    assert control_api.quarantine_view(ctx)["auto_held"]
+    real_start("queue", {}, ctx)  # человек сам запустил сбор — пауза снята
+    assert quarantine.auto_held() is None
+    assert resumer.tick() == ["declarator.org"]
+    kind, kw = started[-1]
+    assert kw["auto"] is True and kw["title"].startswith("Автопродолжение после капчи: declarator.org")

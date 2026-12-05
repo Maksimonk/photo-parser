@@ -301,7 +301,8 @@
     try { d = await api("/api/control/quarantine"); }
     catch (e) { $("qList").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
     $("qMinutes").textContent = d.minutes; $("qWait").textContent = d.wait_seconds;
-    $("qAuto").textContent = d.auto ? "сам" : "только по кнопке (автопродолжение выключено в настройках)";
+    $("qAuto").textContent = !d.auto ? "только по кнопке (автопродолжение выключено в настройках)"
+      : d.auto_held ? "на паузе: сбор остановили — продолжит сам после следующего запуска сбора" : "сам";
     $("qBadge").textContent = d.domains.length ? ` ${d.domains.length}` : "";
     $("qList").innerHTML = d.domains.length ? `<table><thead><tr><th>Домен</th><th>Карантин</th><th>Где остановились</th>
         <th>Страниц с капчей</th><th>Осталось ссылок</th><th>Разобрано</th><th>Капч всего</th><th></th></tr></thead><tbody>`

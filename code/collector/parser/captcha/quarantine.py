@@ -26,6 +26,8 @@ import sqlite3
 import time
 from typing import Any, Optional
 
+from .. import config
+
 DEFAULT_QUARANTINE_MINUTES = 60
 MAX_QUARANTINE_SECONDS = 24 * 3600
 # столько страниц с капчей уходят стартовыми ссылками задачи (остальное домен доберёт обходом)
@@ -112,3 +114,52 @@ def release(db: Any, domain: str) -> list[str]:
 
 
 __all__ = ["DEFAULT_QUARANTINE_MINUTES", "quarantine_seconds", "view", "due", "release"]
+
+
+# --- «Остановить» держит и автопродолжение (решение владельца 05.12.2026) ---------------------------------
+# Остановили сбор (кнопка, «Остановить сбор», scraper stop) — автопродолжение после карантина не запускает
+# новые сборы, пока человек сам не запустит сбор снова: иначе «остановленный» сбор через минуту шёл дальше
+# отдельной задачей с одной ссылкой.
+AUTO_HOLD_FILENAME = "auto_resume_hold.json"
+
+
+def _hold_path() -> str:
+    import os
+
+    return os.path.join(config.run_dir(), AUTO_HOLD_FILENAME)
+
+
+def hold_auto(reason: str) -> None:
+    import json
+    import os
+    import time
+
+    path = _hold_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"at": time.time(), "reason": reason}, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def release_auto() -> None:
+    import os
+
+    try:
+        os.remove(_hold_path())
+    except OSError:
+        pass
+
+
+def auto_held() -> Optional[dict[str, Any]]:
+    import json
+
+    try:
+        with open(_hold_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else {"at": 0}

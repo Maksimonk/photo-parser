@@ -1168,9 +1168,11 @@ def _merge_monitor_sites(params: dict[str, Any]) -> dict[str, Any]:
     return params
 
 
-def start_task(kind_id: str, raw_params: Any, ctx: Any, *, resuming: bool = False) -> dict[str, Any]:
+def start_task(kind_id: str, raw_params: Any, ctx: Any, *, resuming: bool = False, auto: bool = False,
+               title: Optional[str] = None) -> dict[str, Any]:
     """Запустить задачу из белого списка. ``resuming`` — перезапуск после обновления (collect_resume): идущее
-    обновление (задача «Обновить программу», из которой это и вызвано) не мешает."""
+    обновление (задача «Обновить программу», из которой это и вызвано) не мешает. ``auto`` — запустил сам
+    дашборд (автопродолжение после карантина), ``title`` — своё название в списке процессов."""
     kind = KINDS.get(str(kind_id or ""))
     if kind is None:
         raise ApiError(400, "такой задачи нет в списке")
@@ -1184,6 +1186,12 @@ def start_task(kind_id: str, raw_params: Any, ctx: Any, *, resuming: bool = Fals
         values = validate(kind, params)
     except ValueError as exc:
         raise ApiError(400, str(exc)) from None
+    from ..captcha import quarantine as _q
+
+    if kind.id == "stop_collector":
+        _q.hold_auto("«Остановить сбор» в дашборде")
+    elif kind.conflict in ("collector", "monitor") and not auto and not resuming:
+        _q.release_auto()  # человек сам запустил сбор — автопродолжение снова работает
     with _start_lock:
         running = running_tasks()
         if resuming:
@@ -1208,7 +1216,8 @@ def start_task(kind_id: str, raw_params: Any, ctx: Any, *, resuming: bool = Fals
         shown = {k: v for k, v in values.items() if not k.startswith("_") and k != "urls" and v not in (None, False, [])}
         steps = command_steps(kind, values)
         state = {
-            "id": task_id, "kind": kind.id, "title": kind.title, "group": kind.group, "conflict": kind.conflict,
+            "id": task_id, "kind": kind.id, "title": (title or kind.title)[:200], "group": kind.group,
+            "conflict": kind.conflict, "auto": bool(auto),
             "steps": steps, "cwd": PROJECT_ROOT, "status": "starting", "started_at": time.time(),
             "display": [" ".join(["python", *s[1:]])[:400] for s in steps],
             "stoppable": kind.stoppable, "soft_stop": kind.soft_stop, "long": kind.long,
@@ -1309,6 +1318,10 @@ def stop_task(task_id: str, mode: str) -> dict[str, Any]:
     if not runner or int(lock.get("pid") or 0) != runner or not _runner_alive(task_id):
         raise ApiError(409, "задача ещё запускается — повторите через секунду")
     _write_json(base + ".stop", {"mode": mode, "at": time.time()})
+    if state.get("conflict") in ("collector", "monitor"):
+        from ..captcha import quarantine as _q
+
+        _q.hold_auto(f"остановлена задача «{state.get('title') or state.get('kind')}»")
     if mode == "soft" and state.get("soft_stop") == "collector":
         # мягко — SIGTERM своему сбору: он дособирает страницу и выйдет (D-079); общая просьба
         # «scraper stop» остановила бы и параллельные сборы (D-082)
@@ -2625,6 +2638,7 @@ def quarantine_view(ctx: Any) -> dict[str, Any]:
     return {"domains": quarantine.view(ctx.db_path),
             "minutes": st.captcha_quarantine_minutes or quarantine.DEFAULT_QUARANTINE_MINUTES,
             "auto": st.captcha_auto_resume is not False,
+            "auto_held": quarantine.auto_held(),
             "wait_seconds": st.captcha_timeout if st.captcha_timeout is not None else 300}
 
 
@@ -2635,7 +2649,7 @@ def quarantine_resume(domain: Any, ctx: Any, *, wait_captcha: bool = True) -> di
 
 
 def quarantine_resume_many(domains: list[Any], ctx: Any, *, wait_captcha: bool = True,
-                           only_given: bool = False) -> dict[str, Any]:
+                           only_given: bool = False, auto: bool = False) -> dict[str, Any]:
     """Снять карантин нескольких доменов и продолжить их сбор **одной** задачей (весь сайт).
 
     ``only_given`` — без прежней очереди (``run --only-given``): только эти сайты; так идёт автопродолжение —
@@ -2663,7 +2677,9 @@ def quarantine_resume_many(domains: list[Any], ctx: Any, *, wait_captcha: bool =
         # в фоне (автопродолжение, кнопка без «я у компьютера») — ни одного окна: браузер без окна, капча
         # не ждёт человека и не выводит окно вперёд — домен просто снова уходит в карантин
         params["window"] = "headless"
-    task = start_task("collect", params, ctx)
+    shown = ", ".join(dict.fromkeys(names))
+    task = start_task("collect", params, ctx, auto=auto,
+                      title=("Автопродолжение после капчи: " if auto else "Продолжить после капчи: ") + shown)
     return {"domains": list(dict.fromkeys(names)), "start_urls": len(start), "task": task}
 
 
@@ -2690,6 +2706,10 @@ class QuarantineResumer:
         if load_settings().captcha_auto_resume is False:
             self.waiting = []
             return []
+        if quarantine.auto_held() is not None:
+            # сбор остановили — новые сборы сам не запускаю, пока человек не запустит сбор снова
+            self.waiting = [d["domain"] for d in quarantine.due(self.ctx.db_path)]
+            return []
         running = {t.get("id") for t in running_tasks()}
         self.launched = {d: tid for d, tid in self.launched.items() if tid in running}
         live = set(self.launched.values())
@@ -2702,7 +2722,7 @@ class QuarantineResumer:
         started: list[str] = []
         for group in groups:
             try:
-                out = quarantine_resume_many(group, self.ctx, wait_captcha=False, only_given=True)
+                out = quarantine_resume_many(group, self.ctx, wait_captcha=False, only_given=True, auto=True)
             except ApiError as exc:
                 from ..activity import log as activity_log
 

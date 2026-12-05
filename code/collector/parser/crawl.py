@@ -27,7 +27,8 @@ from .errors import report
 from .filters import IMAGE_EXT
 from . import netguard
 from .netguard import NetworkDown
-from .outcomes import BrowserCrashed, CrawlInterrupted, DomainPaused, HttpErrorPage, PageOutcome
+from .outcomes import (BlockedRedirect, BrowserCrashed, CrawlInterrupted, DomainPaused, HttpErrorPage,
+                       PageOutcome)
 from .stopkey import pause_keys
 
 # первая пауза перед повтором временного отказа (429/503/5xx), дальше ×2
@@ -691,8 +692,15 @@ def crawl_site(
         stats.visited.append(url)
 
     def handle_outcome(url: str, outcome: PageOutcome, attempt: int) -> None:
-        """404 → gone; 429/503/5xx → failed с повтором; капча → пауза; robots."""
+        """404 → gone; 429/503/5xx → failed с повтором; капча → пауза; robots; переход на запрещённое."""
         status = outcome.link_status
+        if isinstance(outcome, BlockedRedirect):
+            links.mark_redirect_blocked(url, outcome.detail)
+            stats.outcomes["blocked"] += 1
+            stats.blocked_skipped += 1
+            print(f"[!] {url}: {outcome.detail} — не собираю")
+            activity_log("page_blocked_redirect", url, outcome.detail, level="warn")
+            return
         if status == "failed":
             retry_in = outcome.retry_after
             if retry_in is None and isinstance(outcome, HttpErrorPage):
