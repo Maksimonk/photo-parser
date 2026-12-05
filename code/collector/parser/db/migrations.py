@@ -884,6 +884,15 @@ def _013_site_demotion(db: Database) -> None:
         db.execute("ALTER TABLE sites ADD COLUMN demoted_until REAL")
 
 
+# --- 014: обрывы страницы не по её вине (сбор убит: kill -9, нехватка памяти, D-127) ----------------------
+# Только новая колонка с постоянным DEFAULT (ADD COLUMN не переписывает таблицу — мгновенно и на большой
+# базе); 0 — как раньше. Откат не нужен: старый код колонку не читает.
+def _014_link_interrupts(db: Database) -> None:
+    tables = {r["name"] for r in db.query_all("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "links" in tables and "interrupts" not in _table_columns(db, "links"):
+        db.execute("ALTER TABLE links ADD COLUMN interrupts INTEGER NOT NULL DEFAULT 0")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     # имя отличается от старой 001_initial_schema: так старая база опознаётся
     Migration(1, "001_baseline_2026_10", _001_INITIAL),
@@ -899,6 +908,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(11, "011_cookies", _COOKIES),
     Migration(12, "012_download_retries_hosts", run=_download_retries, atomic=True),
     Migration(13, "013_site_demotion", run=_013_site_demotion, atomic=True),
+    Migration(14, "014_link_interrupts", run=_014_link_interrupts, atomic=True),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

@@ -48,7 +48,8 @@ def test_browsers_times_tabs_share_queue(site, chromium, tmp_path):
     env = _env(tmp_path)
     site.stats.reset()
     proc = subprocess.run([sys.executable, "-m", "scraper", "run", site.url("/fan/index.html"), "--whole-site",
-                           "--browsers", "2", "--tabs", "2", "--per-site", "4", "--headless", "--fast"],
+                           "--browsers", "2", "--tabs", "2", "--per-site", "4", "--headless", "--fast",
+                            "--fixed-tabs"],  # сразу все вкладки (D-123: иначе начинает с одной)
                           cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
     assert "браузеров: 2, вкладок в каждом: 2" in proc.stdout

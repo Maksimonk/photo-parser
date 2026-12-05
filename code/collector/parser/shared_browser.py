@@ -195,7 +195,8 @@ class SharedBrowserHost:
 
     def __init__(self, *, headed: bool, channel: str, user_data_dir: str, profile_directory: str = "Default",
                  slow_mo: int = 0, device_scale_factor: float = 2.0, tabs: int = 1,
-                 path: Optional[str] = None, max_restarts: int = 5):
+                 path: Optional[str] = None, max_restarts: int = 5, playwright: Any = None,
+                 primary: bool = True, label: str = ""):
         self.headed = headed
         self.channel = channel
         self.profile_dir = user_data_dir
@@ -216,6 +217,12 @@ class SharedBrowserHost:
         self.started = time.time()
         self.first_run = last_run_id(config.db_path())  # прогоны воркеров — с номерами больше
         self._board_at = 0.0
+        # несколько браузеров вкладок (D-126): один Playwright координатора на все (``tab_shards.SharedPlaywright``);
+        # два sync_playwright в одном потоке не живут, а запуск второго добивал браузеры первого
+        self.playwright = playwright
+        self.primary = primary            # строку прогресса без окна печатает только первый браузер
+        self.label = label                # «браузер 2» — в выводе
+        self.user_data_dir_used = ""      # каталог профиля, с которым браузер открыт (по нему — его процессы)
 
     def open(self) -> str:
         from contextlib import ExitStack
@@ -236,11 +243,23 @@ class SharedBrowserHost:
             user_data_dir = self.temp_dir
         stack = ExitStack()
         try:
-            self.page = stack.enter_context(browser_session(
-                headed=self.headed, slow_mo=self.slow_mo, device_scale_factor=self.device_scale_factor,
-                channel=self.channel, user_data_dir=user_data_dir, profile_directory=self.profile_directory,
-                remote_debugging=True,
-            ))
+            if getattr(self, "playwright", None) is not None:
+                from contextlib import contextmanager
+
+                from .browser import _browser_session_body
+
+                self.page = stack.enter_context(contextmanager(_browser_session_body)(
+                    self.playwright.get(), headed=self.headed, slow_mo=self.slow_mo,
+                    device_scale_factor=self.device_scale_factor, channel=self.channel,
+                    user_data_dir=user_data_dir, profile_directory=self.profile_directory, cdp_url="",
+                    remote_debugging=True,
+                ))
+            else:
+                self.page = stack.enter_context(browser_session(
+                    headed=self.headed, slow_mo=self.slow_mo, device_scale_factor=self.device_scale_factor,
+                    channel=self.channel, user_data_dir=user_data_dir, profile_directory=self.profile_directory,
+                    remote_debugging=True,
+                ))
             port = read_devtools_port(user_data_dir)
         except BaseException:
             stack.close()
@@ -248,6 +267,7 @@ class SharedBrowserHost:
             raise
         self._stack = stack
         self._closed = False
+        self.user_data_dir_used = user_data_dir
         try:
             self.page.context.on("close", lambda *_: setattr(self, "_closed", True))
             self._foreign = []
@@ -275,19 +295,23 @@ class SharedBrowserHost:
         self._board_at = 0.0
         self.refresh_board(force=True)
 
-    def refresh_board(self, *, force: bool = False, pace: Optional[dict] = None) -> None:
-        """Обновить числа сводки (из базы сбора, только чтение); ошибки не мешают сбору."""
+    def refresh_board(self, *, force: bool = False, pace: Optional[dict] = None,
+                      stats: Optional[dict] = None, tabs_open: Optional[int] = None) -> None:
+        """Обновить числа сводки (из базы сбора, только чтение); ошибки не мешают сбору.
+
+        ``stats`` — сводка уже посчитана (несколько браузеров — один запрос на всех); ``tabs_open`` — вкладок
+        во всех браузерах сбора."""
         if self.page is None or self._closed:
             return
         now = time.monotonic()
         headless = not self.headed
-        if headless and force:
+        if headless and (force or not getattr(self, "primary", True)):
             return  # табличку без окна никто не видит — и сразу после старта печатать нечего
         if not force and now - self._board_at < (HEADLESS_PROGRESS_SECONDS if headless else BOARD_REFRESH_SECONDS):
             return
         self._board_at = now
-        stats = board_stats(config.db_path(), self.first_run, self.started)
-        stats["tabs_open"] = self.worker_tabs()
+        stats = dict(stats) if stats is not None else board_stats(config.db_path(), self.first_run, self.started)
+        stats["tabs_open"] = self.worker_tabs() if tabs_open is None else tabs_open
         stats.update(pace or {})  # подбор числа вкладок и подъём упавших (D-101)
         if headless:
             # без окна табличка невидима: вместо запросов к базе раз в 3 с — строка прогресса раз в 5 мин
@@ -349,6 +373,8 @@ class SharedBrowserHost:
 
     def worker_tabs(self) -> int:
         """Сколько вкладок воркеров открыто сейчас (кроме первой — таблички)."""
+        if self.page is None or self._closed:
+            return 0
         try:
             return sum(1 for page in self.page.context.pages if page is not self.page)
         except Exception:  # noqa: BLE001
@@ -368,7 +394,8 @@ class SharedBrowserHost:
             return False
         self._recent.append(now)
         self.restarts += 1
-        print(f"[!] Общий браузер вкладок упал{f' ({reason})' if reason else ''} — перезапуск "
+        print(f"[!] Общий браузер вкладок{f' ({self.label})' if self.label else ''} упал"
+              f"{f' ({reason})' if reason else ''} — перезапуск "
               f"{len(self._recent)}/{self.max_restarts} за {RESTART_WINDOW_SECONDS // 60} мин; вкладки "
               "переподключатся и повторят свои страницы")
         from .activity import log as activity_log

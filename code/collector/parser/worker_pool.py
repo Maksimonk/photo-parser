@@ -26,6 +26,9 @@ RESPAWN_LIMIT = 6
 RESPAWN_WINDOW_SECONDS = 30 * 60
 RESPAWN_DELAYS = (5.0, 15.0, 30.0, 60.0)
 WORK_CHECK_SECONDS = 20.0
+# работа появилась — поднять сразу до стольких вкладок (раньше — одну за проверку раз в 20 с, D-126);
+# проверка, вернувшая число сайтов, где можно взять страницу, — не больше их
+WORK_BURST = 8
 # коды выхода воркера (см. main.py): вкладка/браузер падали чаще лимита — поднять заново;
 # подбор сбавил число вкладок — эта уступила место, поднять, когда разрешат снова
 EXIT_CRASHED = 5
@@ -47,6 +50,7 @@ class WorkerPool:
         log: Callable[[str], None] = print,
         exit_interrupted: int = 4,
         ready: Optional[Callable[[], bool]] = None,
+        place: Optional[Callable[[int], bool]] = None,
     ):
         self.maximum = max(1, int(maximum))
         self.spawn_fn = spawn
@@ -57,6 +61,7 @@ class WorkerPool:
         self.log = log
         self.exit_interrupted = exit_interrupted
         self.ready_fn = ready  # перед запуском: всё ли готово (общий браузер открыт); False — позже
+        self.place_fn = place  # перед запуском места: выбрать ему браузер (D-126); False — позже
         self.procs: dict[int, object] = {}
         self.codes: dict[int, int] = {}          # последний код выхода места
         self.respawn_at: dict[int, float] = {}   # упавшее место: когда поднять
@@ -68,7 +73,7 @@ class WorkerPool:
         self.stopping = False
         self.spawning = True                     # False — браузер вкладок уже закрыт
         self._work_checked = -1e18
-        self._work = False
+        self._work = 0  # сколько ещё вкладок поднять по последней проверке работы
         self.respawned = 0
 
     # --- состояние ---
@@ -104,6 +109,8 @@ class WorkerPool:
             return False
         if self.ready_fn is not None and not self.ready_fn():
             return False  # место остаётся в своём списке — попробуем на следующем шаге
+        if self.place_fn is not None and not self.place_fn(slot):
+            return False
         proc = self.spawn_fn(slot)
         self.procs[slot] = proc
         self.respawn_at.pop(slot, None)
@@ -151,7 +158,7 @@ class WorkerPool:
             if slot in self.idle or slot in self.codes:
                 if self._work_available(now) and self._spawn(slot):
                     self.log(f"[*] В очереди снова есть ссылки — вкладка {slot + 1} снова в работе")
-                    self._work = False  # одна вкладка за проверку: следующая — когда снова есть
+                    self._work -= 1  # не больше, чем есть работы: дальше — на следующей проверке
                 continue
             self._spawn(slot)  # место открылось разгоном
 
@@ -181,13 +188,15 @@ class WorkerPool:
         self.log(f"[!] Вкладка {slot + 1} завершилась с ошибкой (код {code}) — подниму через {int(delay)} с")
 
     def _work_available(self, now: float) -> bool:
-        if now - self._work_checked >= WORK_CHECK_SECONDS:
+        if self._work <= 0 and now - self._work_checked >= WORK_CHECK_SECONDS:
             self._work_checked = now
             try:
-                self._work = bool(self.has_work_fn())
+                found = self.has_work_fn()
             except Exception:  # noqa: BLE001 — база занята: проверим в следующий раз
-                self._work = False
-        return self._work
+                found = 0
+            # True — «есть» (старый ответ); число — сайтов, где можно взять страницу
+            self._work = (WORK_BURST if found else 0) if isinstance(found, bool) else max(0, min(WORK_BURST, int(found)))
+        return self._work > 0
 
     def final_codes(self) -> list[int]:
         """Коды мест для итога прогона; упавшие и не поднятые — как «ошибка»."""

@@ -347,9 +347,9 @@ def test_work_probe_sees_sites_added_later(db):
     args = argparse.Namespace(crawl_whole_site=True, same_domain_only=True, crawl_depth=0, batch_id=None,
                               per_site=1)
     probe = _work_probe(ns, args, since=0.0)
-    assert probe() is False  # чужая ссылка, своих сайтов нет
+    assert probe() == 0  # чужая ссылка, своих сайтов нет (D-126: число сайтов, где можно взять страницу)
     links.add_discovered(["https://new.test/"], source_url="queue.txt", depth=0)
-    assert probe() is True  # каждая проверка открывает базу и берёт свои сайты заново
+    assert probe() == 1  # каждая проверка открывает базу и берёт свои сайты заново
 
 
 def test_queue_and_collect_tasks_start_while_others_run(monkeypatch):

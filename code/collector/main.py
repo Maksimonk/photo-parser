@@ -1301,6 +1301,9 @@ def _run_capture_locked(args, images, runs, links) -> int:
         allowed = tabs_pace.over_limit(pace_slot)
         if allowed is None:
             return False
+        if tabs_pace.moving(pace_slot):  # D-126: в её браузере слишком много вкладок — координатор поднимет в другом
+            print(f"[*] Вкладка {pace_slot + 1}: переезжаю в другой браузер (в этом стало тесно)", flush=True)
+            return True
         print(f"[*] Вкладка {pace_slot + 1}: сейчас работают {allowed} вкладок (подбор по скорости загрузки) "
               "— уступаю место; при разгоне координатор поднимет её снова", flush=True)
         return True

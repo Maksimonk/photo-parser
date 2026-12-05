@@ -152,6 +152,10 @@ def resolve_pagination_same_depth(explicit: Optional[bool]) -> bool:
     return load_settings().pagination_same_depth is not False
 
 
+# ссылки, уже возвращённые без попытки из-за перегрузки, — в этом процессе (D-126)
+_CONGESTION_FORGIVEN: set[str] = set()
+
+
 def network_congested() -> bool:
     """Перегружена ли наша сеть/машина (много вкладок) — ``tabs_pace.congestion()``, если есть.
 
@@ -674,11 +678,15 @@ def crawl_site(
                 links.release(url, keep_attempt=False)
                 raise NetworkDown(f"{type(exc).__name__}: {exc}"[:300]) from exc
             error = f"{type(exc).__name__}: {exc}"[:500]
-            if link_rules.is_timeout(error) and is_congested():
+            key = urls.page_url_key(url)
+            if link_rules.is_timeout(error) and is_congested() and key not in _CONGESTION_FORGIVEN:
                 # не дождались загрузки, потому что перегружены мы сами (много вкладок): не вина
                 # сайта — в очередь без попытки, без серии ошибок домена; короткая передышка
+                # без попытки — один раз за жизнь вкладки (D-126): иначе медленный сайт брался снова и снова,
+                # давал новые тайм-ауты и держал подбор в «перегрузке»; второй раз — обычная временная ошибка
+                _CONGESTION_FORGIVEN.add(key)
                 links.release(url, keep_attempt=False, forget_run=True)
-                attempted.discard(urls.page_url_key(url))
+                attempted.discard(key)
                 stats.congestion_released += 1
                 print(f"[*] {url}: не загрузилась при перегрузке сети — вернул в очередь без попытки")
                 time.sleep(CONGESTION_PAUSE_SECONDS)

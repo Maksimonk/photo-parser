@@ -40,18 +40,98 @@ def test_slow_start_reaches_100_tabs_in_reasonable_windows():
     assert ctl.allowed == 100 and windows <= 20
 
 
-def test_after_first_decrease_ramp_is_one_by_one():
-    clock = Clock()
-    ctl = TabController(100, start=20, clock=clock, resources=fine_machine)
+def _lowered(ctl, clock):
     for _ in range(2):
         window(ctl, clock, 3 * ctl.allowed, load=1.0)
     for _ in range(2):  # всё стало втрое медленнее — сбавить
         window(ctl, clock, 3 * ctl.allowed, load=3.0)
-    lowered = ctl.allowed
     assert not ctl.slow_start and ctl.reason == "сеть"
-    for _ in range(3):
+    return ctl.allowed
+
+
+def test_after_decrease_quick_return_to_most_of_the_old_level_then_one_by_one():
+    """D-126: после сбавления — ускоренно почти к прежнему уровню (×0.85), дальше по одной (машина занята на 70 %)."""
+    clock = Clock()
+    machine = {"cpu": 0.7, "mem_available": 16 * GB, "mem_total": 32 * GB}
+    ctl = TabController(100, start=20, clock=clock, resources=lambda: machine)
+    lowered = _lowered(ctl, clock)
+    target = ctl.recover_to
+    assert target > lowered
+    windows = 0
+    while ctl.allowed < target and windows < 10:
         window(ctl, clock, 3 * ctl.allowed, load=1.0)
-    assert ctl.allowed == lowered + 3
+        windows += 1
+    assert ctl.allowed == target and windows <= 3
+    window(ctl, clock, 3 * ctl.allowed, load=1.0)
+    assert ctl.allowed == target + 1
+
+
+def test_after_decrease_big_headroom_ramps_by_quarter():
+    """D-126: процессор почти свободен, загрузка как обычно — разгон ×1.25 и после сбавления."""
+    clock = Clock()
+    ctl = TabController(100, start=20, clock=clock, resources=fine_machine)
+    lowered = _lowered(ctl, clock)
+    window(ctl, clock, 3 * ctl.allowed, load=1.0)
+    assert ctl.allowed >= lowered + max(2, lowered // 4)
+
+
+def test_waiting_tabs_hold_without_plateau_or_decrease():
+    """D-126: вкладки ждут работы (сайтов мало) — держать: не сбавлять, не ставить потолок «плато сети»."""
+    clock = Clock()
+    supply = {"alive": 20, "busy": 10, "ready": 0}
+    ctl = TabController(100, start=20, clock=clock, resources=fine_machine, supply=lambda: supply)
+    for pages in (60, 30, 20, 20):  # страниц всё меньше — без учёта очереди это было бы «плато» и откат
+        assert window(ctl, clock, pages) == "hold"
+    assert ctl.allowed == 20 and ctl.ceiling is None and ctl.reason == "очередь" and ctl.state()["starved"]
+    assert "ждут работы" in ctl.note
+    supply.update(busy=20, ready=15)  # работа появилась — снова разгон
+    assert window(ctl, clock, 60) == "up"
+
+
+def test_idle_tabs_with_work_left_are_between_pages_not_starved():
+    """D-126: вкладки «ждут», но мест для страниц больше, чем их, — это вкладки между страницами, разгон идёт;
+    на одной-двух вкладках «ждёт» — шум замера (сбор одного сайта по 4 страницы сразу не вставал на 1 вкладке)."""
+    clock = Clock()
+    supply = {"alive": 20, "busy": 10, "ready": 30}
+    ctl = TabController(100, start=20, clock=clock, resources=fine_machine, supply=lambda: supply)
+    assert window(ctl, clock, 60) == "up" and not ctl.starved
+    clock2 = Clock()
+    small = {"alive": 1, "busy": 0, "ready": 3}
+    ctl2 = TabController(2, start=1, clock=clock2, resources=fine_machine, supply=lambda: small)
+    assert window(ctl2, clock2, 20) == "up" and ctl2.allowed == 2
+
+
+def test_timeouts_on_one_site_are_the_site_not_us():
+    """D-126: тайм-ауты только на одном сайте окна — не сбавлять (раньше: ×0.7)."""
+    clock = Clock()
+    ctl = TabController(100, start=20, clock=clock, resources=fine_machine)
+    for i in range(40):
+        bad = i % 4 == 0
+        ctl.feed({"domain": "dead.example" if bad else f"s{i % 5}.ru", "load_s": None if bad else 1.0,
+                  "loaded": not bad, "idle": not bad, "timeout": bad, "nav": {}})
+    clock.t += 30
+    assert ctl.decide() == "hold" and ctl.allowed == 20 and ctl.reason == "сайты"
+
+
+def test_site_errors_are_not_incomplete_pages():
+    """D-126: мгновенные ошибки сайтов (DNS, отказ соединения) — не «страницы не догружаются»."""
+    clock = Clock()
+    ctl = TabController(100, start=20, clock=clock, resources=fine_machine)
+    for i in range(40):
+        bad = i % 2 == 0
+        ctl.feed({"domain": f"s{i % 7}.ru", "load_s": None if bad else 1.0, "loaded": not bad, "idle": not bad,
+                  "timeout": False, "error": "net::ERR_NAME_NOT_RESOLVED" if bad else "", "nav": {}})
+    clock.t += 30
+    assert ctl.decide() == "up" and ctl.last["errors"] == 0.5 and ctl.last["incomplete"] == 0.0
+
+
+def test_move_list_makes_a_tab_yield(tmp_path):
+    """D-126: координатор переносит вкладку в другой браузер — она уступает место, как лишняя."""
+    path = str(tmp_path / "c.tabs.json")
+    tabs_pace.write_allowed({"allowed": 10, "move": [3]}, path)
+    assert tabs_pace.over_limit(3, path) == 10 and tabs_pace.moving(3, path)
+    assert tabs_pace.over_limit(2, path) is None and not tabs_pace.moving(2, path)
+    assert tabs_pace.over_limit(12, path) == 10
 
 
 def test_busy_cpu_holds_and_critical_cpu_lowers():

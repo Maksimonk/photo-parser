@@ -2842,6 +2842,8 @@ def _capture_page(
     except Exception as e:  # noqa: BLE001
         _raise_empty_error_response(e, doc_status)  # пустой ответ 4xx/5xx — это HTTP-статус, а не сбой
         timing.timeout = tabs_pace.is_timeout(e)
+        if not timing.timeout:  # DNS, отказ соединения, SSL — это сайт, а не наша скорость (D-126)
+            timing.error = (str(e).split(" at ", 1)[0].strip() or type(e).__name__)[:80]
         report(
             "page_open",
             url,

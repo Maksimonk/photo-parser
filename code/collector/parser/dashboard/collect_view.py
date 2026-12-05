@@ -43,6 +43,8 @@ EVENT_TITLES: dict[str, tuple[str, str]] = {
     "browser_restart": ("↻", "браузер перезапущен"),
     "watchdog_fire": ("⏱", "страница зависла"),
     "live_tune": ("⚙", "параметры на ходу"),
+    "tabs_pace": ("⇅", "вкладок в работе"),
+    "tabs_browsers": ("▣", "вкладки по браузерам"),
     "run_start": ("▶", "прогон начат"),
     "run_finish": ("■", "прогон закончен"),
     "run_interrupted": ("■", "прогон прерван"),
@@ -193,7 +195,7 @@ def paused_sites(db_path: str) -> list[str]:
 
 
 def _collects() -> list[dict[str, Any]]:
-    from .. import live_tune, tabs_pace
+    from .. import live_tune, tab_metrics, tabs_pace
 
     out = []
     for item in live_tune.running_collects():
@@ -202,12 +204,38 @@ def _collects() -> list[dict[str, Any]]:
             tabs = tabs_pace.read_allowed(tabs_pace.tabs_path(item["path"]))
         except Exception:  # noqa: BLE001
             tabs = None
+        metrics = _metrics(tab_metrics.tail(tab_metrics.metrics_path(item["path"])))
         out.append({"number": item["number"], "pid": item.get("pid"), "purpose": purpose_title(item.get("purpose")),
                     "started_at": item.get("started_at"), "values": values,
                     "changed": live_tune.describe(values) if values else "",
-                    "tabs_allowed": tabs,
+                    "tabs_allowed": tabs, "metrics": metrics,
                     "parent": str(item.get("purpose") or "").startswith("browsers")})
     return out
+
+
+METRICS_SERIES_POINTS = 60
+
+
+def _metrics(rows: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Журнал метрик вкладок (D-126) → последняя строка словами, «почему не больше», ряды за 10 мин."""
+    from .. import tab_metrics
+
+    if not rows:
+        return None
+    last = rows[-1]
+    step = max(1, len(rows) // METRICS_SERIES_POINTS)
+    picked = rows[::step][-METRICS_SERIES_POINTS:]
+    if picked[-1] is not last:
+        picked.append(last)
+    series = {key: [r.get(key) for r in picked] for key in ("allowed", "alive", "busy", "pages_per_min")}
+    groups = [(key, title) for key, title in (("browsers_cpu", "браузеры"), ("drivers_cpu", "драйверы Playwright"),
+                                              ("tabs_cpu", "вкладки"), ("nice_cpu", "фон (анализ)"))
+              if last.get(key) is not None]
+    return {"summary": tab_metrics.summary_line(last), "why": str(last.get("why") or tab_metrics.why_not_more(last)),
+            "t": last.get("t"), "series": series, "seconds": round(float(last.get("t") or 0) - float(rows[0].get("t") or 0)),
+            "cpu": last.get("cpu"), "mem_available_mb": last.get("mem_available_mb"), "psi_cpu": last.get("psi_cpu"),
+            "load1": last.get("load1"), "cores": [{"title": title, "value": last.get(key)} for key, title in groups],
+            "hosts": last.get("hosts") or {}, "browsers_note": last.get("browsers_note") or ""}
 
 
 def _auto_resume(tasks: list[dict[str, Any]]) -> dict[str, Any]:

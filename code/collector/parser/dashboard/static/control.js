@@ -760,6 +760,42 @@
     return String(v);
   }
 
+  // вкладки сбора (D-126): сколько работает, почему не больше, график за 10 минут, процессор по группам
+  function sparkline(series) {
+    const W = 260, H = 44, rows = [["allowed", "var(--muted, #999)", "разрешено"], ["busy", "var(--accent, #2a7)", "грузят страницу"],
+      ["pages_per_min", "#c80", "страниц в минуту"]];
+    const n = Math.max(0, ...rows.map(([k]) => (series[k] || []).length));
+    if (n < 2) return "";
+    const tabsMax = Math.max(1, ...["allowed", "alive", "busy"].flatMap((k) => (series[k] || []).filter((v) => v != null)));
+    const out = rows.map(([key, color]) => {
+      const vals = series[key] || [];
+      const top = key === "pages_per_min" ? Math.max(1, ...vals.filter((v) => v != null)) : tabsMax;
+      const pts = vals.map((v, i) => v == null ? null : `${(i * (W - 2) / (n - 1) + 1).toFixed(1)},${(H - 2 - (v / top) * (H - 4)).toFixed(1)}`)
+        .filter(Boolean).join(" ");
+      return pts ? `<polyline fill="none" stroke="${color}" stroke-width="1.5"${key === "pages_per_min" ? ' stroke-dasharray="3 2"' : ""} points="${pts}"/>` : "";
+    }).join("");
+    const legend = rows.map(([, color, title]) => `<span style="color:${color}">—</span> ${title}`).join(" · ");
+    return `<div class="spark"><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="вкладки за 10 минут">${out}</svg>`
+      + `<div class="muted small">${legend}</div></div>`;
+  }
+
+  function tabsMetrics(m) {
+    const parts = [`<div>${esc(m.summary)}</div>`, `<div><b>Почему не больше:</b> ${esc(m.why)}</div>`];
+    const cores = (m.cores || []).filter((c) => c.value != null).map((c) => `${esc(c.title)} ${fmt(c.value)}`).join(", ");
+    const mach = [m.cpu != null ? `процессор машины ${Math.round(m.cpu * 100)} %` : "",
+      cores ? `ядер: ${cores}` : "", m.mem_available_mb != null ? `свободно памяти ${fmt(Math.round(m.mem_available_mb / 1024))} ГБ` : "",
+      m.psi_cpu != null ? `ожидание процессора ${Math.round(m.psi_cpu * 100)} %` : ""].filter(Boolean).join(" · ");
+    if (mach) parts.push(`<div class="muted">${mach}</div>`);
+    const hosts = Object.entries(m.hosts || {});
+    if (hosts.length > 1 || (hosts.length && hosts[0][1].tabs)) {
+      parts.push(`<div class="muted">Браузеры: ` + hosts.map(([n, h]) => `№${esc(n)} — вкладок ${fmt(h.tabs)}, главный процесс ${fmt(h.main_cpu)} ядра, `
+        + `драйверы ${fmt(h.drivers_cpu)}, ${fmt(h.rss_mb)} МБ`).join("; ")
+        + (m.browsers_note ? `. ${esc(m.browsers_note)}` : "") + `</div>`);
+    }
+    parts.push(sparkline(m.series || {}));
+    return `<div class="tabs-metrics">${parts.join("")}</div>`;
+  }
+
   function renderCollect(d) {
     col.data = d;
     if (!col.formBuilt && d.specs) buildColForm(d.specs);
@@ -781,6 +817,7 @@
         + (c.started_at ? `, с ${when(c.started_at)} (${dur(Date.now() / 1000 - c.started_at)})` : "")
         + (c.tabs_allowed ? ` · вкладок сейчас: <b>${fmt(c.tabs_allowed)}</b>${c.values && c.values.tabs ? " из " + fmt(c.values.tabs) : ""}` : "")
         + (c.changed ? ` · <span class="muted">изменено на ходу: ${esc(c.changed)}</span>` : "") + `</div>`);
+      if (c.metrics) lines.push(tabsMetrics(c.metrics));
     }
     for (const t of d.tasks) {
       lines.push(`<div>«${esc(t.title)}» — ${esc(STATUS[t.status] || t.status)} <button class="link" data-view="${esc(t.id)}">журнал</button></div>`);

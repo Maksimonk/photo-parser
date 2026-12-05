@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -307,7 +308,10 @@ _LOCK_NAMES = ("collector.lock", "dashboard.lock", "monitor.lock", "env_sync.loc
                "analysis.follow.lock", "probes.lock")
 # ``.pace.jsonl`` / ``.tabs.json`` — скорость загрузки страниц и разрешённое число вкладок (D-101);
 # ``.live.json`` — параметры сбора, изменённые на ходу (D-103)
-_PLAIN_SUFFIXES = (".cdp.json", ".captcha", ".stop", ".pace.jsonl", ".tabs.json", ".live.json")
+# ``.metrics.jsonl`` (и ``.1``) — журнал метрик вкладок; ``.bN.cdp.json`` — адрес браузера N сбора (D-126)
+_PLAIN_SUFFIXES = (".cdp.json", ".captcha", ".stop", ".pace.jsonl", ".tabs.json", ".live.json", ".metrics.jsonl",
+                   ".metrics.jsonl.1")
+_BROWSER_SUFFIX = re.compile(r"\.b\d+$")
 
 
 def _remove_if_free(path: str) -> bool:
@@ -336,7 +340,10 @@ def _remove_if_free(path: str) -> bool:
 def _owner_of(name: str) -> Optional[str]:
     for suffix in _PLAIN_SUFFIXES:
         if name.endswith(suffix):
-            return name[: -len(suffix)]
+            owner = name[: -len(suffix)]
+            if suffix == ".cdp.json":  # браузер 2…N сбора вкладками: collector.lock.b2.cdp.json
+                owner = _BROWSER_SUFFIX.sub("", owner)
+            return owner
     return None
 
 

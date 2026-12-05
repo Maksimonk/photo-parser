@@ -490,6 +490,8 @@ def _run_browsers(ns: argparse.Namespace, args: argparse.Namespace, browsers: in
     common = [c for c in common if c != "--no-profile"] + ["--no-profile", "--since", repr(time.time())]
     if getattr(ns, "fixed_tabs", False):
         common.append("--fixed-tabs")
+    # B браузеров × T вкладок — задано человеком: у каждого дочернего сбора ровно один браузер
+    common += ["--tabs-per-browser", str(tabs)]
     db_flag = ["--db", ns.db] if ns.db else []
     procs: list[subprocess.Popen] = []
 
@@ -571,13 +573,27 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     analysis_mode = getattr(ns, "analysis_mode", None) or getattr(args, "analysis_mode", None) \
         or "background"
     start_collect_analysis(analysis_mode)  # manual — координатор анализ не запускает
+    from . import proc_stats, tab_metrics
+    from .tab_shards import BrowserShards, SharedPlaywright
+
+    # браузеры с сотней вкладок упираются в лимит открытых файлов (1024 по умолчанию) — поднять до жёсткого
+    raised = proc_stats.raise_open_files_limit()
+    if raised:
+        print(f"[*] Лимит открытых файлов для браузеров: {raised[0]} → {raised[1]}")
     host = None
+    shards = None
+    playwright = None
     if mode == "tabs":
-        host = _open_shared_browser(args, workers)
+        playwright = SharedPlaywright()
+        host = _open_shared_browser(args, workers, playwright=playwright)
         if host is None:
+            playwright.close()
             lock.release()
             return collector_main.EXIT_FAILED
-    common = worker_flags(ns, args, cdp_file=host.path if host is not None else None)
+        per_browser = getattr(ns, "tabs_per_browser", None) or None
+        shards = BrowserShards(lambda index: _shared_host(args, workers, index, playwright),
+                               first=host, per_browser=per_browser, log=lambda line: print(line, flush=True))
+    common = worker_flags(ns, args)
     since = time.time()
     from .shared_browser import last_run_id
 
@@ -591,49 +607,137 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     from .worker_pool import WorkerPool
 
     tabs_pace.remove_files(lock_path)  # журнал прошлого сбора с этим замком
+    tab_metrics.remove(lock_path)
+    live = live_tune.LiveReader(live_tune.live_path(lock_path))
+    work = _work_probe(ns, args, since, live=live.values)
+    supply_cache: dict = {"at": -1e18, "value": {}}
+    pool_ref: dict = {}
+
+    def supply() -> dict:
+        """Вкладки и работа (D-126), раз в SUPPLY_SECONDS: живых, грузят страницу, сайтов можно взять."""
+        now = time.monotonic()
+        if now - supply_cache["at"] < SUPPLY_SECONDS:
+            return supply_cache["value"]
+        supply_cache["at"] = now
+        pool_now = pool_ref.get("pool")
+        alive = pool_now.alive() if pool_now is not None else []
+        value: dict = {"alive": len(alive)}
+        try:
+            value["ready"] = int(work())
+            value["busy"] = _busy_tabs(ns, [proc.pid for proc in alive])
+        except Exception:  # noqa: BLE001 — база занята: решаем без этого
+            pass
+        supply_cache["value"] = value
+        return value
+
     # подбор выключен — разрешено сразу все; файл разрешения пишется всегда: число вкладок можно
     # поменять на ходу (D-103), лишние вкладки уступают место по нему (over_limit)
-    # подбор смотрит и на машину: процессор и свободная память (до 100 вкладок)
+    # подбор смотрит и на машину: процессор и свободная память (до 100 вкладок), и на работу (D-126)
     controller = tabs_pace.TabController(workers, start=None if auto else workers,
-                                         resources=tabs_pace.machine_resources)
+                                         resources=tabs_pace.machine_resources, supply=supply)
     if not auto:
         controller.note = "подбор выключен: работают все вкладки"
-    tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
+
+    def alive_slots() -> list[int]:
+        pool_now = pool_ref.get("pool")
+        if pool_now is None:
+            return []
+        return [slot for slot, proc in pool_now.procs.items() if proc.poll() is None]
+
+    def write_state() -> None:
+        state = controller.state()
+        if shards is not None:
+            state.update(shards.state(alive_slots()))
+        tabs_pace.write_allowed(state, tabs_pace.tabs_path(lock_path))
+
+    write_state()
     reader = tabs_pace.PaceReader(tabs_pace.pace_path(lock_path))
     started_mono = time.monotonic()
     deadline = None
     if getattr(args, "time_limit_seconds", None):
         deadline = started_mono + float(args.time_limit_seconds)
-    live = live_tune.LiveReader(live_tune.live_path(lock_path))
+    placed: dict[int, str] = {}
+
+    def place(slot: int) -> bool:
+        """Перед запуском вкладки: её браузер (самый свободный; нет места — ещё один браузер, D-126)."""
+        if shards is None:
+            return True
+        if stopping["flag"]:
+            return False
+        path = shards.place(slot, alive_slots())
+        if path is None:
+            return False  # ни один браузер не открыть — вкладка подождёт
+        placed[slot] = path
+        write_state()  # место больше не «переезжает» — новая вкладка не уступит сразу
+        return True
 
     def spawn(slot: int):
         db_flag = ["--db", ns.db] if ns.db else []
-        cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *common]
+        cdp = ["--cdp-file", placed[slot]] if shards is not None and slot in placed else []
+        cmd = [sys.executable, "-m", "scraper", *db_flag, "worker", "--slot", str(slot), *common, *cdp]
         return subprocess.Popen(cmd, **child_process_options(f"вкл {slot + 1}"))
-
-    def ready() -> bool:
-        """Перед запуском вкладки: общий браузер закрыт за ненадобностью — открыть снова."""
-        if host is None or not host.released:
-            return True
-        if stopping["flag"] or not host.idle_closed:
-            return False  # остановка / браузер не поднять — вкладке не к чему подключиться
-        try:
-            host.open()
-        except Exception as exc:  # noqa: BLE001
-            print(f"[!] Общий браузер не открыть снова: {type(exc).__name__}: {exc}")
-            return False
-        host.released = host.idle_closed = False
-        print("[*] В очереди снова есть страницы — открываю общий браузер заново", flush=True)
-        return True
 
     pool = WorkerPool(
         workers, spawn,
         allowed=lambda: controller.allowed,
-        has_work=_work_probe(ns, args, since, live=live.values),
+        has_work=work,
         deadline=deadline,
         exit_interrupted=collector_main.EXIT_INTERRUPTED,
-        ready=ready,
+        place=place if shards is not None else None,
     )
+    pool_ref["pool"] = pool
+    sampler = proc_stats.ProcessSampler()
+    metrics_file = tab_metrics.metrics_path(lock_path)
+    metrics_at = {"t": -1e18}
+
+    def metrics_tick() -> None:
+        """Раз в METRICS_SECONDS: замер процессов и строка в журнал метрик; подбор числа вкладок на браузер."""
+        now = time.monotonic()
+        if now - metrics_at["t"] < tab_metrics.METRICS_SECONDS:
+            return
+        metrics_at["t"] = now
+        slots = alive_slots()
+        workers_map = {}
+        if pool_ref.get("pool") is not None:
+            for slot in slots:
+                proc = pool.procs.get(slot)
+                if proc is not None:
+                    workers_map[proc.pid] = str(shards.slot_host.get(slot, 0)) if shards is not None else "0"
+        try:
+            sample = sampler.sample(workers_map, shards.profiles() if shards is not None else {})
+        except Exception:  # noqa: BLE001 — замер не мешает сбору
+            sample = None
+        machine = tabs_pace.machine_resources("metrics")
+        if shards is not None:
+            message = shards.adapt(sample, machine, slots)
+            if message:
+                print(f"[*] Браузеры вкладок: {message}", flush=True)
+            write_state()
+        values = supply()
+        state = controller.state()
+        item = {"t": round(time.time(), 1), "allowed": controller.allowed, "max": controller.maximum,
+                "alive": len(slots), "busy": values.get("busy"), "ready": values.get("ready"),
+                "starved": controller.starved, "reason": controller.reason, "note": controller.note[:200],
+                "paused": bool((live.values() or {}).get("paused")),
+                "pages_per_min": (state.get("last") or {}).get("pages_per_min"),
+                "timeouts": (state.get("last") or {}).get("timeouts"),
+                "cpu": machine.get("cpu"), "mem_available_mb": (None if machine.get("mem_available") is None
+                                                                else int(machine["mem_available"] // (1024 * 1024))),
+                "psi_cpu": proc_stats.pressure("cpu"), "psi_memory": proc_stats.pressure("memory")}
+        try:
+            item["load1"] = round(os.getloadavg()[0], 2)
+        except (OSError, AttributeError):
+            pass
+        if shards is not None:
+            item.update(browsers=len(shards.open_hosts()), per_browser=shards.per_browser,
+                        browsers_reason=shards.reason, browsers_note=shards.note[:200],
+                        browsers_changed_recently=time.monotonic() - shards.changed_at < 600,
+                        tabs_open=sum(h.worker_tabs() for h in shards.hosts.values()))
+        if sample is not None:
+            item.update(sample.as_dict())
+            item["hosts"] = {str(int(k) + 1): v for k, v in sample.hosts.items()}
+        item["why"] = tab_metrics.why_not_more(item)
+        tab_metrics.append(metrics_file, item)
     tuner = live_tune.CoordinatorTuner(live, pool=pool, controller=controller, workers=workers, auto=auto,
                                        deadline=deadline, started=started_mono,
                                        log=lambda line: print(line, flush=True))
@@ -650,7 +754,7 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     def step() -> None:
         """Раз в полсекунды: параметры на ходу; скорость загрузки → разрешённые вкладки; упавшие — поднять."""
         if tuner.step():
-            tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
+            write_state()
         records = reader.read()
         if tuner.auto:
             for record in records:
@@ -659,11 +763,12 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
             # лишние после сбавления ещё доделывают страницу — подождать их (без каскада сбавлений)
             settling = any(slot >= controller.allowed for slot in pool.procs)
             if controller.decide(settling=settling) is not None:
-                tabs_pace.write_allowed(controller.state(), tabs_pace.tabs_path(lock_path))
+                write_state()
                 if controller.allowed != before:
                     print(f"[*] Вкладок в работе: {controller.allowed} из {controller.maximum} — {controller.note}",
                           flush=True)
                     activity_log("tabs_pace", f"{before}->{controller.allowed}", controller.note[:200])
+        metrics_tick()
         pool.poll()
 
     # Ctrl+C тоже пересылается (вкладкам — SIGTERM), а не прерывает вызов Playwright у общего браузера
@@ -684,8 +789,8 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
                  level="ok")
     try:
         pool.start()
-        if host is not None:
-            _supervise_tabs(pool, host, stopping, forward, step)
+        if shards is not None:
+            _supervise_tabs(pool, shards, stopping, forward, step)
         else:
             while pool.pending():
                 try:
@@ -699,8 +804,12 @@ def _run_workers(ns: argparse.Namespace, args: argparse.Namespace, workers: int)
     finally:
         for sig, old in previous.items():
             signal.signal(sig, old)
-        if host is not None:
-            host.close()
+        if shards is not None:
+            shards.close_all()
+        if playwright is not None:
+            playwright.close()
+        tab_metrics.archive(lock_path, since)  # что было — в run/metrics/ (последние 10 сборов)
+        tab_metrics.remove(lock_path)
         tabs_pace.remove_files(lock_path)
         live_tune.clear(lock_path)
         lock.release()
@@ -747,12 +856,13 @@ def _work_probe(ns: argparse.Namespace, args: argparse.Namespace, since: float, 
     batch_id = getattr(args, "batch_id", None)
     per_site = clamp_per_site(getattr(args, "per_site", None))
 
-    def probe() -> bool:
+    def probe() -> int:
+        """Сколько вкладок прямо сейчас можно занять страницей (0 — некуда; D-126: раньше — да/нет)."""
         from .db import LinkRepository
 
         values = live() if live is not None else {}
         if values.get("paused"):
-            return False  # пауза: вкладки не поднимаются, пока её не снимут
+            return 0  # пауза: вкладки не поднимаются, пока её не снимут
         want_depth = depth
         if values.get("depth") is not None:
             want_depth = UNLIMITED_DEPTH if whole and int(values["depth"]) == 0 else int(values["depth"])
@@ -762,25 +872,42 @@ def _work_probe(ns: argparse.Namespace, args: argparse.Namespace, since: float, 
             links = LinkRepository(db)
             allowed = links.seed_domains(batch_id) if whole else None
             # владелец «никто»: все живые аренды считаются чужими
-            return links.next_unparsed("", want_depth, min_depth=0, allowed_domains=allowed,
-                                       busy_owner="coordinator:probe", per_site=want_site,
-                                       solo_since=since, batch_id=batch_id) is not None
+            count = links.ready_page_slots(want_depth, min_depth=0, allowed_domains=allowed,
+                                           busy_owner="coordinator:probe", per_site=want_site,
+                                           solo_since=since, batch_id=batch_id)
+            if count:
+                return count
+            # ссылки без домена (старые строки) — как раньше, «да/нет»
+            return int(links.next_unparsed("", want_depth, min_depth=0, allowed_domains=allowed,
+                                           busy_owner="coordinator:probe", per_site=want_site,
+                                           solo_since=since, batch_id=batch_id) is not None)
         finally:
             db.close()
 
     return probe
 
 
-def _open_shared_browser(args: argparse.Namespace, workers: int):
-    """Режим «вкладки»: один браузер на все вкладки.
+# сколько вкладок грузят страницу и сколько сайтов можно взять — запросы к базе не чаще (D-126)
+SUPPLY_SECONDS = 15.0
 
-    Профиль — постоянный профиль парсера ``~/.photo-parser/chrome-profile`` (или заданный в настройках):
-    браузер помнит сайты, как настоящий. Одноразовый — только с ``--no-profile``; занят другим Chromium
-    (второй сбор ``--browsers``) — тоже одноразовый, с предупреждением. Cookies в любом случае — из базы
-    (``parser.cookie_jar``): загружаются на старте, сохраняются раз в минуту и при выходе.
-    """
+
+def _busy_tabs(ns: argparse.Namespace, pids: list[int]) -> int:
+    """Сколько вкладок сбора (pid воркеров) держат живую аренду страницы — грузят, а не ждут работы."""
+    import socket
+
+    from .db import LinkRepository
+
+    db = _open_db_read_only(ns.db)
+    try:
+        leases = LinkRepository(db).leases_by_owner()
+    finally:
+        db.close()
+    host = socket.gethostname()
+    return sum(1 for pid in pids if leases.get(f"{host}:{pid}"))
+
+
+def _host_options(args: argparse.Namespace, workers: int) -> dict[str, Any]:
     from .browser import resolve_launch_profile
-    from .shared_browser import SharedBrowserHost
 
     user_data_dir, channel = resolve_launch_profile(
         user_data_dir=getattr(args, "user_data_dir", ""),
@@ -788,12 +915,33 @@ def _open_shared_browser(args: argparse.Namespace, workers: int):
         no_user_data_dir=bool(getattr(args, "no_user_data_dir", False)),
         channel=args.channel,
     )
-    host = SharedBrowserHost(
-        headed=bool(args.headed), channel=channel, user_data_dir=user_data_dir,
-        profile_directory=getattr(args, "profile_directory", "Default") or "Default",
-        slow_mo=int(getattr(args, "slow_mo", 0) or 0),
-        device_scale_factor=float(getattr(args, "device_scale_factor", 2.0) or 2.0), tabs=workers,
-    )
+    return {"headed": bool(args.headed), "channel": channel, "user_data_dir": user_data_dir,
+            "profile_directory": getattr(args, "profile_directory", "Default") or "Default",
+            "slow_mo": int(getattr(args, "slow_mo", 0) or 0),
+            "device_scale_factor": float(getattr(args, "device_scale_factor", 2.0) or 2.0), "tabs": workers}
+
+
+def _shared_host(args: argparse.Namespace, workers: int, index: int, playwright):
+    """Браузер номер ``index`` + 1 сбора вкладками (D-126): одноразовый профиль, cookies — из базы."""
+    from .shared_browser import ENDPOINT_SUFFIX, SharedBrowserHost
+
+    options = _host_options(args, workers)
+    options["user_data_dir"] = ""  # постоянный профиль — только у первого браузера (один Chromium на профиль)
+    return SharedBrowserHost(**options, path=f"{config.collector_lock_path()}.b{index + 1}{ENDPOINT_SUFFIX}",
+                             playwright=playwright, primary=False, label=f"браузер {index + 1}")
+
+
+def _open_shared_browser(args: argparse.Namespace, workers: int, *, playwright=None):
+    """Режим «вкладки»: один браузер на все вкладки.
+
+    Профиль — постоянный профиль парсера ``~/.photo-parser/chrome-profile`` (или заданный в настройках):
+    браузер помнит сайты, как настоящий. Одноразовый — только с ``--no-profile``; занят другим Chromium
+    (второй сбор ``--browsers``) — тоже одноразовый, с предупреждением. Cookies в любом случае — из базы
+    (``parser.cookie_jar``): загружаются на старте, сохраняются раз в минуту и при выходе.
+    """
+    from .shared_browser import SharedBrowserHost
+
+    host = SharedBrowserHost(**_host_options(args, workers), playwright=playwright)
     try:
         try:
             host.open()
@@ -819,44 +967,77 @@ def _open_shared_browser(args: argparse.Namespace, workers: int):
 TABS_IDLE_CLOSE_SECONDS = 5.0
 
 
-def _supervise_tabs(pool, host, stopping: dict, forward, step) -> None:
-    """Пока воркеры живы (или упавших скоро поднимем): держать общий браузер; упал — поднять заново
+def _supervise_tabs(pool, shards, stopping: dict, forward, step) -> None:
+    """Пока воркеры живы (или упавших скоро поднимем): держать браузеры вкладок; упал — поднять заново
     (вкладки переподключатся). ``step`` — подбор числа вкладок и подъём упавших (D-101).
 
-    Все вкладки закрыты (воркеры разобрали страницы и докачивают по HTTP) и поднимать некого —
-    браузер закрывается сразу, не дожидаясь докачки.
+    Браузеров несколько (D-126): каждому — своя доля полусекунды на события. В браузере не осталось вкладок
+    воркеров (разобрали страницы и докачивают по HTTP) — он закрывается сразу, не дожидаясь докачки;
+    понадобится новой вкладке — откроется снова (``BrowserShards.place``).
     """
     import signal
 
-    seen_tabs = False
-    idle_since: Optional[float] = None
+    from .shared_browser import BOARD_REFRESH_SECONDS, HEADLESS_PROGRESS_SECONDS, board_stats
+
+    seen: dict[int, bool] = {}
+    idle_since: dict[int, float] = {}
+    board_at = 0.0
     while pool.pending():
-        if host.released:
+        usable = shards.open_hosts()
+        if not usable:
             time.sleep(0.5)
             step()
             continue
-        if not host.pump(0.5):
+        share = max(0.05, 0.5 / len(usable))
+        broken = False
+        for index in usable:
+            host = shards.hosts[index]
+            if host.pump(share):
+                continue
+            seen[index] = False
+            idle_since.pop(index, None)
             if stopping["flag"]:
                 host.release()  # остановка: браузер не поднимаем, воркеры выходят
             elif not host.restart("браузер закрылся"):
                 print("[!] Общий браузер не поднять — останавливаю вкладки")
-                host.release()
-                forward(signal.SIGTERM, None)
-            seen_tabs, idle_since = False, None
+                broken = True
+                break
+        if broken:
+            shards.release_all()
+            forward(signal.SIGTERM, None)
             continue
         step()
-        host.refresh_board(pace=_pace_board(pool))  # сводка на первой вкладке (раз в несколько секунд)
-        host.save_cookies()  # cookies сайтов — в базу раз в минуту (и при выходе)
-        if host.worker_tabs() or pool.respawn_at:
-            seen_tabs, idle_since = bool(host.worker_tabs()) or seen_tabs, None
-        elif seen_tabs:
-            idle_since = idle_since or time.monotonic()
-            if time.monotonic() - idle_since >= TABS_IDLE_CLOSE_SECONDS:
-                print("[*] Вкладки разобрали свои страницы — закрываю общий браузер "
-                      "(загрузки докачиваются без него)")
-                host.release()
-                host.idle_closed = True  # понадобится новой вкладке — откроется снова (ready)
-                seen_tabs, idle_since = False, None
+        usable = shards.open_hosts()
+        first = shards.hosts.get(0)
+        headed = bool(first is not None and first.headed)
+        now = time.monotonic()
+        if usable and now - board_at >= (BOARD_REFRESH_SECONDS if headed else HEADLESS_PROGRESS_SECONDS):
+            board_at = now
+            lead = shards.hosts[usable[0]]
+            stats = board_stats(config.db_path(), lead.first_run, lead.started)
+            total = sum(shards.hosts[i].worker_tabs() for i in usable)
+            pace = _pace_board(pool)
+            for number, index in enumerate(usable):
+                host = shards.hosts[index]
+                host._board_at = 0.0  # noqa: SLF001 — сводка посчитана здесь один раз на все браузеры
+                host.primary = number == 0  # строку прогресса без окна — один раз
+                host.refresh_board(pace=pace, stats=stats, tabs_open=total)
+        for index in usable:
+            host = shards.hosts[index]
+            host.save_cookies()  # cookies сайтов — в базу раз в минуту (и при выходе)
+            if host.worker_tabs() or (pool.respawn_at and index == usable[0]):
+                seen[index] = bool(host.worker_tabs()) or seen.get(index, False)
+                idle_since.pop(index, None)
+            elif seen.get(index):
+                idle_since.setdefault(index, time.monotonic())
+                if time.monotonic() - idle_since[index] >= TABS_IDLE_CLOSE_SECONDS:
+                    what = "общий браузер" if len(shards.hosts) == 1 else f"браузер {index + 1}"
+                    print(f"[*] Вкладки разобрали свои страницы — закрываю {what} "
+                          "(загрузки докачиваются без него)")
+                    host.release()
+                    host.idle_closed = True  # понадобится новой вкладке — откроется снова (place)
+                    seen[index] = False
+                    idle_since.pop(index, None)
     for proc in list(pool.procs.values()):
         proc.wait()
     pool.poll()
@@ -1840,6 +2021,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "может подвисать")
         p.add_argument("--fixed-tabs", action="store_true",
                        help="сразу все N вкладок, без подбора по скорости загрузки (auto_tabs в настройках)")
+        p.add_argument("--tabs-per-browser", type=_tabs_type, default=None, metavar="K",
+                       help="режим «вкладки»: не больше K вкладок в одном браузере (дальше — ещё браузер); по "
+                            "умолчанию подбирается по нагрузке браузеров (D-126)")
         p.add_argument("--mode", choices=("tabs", "windows"), default=None,
                        help="tabs — один браузер, вкладки (общие cookies, меньше памяти; по умолчанию); "
                             "windows — у каждого свой браузер в своём окне (parallel_mode в настройках)")

@@ -108,7 +108,7 @@ def test_abandoned_in_progress_returns_to_queue(db):
     assert repo.release_stale("me:2") == 1
     db.execute("UPDATE download_hosts SET next_at = 0")  # общая пауза хоста между запросами — не о том
     again = repo.claim("me:2")
-    assert again is not None and again["attempts"] == 2
+    assert again is not None and again["attempts"] == 1  # загрузчик убит вместе со сбором — не в счёт (D-127)
 
 
 def test_downloader_path_in_real_page_capture(site, chromium, db):

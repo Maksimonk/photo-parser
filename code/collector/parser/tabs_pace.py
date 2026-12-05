@@ -44,8 +44,9 @@ MIN_WINDOW_SECONDS = 20.0
 MIN_WINDOW_PAGES = 8
 # «медленнее обычного» решаем не меньше чем по стольким страницам с известной скоростью сайта
 MIN_RATIOS = 5
-# окно: столько страниц на каждую разрешённую вкладку (8 вкладок — 16 страниц)
-PAGES_PER_TAB = 2
+# окно: столько страниц на каждую разрешённую вкладку (D-126: было 2 — при 40 вкладках окно в 80 страниц
+# тянулось минутами, и подбор после сбавления возвращался часами)
+PAGES_PER_TAB = 1
 # медиана «медленнее обычного» — во столько раз уже плохо / ещё хорошо
 SLOW_RATIO = 1.8
 FINE_RATIO = 1.3
@@ -77,6 +78,20 @@ CPU_CRITICAL = 0.95          # столько окон подряд — сбав
 CPU_CRITICAL_WINDOWS = 2
 MEM_NO_RAMP_BYTES, MEM_NO_RAMP_SHARE = 2 * 1024 ** 3, 0.15
 MEM_CRITICAL_BYTES, MEM_CRITICAL_SHARE = 1 * 1024 ** 3, 0.08
+# после сбавления — снова ускоренный разгон до этой доли прежнего уровня (как ssthresh у TCP), дальше по одной
+RECOVER_SHARE = 0.85
+# запас машины большой (процессор занят меньше этого) и загрузка не медленнее обычного — разгон ×1.25 и после сбавления
+CPU_HEADROOM = 0.60
+HEADROOM_SLOW = 1.15
+# «очередь» (D-126): столько вкладок из живых ждут работы, а не грузят страницу, — новые вкладки ничего не дадут;
+# подбор держит число (не сбавляет и не считает это плато сети). Только если и работы для них нет: свободных
+# мест для страниц (с учётом «страниц одного сайта сразу») не больше, чем ждущих вкладок, — вкладка между двумя
+# страницами тоже «ждёт». И только с STARVED_MIN_TABS вкладок: на одной-двух это шум замера
+STARVED_IDLE_SHARE = 0.25
+STARVED_MIN_TABS = 4
+# плохие страницы окна (тайм-аут, недогрузка) — наша перегрузка, только если они хотя бы на стольких разных сайтах
+# (или на всех сайтах окна, если сайтов меньше): один мёртвый сайт, отвечающий тайм-аутами, вкладки не сбавляет
+BAD_SPREAD_DOMAINS = 3
 # пропускная способность (страниц в минуту): вкладки добавили, а она не выросла хотя бы на столько —
 # «плато»; столько окон подряд — дальше не разгоняться (и вернуться к лучшему числу, если стало хуже)
 PLATEAU_GAIN = 0.05
@@ -117,6 +132,8 @@ class PageTiming:
     load_s: Optional[float] = None       # событие load (всё загружено)
     idle_s: Optional[float] = None       # тишина в сети
     timeout: bool = False                # переход оборвался по тайм-ауту
+    # переход оборвался другой ошибкой (DNS, отказ соединения, SSL…): это сайт, а не наша скорость (D-126)
+    error: str = ""
     nav: dict = field(default_factory=dict)  # Navigation Timing браузера, мс: ttfb, dcl, load
     # прочие этапы страницы (с начала перехода, с): scrolled — прокрутка кончилась, candidates — найдены
     # крупные версии в DOM, drained — докачка в браузере кончилась (итог страницы в журнале, F16)
@@ -128,7 +145,8 @@ class PageTiming:
         return {"t": round(now, 3), "t0": round(t0, 3), "slot": int(slot), "domain": domain,
                 "opened_s": _r(self.opened_s), "load_s": _r(self.load_s), "idle_s": _r(self.idle_s),
                 "loaded": self.load_s is not None, "idle": self.idle_s is not None,
-                "timeout": bool(self.timeout), "nav": self.nav or {}}
+                "timeout": bool(self.timeout), "nav": self.nav or {},
+                **({"error": self.error[:80]} if self.error else {})}
 
 
 def _r(value: Optional[float]) -> Optional[float]:
@@ -231,14 +249,44 @@ def read_allowed(path: Optional[str] = None) -> Optional[int]:
         return None
 
 
+def _read_state(path: Optional[str] = None) -> Optional[dict]:
+    try:
+        with open(path or tabs_path(_lock_path()), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def over_limit(slot: int, path: Optional[str] = None) -> Optional[int]:
     """Вкладке ``slot`` сейчас работать нельзя? → разрешённое число вкладок; можно (или подбор
     выключен, файла нет) — None. Лишняя вкладка доделывает страницу и выходит; при разгоне
-    координатор поднимет её снова."""
+    координатор поднимет её снова.
+
+    ``move`` в файле (D-126) — места, которые координатор переносит в другой браузер (в их браузере
+    стало слишком много вкладок): такая вкладка тоже доделывает страницу и выходит, координатор тут же
+    поднимает её в другом браузере."""
     allowed = read_allowed(path)
-    if allowed is None or slot < allowed:
+    if allowed is None:
         return None
-    return allowed
+    if slot >= allowed:
+        return allowed
+    state = _read_state(path) or {}
+    move = state.get("move") or []
+    try:
+        moving = int(slot) in {int(v) for v in move}
+    except (TypeError, ValueError):
+        moving = False
+    return allowed if moving else None
+
+
+def moving(slot: int, path: Optional[str] = None) -> bool:
+    """Место переносится в другой браузер (а не лишнее по числу вкладок) — для понятной строки в выводе."""
+    state = _read_state(path) or {}
+    try:
+        return int(slot) in {int(v) for v in (state.get("move") or [])}
+    except (TypeError, ValueError):
+        return False
 
 
 # --- координатор ----------------------------------------------------------------------------
@@ -283,7 +331,7 @@ class TabController:
     (``timeout_factor``), а не бросают сайты, и работают меньшим числом."""
 
     def __init__(self, maximum: int, *, start: Optional[int] = None, clock: Callable[[], float] = time.monotonic,
-                 resources: Optional[Callable[[], dict]] = None):
+                 resources: Optional[Callable[[], dict]] = None, supply: Optional[Callable[[], dict]] = None):
         self.maximum = max(1, int(maximum))
         self.allowed = max(1, min(self.maximum, int(start if start is not None else start_tabs(self.maximum))))
         self.clock = clock
@@ -311,6 +359,9 @@ class TabController:
         self.machine: dict[str, Any] = {}
         self.note = "разгон: начинаю с малого числа вкладок"
         self.last: dict[str, Any] = {}
+        self.recover_to = 0                       # после сбавления — быстрый разгон до этого числа
+        self.supply = supply                      # вкладки и работа: {"alive", "busy", "ready"} (D-126)
+        self.starved = False
 
     # обычная скорость: среднее логарифмов — шум в обе стороны не сдвигает её к быстрому
     # (раньше «к быстрому — наполовину» давал медиану отношения ≈1.3 и ложное «медленнее»)
@@ -331,7 +382,9 @@ class TabController:
         nav = record.get("nav") if isinstance(record.get("nav"), dict) else {}
         item = {"timeout": bool(record.get("timeout")), "loaded": bool(record.get("loaded")),
                 "idle": bool(record.get("idle")), "load": None, "ratio": None, "run_ratio": None,
-                "kb": float(nav.get("kb") or 0)}
+                "kb": float(nav.get("kb") or 0), "domain": domain,
+                # не тайм-аут, а ошибка сайта (DNS, отказ соединения): о нашей скорости не говорит
+                "error": bool(record.get("error")) and not record.get("timeout") and not record.get("loaded")}
         t0 = record.get("t0")
         if t0 is not None and float(t0) < self.changed_wall - 1.0:
             return  # страница начата до последнего изменения — о новом числе вкладок не говорит
@@ -358,6 +411,15 @@ class TabController:
             return {}
         self.machine = data
         return data
+
+    def _supply(self) -> dict:
+        """Вкладки и работа (D-126): живых, грузят страницу, сайтов можно взять; не узнать — пусто."""
+        if self.supply is None:
+            return {}
+        try:
+            return dict(self.supply() or {})
+        except Exception:  # noqa: BLE001 — база занята: решаем без этого
+            return {}
 
     @staticmethod
     def _mem_short(data: dict, floor: int, share: float) -> bool:
@@ -387,6 +449,8 @@ class TabController:
         before = self.allowed
         target = to if to is not None else int(before * DECREASE_FACTOR)
         self.allowed = max(1, min(before - 1, target))
+        # вернуться быстро — почти к прежнему уровню; плато (``to``) — до лучшего уровня, не выше
+        self.recover_to = self.allowed if to is not None else max(self.allowed, int(before * RECOVER_SHARE))
         if self.allowed < before:
             self.note = f"сбавил {before} → {self.allowed}: {why}"
             return "down"
@@ -414,7 +478,14 @@ class TabController:
         n = len(window)
         timeouts = sum(1 for w in window if w["timeout"]) / n
         opened = [w for w in window if not w["timeout"]]
-        incomplete = (sum(1 for w in opened if not w["loaded"]) / len(opened)) if opened else 1.0
+        # ошибки сайтов (не тайм-аут) — не «недогрузка»: мёртвые сайты отвечают мгновенно и раздували долю
+        judged = [w for w in opened if not w.get("error")]
+        incomplete = (sum(1 for w in judged if not w["loaded"]) / len(judged)) if judged else (1.0 if not opened else 0.0)
+        errors = (len(opened) - len(judged)) / n
+        # плохие страницы — на скольких сайтах: на одном-двух — это сайты, а не мы
+        bad_domains = {w.get("domain") for w in window if w["timeout"] or (not w["loaded"] and not w.get("error"))}
+        window_domains = {w.get("domain") for w in window}
+        spread_ok = len(bad_domains) >= min(BAD_SPREAD_DOMAINS, len(window_domains))
         idle = (sum(1 for w in opened if w["idle"]) / len(opened)) if opened else 0.0
         ratios = [w["ratio"] for w in window if w["ratio"] is not None]
         if len(ratios) < MIN_RATIOS:
@@ -450,7 +521,18 @@ class TabController:
         self.cpu_hot_windows = self.cpu_hot_windows + 1 if cpu is not None and cpu > CPU_CRITICAL else 0
         mem_low = self._mem_short(machine, MEM_NO_RAMP_BYTES, MEM_NO_RAMP_SHARE)
         mem_critical = self._mem_short(machine, MEM_CRITICAL_BYTES, MEM_CRITICAL_SHARE)
+        supply = self._supply()
+        alive, busy = int(supply.get("alive") or 0), supply.get("busy")
+        ready = supply.get("ready")
+        idle_share = (max(0, alive - int(busy)) / alive) if alive and busy is not None else None
+        # вкладки ждут работы (сайтов с готовыми ссылками меньше, чем вкладок): больше вкладок не даст больше
+        idle_tabs = max(0, alive - int(busy)) if busy is not None else 0
+        self.starved = ready == 0 or bool(
+            idle_share is not None and idle_share >= STARVED_IDLE_SHARE and alive >= STARVED_MIN_TABS
+            and (ready is None or int(ready) <= idle_tabs))
         self.last = {"pages": n, "timeouts": round(timeouts, 2), "incomplete": round(incomplete, 2),
+                     "errors": round(errors, 2), "bad_sites": len(bad_domains), "sites": len(window_domains),
+                     "tabs_alive": alive or None, "tabs_busy": busy, "ready_sites": ready,
                      "idle": round(idle, 2), "slow": None if slow is None else round(slow, 2),
                      "median_load_s": round(statistics.median(loads), 2) if loads else None,
                      "pages_per_min": round(pages_per_min, 2), "kb_per_s": round(kb_per_s, 1),
@@ -466,6 +548,12 @@ class TabController:
             self._congest(2.0)
             return self._down(f"процессор занят на {cpu * 100:.0f} %", "процессор")
         # 2) сеть и сайты: тайм-ауты, недогрузки, страницы медленнее обычного
+        if not spread_ok and (timeouts >= FINE_TIMEOUTS or incomplete > FINE_INCOMPLETE):
+            # плохо только на одном-двух сайтах — это они, а не наша перегрузка: не сбавлять и не разгонять
+            self.reason = "сайты"
+            self.note = (f"держу {self.allowed}: тайм-ауты и недогрузки только на {len(bad_domains)} сайт(ах) "
+                         "— это сайты, а не нехватка ресурсов")
+            return "hold"
         is_slow = slow is not None and slow >= SLOW_RATIO
         self.slow_windows = self.slow_windows + 1 if is_slow else 0
         if is_slow and timeouts < BAD_TIMEOUTS and incomplete < BAD_INCOMPLETE \
@@ -479,6 +567,17 @@ class TabController:
                    f"загрузка в {slow:.1f} раза медленнее обычной")
             self._congest(slow if slow is not None and slow > 1.5 else 1.5)
             return self._down(why, "сеть")
+        if self.starved:
+            # вкладки ждут работы: пропускная способность упирается в очередь, а не в сеть — без плато и отката
+            self.plateau_windows = self.worse_windows = 0
+            if timeouts <= FINE_TIMEOUTS and incomplete <= FINE_INCOMPLETE:
+                self._clear_congestion()
+            self.reason = "очередь"
+            waiting = f"{alive - int(busy)} из {alive} вкладок ждут работы" if idle_share is not None else "работы нет"
+            self.note = (f"держу {self.allowed}: {waiting}"
+                         + (f" (сайтов, где можно взять страницу: {ready})" if ready is not None else "")
+                         + " — больше вкладок не дадут больше страниц")
+            return "hold"
         # 3) пропускная способность не растёт от новых вкладок — плато сети
         if self.worse_windows >= PLATEAU_WINDOWS and lower:
             best = max(lower, key=lambda k: lower[k])
@@ -508,7 +607,17 @@ class TabController:
                 self.note = (f"держу {self.allowed}: больше вкладок не дают больше страниц в минуту "
                              f"({pages_per_min:.1f}) — сеть или сайты на пределе")
                 return "hold"
-            step = max(1, math.ceil(self.allowed * (SLOW_START_FACTOR - 1))) if self.slow_start else 1
+            fast = max(1, math.ceil(self.allowed * (SLOW_START_FACTOR - 1)))
+            headroom = (cpu is not None and cpu < CPU_HEADROOM and not mem_low
+                        and (slow is None or slow <= HEADROOM_SLOW) and timeouts <= FINE_TIMEOUTS / 2)
+            if self.slow_start or headroom:
+                step = fast
+            elif self.allowed < self.recover_to:
+                step = min(fast, self.recover_to - self.allowed)  # быстро — к прежнему уровню
+            else:
+                step = 1
+            if self.ceiling is not None:
+                step = min(step, max(1, self.ceiling - self.allowed))
             self.allowed = min(self.maximum, self.allowed + step)
             self.changed_wall = time.time()
             self.reason = ""
@@ -524,7 +633,8 @@ class TabController:
     def state(self) -> dict:
         return {"allowed": self.allowed, "max": self.maximum, "note": self.note, "last": self.last,
                 "reason": self.reason, "congested": self.congested, "timeout_factor": self.timeout_factor,
-                "congested_since": self.congested_since, "updated": round(time.time(), 3)}
+                "congested_since": self.congested_since, "starved": self.starved,
+                "updated": round(time.time(), 3)}
 
 
 # --- ресурсы машины (только стандартная библиотека) ---------------------------------------------
@@ -532,8 +642,8 @@ class TabController:
 _cpu_prev: dict[str, tuple[int, int]] = {}
 
 
-def _proc_stat_cpu() -> Optional[float]:
-    """Linux: доля занятого процессора с прошлого вызова по /proc/stat."""
+def _proc_stat_cpu(key: str = "cpu") -> Optional[float]:
+    """Linux: доля занятого процессора с прошлого вызова (с тем же ``key``) по /proc/stat."""
     try:
         with open("/proc/stat", encoding="ascii") as fh:
             fields = fh.readline().split()
@@ -542,10 +652,12 @@ def _proc_stat_cpu() -> Optional[float]:
     if not fields or fields[0] != "cpu":
         return None
     values = [int(v) for v in fields[1:]]
-    idle = values[3] + (values[4] if len(values) > 4 else 0)
+    # свободно: простой, ожидание диска и nice — процессы с пониженным приоритетом (фоновый анализ лиц,
+    # D-114) уступают процессор сбору сразу, это не наша нагрузка (D-126)
+    idle = values[3] + (values[4] if len(values) > 4 else 0) + values[1]
     total = sum(values)
-    prev = _cpu_prev.get("cpu")
-    _cpu_prev["cpu"] = (total, idle)
+    prev = _cpu_prev.get(key)
+    _cpu_prev[key] = (total, idle)
     if prev is None or total <= prev[0]:
         return None
     return max(0.0, min(1.0, 1.0 - (idle - prev[1]) / (total - prev[0])))
@@ -583,13 +695,13 @@ def _mem_macos() -> Optional[tuple[int, int]]:
     return free * page, total
 
 
-def machine_resources() -> dict:
+def machine_resources(key: str = "cpu") -> dict:
     """{"cpu": 0…1, "mem_available": байт, "mem_total": байт}; чего не узнать — нет ключа.
 
     Процессор: /proc/stat (Linux), иначе средняя нагрузка за минуту на ядро (``os.getloadavg``).
     Память: /proc/meminfo MemAvailable (Linux), macOS — свободные+неактивные страницы ``vm_stat``."""
     out: dict[str, Any] = {}
-    cpu = _proc_stat_cpu()
+    cpu = _proc_stat_cpu(key)  # у журнала метрик свой счёт: его замеры не сбивают окно подбора
     if cpu is None:
         try:
             cpu = os.getloadavg()[0] / max(1, os.cpu_count() or 1)

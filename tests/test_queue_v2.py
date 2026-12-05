@@ -51,7 +51,47 @@ def test_reclaim_stale_returns_abandoned_parsing(db):
     links.mark_parsing("https://example.com/b", depth=1)  # старый формат без аренды
     assert links.reclaim_stale("me:2") == 2
     row = links.get("https://example.com/a")
-    assert row["status"] is None and row["attempts"] == 1  # попытка засчитана
+    # сбор убили вместе со страницей (D-127): попытка не в счёт, обрыв записан отдельно
+    assert row["status"] is None and row["attempts"] == 0 and row["interrupts"] == 1
+    assert links.get("https://example.com/b")["attempts"] == 1  # владельца нет вовсе — как раньше
+
+
+def test_killed_collect_does_not_push_link_to_dead_early(db):
+    """D-127: обрывы не по вине страницы не тратят попытки — но не больше MAX_INTERRUPT_REFUNDS раз."""
+    import socket
+
+    from parser.db.repository import MAX_INTERRUPT_REFUNDS
+
+    links = LinkRepository(db)
+    seed(links, "https://example.com/a")
+    dead_owner = f"{socket.gethostname()}:999999999"
+    for i in range(MAX_INTERRUPT_REFUNDS):
+        links.mark_parsing("https://example.com/a", depth=1, owner=dead_owner, lease_seconds=600)
+        links.reclaim_stale("me:2")
+        assert links.get("https://example.com/a")["attempts"] == 0
+    # страница, видимо, сама роняет сбор — дальше обрыв считается обычной попыткой
+    links.mark_parsing("https://example.com/a", depth=1, owner=dead_owner, lease_seconds=600)
+    links.reclaim_stale("me:2")
+    row = links.get("https://example.com/a")
+    assert row["attempts"] == 1 and row["interrupts"] == MAX_INTERRUPT_REFUNDS
+
+
+def test_retaking_page_of_killed_worker_from_queue_keeps_attempts(db):
+    """D-127: соседний сбор берёт из очереди страницу умершего воркера (аренда истекла) — попытка не в счёт;
+    страница живого воркера, у которой истекла аренда (висела), — засчитана."""
+    import socket
+
+    links = LinkRepository(db)
+    seed(links, "https://example.com/a", "https://example.com/b")
+    me = f"{socket.gethostname()}:{os.getpid()}"
+    links.mark_parsing("https://example.com/a", depth=1, owner=f"{socket.gethostname()}:999999999",
+                       lease_seconds=60)
+    links.mark_parsing("https://example.com/b", depth=1, owner=f"{socket.gethostname()}:{os.getppid()}",
+                       lease_seconds=60)
+    db.execute("UPDATE links SET lease_expires_at = ?", (time.time() - 1,))
+    assert links.mark_parsing("https://example.com/a", depth=1, owner=me, lease_seconds=60, exclusive=True) == 1
+    assert links.mark_parsing("https://example.com/b", depth=1, owner=me, lease_seconds=60, exclusive=True) == 2
+    assert links.get("https://example.com/a")["interrupts"] == 1
 
 
 # --- попытки и dead -----------------------------------------------------------
