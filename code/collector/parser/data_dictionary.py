@@ -235,7 +235,9 @@ _COLLECTOR: dict[str, dict[str, Any]] = {
         "captcha_hits": _c("Сколько раз была капча"),
         "pages_ok": _c("Страниц успешно"),
         "pages_failed": _c("Страниц с ошибкой"),
-        "status": _c("active / paused …"),
+        "status": _c("active / paused / ip_blocked (сайт запрещает IP сервера, D-120) …"),
+        "demoted_until": _c("До какого времени ссылки сайта — в конце очереди (вкладку закрывали вручную, D-121); "
+                            "NULL — как обычно", E),
         "updated_at": _c("Изменено", E),
     },
     "cookies": {
