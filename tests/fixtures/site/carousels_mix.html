@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Carousels</title>
+<style>
+  .car { width: 400px; height: 300px; overflow: hidden; position: relative; margin: 30px 0; }
+  .car img { width: 400px; height: 300px; display: block; }
+  .car .ctl { position: absolute; top: 130px; right: 0; width: 40px; height: 40px; background: #ccc; z-index: 3; }
+  .hidden-slide { display: none; }
+</style></head>
+<body>
+<h1>Новостная страница: разные карусели</h1>
+<!-- карусели, где адрес следующего фото известен только скрипту: без кликов «вперёд» фото не появятся -->
+<div id="cars"></div>
+<!-- Splide / Flickity: скрытые слайды с адресом в своём «ленивом» атрибуте — достаточно прочитать разметку -->
+<div class="splide"><ul class="splide__list">
+  <li class="splide__slide"><img src="/img/splide-1.jpg" alt=""></li>
+  <li class="splide__slide hidden-slide"><img data-splide-lazy="/img/splide-2.jpg" alt=""></li>
+  <li class="splide__slide hidden-slide"><img data-splide-lazy="/img/splide-3.jpg" alt=""></li>
+</ul></div>
+<div class="carousel flickity-enabled">
+  <img src="/img/flick-1.jpg" alt="">
+  <img class="hidden-slide" data-flickity-lazyload="/img/flick-2.jpg" alt="">
+  <img class="hidden-slide" data-flickity-lazyload-src="/img/flick-3.jpg" alt="">
+</div>
+<!-- ловушки: ссылка «next» уводит на другую страницу; слайд swiper-slide-next — не стрелка -->
+<div class="gallery-pager"><a class="next" href="/carousel_decoy_page.html">next</a></div>
+<div class="swiper"><div class="swiper-wrapper">
+  <div class="swiper-slide swiper-slide-next" style="width:120px;height:90px"
+       onclick="document.body.insertAdjacentHTML('beforeend', '<img src=/img/decoy-slide-clicked.jpg>')"></div>
+</div></div>
+<script>
+  // name, число слайдов, разметка кнопки «вперёд»
+  const kinds = [];
+  for (let i = 1; i <= 8; i += 1) {  // восемь одинаковых каруселей на странице (больше прежнего предела 6)
+    kinds.push([`swiper${i}`, 3, '<button class="ctl swiper-button-next" aria-label="Next slide">›</button>']);
+  }
+  kinds.push(['long', 25, '<button class="ctl gallery-next" aria-label="Next photo">›</button>']);  // 25 фото
+  kinds.push(['divswiper', 4, '<div class="ctl swiper-button-next"></div>']);  // старый Swiper: div без role
+  kinds.push(['fotorama', 4, '<div class="ctl fotorama__arr fotorama__arr--next" tabindex="0"></div>']);
+  kinds.push(['owl', 4, '<div class="ctl owl-next">next</div>']);  // старый Owl Carousel
+  kinds.push(['bootstrap', 4, '<a class="ctl carousel-control-next" href="#bootstrap" role="button">'
+    + '<span class="carousel-control-next-icon"></span><span class="sr-only">Next</span></a>']);
+  kinds.push(['slick', 4, '<button class="ctl slick-next slick-arrow" type="button">Next</button>']);
+  const root = document.getElementById('cars');
+  for (const [name, total, ctl] of kinds) {
+    const box = document.createElement('div');
+    box.className = 'car carousel';
+    box.id = name;
+    box.innerHTML = `<img src="/img/${name}-1.jpg" alt="">` + ctl;
+    root.appendChild(box);
+    let idx = 1;
+    box.querySelector('.ctl').addEventListener('click', (ev) => {
+      ev.preventDefault();
+      idx = idx >= total ? 1 : idx + 1;  // по кругу, как большинство слайдеров
+      box.querySelector('img').src = `/img/${name}-${idx}.jpg`;
+    });
+  }
+</script>
+</body></html>

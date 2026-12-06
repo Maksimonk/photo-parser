@@ -765,9 +765,12 @@ _SKIP_REVEAL = re.compile(
     re.I,
 )
 MAX_REVEAL_CLICKS = 24
-# слайдеры: мало каруселей × мало шагов, стоп если картинки не растут
-MAX_CAROUSELS = 6
-MAX_SLIDE_STEPS = 10
+# слайдеры: каруселей за вызов × шагов; стоп, когда новых фото в карусели нет (D-135: было 10 шагов — галерея
+# на 25 фото собиралась наполовину; конец по кругу ловит «новых нет», общий потолок — время на страницу)
+MAX_CAROUSELS = 30  # D-135: было 6 — на новостной странице их больше; потолок — время
+MAX_SLIDE_STEPS = 10  # точки пагинации: ×3
+MAX_CAROUSEL_SLIDES = 150
+CAROUSEL_BUDGET_SECONDS = 150.0
 # альбом в посте: до 20 фото; стрелка одна и та же, DOM после клика пересобирается
 MAX_ALBUM_SLIDES = 20
 # сторис/хайлайт: до 100 кадров; на вебе листается стрелкой / ArrowRight
@@ -1050,7 +1053,54 @@ _MARK_CAROUSEL_NEXT_JS = """() => {
     el.setAttribute('data-parser-next', '1');
     n += 1;
   }
+  // D-135: стрелка — не кнопка (старый Swiper, Fotorama, Owl: <div class="…-next">), внутри слайдера
+  const strictNext = /(^|[\\s_-])(next|arr--next|arrow-next|arrow--next|arrow-right|arrow_right|right-arrow|button-next|control-next|nav-next|next-arrow|btn-next)($|[\\s_-])/i;
+  const slideCls = /slide-next|slide-prev|next-slide|is-next|slide--next|item-next/i;
+  const host = /carousel|slider|swiper|slick|flickity|splide|glide|owl|fotorama|gallery|slideshow/i;
+  for (const el of document.querySelectorAll('div, span, a, li, i')) {
+    if (el.matches('button, [role="button"]')) continue;  // их уже разобрал первый проход
+    if (el.getAttribute('data-parser-carousel-done') === '1') { el.removeAttribute('data-parser-next'); continue; }
+    el.removeAttribute('data-parser-next');
+    const cls = (typeof el.className === 'string' ? el.className : '').toString();
+    if (!cls || !strictNext.test(cls) || slideCls.test(cls) || prev.test(cls)) continue;
+    if (el.closest('button, [role="button"]') || el.querySelector('[data-parser-next], img, video')) continue;
+    if (el.tagName === 'A') {
+      const href = (el.getAttribute('href') || '').trim();
+      if (href && !href.startsWith('#') && !/^javascript:/i.test(href)) continue;  // ссылка уводит со страницы
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.width > 240 || r.height > 240) continue;
+    let p = el, inWidget = false;
+    for (let k = 0; k < 6 && p; k += 1, p = p.parentElement) {
+      const c = (typeof p.className === 'string' ? p.className : '') + ' ' + (p.id || '');
+      if (host.test(c)) { inWidget = true; break; }
+    }
+    if (!inWidget) continue;
+    el.setAttribute('data-parser-next', '1');
+    n += 1;
+  }
   return n;
+}"""
+
+# новые фото в этой карусели: адреса картинок (и фонов) внутри неё, накопленно — по кругу ничего не добавит
+_CAROUSEL_SEEN_JS = """(el) => {
+  const host = /carousel|slider|swiper|slick|flickity|splide|glide|owl|fotorama|gallery|slideshow/i;
+  let box = null;
+  for (let p = el, k = 0; p && k < 8; p = p.parentElement, k += 1) {
+    const c = (typeof p.className === 'string' ? p.className : '') + ' ' + (p.id || '');
+    if (host.test(c) && p.querySelector('img, [style*="background"]')) { box = p; break; }
+  }
+  box = box || (el.parentElement && el.parentElement.parentElement) || document.body;
+  const seen = (box.__parserSeen = box.__parserSeen || new Set());
+  for (const img of box.querySelectorAll('img')) {
+    const u = img.currentSrc || img.src;
+    if (u) seen.add(u);
+  }
+  for (const b of box.querySelectorAll('[style*="background"]')) {
+    const m = /url\\(["']?([^"')]+)/.exec(b.style.backgroundImage || '');
+    if (m) seen.add(m[1]);
+  }
+  return seen.size;
 }"""
 
 
@@ -1240,7 +1290,8 @@ def _control_disabled(btn) -> bool:
         if (btn.get_attribute("aria-disabled") or "").lower() == "true":
             return True
         cls = btn.get_attribute("class") or ""
-        return "swiper-button-disabled" in cls or "slick-disabled" in cls
+        return bool(re.search(r"swiper-button-disabled|slick-disabled|owl-disabled|fotorama__arr--disabled|"
+                              r"glide__arrow--disabled|(?:^|\s)(?:is-)?disabled(?:\s|$)", cls))
     except Exception:  # noqa: BLE001
         return True
 
@@ -1538,7 +1589,7 @@ def advance_carousel_bullets(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE
         except Exception:  # noqa: BLE001
             continue
         idle = 0
-        for bi in range(1, min(count, MAX_SLIDE_STEPS * 3)):
+        for bi in range(1, min(count, MAX_CAROUSEL_SLIDES)):
             if stopflag.requested():
                 break
             bullet = bullets.nth(bi)
@@ -1601,8 +1652,15 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
     def saved() -> int:
         return len(store.saved) if store is not None else 0
 
+    def seen(btn) -> int:
+        try:
+            return int(btn.evaluate(_CAROUSEL_SEEN_JS) or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
     limit = min(n, MAX_CAROUSELS)
     generic = 0
+    deadline = time.monotonic() + CAROUSEL_BUDGET_SECONDS
     for i in range(limit):
         btn = loc.nth(i)
         try:
@@ -1613,13 +1671,14 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
         except Exception:  # noqa: BLE001
             continue
         idle = 0
-        for _ in range(MAX_SLIDE_STEPS):
-            if stopflag.requested():
+        for _ in range(MAX_CAROUSEL_SLIDES):
+            if stopflag.requested() or time.monotonic() > deadline:
                 break
             try:
                 if _control_disabled(btn):
                     break
                 before = saved()
+                shown = seen(btn)
                 if not in_viewport_only:
                     try:
                         btn.scroll_into_view_if_needed(timeout=600)
@@ -1632,7 +1691,7 @@ def advance_carousels(page, store=None, *, pause_ms: int = CAROUSEL_PAUSE_MS,
                     guarded_click(btn, timeout=1200)
                 generic += 1
                 page.wait_for_timeout(pause_ms)
-                if saved() <= before:
+                if saved() <= before and seen(btn) <= shown:
                     idle += 1
                     if idle >= CAROUSEL_IDLE_STOP:
                         break
@@ -2105,8 +2164,11 @@ LAZY_URL_ATTRS = (
     "src", "data-src", "data-original", "data-lazy-src", "data-lazy", "data-full",
     "data-large", "data-original-src", "data-hi-res-src", "data-zoom-image",
     "data-large_image", "data-image", "data-full-src", "data-orig-file", "data-medium-file",
+    # D-135: скрытые слайды Splide / Flickity / echo.js — адрес только в своём атрибуте
+    "data-splide-lazy", "data-flickity-lazyload", "data-flickity-lazyload-src", "data-lazyload", "data-echo",
 )
-LAZY_SRCSET_ATTRS = ("srcset", "data-srcset", "data-lazy-srcset")
+LAZY_SRCSET_ATTRS = ("srcset", "data-srcset", "data-lazy-srcset", "data-splide-lazy-srcset",
+                     "data-flickity-lazyload-srcset")
 # у любого элемента: фон, который проставит скрипт ленивой загрузки
 LAZY_BG_ATTRS = ("data-bg", "data-background", "data-background-image", "data-bg-src")
 # галереи с увеличением: у ссылки/блока (не у <img>) — адрес оригинала, без сомнений

@@ -337,3 +337,19 @@ def test_link_clicks_are_blocked_and_remembered(site, chromium):
         assert page.url.endswith("/nav_trap.html")  # не ушли
         assert stay.check() is False and found and found[0].endswith("/load_more.html")
         browser.close()
+
+
+def test_every_photo_of_many_kinds_of_carousels(site, chromium, db):
+    """D-135 (владелец 06.12.2026: «проверь, что пролистывает все карусели с фото»): 8 каруселей на странице,
+    галерея на 25 фото, стрелки-div (старый Swiper, Fotorama, Owl), Bootstrap, Slick, скрытые слайды Splide и
+    Flickity — каждое фото; ссылка «next» на другую страницу и слайд swiper-slide-next не нажимаются."""
+    store, _, _, _ = _capture(site, db, "/carousels_mix.html")
+    got = saved_paths(store)
+    want = {f"/img/swiper{c}-{i}.jpg" for c in range(1, 9) for i in range(1, 4)}
+    want |= {f"/img/long-{i}.jpg" for i in range(1, 26)}
+    for name in ("divswiper", "fotorama", "owl", "bootstrap", "slick"):
+        want |= {f"/img/{name}-{i}.jpg" for i in range(1, 5)}
+    want |= {f"/img/{name}-{i}.jpg" for name in ("splide", "flick") for i in range(1, 4)}
+    assert want <= got, sorted(want - got)
+    hits = site.stats.snapshot()
+    assert "/carousel_decoy_page.html" not in hits and "/img/decoy-slide-clicked.jpg" not in hits
