@@ -991,6 +991,8 @@ REDIRECT_NOTE_PREFIX = "переход на запрещённый адрес: "
 # сайт не пускает с IP сервера (outcomes.AccessRestricted, D-120): ссылка ждёт, домен — sites.status='ip_blocked'
 ACCESS_NOTE_PREFIX = "запрещено подключение с IP сервера: "
 SITE_IP_BLOCKED = "ip_blocked"
+# D-131: HTTP 403 на сайте, где ни одна страница не открылась, — тоже «не пускает с IP сервера»
+FORBIDDEN_403_NOTE = "HTTP 403 — ни одна страница сайта не открылась, сайт не пускает адрес сервера"
 
 
 def _policy_note(hit: Any) -> str:
@@ -1879,6 +1881,33 @@ class LinkRepository:
             "next_retry_at = ?, attempts = MAX(attempts - 1, 0), parsed_at = NULL, lease_owner = NULL, "
             "lease_expires_at = NULL WHERE url_key = ? AND (status IS NULL OR status IN ('parsing', 'failed', 'captcha'))",
             (note[:500], http_status, _now() + max(0.0, float(retry_in)), key))
+
+    def domain_ever_parsed(self, domain: str) -> bool:
+        """У сайта в базе есть хоть одна разобранная страница (он открывался с этого адреса)."""
+        if not domain:
+            return True
+        row = self.db.query_one("SELECT 1 FROM links WHERE domain = ? AND status = 'parsed' LIMIT 1", (domain,))
+        return row is not None
+
+    def park_forbidden_sites(self, *, retry_in: float) -> list[str]:
+        """D-131: ссылки с HTTP 403 на сайтах, где ни одна страница не разобрана, — «запрещено подключение с IP
+        сервера» (D-120): ``failed`` с пометкой и повтором через ``retry_in``, попытка не в счёт, ``dead`` — тоже
+        сюда (не теряются). Зовётся при старте сбора: накопленные до этого правила 403 попадают в тот же список.
+        → домены, которым надо поставить метку ``ip_blocked``."""
+        rows = self.db.query_all(
+            "SELECT DISTINCT domain FROM links WHERE status IN ('failed', 'dead') AND domain IS NOT NULL "
+            "AND (http_status = 403 OR last_error LIKE '%HTTP 403%') AND COALESCE(last_error, '') NOT LIKE ?",
+            (ACCESS_NOTE_PREFIX + "%",))
+        domains = [r["domain"] for r in rows if r["domain"] and not self.domain_ever_parsed(r["domain"])]
+        due = _now() + max(0.0, float(retry_in))
+        for domain in domains:
+            self.db.execute(
+                "UPDATE links SET status = 'failed', last_error = ?, http_status = 403, next_retry_at = ?, "
+                "attempts = 0, lease_owner = NULL, lease_expires_at = NULL WHERE domain = ? "
+                "AND status IN ('failed', 'dead') AND (http_status = 403 OR last_error LIKE '%HTTP 403%') "
+                "AND COALESCE(last_error, '') NOT LIKE ?",
+                (ACCESS_NOTE_PREFIX + FORBIDDEN_403_NOTE, due, domain, ACCESS_NOTE_PREFIX + "%"))
+        return domains
 
     def reopen_access_restricted(self, domain: str) -> int:
         """Домену снова разрешили попробовать: его ссылки с пометкой «запрещено с IP» — в очередь сейчас."""

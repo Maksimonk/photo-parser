@@ -130,3 +130,76 @@ def test_e2e_blocked_site_is_labelled_not_hanging(site, chromium, dataset, monke
         assert db.query_one("SELECT COUNT(*) AS n FROM links")["n"] == 1
     finally:
         db.close()
+
+
+# --- D-131: HTTP 403 на сайте, который ни разу не открылся, — тоже «не пускает с IP сервера» -------------
+
+
+def _visit(forbidden):
+    from parser.outcomes import HttpErrorPage
+
+    def visit(url, depth, is_first, record_hrefs=None):
+        if forbidden(url):
+            raise HttpErrorPage(403)
+        return ["https://example.com/x"]
+    return visit
+
+
+def test_403_on_site_never_opened_is_kept_waiting_and_listed(db):
+    from parser import config
+    from parser.crawl import crawl_site
+
+    links, sites = LinkRepository(db), SiteRepository(db)
+    seen = []
+
+    def on_outcome(url, outcome):
+        seen.append(outcome)
+        if isinstance(outcome, AccessRestricted):
+            sites.mark_ip_blocked("example.com", ACCESS_RETRY_SECONDS, reason=outcome.detail)
+
+    crawl_site("https://example.com/", visit=_visit(lambda u: True), links=links, crawl_depth=1, run_id=1,
+               on_outcome=on_outcome)
+    row = links.get("https://example.com/")
+    assert row["status"] == "failed" and row["attempts"] == 0 and row["http_status"] == 403
+    assert "не пускает адрес сервера" in row["last_error"] and row["next_retry_at"] > time.time() + 6 * 86400
+    assert isinstance(seen[0], AccessRestricted)
+    blocked = quarantine.ip_blocked_view(config.db_path())
+    assert [b["domain"] for b in blocked] == ["example.com"]  # список с кнопкой «Попробовать снова»
+
+
+def test_403_on_working_site_is_an_ordinary_retry(db):
+    from parser.crawl import crawl_site
+
+    links = LinkRepository(db)
+    crawl_site("https://example.com/", visit=_visit(lambda u: u.endswith("/x")), links=links, crawl_depth=1,
+               run_id=1)
+    assert links.is_parsed("https://example.com/")
+    row = links.get("https://example.com/x")
+    assert row["status"] == "failed" and row["last_error"] == "HTTP 403"  # как раньше: повтор с паузой
+
+
+def test_old_403_links_are_parked_at_start_not_lost(db):
+    from parser import config
+
+    links, sites = LinkRepository(db), SiteRepository(db)
+    links.add_discovered(["https://blocked.example/", "https://blocked.example/a", "https://ok.example/",
+                          "https://ok.example/b"], source_url=None, depth=0)
+    db.execute("UPDATE links SET status = 'dead', attempts = 3, http_status = 403, last_error = 'HTTP 403' "
+               "WHERE url = 'https://blocked.example/'")
+    db.execute("UPDATE links SET status = 'failed', attempts = 1, http_status = 403, last_error = 'HTTP 403' "
+               "WHERE url = 'https://blocked.example/a'")
+    db.execute("UPDATE links SET status = 'parsed' WHERE url = 'https://ok.example/'")
+    db.execute("UPDATE links SET status = 'failed', attempts = 1, http_status = 403, last_error = 'HTTP 403' "
+               "WHERE url = 'https://ok.example/b'")
+    parked = links.park_forbidden_sites(retry_in=ACCESS_RETRY_SECONDS)
+    for domain in parked:
+        sites.mark_ip_blocked(domain, ACCESS_RETRY_SECONDS, reason="тест")
+    assert parked == ["blocked.example"]
+    for url in ("https://blocked.example/", "https://blocked.example/a"):
+        row = links.get(url)
+        assert row["status"] == "failed" and row["attempts"] == 0 and "не пускает адрес сервера" in row["last_error"]
+    assert links.get("https://ok.example/b")["last_error"] == "HTTP 403"  # сайт открывался — не трогаем
+    assert links.park_forbidden_sites(retry_in=ACCESS_RETRY_SECONDS) == []  # второй раз — ничего
+    blocked = quarantine.ip_blocked_view(config.db_path())
+    assert [b["domain"] for b in blocked] == ["blocked.example"] and blocked[0]["left_pages"] == 2
+    assert quarantine.ip_retry(db, "blocked.example") == 2  # «Попробовать снова» — обе ссылки в очередь

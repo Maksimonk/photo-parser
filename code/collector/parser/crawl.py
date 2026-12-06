@@ -17,7 +17,9 @@ from .block import BlockPolicy, notify_blocked
 from .db import DEFAULT_MAX_ATTEMPTS, BlockedAttemptRepository, LinkRepository
 from .db.connection import DatabaseError, is_transient_db_error
 from .db.repository import (
+    ACCESS_NOTE_PREFIX,
     DOMAIN_FULL,
+    FORBIDDEN_403_NOTE,
     POLICY_NOTE_PREFIX,
     SiteRepository,
     backoff_delay,
@@ -390,6 +392,19 @@ def crawl_site(
     if revived:
         print(f"[*] Снова в очереди ссылок, «умерших» на временной ошибке: {revived}")
         activity_log("queue_revive_dead", "links", f"count={revived}", level="ok")
+    # D-131: накопленные 403 сайтов, которые ни разу не открылись, — в список «запрещено подключение с IP сервера»
+    try:
+        with links.db.transaction():
+            parked = links.park_forbidden_sites(retry_in=ACCESS_RETRY_SECONDS)
+            for domain in parked:
+                sites.mark_ip_blocked(domain, ACCESS_RETRY_SECONDS, reason=ACCESS_NOTE_PREFIX + FORBIDDEN_403_NOTE)
+    except (sqlite3.OperationalError, DatabaseError) as exc:
+        report("park_forbidden", "links", f"{type(exc).__name__}: {exc}")
+        parked = []
+    if parked:
+        print(f"[*] Сайтов с HTTP 403, ни разу не открывшихся: {len(parked)} — ссылки сохранены и ждут, список — "
+              "«Управление → Карантин → Запрещено подключение с IP сервера»")
+        activity_log("queue_park_forbidden", ", ".join(parked)[:200], f"count={len(parked)}", level="warn")
 
     planned: Optional[set[str]] = None
     resume_domains: Optional[list[str]] = None
@@ -710,6 +725,15 @@ def crawl_site(
 
     def handle_outcome(url: str, outcome: PageOutcome, attempt: int) -> None:
         """404 → gone; 429/503/5xx → failed с повтором; капча → пауза; robots; переход на запрещённое."""
+        if isinstance(outcome, HttpErrorPage) and outcome.http_status == 403:
+            try:
+                never = not links.domain_ever_parsed(page_domain(url))
+            except (sqlite3.OperationalError, DatabaseError):
+                never = False
+            if never:
+                # D-131: сайт ни разу не открылся и отвечает 403 — не пускает адрес сервера: ссылки ждут в базе
+                # (список «Управление → Карантин», «Попробовать снова»), вкладки не тратятся на повторы
+                outcome = AccessRestricted(FORBIDDEN_403_NOTE, http_status=403, final_url=outcome.final_url)
         status = outcome.link_status
         if isinstance(outcome, BlockedRedirect):
             links.mark_redirect_blocked(url, outcome.detail)
