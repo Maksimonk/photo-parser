@@ -202,6 +202,25 @@ def _collect_steps(values: dict[str, Any]) -> list[list[str]]:
     return [["import", path], ["run", *flags]]
 
 
+def _retry_sites_steps(values: dict[str, Any]) -> list[list[str]]:
+    """«Спарсить сайты с ошибками» (D-132): ``retry-sites --kinds … [--domain …] -- <флаги сбора>`` — один процесс:
+    список в файл, ссылки в очередь пачкой, сбор только её."""
+    kind = KINDS["retry_sites"]
+    own = {"kinds", "domain"}
+    head = _flag_args(Kind(kind.id, kind.group, kind.title, kind.help, kind.command,
+                           params=tuple(p for p in kind.params if p.name in own)), values)
+    rest = _flag_args(Kind(kind.id, kind.group, kind.title, kind.help, kind.command,
+                           params=tuple(p for p in kind.params if p.name not in own)), values)
+    if "--kinds" not in head:
+        head = ["--kinds", "403,ip", *head]
+    return [["retry-sites", *head, "--", *rest]]
+
+
+_ERROR_KINDS = (("403", "HTTP 403 (сайт не пускает)"), ("ip", "запрещено с IP (451, Access denied)"),
+                ("captcha", "капча / антибот"), ("server", "5xx, 429"), ("network", "тайм-ауты и сеть"),
+                ("other", "прочие"), ("gone", "404 / 410"))
+
+
 _FEATURES = tuple((name, name) for name in ("dedup", "detect", "pose", "attributes", "quality", "embed",
                                              "cluster", "best"))
 _FEATURE_LABELS = (("dedup", "почти-дубли"), ("detect", "поиск лиц"), ("pose", "поворот головы"),
@@ -368,6 +387,20 @@ KIND_LIST: tuple[Kind, ...] = (
              Param("gone", "flag", "И 404 / 410", flag="--gone"),
              Param("domain", "text", "Только домен", flag="--domain", pattern=_DOMAIN_RE,
                    placeholder="example.com"))),
+    Kind("retry_sites", "collect", "Спарсить сайты с ошибками (403 и др.)",
+         "Ссылки, которые уже прошли сбор с ошибкой (HTTP 403, «запрещено подключение с IP сервера», капча, 5xx, "
+         "тайм-ауты…), — список в файл (database/retry_sites), снова в очередь отдельной пачкой вместе с ещё не "
+         "пробованными страницами тех же сайтов, паузы этих сайтов сняты (кроме поставленных вручную), и сразу "
+         "сбор только этой пачки (python -m scraper retry-sites). Разобранные страницы не трогаются; сайт снова "
+         "не пустит — ссылки вернутся в карантин, а не пропадут. Повторный запуск подхватит и не пройденные "
+         "прошлым.",
+         ("retry-sites",), params=(
+             Param("kinds", "multi", "Какие ошибки", "пусто — 403 и «запрещено с IP»", flag="--kinds", join=",",
+                   choices=_ERROR_KINDS, default=("403", "ip")),
+             Param("domain", "text", "Только домен", "пусто — все сайты с такими ошибками", flag="--domain",
+                   pattern=_DOMAIN_RE, placeholder="example.com"),
+             *_crawl_params(workers=True, force=False)),
+         conflict="collector", soft_stop="collector", long=True, build=_retry_sites_steps),
     Kind("domains_sync", "collect", "Сверить Excel/domains.xlsx",
          "Привести учёт доменов к базе (python -m scraper domains); дашборд и так сверяет раз в 5 минут",
          ("domains",)),
@@ -766,7 +799,7 @@ def validate(kind: Kind, raw: Any) -> dict[str, Any]:
             values[p.name] = value or None
         elif p.kind == "multi":
             allowed = {c[0] for c in _choices(p)}
-            value = value or []
+            value = list(value) if isinstance(value, tuple) else (value or [])  # default — кортеж
             if not isinstance(value, list) or not all(isinstance(v, str) and v in allowed for v in value):
                 raise ValueError(f"{p.label}: выберите из списка")
             values[p.name] = list(dict.fromkeys(value))

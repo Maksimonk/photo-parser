@@ -1749,6 +1749,70 @@ def cmd_retry_failed(ns: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_retry_sites(ns: argparse.Namespace) -> int:
+    """D-132: ссылки, прошедшие сбор с ошибкой (403, запрет с IP, капча, …), — список в файл, снова в очередь
+    отдельной пачкой и сразу собрать только её (``run --batch``). Разобранное не трогается."""
+    from . import error_sites, locks
+    from .db import LinkRepository, RunRepository, SiteRepository
+
+    try:
+        kinds = error_sites.parse_kinds(ns.kinds)
+    except ValueError as exc:
+        print(f"[!] --kinds: {exc}")
+        return EXIT_PROBLEMS
+    run_args = list(ns.run_args or [])
+    if run_args[:1] == ["--"]:
+        run_args = run_args[1:]
+    run_ns = None
+    if not (ns.list or ns.no_run):
+        try:
+            run_ns = build_parser().parse_args(["run", "--batch", "0", *run_args])
+        except SystemExit:
+            print(f"[!] не понял флаги сбора после --: {' '.join(run_args)}")
+            return EXIT_PROBLEMS
+        if run_ns.urls or getattr(run_ns, "urls_file", None) or run_ns.only_given or run_ns.force:
+            print("[!] после -- — только флаги сбора (вкладки, браузеры, лимиты), без ссылок, --only-given, --force")
+            return EXIT_PROBLEMS
+        if locks.any_collecting():
+            # сборы делят одну очередь (D-102): идущий может взять часть этих ссылок — они не пропадут
+            print("[*] Уже идёт другой сбор — этот пойдёт рядом и возьмёт только свою пачку")
+    db = _open_db(ns.db)
+    try:
+        found = error_sites.find(db, kinds, domain=ns.domain)
+        print(f"[*] Ссылки, прошедшие сбор с ошибкой{' (домен ' + ns.domain + ')' if ns.domain else ''} "
+              "(→ — выбранные виды):")
+        for line in error_sites.summary_lines(found, kinds):
+            print(line)
+        if ns.list:
+            return EXIT_OK
+        if not found.rows:
+            print("[*] Выбранных ссылок нет — нечего возвращать")
+            return EXIT_OK
+        path = error_sites.save_list(found.rows, ns.out or error_sites.default_path(kinds),
+                                     note=f"виды: {', '.join(kinds)}")
+        print(f"[+] Список ({len(found.rows)} ссылок, сайтов {len(found.domains)}) сохранён: {path}")
+        busy = RunRepository(db).active_batch_ids()
+        done = error_sites.reopen(LinkRepository(db), SiteRepository(db), found.rows, busy_batches=busy)
+    finally:
+        db.close()
+    print(f"[+] Снова в очереди (пачка {done.batch_id}): ссылок с ошибкой {done.links}, "
+          f"ещё не пробованных страниц тех же сайтов {done.pending}")
+    if done.sites_resumed:
+        print(f"[*] Снята пауза / метка «запрещено с IP» у сайтов: {len(done.sites_resumed)}")
+    if done.sites_kept_paused:
+        print(f"[!] На паузе вручную — не трогаю ({len(done.sites_kept_paused)}): "
+              + ", ".join(done.sites_kept_paused[:10]) + (" …" if len(done.sites_kept_paused) > 10 else ""))
+    print("[*] Не пустит снова — ссылки вернутся в карантин («Запрещено подключение с IP сервера»), не пропадут")
+    if run_ns is None:
+        print(f"[*] Собрать только их: python -m scraper run --batch {done.batch_id} (или любой обычный сбор — "
+              "они в общей очереди)")
+        return EXIT_OK
+    run_ns.batch = done.batch_id
+    run_ns.db = ns.db
+    print(f"[*] Собираю только эту пачку: python -m scraper run --batch {done.batch_id} {' '.join(run_args)}".rstrip())
+    return cmd_run(run_ns)
+
+
 def cmd_verify(ns: argparse.Namespace) -> int:
     from .maintenance import verify
 
@@ -2274,6 +2338,20 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("--captcha", action="store_true", help="и страницы с капчей")
     rf.add_argument("--gone", action="store_true", help="и 404/410")
     rf.set_defaults(func=cmd_retry_failed)
+
+    rs = sub.add_parser("retry-sites", help="D-132: сайты с ошибками (403, запрет с IP, капча, 5xx, сеть…) — "
+                        "список в файл, снова в очередь и собрать только их; разобранное не трогается")
+    rs.add_argument("--kinds", default="403,ip",
+                    help="виды через запятую: 403, ip, captcha, server, network, other, gone; all — все, кроме gone "
+                         "(по умолчанию 403,ip)")
+    rs.add_argument("--domain", default=None, help="только этот домен (и поддомены)")
+    rs.add_argument("--list", action="store_true", help="только показать, сколько каких ошибок; ничего не менять")
+    rs.add_argument("--no-run", action="store_true", help="вернуть в очередь, сбор не запускать")
+    rs.add_argument("--out", default=None, metavar="FILE",
+                    help="куда записать список (по умолчанию database/retry_sites/<время>-<виды>.tsv)")
+    rs.add_argument("run_args", nargs=argparse.REMAINDER,
+                    help="после -- : флаги сбора, как у run (--browsers 2 --tabs 10 --time-limit …)")
+    rs.set_defaults(func=cmd_retry_sites)
 
     vf = sub.add_parser("verify", help="проверить БД и файлы (только чтение)")
     vf.add_argument("--hash", action="store_true", help="пересчитать sha256 всех файлов")

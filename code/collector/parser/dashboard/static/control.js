@@ -1061,7 +1061,7 @@
       return `<label class="field"><span>${esc(p.label)}</span><select id="${id}" data-p="${p.name}">${opts}</select>${help}</label>`;
     }
     if (p.kind === "multi") {
-      const boxes = p.choices.map(([v, l]) => `<label><input type="checkbox" data-m="${p.name}" value="${esc(v)}">${esc(l)}</label>`).join("");
+      const boxes = p.choices.map(([v, l]) => `<label><input type="checkbox" data-m="${p.name}" value="${esc(v)}" ${(p.default || []).includes(v) ? "checked" : ""}>${esc(l)}</label>`).join("");
       return `<div class="field wide"><span>${esc(p.label)}</span><div class="multi">${boxes || '<span class="muted small">список пуст (анализ не установлен?)</span>'}</div>${help}</div>`;
     }
     if (p.kind === "text") {
