@@ -73,6 +73,8 @@ def busy() -> Optional[str]:
     from ..locks import is_locked
     from .config import lock_path
 
+    if is_locked(os.path.join(base_config.run_dir(), "upgrade.lock")):
+        return "идёт обновление программы"  # D-133: оно само остановило анализ — не запускать снова
     if is_locked(follow_lock_path()):
         return "идёт фоновый анализ"
     if is_locked(lock_path(base_config.analysis_db_path())):

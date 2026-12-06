@@ -2,6 +2,9 @@
 
 Шаги (каждый — отметка в журнале ``database/upgrade.log`` и в итоговой таблице):
 
+0. **Остановка работы** (D-133, настройка ``upgrade_pauses_work``, по умолчанию включена): сбор,
+   автосбор, бесконечный парсинг, анализ и задачи дашборда мягко останавливаются (записано, что шло), а
+   после обновления запускаются снова (``parser/collect_resume.py``). Выключена — как раньше: шаг 1 отказывает.
 1. **Проверки:** запущено из виртуального окружения проекта (глобально ничего не
    ставится), git на месте, в отслеживаемых файлах нет ваших правок, сбор и анализ
    сейчас не идут (их базы нельзя мигрировать на ходу), хватает места под копию.
@@ -988,7 +991,11 @@ def _stage_one_with_service(args: argparse.Namespace, report: Report, root: str,
 
     previous = read_state()
     report.on_step = _step_writer
-    _resume_hook("save_running", report.line)
+    if _pause_work(report) is False:
+        # не остановилось (или Ctrl+C) — обновление не начато; что успело остановиться — запустить снова
+        _resume_hook("resume_saved", report.line)
+        report.line("[!] Обновление не начато — ничего не изменено. Повторите позже.")
+        return EXIT_REFUSED
     # служба systemd держит фоновый анализ (его база не мигрирует на ходу) — на время обновления стоп
     stopped = service.pause_for_upgrade(report.line)
     if not stopped and previous and previous.get("interrupted") and previous.get("service_stopped") \
@@ -1022,10 +1029,40 @@ def _stage_one_with_service(args: argparse.Namespace, report: Report, root: str,
         if stopped:
             service.resume_after_upgrade(report.line)
     if not stopped and service.inside_service() and code in (EXIT_OK, EXIT_DEGRADED):
-        service.restart_later(report.line)  # обновляли из дашборда службы — она должна взять новый код
-    elif not service.inside_service():
+        # обновляли из дашборда службы — она должна взять новый код; записанное поднимет она сама при старте
+        service.restart_later(report.line)
+    else:
         _resume_hook("resume_saved", report.line)
     return code
+
+
+def _pause_work(report: Report) -> Optional[bool]:
+    """D-133: настройка ``upgrade_pauses_work`` (по умолчанию да) — мягко остановить сбор, анализ, задачи и
+    записать, что поднять после обновления; выключена — только записать (как раньше: идёт что-то — отказ
+    в проверках). False — не остановилось; None — модуля нет (старая версия) или сбой — как раньше."""
+    try:
+        from . import collect_resume  # type: ignore[attr-defined]
+
+        if not hasattr(collect_resume, "pause_for_upgrade"):
+            raise ImportError("старая версия collect_resume")
+        if not collect_resume.pauses_work():
+            _resume_hook("save_running", report.line)
+            return None
+    except ImportError:
+        _resume_hook("save_running", report.line)
+        return None
+    except Exception as exc:  # noqa: BLE001 — остановка не должна ронять обновление: тогда проверки откажут
+        report.line(f"[!] не остановить работу на время обновления: {type(exc).__name__}: {exc}")
+        _resume_hook("save_running", report.line)
+        return None
+    try:
+        return collect_resume.pause_for_upgrade(os.path.abspath(_paths().data_root()), log=report.line)
+    except KeyboardInterrupt:
+        report.line("[!] прервано (Ctrl+C)")
+        return False
+    except Exception as exc:  # noqa: BLE001
+        report.line(f"[!] не остановить работу на время обновления: {type(exc).__name__}: {exc}")
+        return None
 
 
 def _stage_one(args: argparse.Namespace, report: Report, root: str) -> int:

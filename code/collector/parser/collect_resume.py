@@ -14,8 +14,15 @@
 выключением (статус «прервано извне», начаты до загрузки), и поднимает их как кнопкой. Сбор, остановленный
 кнопкой, — «остановлено» и не поднимается.
 
-Сборы из терминала (``scraper run`` в чужом окне) не перезапускаются — их только перечисляем в журнале.
 Файл старше суток не поднимается: обновление, видимо, прервалось давно, и сбор уже запускали сами.
+
+D-133 (владелец 06.12.2026: «вручную тяжело останавливать»): обновление из терминала (пункт 12 меню,
+``main.py --upgrade``, ``./setup.sh``) при настройке ``upgrade_pauses_work`` (по умолчанию включена) само
+останавливает всё мешающее — ``pause_for_upgrade`` — так же, как кнопка «Обновить» в дашборде, и после
+обновления поднимает. Кроме задач сбора записываются и поднимаются: задачи анализа дашборда (разовый анализ,
+«следить за новыми», дубли — продолжают с места), фоновый анализ, ``analyze`` / ``run`` / ``watch`` из
+терминала — те же аргументы, отдельным процессом в фоне (журнал — ``database/resumed/``). Сбор из меню
+(без аргументов команды) и ``run --force`` сами не поднимаются — только перечисляются в журнале.
 """
 
 from __future__ import annotations
@@ -32,6 +39,10 @@ from . import config
 FILENAME = "resume_after_update.json"
 MAX_AGE_SECONDS = 24 * 3600
 RESUME_KINDS = ("collect", "queue", "watch")  # задачи сбора дашборда; бесконечный парсинг — отдельно
+ANALYSIS_RESUME_KINDS = ("analyze", "follow", "dups")  # задачи анализа: продолжают с места (D-133)
+RELAUNCH_COMMANDS = ("run", "watch", "analyze")  # из терминала — поднять теми же аргументами (D-133)
+SETTING_KEY = "upgrade_pauses_work"
+WAIT_SECONDS = 45 * 60  # дольше не останавливаются — обновление не начинается (как кнопка в дашборде)
 
 
 def resume_path(data_dir: str | None = None) -> str:
@@ -89,7 +100,7 @@ def _running_items() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                 pass
         if task.get("kind") == "monitor":
             monitor = True
-        elif task.get("kind") in RESUME_KINDS:
+        elif task.get("kind") in (*RESUME_KINDS, *ANALYSIS_RESUME_KINDS):
             request = raw.get("request")
             if task.get("kind") == "collect" and not isinstance(request, dict):
                 continue  # задача старой версии: ссылок запуска не сохранено
@@ -99,14 +110,50 @@ def _running_items() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if monitor:
         items.append({"key": "monitor", "kind": "monitor", "title": "Бесконечный парсинг сайтов"})
     terminal = []
-    for holder in collecting_holders():
+    holders = [(h, "сбор") for h in collecting_holders()]
+    holders += [(h, "анализ") for h in _analysis_holders()]
+    for holder, what in holders:
         try:
             pid = int(holder.get("pid") or 0)
         except (TypeError, ValueError):
             pid = 0
-        if pid and pid not in task_pids:
-            terminal.append({"pid": pid, "argv": holder.get("argv"), "purpose": holder.get("purpose")})
+        if not pid or pid in task_pids:
+            continue
+        task_pids.add(pid)  # один процесс — одна запись
+        argv = [str(a) for a in (holder.get("argv") or [])]
+        if holder.get("background"):
+            items.append({"key": "background_analysis", "kind": "background_analysis",
+                          "title": "Фоновый анализ лиц", "argv": argv})
+        elif relaunchable(argv):
+            items.append({"key": f"command:{pid}", "kind": "command", "argv": argv,
+                          "title": f"{what} из терминала: python -m scraper {' '.join(argv)}"[:200]})
+        else:
+            terminal.append({"pid": pid, "argv": argv, "purpose": holder.get("purpose")})
     return items, terminal
+
+
+def _analysis_holders() -> list[dict[str, Any]]:
+    """Кто держит замки анализа: фоновый (``analyze --follow``, его запустил сбор) и разовый."""
+    from .analysis_background import follow_lock_path
+    from .locks import locked_holder_pid, read_holder
+
+    out = []
+    for path, background in ((follow_lock_path(), True), (config.analysis_lock_path(), False)):
+        pid = locked_holder_pid(path)
+        if pid:
+            holder = dict(read_holder(path) or {})
+            holder["pid"] = pid
+            argv = [str(a) for a in (holder.get("argv") or [])]
+            holder["background"] = background and "--follow" in argv
+            out.append(holder)
+    return out
+
+
+def relaunchable(argv: list[str]) -> bool:
+    """Команду из терминала можно поднять теми же аргументами: ``run`` / ``watch`` / ``analyze``, не воркер,
+    не ``--force`` (разобрать заново ещё раз — не то, что «продолжить»), аргументы не обрезаны замком (20)."""
+    return bool(argv) and argv[0] in RELAUNCH_COMMANDS and len(argv) < 20 and not (
+        {"--force", "--slot", "--lock-held"} & set(argv))
 
 
 def save_running(data_dir: str) -> int:
@@ -179,8 +226,16 @@ def _resume(doc: dict[str, Any], event: str = "resume_after_update") -> list[str
                     out.append(f"[*] {title}: список сайтов пуст — не запускаю")
                     continue
                 task = control_api.start_task("monitor", {"sites": monitor.format_lines(sites)}, ctx, resuming=True)
-            elif kind in RESUME_KINDS:
+            elif kind in (*RESUME_KINDS, *ANALYSIS_RESUME_KINDS):
                 task = control_api.start_task(kind, dict(item.get("request") or {}), ctx, resuming=True)
+            elif kind == "background_analysis":
+                out.append(_resume_background(item))
+                activity_log(event, kind, out[-1][:300], level="ok")
+                continue
+            elif kind == "command":
+                out.append(_relaunch(item))
+                activity_log(event, kind, out[-1][:300], level="ok")
+                continue
             else:
                 continue
         except control_api.ApiError as exc:
@@ -198,6 +253,98 @@ def _resume(doc: dict[str, Any], event: str = "resume_after_update") -> list[str
             argv = " ".join(str(a) for a in (holder.get("argv") or []))[:200]
             out.append(f"[*] сбор из терминала (pid {holder.get('pid')}) сам не перезапускается: {argv or 'run'}")
     return out
+
+
+def _resume_background(item: dict[str, Any]) -> str:
+    from .analysis_background import start_background_analysis
+
+    argv = [a for a in (item.get("argv") or []) if a not in ("analyze", "--follow")]
+    mode = "idle" if "--idle" in argv else "background"
+    notes: list[str] = []
+    pid = start_background_analysis(mode=mode, extra_args=[a for a in argv if a != "--idle"], log=notes.append)
+    if pid:
+        return f"[+] Фоновый анализ лиц: перезапущен (pid {pid})"
+    return f"[*] Фоновый анализ лиц: не перезапущен — {'; '.join(notes) or 'не нужен (режим анализа manual)'}"
+
+
+def _relaunch(item: dict[str, Any]) -> str:
+    """Команда из терминала — теми же аргументами, отдельным процессом в фоне; вывод — в файл."""
+    import subprocess
+    import sys
+
+    from .analysis_background import _PROJECT_ROOT
+
+    argv = [str(a) for a in (item.get("argv") or [])]
+    if not relaunchable(argv):
+        return f"[*] {item.get('title')}: сам не перезапускается"
+    folder = os.path.join(config.database_dir(), "resumed")
+    os.makedirs(folder, exist_ok=True)
+    log_path = os.path.join(folder, f"{time.strftime('%Y%m%d-%H%M%S')}-{argv[0]}-{os.getpid()}.log")
+    with open(log_path, "a", encoding="utf-8") as fh:
+        proc = subprocess.Popen([sys.executable, "-m", "scraper", *argv], cwd=_PROJECT_ROOT,
+                                env=dict(os.environ, PYTHONUNBUFFERED="1"), stdin=subprocess.DEVNULL,
+                                stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+    return f"[+] {item.get('title')}: перезапущено в фоне (pid {proc.pid}), журнал: {log_path}"
+
+
+# --- остановить всё на время обновления (D-133) --------------------------------------------------------
+
+
+def pauses_work() -> bool:
+    """Настройка ``upgrade_pauses_work``: не ``false`` — обновление само останавливает и поднимает работу."""
+    try:
+        with open(os.environ.get("PHOTO_PARSER_SETTINGS") or config.settings_file(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return True
+    return not (isinstance(data, dict) and data.get(SETTING_KEY) is False)
+
+
+def busy_now() -> list[str]:
+    from .dashboard import control_api
+
+    return control_api._busy_now()
+
+
+def pause_for_upgrade(data_dir: str, *, log=print, wait_seconds: float = WAIT_SECONDS, tick: float = 3.0,
+                      report_every: float = 30.0, clock=time.monotonic, sleep=time.sleep) -> bool:
+    """Мягко остановить всё, что мешает обновлению, записав, что поднять потом (``resume_saved``).
+    True — ничего не идёт (можно обновлять); False — не остановилось за ``wait_seconds`` или прервали (Ctrl+C):
+    тогда записанное надо поднять (``resume_saved``)."""
+    from .dashboard import control_api
+
+    with _data_env(data_dir):
+        busy = busy_now()
+        if not busy:
+            return True
+        log(f"[*] Сейчас идёт: {', '.join(busy)} — мягко останавливаю на время обновления "
+            "(сбор дособирает начатые страницы, анализ сохраняет сделанное), после обновления запущу снова")
+        saved = save_running(data_dir)
+        if saved:
+            log(f"[*] записано, что перезапустить после обновления: {saved}")
+        ctx = SimpleNamespace(db_path=config.db_path(), analysis_path=config.analysis_db_path(),
+                              data_dir=config.data_dir())
+        asked: set[str] = set()
+        start = clock()
+        shown = start
+        try:
+            while True:
+                control_api._ask_everything_to_stop(ctx, asked)
+                busy = busy_now()
+                if not busy:
+                    log("[+] Всё остановлено — обновляю")
+                    return True
+                now = clock()
+                if now - start > wait_seconds:
+                    log(f"[!] Не остановились за {int(wait_seconds // 60)} мин: {', '.join(busy)}")
+                    return False
+                if now - shown >= report_every:
+                    log(f"[*] Жду остановки ({int(now - start)} с): {', '.join(busy)}")
+                    shown = now
+                sleep(tick)
+        except KeyboardInterrupt:
+            log("[!] Ожидание прервано (Ctrl+C) — обновление не начинаю")
+            return False
 
 
 # --- после перезагрузки сервера ----------------------------------------------------------------------

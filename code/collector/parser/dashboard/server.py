@@ -211,6 +211,17 @@ def _start_boot_resume(data_dir: str) -> None:
             lines = [f"[!] после перезагрузки сборы не подняты: {type(exc).__name__}: {exc}"]
         for line in lines:
             print(f"[*] После перезагрузки: {line}", flush=True)
+        try:
+            # служба перезапущена обновлением из дашборда (D-133): поднять записанное перед обновлением;
+            # файл забирается целиком — обновление из терминала, поднявшее его раньше, не повторится
+            from ..collect_resume import resume_path, resume_saved
+            from ..locks import is_locked
+
+            if not is_locked(os.path.join(os.path.dirname(resume_path(data_dir)), "upgrade.lock")):
+                for line in resume_saved(data_dir):
+                    print(f"[*] После обновления: {line}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[!] после обновления не поднято: {type(exc).__name__}: {exc}", flush=True)
 
     threading.Thread(target=run, name="boot-resume", daemon=True).start()
 

@@ -417,6 +417,14 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         group="robust", default="true",
     ),
     SettingSpec(
+        "upgrade_pauses_work", "upgrade_pauses_work", "bool",
+        "Обновление (пункт 12 меню, python main.py --upgrade, ./setup.sh) само мягко останавливает сбор, "
+        "автосбор, бесконечный парсинг, анализ лиц и задачи дашборда (сбор дособирает начатые страницы, анализ "
+        "сохраняет сделанное), а после обновления запускает их снова. false — как раньше: обновление "
+        "отказывается, пока что-то идёт. None = включено.",
+        group="robust", default="true",
+    ),
+    SettingSpec(
         "log_known_links", "log_known_links", "bool",
         "Писать в терминал «ссылка уже в базе» на каждую известную ссылку. "
         "None и false — молчать (по умолчанию: таких сообщений слишком много). "
@@ -494,6 +502,7 @@ class RunSettings:
     device_scale_factor: Optional[float] = None
     db_batch_size: Optional[int] = None
     log_known_links: Optional[bool] = None
+    upgrade_pauses_work: Optional[bool] = None
     pagination_same_depth: Optional[bool] = None
     unattended: Optional[bool] = None
     max_attempts: Optional[int] = None
