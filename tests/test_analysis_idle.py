@@ -61,15 +61,68 @@ def test_idle_follow_waits_pauses_mid_pass_and_resumes(dataset, monkeypatch):
     assert sum("на паузе" in line for line in out) == 2 and "сбор не идёт — выход" in out[-1]
 
 
-def test_background_mode_follow_does_not_get_a_gate(dataset, monkeypatch):
+def test_background_mode_gate_does_not_wait_without_request(dataset, monkeypatch):
     from parser.analysis import cli as acli
 
     monkeypatch.setattr(acli, "_background_priority", lambda: None)
     monkeypatch.setattr(acli, "_probes_when_idle", lambda *a: None)
+    monkeypatch.setattr(bg, "collection_running", lambda: "идёт сбор")
+    monkeypatch.setattr(time, "sleep", lambda _s: pytest.fail("фоновый режим без просьбы сбора не ждёт"))
     calls = []
-    code = acli._follow(argparse.Namespace(profile=None), lambda **kw: calls.append(kw) or {}, RuntimeError,
-                        None, None, lambda _m: None)
-    assert code == 0 and len(calls) == 1 and "gate" not in calls[0]
+
+    def fake_run(**kw):
+        kw["gate"]()
+        calls.append(kw)
+        return {}
+
+    monkeypatch.setattr(acli, "_collecting_any", lambda: False)
+    code = acli._follow(argparse.Namespace(profile=None), fake_run, RuntimeError, None, None, lambda _m: None)
+    assert code == 0 and len(calls) == 1
+
+
+def test_collect_with_idle_asks_running_background_analysis_to_pause(dataset, monkeypatch):
+    """D-130: анализ, запущенный дашбордом в обычном режиме, уступает сбору с «--analysis idle»."""
+    from parser.analysis import cli as acli
+    from parser.cli import start_collect_analysis
+
+    monkeypatch.setattr(bg, "start_background_analysis", lambda **kw: None)
+    assert bg.yield_requested() is None
+    start_collect_analysis("idle")
+    assert bg.yield_requested() == "idle"
+
+    state = {"collecting": True}
+    monkeypatch.setattr(bg, "collection_running", lambda: "идёт сбор" if state["collecting"] else None)
+    monkeypatch.setattr(time, "sleep", lambda _s: state.update(collecting=False))
+    monkeypatch.setattr(acli, "_background_priority", lambda: None)
+    monkeypatch.setattr(acli, "_probes_when_idle", lambda *a: None)
+    monkeypatch.setattr(acli, "_collecting_any", lambda: False)
+    seen = []
+
+    def fake_run(**kw):
+        kw["gate"]()
+        seen.append(state["collecting"])
+        return {}
+
+    out: list[str] = []
+    acli._follow(argparse.Namespace(profile=None), fake_run, RuntimeError, None, None, out.append)
+    assert seen and not any(seen)  # снимки — только после конца сбора
+    assert any("сбор просит не мешать (--analysis idle)" in line for line in out)
+
+
+def test_yield_request_of_dead_collect_is_ignored(dataset, tmp_path):
+    import json
+    import socket
+    import subprocess
+    import sys
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    folder = tmp_path / "run"
+    folder.mkdir()
+    stale = folder / f"{bg.YIELD_PREFIX}{proc.pid}.json"
+    stale.write_text(json.dumps({"pid": proc.pid, "host": socket.gethostname(), "mode": "idle"}))
+    assert bg.yield_requested(directory=str(folder)) is None
+    assert not stale.exists()
 
 
 def test_manual_analyze_wait_is_logged_once(dataset, monkeypatch):

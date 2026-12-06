@@ -118,6 +118,11 @@ def start_collect_analysis(mode: Optional[str]) -> None:
     """Анализ лиц при сборе — своим процессом: ``background`` — сразу следом за сбором; ``idle`` —
     ``analyze --follow --idle`` сам ждёт, пока сбор не кончится (замки ``collector.lock*``, ``monitor.lock``);
     ``manual`` — не запускать."""
+    if mode in ("idle", "manual"):
+        # уже идущий фоновый анализ (его могла запустить проверка полноты дашборда) — на паузу, пока идёт сбор (D-130)
+        from .analysis_background import request_yield
+
+        request_yield(mode)
     if mode not in ("background", "idle"):
         return
     from .analysis_background import start_background_analysis

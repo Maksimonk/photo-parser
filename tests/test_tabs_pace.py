@@ -513,3 +513,62 @@ def test_known_links_and_empty_download_queue_take_no_write_lock(db):
     before = db.conn.total_changes
     assert DownloadRepository(db).claim("me") is None
     assert db.conn.total_changes == before
+
+
+# --- D-130: тайм-ауты сайтов, которые не пускают сервер, — не перегрузка ----------------------------
+
+
+def _mixed_window(ctl, clock, *, size, timeout_share, fresh, start=0):
+    """Окно: часть страниц — тайм-ауты (fresh — на сайтах, которые ещё не открывались), остальные открылись."""
+    bad = int(size * timeout_share)
+    for i in range(size - bad):
+        ctl.feed(page(domain=f"ok{i % 6}.com", load=1.0))
+    for i in range(bad):
+        domain = f"blocked{start + i}.com" if fresh else f"ok{i % 6}.com"
+        ctl.feed(page(domain=domain, timeout=True))
+    clock.t += 30
+    return ctl.decide()
+
+
+def test_timeouts_on_sites_never_opened_do_not_cut_tabs():
+    """6.12: 30 % тайм-аутов — сайты, глухо не пускающие сервер; вкладки резались с 59 до одной."""
+    clock = Clock()
+    ctl = TabController(100, start=40, clock=clock)
+    _mixed_window(ctl, clock, size=40, timeout_share=0.0, fresh=True)  # обычная скорость сайтов
+    before = ctl.allowed
+    for k in range(4):
+        assert _mixed_window(ctl, clock, size=max(40, ctl.allowed), timeout_share=0.3, fresh=True,
+                             start=1000 * k) != "down"
+    assert ctl.allowed >= before
+    assert ctl.last["site_timeouts"] > 0
+
+
+def test_timeouts_on_working_sites_still_cut_tabs():
+    clock = Clock()
+    ctl = TabController(100, start=40, clock=clock)
+    _mixed_window(ctl, clock, size=40, timeout_share=0.0, fresh=True)
+    allowed = ctl.allowed
+    assert _mixed_window(ctl, clock, size=allowed, timeout_share=0.4, fresh=False) == "down"
+    assert ctl.allowed < allowed and "тайм-ауты" in ctl.note
+
+
+def test_whole_window_timing_out_counts_even_on_new_sites():
+    """Не открылась ни одна страница — сеть могла лечь: считать как раньше."""
+    clock = Clock()
+    ctl = TabController(100, start=40, clock=clock)
+    assert _mixed_window(ctl, clock, size=40, timeout_share=1.0, fresh=True) == "down"
+
+
+def test_cuts_that_do_not_lower_timeouts_are_undone():
+    """Страховка: дважды сбавили из-за тайм-аутов, а их доля та же — это сайты: вернуть прежнее число."""
+    clock = Clock()
+    ctl = TabController(100, start=40, clock=clock)
+    _mixed_window(ctl, clock, size=40, timeout_share=0.0, fresh=True)
+    start = ctl.allowed
+    assert _mixed_window(ctl, clock, size=start, timeout_share=0.4, fresh=False) == "down"
+    assert _mixed_window(ctl, clock, size=max(8, ctl.allowed), timeout_share=0.4, fresh=False) == "down"
+    assert _mixed_window(ctl, clock, size=max(8, ctl.allowed), timeout_share=0.4, fresh=False) == "up"
+    assert ctl.allowed == start and ctl.reason == "сайты" and "это сайты, а не сеть" in ctl.note
+    assert not ctl.congested
+    # такая доля тайм-аутов — фон: дальше не сбавляет
+    assert _mixed_window(ctl, clock, size=ctl.allowed, timeout_share=0.4, fresh=False) != "down"

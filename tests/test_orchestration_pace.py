@@ -105,6 +105,7 @@ def test_timeouts_on_one_site_are_the_site_not_us():
     """D-126: тайм-ауты только на одном сайте окна — не сбавлять (раньше: ×0.7)."""
     clock = Clock()
     ctl = TabController(100, start=20, clock=clock, resources=fine_machine)
+    ctl.domain_opened.add("dead.example")  # сайт открывался раньше (иначе — D-130: тайм-ауты сайта)
     for i in range(40):
         bad = i % 4 == 0
         ctl.feed({"domain": "dead.example" if bad else f"s{i % 5}.ru", "load_s": None if bad else 1.0,

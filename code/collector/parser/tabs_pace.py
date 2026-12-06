@@ -96,6 +96,14 @@ STARVED_MIN_TABS = 4
 # плохие страницы окна (тайм-аут, недогрузка) — наша перегрузка, только если они хотя бы на стольких разных сайтах
 # (или на всех сайтах окна, если сайтов меньше): один мёртвый сайт, отвечающий тайм-аутами, вкладки не сбавляет
 BAD_SPREAD_DOMAINS = 3
+# D-130: тайм-аут на сайте, который в этом сборе ещё ни разу не открылся, — сайт (лежит или глухо не пускает адрес
+# сервера), а не наша перегрузка: так 6.12 сбор с 59 вкладок дошёл до одной (95 % тайм-аутов — такие сайты, и с
+# одной вкладкой их доля не упала). Окно, где не открылась ни одна страница, — считать как раньше (сеть могла лечь)
+# Страховка: сбавляли из-за тайм-аутов дважды подряд, а их доля не ниже NO_HELP_SHARE от начальной — это сайты:
+# вернуть прежнее число вкладок, такую долю тайм-аутов SITE_TIMEOUTS_SECONDS считать фоном
+NO_HELP_SHARE = 0.75
+NO_HELP_CUTS = 2
+SITE_TIMEOUTS_SECONDS = 30 * 60
 # пропускная способность (страниц в минуту): вкладки добавили, а она не выросла хотя бы на столько —
 # «плато»; столько окон подряд — дальше не разгоняться (и вернуться к лучшему числу, если стало хуже)
 PLATEAU_GAIN = 0.05
@@ -343,6 +351,10 @@ class TabController:
         self.window: list[dict] = []
         self.domain_base: dict[str, float] = {}   # обычная скорость сайта: ln(секунд)
         self.domain_seen: dict[str, int] = {}
+        self.domain_opened: set[str] = set()      # сайты, где в этом сборе открылась хоть одна страница
+        self.timeout_series: Optional[dict] = None  # сбавления подряд из-за тайм-аутов: с какого числа, доля
+        self.timeout_floor = 0.0                  # доля тайм-аутов — фон (сайты), не перегрузка
+        self.timeout_floor_until = 0.0
         self.run_base: Optional[float] = None
         self.run_seen = 0
         self.changed_at = clock()
@@ -391,7 +403,10 @@ class TabController:
                 "idle": bool(record.get("idle")), "load": None, "ratio": None, "run_ratio": None,
                 "kb": float(nav.get("kb") or 0), "domain": domain,
                 # не тайм-аут, а ошибка сайта (DNS, отказ соединения): о нашей скорости не говорит
-                "error": bool(record.get("error")) and not record.get("timeout") and not record.get("loaded")}
+                "error": bool(record.get("error")) and not record.get("timeout") and not record.get("loaded"),
+                "site_timeout": False}
+        if item["loaded"] or (load is not None and load > 0):
+            self.domain_opened.add(domain)
         t0 = record.get("t0")
         if t0 is not None and float(t0) < self.changed_wall - 1.0:
             return  # страница начата до последнего изменения — о новом числе вкладок не говорит
@@ -464,6 +479,23 @@ class TabController:
         self.note = f"одна вкладка: {why}"
         return "hold"
 
+    def _timeouts_are_sites(self, series: dict, share: float, now: float) -> str:
+        """Сбавляли из-за тайм-аутов, а их не меньше (D-130): это сайты, а не сеть — вернуть прежнее число
+        вкладок и такую долю тайм-аутов какое-то время считать фоном."""
+        self.timeout_series = None
+        self.timeout_floor = min(share, series["share"])
+        self.timeout_floor_until = now + SITE_TIMEOUTS_SECONDS
+        self._clear_congestion()
+        before = self.allowed
+        self.allowed = min(self.maximum, max(before, int(series["from"])))
+        self.recover_to = self.allowed
+        self.changed_wall = time.time()
+        self.reason = "сайты"
+        self.note = (f"сбавлял из-за тайм-аутов ({series['from']} → {before}), а их не меньше "
+                     f"({series['share'] * 100:.0f} % → {share * 100:.0f} %) — это сайты, а не сеть: "
+                     + (f"вернул {before} → {self.allowed}" if self.allowed > before else f"держу {before}"))
+        return "up" if self.allowed > before else "hold"
+
     def force_down(self, why: str, factor: float = 0.8) -> Optional[str]:
         """Сторож памяти (D-128): сбавить сразу, не дожидаясь окна; разгон обратно — по одной вкладке.
         → «down» или None (уже одна вкладка)."""
@@ -495,7 +527,17 @@ class TabController:
         window, self.window = self.window, []
         duration = max(1.0, now - self.changed_at)
         n = len(window)
-        timeouts = sum(1 for w in window if w["timeout"]) / n
+        if any(w["loaded"] for w in window):
+            # тайм-аут на сайте, который в этом сборе ещё ни разу не открылся, — о сайте, а не о нашей скорости
+            # (D-130); ни одна страница окна не открылась — не отличить сайты от упавшей сети: как раньше
+            for w in window:
+                if w["timeout"] and w.get("domain") not in self.domain_opened:
+                    w["timeout"], w["error"], w["site_timeout"] = False, True, True
+        site_timeouts = sum(1 for w in window if w.get("site_timeout") and not w["timeout"])
+        raw_timeouts = sum(1 for w in window if w["timeout"]) / n
+        if now >= self.timeout_floor_until:
+            self.timeout_floor = 0.0
+        timeouts = max(0.0, raw_timeouts - self.timeout_floor)
         opened = [w for w in window if not w["timeout"]]
         # ошибки сайтов (не тайм-аут) — не «недогрузка»: мёртвые сайты отвечают мгновенно и раздували долю
         judged = [w for w in opened if not w.get("error")]
@@ -549,7 +591,8 @@ class TabController:
         self.starved = ready == 0 or bool(
             idle_share is not None and idle_share >= STARVED_IDLE_SHARE and alive >= STARVED_MIN_TABS
             and (ready is None or int(ready) <= idle_tabs))
-        self.last = {"pages": n, "timeouts": round(timeouts, 2), "incomplete": round(incomplete, 2),
+        self.last = {"pages": n, "timeouts": round(raw_timeouts, 2), "site_timeouts": site_timeouts,
+                     "timeout_floor": round(self.timeout_floor, 2), "incomplete": round(incomplete, 2),
                      "errors": round(errors, 2), "bad_sites": len(bad_domains), "sites": len(window_domains),
                      "tabs_alive": alive or None, "tabs_busy": busy, "ready_sites": ready,
                      "idle": round(idle, 2), "slow": None if slow is None else round(slow, 2),
@@ -584,8 +627,19 @@ class TabController:
             why = ("тайм-ауты" if timeouts >= BAD_TIMEOUTS else
                    "страницы не догружаются" if incomplete >= BAD_INCOMPLETE else
                    f"загрузка в {slow:.1f} раза медленнее обычной")
+            series = self.timeout_series
+            if why == "тайм-ауты" and series is not None and series["cuts"] >= NO_HELP_CUTS \
+                    and raw_timeouts >= series["share"] * NO_HELP_SHARE:
+                return self._timeouts_are_sites(series, raw_timeouts, now)
+            if why == "тайм-ауты":
+                if series is None:
+                    self.timeout_series = {"from": self.allowed, "share": raw_timeouts, "cuts": 1}
+                else:
+                    series["cuts"] += 1
             self._congest(slow if slow is not None and slow > 1.5 else 1.5)
             return self._down(why, "сеть")
+        if timeouts < FINE_TIMEOUTS:
+            self.timeout_series = None  # сбавление помогло (или тайм-аутов нет) — серия кончилась
         if self.starved:
             # вкладки ждут работы: пропускная способность упирается в очередь, а не в сеть — без плато и отката
             self.plateau_windows = self.worse_windows = 0

@@ -520,7 +520,7 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
     import time
 
     from ..analysis_background import (FOLLOW_INTERVAL, IDLE_POLL_SECONDS, collection_running, configured_mode,
-                                       follow_lock_path)
+                                       follow_lock_path, yield_requested)
     from ..locks import LockBusy, ProcessLock
 
     try:
@@ -534,14 +534,19 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
     pauses = [0]
 
     def gate() -> None:
+        # не idle — уступить, только если идущий сбор об этом просит (--analysis idle / manual, D-130)
+        asked = None if idle else yield_requested()
+        if not idle and not asked:
+            return
         why = collection_running()
         if not why:
             return
         pauses[0] += 1
-        out(f"[*] {stamp()} режим idle: {why} — анализ на паузе до его конца")
+        head = "режим idle" if idle else f"сбор просит не мешать (--analysis {asked})"
+        out(f"[*] {stamp()} {head}: {why} — анализ на паузе до его конца")
         while collection_running():
             time.sleep(IDLE_POLL_SECONDS)
-        out(f"[*] {stamp()} режим idle: сбор закончился — продолжаю")
+        out(f"[*] {stamp()} {head}: сбор закончился — продолжаю")
 
     try:
         out(f"[*] {stamp()} фоновый анализ: старт (pid {os.getpid()})" + (" — режим idle" if idle else ""))
@@ -551,15 +556,14 @@ def _follow(args: argparse.Namespace, run_analysis: Callable[..., dict], locked_
             out(f"[*] {stamp()} первый проход — этапы {', '.join(stages)}")
         waiting = False  # «идёт ручной analyze» — в журнал один раз, а не каждые 20 с
         while True:
-            if idle:
-                gate()
+            gate()  # idle — ждать конца сбора; иначе — только если сбор просит уступить (D-130)
             collector_running = False if idle else _collecting_any()
             paused_before = pauses[0]
             try:
                 summary = run_analysis(cfg=cfg_override, stages=stages, profile=getattr(args, "profile", None),
                                        collector_db=collector_db, analysis_db=analysis_db,
                                        reuse_models=True, log=out, retry_failed_hours=retry_hours,
-                                       **({"gate": gate} if idle else {}))
+                                       gate=gate)
                 stages, cfg_override, retry_hours = ("all",), None, None
                 waiting = False
                 out(f"[+] {stamp()} проход: персон {summary.get('persons', 0)}, задания {summary.get('jobs', {})}")

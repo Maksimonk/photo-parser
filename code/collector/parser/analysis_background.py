@@ -110,6 +110,79 @@ def collection_running() -> Optional[str]:
     return None
 
 
+# D-130: сбор с «--analysis idle» / «manual» просит уже идущий фоновый анализ уступить. 6.12 анализ запустила проверка
+# полноты дашборда в обычном фоновом режиме (настройка analysis_mode не задана) за 8 минут до сбора с
+# «--analysis idle» — и он работал всю ночь рядом со сбором. Просьба — файл в run/ с pid сбора; анализ (любой
+# режим) перед каждым снимком смотрит: есть просьба живого сбора и сбор идёт — пауза до его конца
+YIELD_PREFIX = "analysis-yield-"
+
+
+def request_yield(mode: str, *, directory: Optional[str] = None) -> Optional[str]:
+    """Сбор просит фоновый анализ не мешать, пока идёт (файл убирается при выходе; мёртвый — не в счёт)."""
+    import atexit
+    import json
+    import socket
+
+    folder = directory or config.run_dir()
+    path = os.path.join(folder, f"{YIELD_PREFIX}{os.getpid()}.json")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "host": socket.gethostname(), "mode": mode}, fh)
+    except OSError:
+        return None
+
+    def drop() -> None:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    atexit.register(drop)
+    try:
+        from .outcomes import add_saver
+
+        add_saver(drop)
+    except Exception:  # noqa: BLE001
+        pass
+    return path
+
+
+def yield_requested(*, directory: Optional[str] = None) -> Optional[str]:
+    """Есть живой сбор, просящий анализ уступить → его режим («idle» / «manual»), иначе None."""
+    import json
+    import socket
+
+    folder = directory or config.run_dir()
+    try:
+        names = [n for n in os.listdir(folder) if n.startswith(YIELD_PREFIX) and n.endswith(".json")]
+    except OSError:
+        return None
+    host = socket.gethostname()
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                info = json.load(fh)
+            pid = int(info.get("pid") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if info.get("host") and info["host"] != host:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            try:
+                os.remove(path)  # сбор умер, не убрав просьбу
+            except OSError:
+                pass
+            continue
+        except OSError:
+            pass
+        return str(info.get("mode") or "idle")
+    return None
+
+
 def start_background_analysis(*, mode: Optional[str] = None, log: Callable[[str], None] = print,
                               extra_args: Sequence[str] = ()) -> Optional[int]:
     """Запустить фоновый анализ, если нужно и можно. Вернуть pid или None.
