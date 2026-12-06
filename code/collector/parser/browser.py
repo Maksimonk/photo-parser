@@ -32,7 +32,7 @@ from . import stopflag
 from .network_capture import BODY_LOST_KIND, NetworkImageCapture
 from .storage import ImageStore
 from .stopkey import pause_keys
-from .tabs import BLOCK_WINDOW_OPEN_JS, install_popup_guard, open_url_in_new_tab, owned_new_page
+from .tabs import BLOCK_WINDOW_OPEN_JS, DENY_NOTIFICATIONS_JS, install_popup_guard, open_url_in_new_tab, owned_new_page
 
 DEFAULT_VIEWPORT = {"width": 1920, "height": 1080}
 # спекулятивные URL из srcset/ресайза: без потолка 20 с × N легко съедают весь прогон
@@ -69,6 +69,7 @@ def _prepare_stealth_context(context) -> None:
         pass
     try:
         context.add_init_script(BLOCK_WINDOW_OPEN_JS)
+        context.add_init_script(DENY_NOTIFICATIONS_JS)  # D-134: окна «разрешить уведомления» не появляются
     except Exception:  # noqa: BLE001
         pass
 
@@ -93,6 +94,7 @@ def _prepare_headed_context(context, page=None) -> None:
         pass
     try:
         context.add_init_script(BLOCK_WINDOW_OPEN_JS)
+        context.add_init_script(DENY_NOTIFICATIONS_JS)  # D-134: окна «разрешить уведомления» не появляются
     except Exception:  # noqa: BLE001
         pass
     if page is not None:
@@ -1856,10 +1858,25 @@ MODAL_CLOSE_PATTERN = (
     r"not now|позже|later|skip|пропустить|dismiss)\s*$"
 )
 
+# D-134: окно сайта «разрешить push-уведомления?» — только отказ (подписываться за человека нельзя)
+PUSH_PROMPT_PATTERN = (
+    r"push|benachrichtigung|notification|уведомлен|oznámen|powiadomie|notifica|meldingen|ilmoitu|"
+    r"bildirim|nichts mehr verpassen|never miss|не пропускайте|не пропустите"
+)
+PUSH_DECLINE_PATTERN = (
+    r"^\s*(nein|nein,?\s*danke|nicht jetzt|sp[äa]ter|vielleicht sp[äa]ter|ablehnen|blockieren|nicht erlauben|"
+    r"no|no,?\s*thanks|not now|maybe later|later|block|deny|don'?t allow|decline|"
+    r"нет|нет,?\s*спасибо|не сейчас|позже|запретить|отклонить|не разрешать|блокировать|"
+    r"non|non merci|plus tard|refuser|ahora no|más tarde|no gracias|nie|nie teraz|później|"
+    r"niet nu|nee|не зараз|ні|×|✕|✖|x|close|schließen|закрыть)\s*$"
+)
+
 _MODALS_JS = r"""(args) => {
   const age = new RegExp(args.age, 'i');
   const news = new RegExp(args.news, 'i');
   const close = new RegExp(args.close, 'i');
+  const push = new RegExp(args.push, 'i');
+  const decline = new RegExp(args.decline, 'i');
   const vis = (el) => {
     const r = el.getBoundingClientRect();
     const s = getComputedStyle(el);
@@ -1870,11 +1887,27 @@ _MODALS_JS = r"""(args) => {
   const result = { age: null, closed: null };
   const sel = '[role="dialog"], [aria-modal="true"], [role="alertdialog"], .modal, .popup, '
     + '[class*="newsletter" i], [id*="newsletter" i], [class*="subscribe" i], [class*="popup" i], '
-    + '[class*="age-gate" i], [id*="age-gate" i], [class*="agegate" i]';
+    + '[class*="age-gate" i], [id*="age-gate" i], [class*="agegate" i], '
+    + '[class*="push" i], [id*="push" i], [class*="notif" i], [id*="notif" i], [class*="onesignal" i], '
+    + '[id*="onesignal" i], [class*="slidedown" i], [class*="optin" i]';
+  const label = (b) => ((b.getAttribute('aria-label') || b.innerText || b.getAttribute('title')
+    || b.value || '') + '').replace(/\s+/g, ' ').trim();
   for (const el of document.querySelectorAll(sel)) {
     if (!vis(el)) continue;
     const text = (el.innerText || '').slice(0, 2000);
     if (age.test(text)) { result.age = text.replace(/\s+/g, ' ').slice(0, 120); continue; }
+    // окно «разрешить уведомления?»: короткий текст, рядом кнопка отказа — нажать её (не «Разрешить»)
+    if (push.test(text) && text.length < 800) {
+      for (const b of el.querySelectorAll('button, [role="button"], a, input[type="button"], [aria-label]')) {
+        const l = label(b);
+        if (l && decline.test(l) && vis(b)) {
+          (b.closest('button, [role="button"], a, input') || b).setAttribute('data-parser-close', '1');
+          result.closed = l;
+          result.push = true;
+          return result;
+        }
+      }
+    }
     if (!news.test(text)) continue;
     // крупные фото внутри — это просмотрщик галереи, его не закрываем
     const viewer = [...el.querySelectorAll('img, video')].some((m) => {
@@ -1925,7 +1958,8 @@ def dismiss_modals(page) -> dict:
     try:
         found = page.evaluate(
             _MODALS_JS,
-            {"age": AGE_GATE_PATTERN, "news": NEWSLETTER_PATTERN, "close": MODAL_CLOSE_PATTERN},
+            {"age": AGE_GATE_PATTERN, "news": NEWSLETTER_PATTERN, "close": MODAL_CLOSE_PATTERN,
+             "push": PUSH_PROMPT_PATTERN, "decline": PUSH_DECLINE_PATTERN},
         ) or {}
     except Exception:  # noqa: BLE001
         return {}
@@ -1948,8 +1982,12 @@ def dismiss_modals(page) -> dict:
             else:
                 guarded_click(page.locator('[data-parser-close="1"]').first, timeout=1500)
             page.wait_for_timeout(300)
-            print(f"[*] Закрыл всплывающее окно: «{closed}»")
-            activity_log("modal_close", url, f"label={closed}")
+            if found.get("push"):
+                print(f"[*] Отказался от уведомлений сайта: «{closed}»")
+                activity_log("push_prompt_declined", url, f"label={closed}")
+            else:
+                print(f"[*] Закрыл всплывающее окно: «{closed}»")
+                activity_log("modal_close", url, f"label={closed}")
         except Exception:  # noqa: BLE001
             found["closed"] = None
     return found

@@ -18,6 +18,46 @@ BLOCK_WINDOW_OPEN_JS = """
 })();
 """
 
+# D-134: уведомления сайта — «запрещены», как у человека, который их заблокировал. Сервисы push-рассылок
+# (CleverPush, OneSignal, Pushwoosh …) при запрете своё окно «Разрешить уведомления?» не показывают, а
+# настоящий запрос браузера сразу получает отказ. Только отказ: подписаться за человека нельзя.
+DENY_NOTIFICATIONS_JS = """
+(() => {
+  const denied = () => Promise.resolve('denied');
+  try {
+    const N = window.Notification;
+    if (N) {
+      Object.defineProperty(N, 'permission', { get: () => 'denied', configurable: true });
+      N.requestPermission = function (cb) {
+        try { if (typeof cb === 'function') cb('denied'); } catch (e) {}
+        return denied();
+      };
+    }
+  } catch (e) {}
+  try {
+    const perms = navigator.permissions;
+    if (perms && perms.query) {
+      const query = perms.query.bind(perms);
+      perms.query = function (desc) {
+        const name = desc && desc.name;
+        if (name === 'notifications' || name === 'push') {
+          return Promise.resolve({ name, state: 'denied', status: 'denied', onchange: null,
+                                   addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; } });
+        }
+        return query(desc);
+      };
+    }
+  } catch (e) {}
+  try {
+    const P = window.PushManager && window.PushManager.prototype;
+    if (P) {
+      P.permissionState = function () { return denied(); };
+      P.subscribe = function () { return Promise.reject(new DOMException('Registration failed - permission denied', 'NotAllowedError')); };
+    }
+  } catch (e) {}
+})();
+"""
+
 PopupRecordFn = Callable[[str, str], None]
 
 

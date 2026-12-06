@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="de">
+<head><meta charset="utf-8"><title>Push-Prompt</title>
+<style>
+  .cleverpush-confirm { position: fixed; top: 0; left: 30%; width: 520px; background: #fff; z-index: 9999;
+                        border: 1px solid #ccc; padding: 16px; }
+  main { filter: blur(3px); }
+</style>
+</head>
+<body>
+<main><h1>Gesellschaft</h1><img src="/img/a.png" width="400" height="300" alt=""></main>
+<script>
+  // как сервисы push-рассылок: окно — только если сайт ещё может спросить (?always=1 — показывать всегда)
+  const always = location.search.includes('always=1');
+  document.body.dataset.permission = (window.Notification && Notification.permission) || 'none';
+  navigator.permissions.query({ name: 'notifications' }).then((p) => { document.body.dataset.query = p.state; });
+  function show() {
+    if (!always && window.Notification && Notification.permission !== 'default') {
+      document.body.dataset.skipped = '1';
+      return;
+    }
+    const box = document.createElement('div');
+    box.className = 'cleverpush-confirm';
+    box.innerHTML = '<p><b>Mit den Push-Nachrichten des Kuriers nichts mehr verpassen!</b></p>'
+      + '<p>Notifications can be turned off anytime from browser settings.</p>'
+      + '<label><input type="checkbox" checked> EILMELDUNGEN</label>'
+      + '<div><button id="deny">NEIN</button> <button id="allow">ZULASSEN</button></div>';
+    document.body.appendChild(box);
+    box.querySelector('#deny').onclick = () => { document.body.dataset.clicked = 'deny'; box.remove(); };
+    box.querySelector('#allow').onclick = () => { document.body.dataset.clicked = 'allow'; box.remove(); };
+  }
+  setTimeout(show, 50);
+</script>
+</body>
+</html>

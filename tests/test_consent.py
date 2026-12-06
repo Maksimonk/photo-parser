@@ -315,3 +315,24 @@ def test_idle_model_is_released():
     assert not consent_llm.release_if_idle(now=100.0 + consent_llm.IDLE_UNLOAD_SECONDS - 1)
     assert consent_llm.release_if_idle(now=100.0 + consent_llm.IDLE_UNLOAD_SECONDS + 1)
     assert consent_llm._state["chooser"] is None
+
+
+@pytest.mark.browser
+def test_site_sees_notifications_denied_and_shows_no_push_prompt(page, site):
+    """D-134 (kurier.de, 06.12.2026): уведомления для сайта «запрещены» — сервис рассылок окно не показывает."""
+    _open(page, site, "/push_prompt.html")
+    page.wait_for_timeout(300)
+    assert _data(page, "permission") == "denied" and _data(page, "query") == "denied"
+    assert _data(page, "skipped") == "1" and page.locator(".cleverpush-confirm").count() == 0
+    assert page.evaluate("() => Notification.requestPermission()") == "denied"
+
+
+@pytest.mark.browser
+def test_push_prompt_shown_anyway_is_declined_not_allowed(page, site):
+    from parser.browser import dismiss_modals
+
+    _open(page, site, "/push_prompt.html?always=1")
+    page.wait_for_selector(".cleverpush-confirm")
+    found = dismiss_modals(page)
+    assert found.get("push") and found.get("closed") == "NEIN"
+    assert _data(page, "clicked") == "deny" and page.locator(".cleverpush-confirm").count() == 0
